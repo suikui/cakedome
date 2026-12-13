@@ -11,7 +11,6 @@ use std::sync::Arc;
 use sea_orm::{EntityTrait, IdenStatic, Iterable, PrimaryKeyToColumn};
 use serde_json::Value;
 
-use super::OnChange;
 use crate::association::Association;
 use crate::json::LABEL_KEY;
 use crate::key::KeyKind;
@@ -60,8 +59,6 @@ pub struct EntityMeta {
     /// Whether saves from request data check the optimistic lock (default true). Only tables with a
     /// modified column are checked.
     pub optimistic_lock: bool,
-    /// The effects of a field change (`RepoConfig::on_change`), in declaration order.
-    pub on_change: Vec<OnChange>,
     /// Columns whose default was set explicitly; `set_spec` does not overwrite them with rule
     /// defaults.
     explicit_defaults: HashSet<&'static str>,
@@ -116,7 +113,6 @@ impl EntityMeta {
             display_field,
             api: true,
             optimistic_lock: true,
-            on_change: Vec::new(),
             explicit_defaults: HashSet::new(),
             extensions: Extensions::default(),
         }

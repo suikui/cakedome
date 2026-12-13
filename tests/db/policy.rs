@@ -64,6 +64,25 @@ async fn can_edit_decides_per_row() {
 }
 
 #[tokio::test]
+async fn can_edit_is_checked_even_if_nothing_changes() {
+    let db = db().await;
+    let locked = insert_customer(&db, "a_locked", true).await;
+    let mut r = registry();
+    r.add(Guarded);
+    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+
+    let res = ctx
+        .repo::<Guarded>()
+        .save(customers::ActiveModel {
+            id: Unchanged(locked.id),
+            ..Default::default()
+        })
+        .await;
+
+    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+}
+
+#[tokio::test]
 async fn unchecked_skips_permission_scope_and_entity_policy() {
     let db = db().await;
     let outside = insert_customer(&db, "b_outside", true).await;

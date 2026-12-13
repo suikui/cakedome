@@ -129,6 +129,16 @@ pub async fn trace(
     meta: &EntityMeta,
     path: &str,
 ) -> Result<(Vec<Arc<dyn Association>>, bool), RepoError> {
+    trace_path(ctx, meta, path, false).await
+}
+
+// Unchecked only requires registration.
+pub(crate) async fn trace_path(
+    ctx: &Context,
+    meta: &EntityMeta,
+    path: &str,
+    unchecked: bool,
+) -> Result<(Vec<Arc<dyn Association>>, bool), RepoError> {
     let mut found: Vec<Arc<dyn Association>> = Vec::new();
     for segment in path.split('.') {
         let relations = match found.last() {
@@ -139,7 +149,7 @@ pub async fn trace(
                 .map(|target| &target.relations),
         };
         let next = match relations.and_then(|rs| rs.iter().find(|r| r.name() == segment)) {
-            Some(r) if r.usable(ctx).await? => Some(r.clone()),
+            Some(r) if unchecked || r.usable(ctx).await? => Some(r.clone()),
             _ => None,
         };
         match next {
@@ -155,9 +165,17 @@ pub async fn default_contain_tree(
     ctx: &Context,
     meta: &EntityMeta,
 ) -> Result<ContainTree, RepoError> {
+    default_tree(ctx, meta, false).await
+}
+
+pub(crate) async fn default_tree(
+    ctx: &Context,
+    meta: &EntityMeta,
+    unchecked: bool,
+) -> Result<ContainTree, RepoError> {
     let mut tree = ContainTree::default();
     for path in &meta.default_contain {
-        let (found, _) = trace(ctx, meta, path).await?;
+        let (found, _) = trace_path(ctx, meta, path, unchecked).await?;
         tree.insert(&found);
     }
     Ok(tree)

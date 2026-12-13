@@ -4,11 +4,11 @@ use std::any::Any;
 use std::collections::HashMap;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic};
+use sea_orm::{ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic, Order};
 use serde_json::Value as Json;
 
 use super::reference::{bulk_delete, bulk_purge, delete, ids_where, purge};
-use super::typed::require_id_key;
+use super::typed::{order_names, require_id_key};
 use super::util::{
     can_contain, can_view, current_children, owner_value, row_key, target_subquery_of,
 };
@@ -348,6 +348,10 @@ where
 
     fn association_type(&self) -> AssociationType {
         C::TYPE
+    }
+
+    async fn read_order(&self, ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
+        Ok(order_names(self.read_query(ctx).await?.1))
     }
 
     async fn matching_condition(

@@ -435,6 +435,32 @@ async fn a_table_without_a_modified_column_is_updated_without_the_lock() {
     assert_eq!(saved.message, "b");
 }
 
+#[tokio::test]
+async fn a_table_without_a_modified_column_ignores_modified_in_the_body() {
+    let db = db().await;
+    let log = logs::ActiveModel {
+        message: Set("a".to_string()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let mut r = registry();
+    r.add(Logs::new());
+    let ctx = context(&db, identity(&["entity.logs.*"]), r);
+    let stale = (past() - chrono::Duration::days(1)).to_rfc3339();
+
+    let saved = patch_and_save::<Logs>(
+        &ctx,
+        log.id,
+        json!({"data": {"message": "b"}, "modified": stale}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(saved.message, "b");
+}
+
 #[test]
 fn the_lock_setting_is_on_the_entity_meta() {
     let mut locked = registry();

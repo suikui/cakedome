@@ -4,14 +4,18 @@
 use std::sync::Arc;
 
 use sea_orm::sea_query::SimpleExpr;
-use sea_orm::{EntityTrait, Value};
+use sea_orm::{DbErr, EntityTrait, Value};
 use serde_json::{Map, Value as Json};
 
+use crate::association::Association;
+use crate::context::Context;
 use crate::defaults::DynamicDefault;
 use crate::messages::Messages;
 use crate::meta::{FieldMeta, TableSpec};
+use crate::policy::Action;
 use crate::registry::{Registry, RepoConfig};
-use crate::repo::GuardedRepo;
+use crate::repo::{GuardedRepo, Repo, RepoError};
+use crate::schema::{Schema, build_schema};
 
 pub use crate::association::reference::selectable;
 pub use crate::association::util::{primary_column, read_in, row_key, target_id_from_json};
@@ -50,4 +54,61 @@ pub fn dynamic_defaults<E: EntityTrait>(
 /// Returns the registered Repo `R` (the same `Arc` that `add` holds).
 pub fn repo_of<R: GuardedRepo>(config: &RepoConfig<'_, R::Entity>) -> Arc<R> {
     config.repo_of::<R>()
+}
+
+/// What a layer answers with the schema: decides the action checked and whether a string primary
+/// key is enterable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaUsage {
+    /// Existing rows and lists; checks `can(View)`.
+    Read,
+    /// The form of a new row; checks `can(Add)` and makes a string primary key enterable.
+    New,
+    /// The response of an add; checks `can(Add)`.
+    AfterAdd,
+    /// The response of an update; checks `can(Edit)`.
+    AfterEdit,
+}
+
+/// Builds the schema of `R` for a layer's response, with the top-level associations of `tree` as
+/// its `relations`.
+///
+/// Checks the action of `usage`. After an add or update `View` is not required, so someone who
+/// may add or edit but not view gets no error after the save. Each top-level association is
+/// looked up by name among the associations registered on `R` (`RepoError::Db` if it is not one)
+/// and left out if it is not usable; lower levels of the tree are not used. The fields,
+/// permissions and associations follow the Identity.
+pub async fn schema_for_response<R: GuardedRepo>(
+    ctx: &Context,
+    usage: SchemaUsage,
+    tree: &ContainTree,
+) -> Result<Schema, RepoError> {
+    let action = match usage {
+        SchemaUsage::Read => Action::View,
+        SchemaUsage::New | SchemaUsage::AfterAdd => Action::Add,
+        SchemaUsage::AfterEdit => Action::Edit,
+    };
+    ctx.repo::<R>().check(action).await?;
+    let meta = ctx
+        .registry()
+        .meta_of::<R::Entity>()
+        .ok_or_else(|| RepoError::NotRegistered(<R as Repo>::repo_name().to_string()))?;
+    let mut relations: Vec<Arc<dyn Association>> = Vec::new();
+    for node in &tree.nodes {
+        let name = node.relation.name();
+        let relation = meta
+            .relations
+            .iter()
+            .find(|r| r.name() == name)
+            .ok_or_else(|| {
+                RepoError::Db(DbErr::Custom(format!(
+                    "{}: association {name} is not registered",
+                    meta.name
+                )))
+            })?;
+        if relation.usable(ctx).await? {
+            relations.push(relation.clone());
+        }
+    }
+    build_schema::<R>(ctx, usage == SchemaUsage::New, &relations).await
 }

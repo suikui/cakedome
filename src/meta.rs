@@ -32,6 +32,34 @@ pub(crate) fn active_column<E: EntityTrait>(spec: &TableSpec) -> Result<Option<E
     Ok(column)
 }
 
+/// Resolves the `uniques` or `warn_duplicates` groups (`role` is `unique` or `warn_duplicates`) to
+/// columns of `E`.
+///
+/// Fails, with the same text as `Registry::verify`, on a name that is not a column of `E` or an
+/// empty group, so a misconfigured group stops saves instead of being skipped.
+pub(crate) fn resolve_groups<E: EntityTrait>(
+    groups: &[Vec<&'static str>],
+    role: &str,
+) -> Result<Vec<Vec<E::Column>>, DbErr> {
+    let table = E::default().table_name();
+    groups
+        .iter()
+        .map(|group| {
+            if group.is_empty() {
+                return Err(DbErr::Custom(format!("{table}: empty {role} group")));
+            }
+            group
+                .iter()
+                .map(|name| {
+                    column_named::<E>(name).ok_or_else(|| {
+                        DbErr::Custom(format!("{table}: {role} column {name} does not exist"))
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// What the active flag column means for a table, decided by the app's rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifecycle {

@@ -21,7 +21,7 @@ use crate::association::{
     key_value, primary_column, registered, resolve, row_key,
 };
 use crate::context::Context;
-use crate::json::{JsonFor, JsonTarget, TargetOps, json_join_of, ops_of};
+use crate::json::{JsonFor, JsonTarget, TargetOps, default_tree, json_join_of, ops_of};
 use crate::key::{Key, KeyKind, RowId, RowKey};
 use crate::registry::Registry;
 
@@ -855,46 +855,6 @@ pub struct NameTree {
     pub(crate) nodes: Vec<(String, NameTree)>,
 }
 
-impl NameTree {
-    fn insert(&mut self, path: &[String]) {
-        let Some((first, rest)) = path.split_first() else {
-            return;
-        };
-        let index = match self.nodes.iter().position(|(n, _)| n == first) {
-            Some(i) => i,
-            None => {
-                self.nodes.push((first.clone(), NameTree::default()));
-                self.nodes.len() - 1
-            }
-        };
-        self.nodes[index].1.insert(rest);
-    }
-}
-
-// Stops at the first unusable level. Unchecked only requires registration.
-async fn trace_names(
-    ctx: &Context,
-    table: &str,
-    path: &str,
-    unchecked: bool,
-) -> Result<Vec<String>, RepoError> {
-    let registry = ctx.registry();
-    let mut current = table.to_string();
-    let mut names = Vec::new();
-    for segment in path.split('.') {
-        let found: Option<&Arc<dyn Association>> = registry
-            .meta(&current)
-            .and_then(|m| m.relations.iter().find(|r| r.name() == segment));
-        let relation = match found {
-            Some(r) if unchecked || r.usable(ctx).await? => r.clone(),
-            _ => break,
-        };
-        names.push(relation.name().to_string());
-        current = relation.target().to_string();
-    }
-    Ok(names)
-}
-
 async fn default_contains<R: GuardedRepo>(
     ctx: &Context,
     unchecked: bool,
@@ -905,11 +865,8 @@ async fn default_contains<R: GuardedRepo>(
             <R as Repo>::repo_name().to_string(),
         ));
     };
-    let mut tree = NameTree::default();
-    for path in &meta.default_contain {
-        tree.insert(&trace_names(ctx, &meta.name, path, unchecked).await?);
-    }
-    build_contains::<R>(registry, &tree)
+    let tree = default_tree(ctx, meta, unchecked).await?;
+    build_contains::<R>(registry, &tree.names())
 }
 
 fn build_contains<R: GuardedRepo>(

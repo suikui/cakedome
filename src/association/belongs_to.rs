@@ -4,12 +4,12 @@ use std::any::Any;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::ValueType;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic, ModelTrait,
+    ActiveModelTrait, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic, ModelTrait, Order,
 };
 use serde_json::Value as Json;
 
 use super::reference::{selectable, selectable_by};
-use super::typed::require_id_key;
+use super::typed::{order_names, require_id_key};
 use super::util::{can_contain, can_view, own_column, target_subquery_of};
 use super::util::{handle_of, primary_column};
 use super::{
@@ -25,6 +25,31 @@ use crate::patch::{PatchError, prepare_parent};
 use crate::policy::resolve;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::{Repo, RepoEntity, RepoError, typed_contain};
+
+/// Whether the viewer may read the foreign key column of `S` in every row: it exists, is not
+/// `hidden`, the column Policy lets it be read and sets no `read_where` on it.
+///
+/// The target's primary key (or binding key) is the foreign key value, so reading the target in a
+/// row where the foreign key is hidden would reveal it. A foreign key readable only in some rows therefore makes
+/// the association unusable, as one hidden at table level does.
+pub(crate) async fn foreign_key_readable<S: GuardedRepo>(
+    ctx: &Context,
+    foreign_key: &str,
+) -> Result<bool, RepoError> {
+    let Some(source) = ctx.registry().repo::<S>() else {
+        return Ok(false);
+    };
+    let access = resolve::columns(ctx, &*source).await?;
+    let hidden = ctx
+        .registry()
+        .meta_of::<S::Entity>()
+        .and_then(|m| m.fields.iter().find(|f| f.name == foreign_key))
+        .is_some_and(|f| f.hidden);
+    Ok(column_named::<S::Entity>(foreign_key).is_some()
+        && !hidden
+        && access.can_read_named(foreign_key)
+        && access.read_scope_named(foreign_key).is_none())
+}
 
 #[async_trait]
 impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> Association for BelongsToOf<S, T, K>
@@ -72,16 +97,8 @@ where
     }
 
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
-        let column_readable = match ctx.registry().repo::<S>() {
-            Some(source) => {
-                let access = resolve::columns(ctx, &*source).await?;
-                column_named::<S::Entity>(self.foreign_key.as_str()).is_some()
-                    && access.can_read_named(self.foreign_key.as_str())
-            }
-            None => false,
-        };
         Ok(
-            column_readable
+            foreign_key_readable::<S>(ctx, self.foreign_key.as_str()).await?
                 && can_contain::<S>(ctx, self.name).await?
                 && can_view::<T>(ctx).await?,
         )
@@ -107,6 +124,10 @@ where
 
     fn association_type(&self) -> AssociationType {
         AssociationType::ManyToOne
+    }
+
+    async fn read_order(&self, ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
+        Ok(order_names(self.association_query(ctx).await?.1))
     }
 
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {

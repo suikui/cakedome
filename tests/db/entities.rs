@@ -100,6 +100,25 @@ pub mod countries {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+/// A string primary key whose column is not named `id`, without associations.
+pub mod notes {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "notes")]
+    pub struct Model {
+        #[sea_orm(primary_key, column_type = "String(StringLen::N(20))")]
+        pub code: String,
+        #[sea_orm(column_type = "String(StringLen::N(50))")]
+        pub body: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 /// Customer note (hard delete). The foreign key is nullable.
 pub mod customer_notes {
     use sea_orm::entity::prelude::*;

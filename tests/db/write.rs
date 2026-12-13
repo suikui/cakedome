@@ -231,3 +231,79 @@ async fn save_if_unmodified_rejects_a_stale_modified() {
     assert_eq!(saved.name, "fresh");
     assert_eq!(raw_customer(&db, row.id).await, Some(saved));
 }
+
+async fn insert_log(db: &sea_orm::DatabaseConnection, message: &str) -> logs::Model {
+    logs::ActiveModel {
+        message: Set(message.to_string()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_table_without_modified_is_added_and_updated() {
+    let db = db().await;
+    let ctx = context(&db, identity(ALL), full_registry());
+    let repo = ctx.repo::<Logs>();
+
+    let added = repo
+        .save(logs::ActiveModel {
+            message: Set("a".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let updated = repo
+        .save(logs::ActiveModel {
+            id: Unchanged(added.id),
+            message: Set("b".to_string()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(updated.message, "b");
+    assert_eq!(
+        logs::Entity::find_by_id(added.id).one(&db).await.unwrap(),
+        Some(updated)
+    );
+}
+
+#[tokio::test]
+async fn save_if_unmodified_needs_a_modified_column() {
+    let db = db().await;
+    let row = insert_log(&db, "a").await;
+    let ctx = context(&db, identity(ALL), full_registry());
+
+    let res = ctx
+        .repo::<Logs>()
+        .save_if_unmodified(
+            logs::ActiveModel {
+                id: Unchanged(row.id),
+                message: Set("b".to_string()),
+            },
+            past(),
+        )
+        .await;
+
+    assert!(
+        matches!(&res, Err(RepoError::Db(e)) if e.to_string().contains("the modified column does not exist")),
+        "{res:?}"
+    );
+    assert_eq!(
+        logs::Entity::find_by_id(row.id).one(&db).await.unwrap(),
+        Some(row)
+    );
+}
+
+#[tokio::test]
+async fn touch_of_a_table_without_modified_returns_the_row_unchanged() {
+    let db = db().await;
+    let row = insert_log(&db, "a").await;
+    let ctx = context(&db, identity(ALL), full_registry());
+
+    let touched = ctx.repo::<Logs>().touch(row.id).await.unwrap();
+
+    assert_eq!(touched, row);
+}

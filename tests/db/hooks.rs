@@ -225,6 +225,32 @@ async fn edit_runs_the_same_hooks() {
 }
 
 #[tokio::test]
+async fn an_unchanged_edit_runs_the_rules_but_not_the_save_hooks() {
+    let db = db().await;
+    let row = insert_customer(&db, "same", true).await;
+    let (ctx, log) = hooked(&db);
+
+    let saved = ctx
+        .repo::<Hooked>()
+        .save(customers::ActiveModel {
+            id: Unchanged(row.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        log.take(),
+        [
+            "before_rules:edit:-",
+            "validate:edit:-",
+            "after_rules:edit:-"
+        ]
+    );
+    assert_eq!(saved, row);
+}
+
+#[tokio::test]
 async fn validation_error_stops_before_before_save() {
     let db = db().await;
     let (ctx, log) = hooked(&db);
