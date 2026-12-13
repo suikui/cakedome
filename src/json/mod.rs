@@ -30,6 +30,7 @@ pub const LABEL_KEY: &str = "_label";
 /// The key of the join table row on target rows of a many-to-many.
 pub const JOIN_DATA_KEY: &str = "_joinData";
 
+pub(crate) use contain::default_tree;
 pub(crate) use contain::loaded_to_json;
 pub use contain::{ContainNode, ContainTree};
 pub use contain::{default_contain_tree, trace};

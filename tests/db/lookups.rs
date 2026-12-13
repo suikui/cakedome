@@ -393,6 +393,72 @@ async fn default_contain_tree_shares_nodes_and_stops_at_an_unusable_level() {
 }
 
 #[tokio::test]
+async fn trace_stops_at_an_empty_segment() {
+    let db = db().await;
+    let ctx = context(&db, identity(ALL), orders_registry());
+    let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
+
+    for (path, expected) in [
+        ("", vec![]),
+        (".items", vec![]),
+        ("items.", vec!["items"]),
+        ("items..tag", vec!["items"]),
+    ] {
+        let (found, ok) = layer::trace(&ctx, meta, path).await.unwrap();
+        assert_eq!((names(&found), ok), (expected, false), "{path:?}");
+    }
+}
+
+fn paths(tree: &ContainTree) -> Vec<String> {
+    let mut out = Vec::new();
+    for node in &tree.nodes {
+        let name = node.relation.name();
+        out.push(name.to_string());
+        out.extend(
+            paths(&node.children)
+                .into_iter()
+                .map(|p| format!("{name}.{p}")),
+        );
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_typed_default_contain_stops_where_default_contain_tree_does() {
+    let db = db().await;
+    let (order, _) = order_with_tagged_item(&db).await;
+    let no_tags: &[&str] = &[
+        "entity.orders.*",
+        "entity.order_items.*",
+        "entity.customers.*",
+    ];
+    let no_items: &[&str] = &[
+        "entity.orders.*",
+        "entity.customers.*",
+        "entity.master_tags.*",
+    ];
+
+    for patterns in [ALL, no_tags, no_items] {
+        let ctx = context(&db, identity(patterns), orders_registry());
+        let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
+        let tree = layer::default_contain_tree(&ctx, meta).await.unwrap();
+        let detail = ctx.repo::<OrdersRepo>().get_detail(order.id).await.unwrap();
+
+        let mut typed = Vec::new();
+        if let Ok(items) = detail.related(OrdersRepo::ITEMS) {
+            typed.push("items");
+            if items.iter().all(|i| i.related(ItemsRepo::TAG).is_ok()) {
+                typed.push("items.tag");
+            }
+        }
+        if detail.related(OrdersRepo::CUSTOMER).is_ok() {
+            typed.push("customer");
+        }
+        assert_eq!(paths(&tree), typed, "{patterns:?}");
+    }
+}
+
+#[tokio::test]
 async fn contain_tree_insert_shares_a_path_and_names_drive_a_typed_load() {
     let db = db().await;
     let (order, tag_id) = order_with_tagged_item(&db).await;

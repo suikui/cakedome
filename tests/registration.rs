@@ -1,4 +1,4 @@
-//! Registration checks without a DB: `on_change` and `Effect`, binding key types, `RepoConfig`
+//! Registration checks without a DB: binding key types, `RepoConfig`
 //! settings, association labels, `default_contain` of later levels and the small `layer` functions.
 
 mod common;
@@ -14,7 +14,7 @@ use cakedome::defaults::DynamicDefault;
 use cakedome::messages::Messages;
 use cakedome::meta::FieldKind;
 use cakedome::policy::{BasicIdentity, PermissionSet};
-use cakedome::registry::{Effect, EffectMeta, OnChange, Registry};
+use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use cakedome::{Context, layer};
 use sea_orm::prelude::async_trait::async_trait;
@@ -197,246 +197,15 @@ type Posts = DefaultRepo<posts::Entity>;
 type Groups = DefaultRepo<groups::Entity>;
 type AccountGroups = DefaultRepo<account_groups::Entity>;
 
-const PRODUCT: BelongsToOf<Lines, Products> = BelongsToOf::new("product", lines::Column::ProductId);
-const PRODUCT_BY_NO: BelongsToOf<Lines, Products, i64> =
-    BelongsToOf::new("product_by_no", lines::Column::ProductNo).binding_key(products::Column::No);
-
-// ---- on_change and Effect ----
-
 #[test]
-fn on_change_is_stored_with_the_effects_in_order() {
+fn text_columns_keep_their_field_kind() {
     let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new()).association(PRODUCT).on_change(
-        lines::Column::ProductId,
-        [
-            Effect::clear(lines::Column::Quantity),
-            Effect::copy(
-                PRODUCT,
-                [
-                    (lines::Column::Name, products::Column::Name),
-                    (lines::Column::Note, products::Column::Memo),
-                ],
-            ),
-        ],
-    );
-    r.verify();
-
-    assert_eq!(
-        r.meta_of::<lines::Entity>().unwrap().on_change,
-        [OnChange {
-            column: "product_id",
-            effects: vec![
-                EffectMeta::Clear { field: "quantity" },
-                EffectMeta::Copy {
-                    relation: "product",
-                    foreign_key: "product_id",
-                    target: "products",
-                    map: vec![("name", "name"), ("note", "memo")],
-                },
-            ],
-        }]
-    );
-}
-
-#[test]
-#[should_panic(expected = "lines.product_id: on_change is declared twice")]
-fn on_change_twice_for_a_column_panics() {
-    let mut r = common::registry();
-    r.add(Lines::new())
-        .on_change(
-            lines::Column::ProductId,
-            [Effect::clear(lines::Column::Name)],
-        )
-        .on_change(
-            lines::Column::ProductId,
-            [Effect::clear(lines::Column::Note)],
-        );
-}
-
-#[test]
-#[should_panic(
-    expected = "lines.other_id: the foreign key of association product in on_change copy is product_id"
-)]
-fn copy_through_a_relation_on_another_column_panics() {
-    let mut r = common::registry();
-    r.add(Lines::new()).association(PRODUCT).on_change(
-        lines::Column::OtherId,
-        [Effect::copy(
-            PRODUCT,
-            [(lines::Column::Name, products::Column::Name)],
-        )],
-    );
-}
-
-#[test]
-#[should_panic(expected = "association product in on_change copy is not registered as belongsTo")]
-fn copy_of_a_has_many_registered_under_the_name_panics() {
-    const PRODUCTS_OF_LINE: HasManyOf<Lines, Products> =
-        HasManyOf::new("product", products::Column::LineId);
-    let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new()).association(PRODUCTS_OF_LINE).on_change(
-        lines::Column::ProductId,
-        [Effect::copy(
-            PRODUCT,
-            [(lines::Column::Name, products::Column::Name)],
-        )],
-    );
-    r.verify();
-}
-
-#[test]
-#[should_panic(expected = "association product in on_change copy is not registered as belongsTo")]
-fn copy_of_an_association_that_is_not_registered_panics() {
-    let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new()).on_change(
-        lines::Column::ProductId,
-        [Effect::copy(
-            PRODUCT,
-            [(lines::Column::Name, products::Column::Name)],
-        )],
-    );
-    r.verify();
-}
-
-#[test]
-#[should_panic(expected = "association product_by_no in on_change copy cannot be used")]
-fn copy_through_a_binding_key_panics() {
-    let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new()).association(PRODUCT_BY_NO).on_change(
-        lines::Column::ProductNo,
-        [Effect::copy(
-            PRODUCT_BY_NO,
-            [(lines::Column::Name, products::Column::Name)],
-        )],
-    );
-    r.verify();
-}
-
-#[test]
-#[should_panic(
-    expected = "lines.quantity: on_change copy type integer does not match the type string of products.name"
-)]
-fn copy_between_columns_of_different_types_panics() {
-    let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new()).association(PRODUCT).on_change(
-        lines::Column::ProductId,
-        [Effect::copy(
-            PRODUCT,
-            [(lines::Column::Quantity, products::Column::Name)],
-        )],
-    );
-    r.verify();
-}
-
-#[test]
-fn copy_between_string_and_text_columns_is_allowed() {
-    let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new()).association(PRODUCT).on_change(
-        lines::Column::ProductId,
-        [Effect::copy(
-            PRODUCT,
-            [
-                (lines::Column::Note, products::Column::Name),
-                (lines::Column::Name, products::Column::Memo),
-            ],
-        )],
-    );
-    r.verify();
+    r.add(Lines::new());
     let fields = r.fields_of::<lines::Entity>().unwrap();
     assert_eq!(
         fields.iter().find(|f| f.name == "note").unwrap().kind,
         FieldKind::Text
     );
-}
-
-fn registry_with_effects(
-    effects: impl IntoIterator<Item = (lines::Column, Vec<Effect<lines::Entity>>)>,
-) -> Registry {
-    let mut r = common::registry();
-    let mut config = r.add(Lines::new());
-    for (column, list) in effects {
-        config = config.on_change(column, list);
-    }
-    r
-}
-
-#[test]
-#[should_panic(expected = "lines: on_change forms a cycle (name → note → name)")]
-fn a_cycle_of_two_columns_panics() {
-    registry_with_effects([
-        (
-            lines::Column::Name,
-            vec![Effect::clear(lines::Column::Note)],
-        ),
-        (
-            lines::Column::Note,
-            vec![Effect::clear(lines::Column::Name)],
-        ),
-    ])
-    .verify();
-}
-
-#[test]
-#[should_panic(expected = "lines: on_change forms a cycle (name → note → quantity → name)")]
-fn a_cycle_of_three_columns_panics() {
-    registry_with_effects([
-        (
-            lines::Column::Name,
-            vec![Effect::clear(lines::Column::Note)],
-        ),
-        (
-            lines::Column::Note,
-            vec![Effect::clear(lines::Column::Quantity)],
-        ),
-        (
-            lines::Column::Quantity,
-            vec![Effect::clear(lines::Column::Name)],
-        ),
-    ])
-    .verify();
-}
-
-#[test]
-#[should_panic(expected = "lines: on_change forms a cycle (product_id → name → product_id)")]
-fn a_cycle_through_a_copy_panics() {
-    let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new())
-        .association(PRODUCT)
-        .on_change(
-            lines::Column::ProductId,
-            [Effect::copy(
-                PRODUCT,
-                [(lines::Column::Name, products::Column::Name)],
-            )],
-        )
-        .on_change(
-            lines::Column::Name,
-            [Effect::clear(lines::Column::ProductId)],
-        );
-    r.verify();
-}
-
-#[test]
-fn merging_effects_without_a_cycle_is_allowed() {
-    registry_with_effects([
-        (
-            lines::Column::Name,
-            vec![Effect::clear(lines::Column::Flag)],
-        ),
-        (
-            lines::Column::Note,
-            vec![Effect::clear(lines::Column::Flag)],
-        ),
-        (lines::Column::Flag, vec![Effect::clear(lines::Column::At)]),
-    ])
-    .verify();
 }
 
 // ---- binding key types ----

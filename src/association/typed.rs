@@ -16,6 +16,7 @@ use sea_orm::{
     ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic, Iterable, Order, PrimaryKeyToColumn,
 };
 
+use super::belongs_to::foreign_key_readable;
 use super::util::{ColumnOf, ModelOf, key_value, link_order, primary_column, read_in};
 use super::{Arity, Association, Many, One, RelationCondition, SaveStrategy, SortOrder, unique};
 use crate::context::Context;
@@ -271,6 +272,10 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
         query_of::<T>(ctx, self.filter, self.finder).await
     }
 
+    pub(crate) async fn read_query(&self, ctx: &Context) -> Result<QueryParts<T>, RepoError> {
+        read_query_of::<T>(ctx, self.filter, self.finder, self.sort).await
+    }
+
     pub(crate) fn relation_condition(&self) -> RelationCondition {
         RelationCondition::of::<T>(self.filter, self.finder)
     }
@@ -463,6 +468,10 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
         query_of::<T>(ctx, self.filter, self.finder).await
     }
 
+    pub(crate) async fn read_query(&self, ctx: &Context) -> Result<QueryParts<T>, RepoError> {
+        read_query_of::<T>(ctx, self.filter, self.finder, self.sort).await
+    }
+
     pub(crate) fn relation_condition(&self) -> RelationCondition {
         RelationCondition::of::<T>(self.filter, self.finder)
     }
@@ -618,6 +627,13 @@ fn sort_names<C: ColumnTrait>(sort: &[(C, SortOrder)]) -> Vec<(&'static str, Sor
         .collect()
 }
 
+pub(super) fn order_names<C: ColumnTrait>(orders: Vec<(C, Order)>) -> Vec<(&'static str, Order)> {
+    orders
+        .into_iter()
+        .map(|(column, order)| (column.as_str(), order))
+        .collect()
+}
+
 pub(super) fn require_id_key<R: GuardedRepo>(table: &str, name: &str, what: &str) {
     let mut keys = <<R::Entity as EntityTrait>::PrimaryKey as Iterable>::iter();
     let is_id = match (keys.next(), keys.next()) {
@@ -735,10 +751,13 @@ where
             return Ok(HashMap::new());
         }
         authorize_contain::<S>(ctx, self.name, unchecked).await?;
+        if !unchecked && !foreign_key_readable::<S>(ctx, foreign_key).await? {
+            return Err(RepoError::Forbidden);
+        }
 
         let column = fk_column::<S>(self.name, foreign_key)?;
-        let (condition, finder_orders) = registered.association_query(ctx).await?;
-        let query = with_association::<T>(self.name, condition, finder_orders, &[], query)?;
+        let (condition, orders) = registered.association_query(ctx).await?;
+        let query = with_association::<T>(condition, orders, query);
         let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
         let found =
             read_target::<T, _>(ctx, unchecked, target_column, &unique(&keys), query).await?;
@@ -770,9 +789,8 @@ where
         let ctx = handle.context();
         let unchecked = handle.is_unchecked();
         let registered = resolve::<S, HasOf<S, T, K, C>>(ctx, self.name)?;
-        let (foreign_key, sort, parent_column) = (
+        let (foreign_key, parent_column) = (
             registered.foreign_key().as_str(),
-            registered.sort_names(),
             registered.binding_column(),
         );
         if rows.is_empty() {
@@ -781,8 +799,8 @@ where
         authorize_contain::<S>(ctx, self.name, unchecked).await?;
 
         let column = fk_column::<T>(self.name, foreign_key)?;
-        let (condition, finder_orders) = registered.association_query(ctx).await?;
-        let query = with_association::<T>(self.name, condition, finder_orders, &sort, query)?;
+        let (condition, orders) = registered.read_query(ctx).await?;
+        let query = with_association::<T>(condition, orders, query);
         let parents: Vec<K> = rows
             .iter()
             .filter_map(|r| key_value::<K, _>(r, parent_column))
@@ -837,10 +855,9 @@ where
         let ctx = handle.context();
         let unchecked = handle.is_unchecked();
         let registered = resolve::<S, ManyToManyOf<S, J, T, K, TK>>(ctx, self.name)?;
-        let (foreign_key, target_foreign_key, sort) = (
+        let (foreign_key, target_foreign_key) = (
             registered.foreign_key().as_str(),
             registered.target_foreign_key().as_str(),
-            registered.sort_names(),
         );
         let (own_column, pk) = (
             registered.binding_column(),
@@ -853,8 +870,8 @@ where
 
         let parent_column = fk_column::<J>(self.name, foreign_key)?;
         let target_column = fk_column::<J>(self.name, target_foreign_key)?;
-        let (condition, finder_orders) = registered.association_query(ctx).await?;
-        let query = with_association::<T>(self.name, condition, finder_orders, &sort, query)?;
+        let (condition, orders) = registered.read_query(ctx).await?;
+        let query = with_association::<T>(condition, orders, query);
         let parents: Vec<K> = rows
             .iter()
             .filter_map(|r| key_value::<K, _>(r, own_column))
@@ -958,6 +975,19 @@ pub(crate) async fn query_of<T: GuardedRepo>(
     Ok((condition, orders))
 }
 
+/// `query_of` with `sort` after the `finder` order: the order targets are read in, ahead of the
+/// target's default order. Loading and `Association::read_order` both take it from here.
+async fn read_query_of<T: GuardedRepo>(
+    ctx: &Context,
+    filter: Option<fn() -> Condition>,
+    finder: Option<Finder<T>>,
+    sort: &[(ColumnOf<T>, SortOrder)],
+) -> Result<QueryParts<T>, RepoError> {
+    let (condition, mut orders) = query_of::<T>(ctx, filter, finder).await?;
+    orders.extend(sort.iter().map(|(column, order)| (*column, order.order())));
+    Ok((condition, orders))
+}
+
 /// Future returned by a `Finder`.
 pub type FinderFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<LoadQuery<T>, RepoError>> + Send + 'a>>;
@@ -967,25 +997,19 @@ pub type FinderFuture<'a, T> =
 pub type Finder<T> = for<'a> fn(&'a Context, LoadQuery<T>) -> FinderFuture<'a, T>;
 
 /// Merges the registered association condition and order into the `load_where` `query`.
-/// Condition: association AND `query`. Order: `query`, then `finder`, then the association `sort`
-/// (the target's default order follows). Uses the registered association rather than the const.
+/// Condition: association AND `query`. Order: `query`, then the association order (`finder`, then
+/// `sort`; the target's default order follows). Uses the registered association rather than the
+/// const.
 fn with_association<T: GuardedRepo>(
-    name: &str,
     condition: Option<Condition>,
-    finder_orders: Vec<(ColumnOf<T>, Order)>,
-    sort: &[(&'static str, SortOrder)],
+    orders: Vec<(ColumnOf<T>, Order)>,
     mut query: LoadQuery<T>,
-) -> Result<LoadQuery<T>, RepoError> {
+) -> LoadQuery<T> {
     if let Some(condition) = condition {
         query.condition = Condition::all().add(condition).add(query.condition);
     }
-    query.orders.extend(finder_orders);
-    for (column, order) in sort {
-        query
-            .orders
-            .push((fk_column::<T>(name, column)?, order.order()));
-    }
-    Ok(query)
+    query.orders.extend(orders);
+    query
 }
 
 pub(crate) fn resolve<'c, S: GuardedRepo, D: Association>(

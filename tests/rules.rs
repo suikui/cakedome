@@ -415,3 +415,96 @@ fn verify_rejects_an_empty_warning_group() {
         ..s
     });
 }
+
+#[test]
+fn typed_settings_give_the_same_spec_as_table_spec() {
+    let mut typed = Registry::new(OddRules, &[], &[]);
+    typed
+        .add(DefaultRepo::<widgets::Entity>::new())
+        .hard_delete()
+        .activatable(widgets::Column::Alive)
+        .created_column(widgets::Column::UpdatedAt)
+        .modified_column(widgets::Column::InsertedAt)
+        .order_column(widgets::Column::Position);
+    let mut by_spec = Registry::new(OddRules, &[], &[]);
+    by_spec
+        .add(DefaultRepo::<widgets::Entity>::new())
+        .table_spec(|s| TableSpec {
+            lifecycle: Lifecycle::Activatable,
+            active_column: Some("alive"),
+            created_column: Some("updated_at"),
+            modified_column: Some("inserted_at"),
+            order_column: Some("position"),
+            ..s
+        });
+
+    assert_eq!(
+        typed.spec_of::<widgets::Entity>(),
+        by_spec.spec_of::<widgets::Entity>()
+    );
+    assert_eq!(
+        typed.fields_of::<widgets::Entity>(),
+        by_spec.fields_of::<widgets::Entity>()
+    );
+}
+
+#[test]
+fn overriding_one_column_keeps_the_rest_and_explicit_settings() {
+    let mut r = Registry::new(OddRules, &[], &[]);
+    r.add(DefaultRepo::<widgets::Entity>::new())
+        .labels([(widgets::Column::Title, "題")])
+        .default(widgets::Column::Position, json!(5))
+        .unique([widgets::Column::Title])
+        .modified_column(widgets::Column::InsertedAt);
+
+    assert_eq!(
+        r.spec_of::<widgets::Entity>(),
+        TableSpec {
+            modified_column: Some("inserted_at"),
+            uniques: vec![vec!["title"]],
+            ..spec()
+        }
+    );
+    let fs = r.fields_of::<widgets::Entity>().unwrap();
+    assert_eq!(field(fs, "title").label, "題");
+    assert_eq!(field(fs, "position").default, Some(json!(5)));
+}
+
+#[test]
+fn hard_delete_after_soft_delete_clears_the_active_column() {
+    let mut r = Registry::new(OddRules, &[], &[]);
+    r.add(DefaultRepo::<widgets::Entity>::new())
+        .soft_delete(widgets::Column::Alive)
+        .hard_delete();
+
+    let spec = r.spec_of::<widgets::Entity>();
+    assert_eq!(spec.lifecycle, Lifecycle::HardDelete);
+    assert_eq!(spec.active_column, None);
+    let alive = field(r.fields_of::<widgets::Entity>().unwrap(), "alive");
+    assert!(!alive.managed && !alive.internal);
+}
+
+#[test]
+fn the_later_setting_wins_between_typed_settings_and_table_spec() {
+    let mut r = Registry::new(OddRules, &[], &[]);
+    r.add(DefaultRepo::<widgets::Entity>::new())
+        .modified_column(widgets::Column::InsertedAt)
+        .table_spec(|s| TableSpec {
+            modified_column: Some("updated_at"),
+            ..s
+        })
+        .order_column(widgets::Column::Position);
+
+    assert_eq!(
+        r.spec_of::<widgets::Entity>().modified_column,
+        Some("updated_at")
+    );
+}
+
+#[test]
+#[should_panic(expected = "widgets.title: the rule column type must be Boolean")]
+fn a_flag_column_of_another_type_panics() {
+    let mut r = Registry::new(OddRules, &[], &[]);
+    r.add(DefaultRepo::<widgets::Entity>::new())
+        .activatable(widgets::Column::Title);
+}

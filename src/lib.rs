@@ -21,6 +21,7 @@ pub mod policy;
 pub mod prelude;
 pub mod registry;
 pub mod repo;
+pub mod schema;
 pub mod validate;
 
 pub use context::{Context, Transaction};

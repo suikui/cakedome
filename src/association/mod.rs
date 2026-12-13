@@ -107,7 +107,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{Condition, DbErr};
+use sea_orm::{Condition, DbErr, Order};
 use serde_json::Value as Json;
 
 use crate::context::Context;
@@ -335,12 +335,26 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Returns whether the viewer may use the association.
     ///
     /// Needs `can(View)` on the target (and on the join table for many-to-many) and `can_contain`
-    /// on the parent; belongsTo also needs the foreign key column to be readable. Async because
-    /// a Policy may read the DB.
+    /// on the parent; belongsTo also needs the foreign key column to be readable in every row.
+    /// Async because a Policy may read the DB.
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError>;
 
     /// Returns how the association connects the tables.
     fn association_type(&self) -> AssociationType;
+
+    /// Returns the order the targets are read in, ahead of the target's default order: the
+    /// `finder` order, then `sort`. The schema takes `orderBy` and `reorderable` of a hasMany from
+    /// its first entry. Runs the `finder` without reading rows.
+    ///
+    /// The default is `info().sort`; a kind whose loading adds other orders overrides it.
+    async fn read_order(&self, _ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
+        Ok(self
+            .info()
+            .sort
+            .into_iter()
+            .map(|(column, order)| (column, order.order()))
+            .collect())
+    }
 
     /// Turns a condition on the target rows into `column IN (subquery)` on the own side.
     ///

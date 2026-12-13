@@ -3,13 +3,11 @@
 //! during `Repo::initialize` with typed columns and associations, so mistakes fail to compile.
 
 mod config;
-mod effect;
 mod entity_meta;
 
 pub use crate::association::SaveStrategy;
 use crate::messages::Messages;
 pub use config::{FieldConfig, RepoConfig};
-pub use effect::{Effect, EffectMeta, OnChange};
 pub use entity_meta::EntityMeta;
 
 use crate::repo::GuardedRepo;
@@ -23,7 +21,7 @@ use sea_orm::{EntityName, EntityTrait, PrimaryKeyTrait};
 use crate::association::Association;
 use crate::defaults::DynamicDefault;
 use crate::key::{Key, KeyKind, RowKey};
-use crate::meta::{FieldKind, FieldMeta, TableRules, TableSpec, spec_for};
+use crate::meta::{FieldMeta, TableRules, TableSpec, spec_for};
 use crate::observer::ChangeObserver;
 use crate::repo::{Repo, TypedDecl, typed_decl_of};
 
@@ -165,13 +163,15 @@ impl Registry {
             &self.base_entity_labels,
             &self.base_labels,
         );
-        // A string key is sent by the client, so a duplicate id becomes a 422 `unique` before the
-        // DB's primary key conflict (409). The key column is always `id`; kept in `own_uniques`
-        // across `table_spec`.
+        // A string key is sent by the client, so a duplicate key becomes a 422 `unique` on the key
+        // column before the DB's primary key conflict (409). Kept in `own_uniques` across
+        // `table_spec`.
         let mut own_uniques = Vec::new();
-        if key == KeyKind::String {
-            meta.spec.uniques.push(vec!["id"]);
-            own_uniques.push(vec!["id"]);
+        if key == KeyKind::String
+            && let Some(primary) = meta.fields.iter().find(|f| f.primary_key).map(|f| f.name)
+        {
+            meta.spec.uniques.push(vec![primary]);
+            own_uniques.push(vec![primary]);
         }
         let entry = Entry {
             meta,
@@ -271,7 +271,7 @@ impl Registry {
     /// and `warn_duplicates`) exist and that no constraint group is empty, that association targets
     /// are registered (with the table name in the message), that hasMany children have the foreign
     /// key column, the second and later levels of `default_contain`, dynamic defaults
-    /// (`DynamicDefault::verify`), `skip_observer` names, the `on_change` declarations, and that the
+    /// (`DynamicDefault::verify`), `skip_observer` names, and that the
     /// Repo types of typed declarations (including those added with `RepoConfig::add_association`)
     /// match the registered Repo types.
     pub fn verify(&self) {
@@ -289,7 +289,6 @@ impl Registry {
             for relation in &entry.relations {
                 relation.verify(entry, self);
             }
-            self.verify_on_change(entry);
             for path in &entry.default_contain {
                 let mut current = entry;
                 for (index, segment) in path.split('.').enumerate() {
@@ -328,116 +327,6 @@ impl Registry {
                 "{table}: association {association}: {role} type {} differs from the registered Repo type {}",
                 declared.name, registered.repo_type.name
             );
-        }
-    }
-
-    fn verify_on_change(&self, entry: &EntityMeta) {
-        let kind_of = |meta: &EntityMeta, field: &str| {
-            meta.fields.iter().find(|f| f.name == field).map(|f| f.kind)
-        };
-        // string and text are treated as the same kind.
-        let same_kind = |a: FieldKind, b: FieldKind| {
-            let norm = |k: FieldKind| match k.as_str() {
-                "text" => "string",
-                s => s,
-            };
-            norm(a) == norm(b)
-        };
-        for on_change in &entry.on_change {
-            for effect in &on_change.effects {
-                let EffectMeta::Copy {
-                    relation,
-                    target,
-                    map,
-                    ..
-                } = effect
-                else {
-                    continue;
-                };
-                let table = &entry.name;
-                let column = on_change.column;
-                let Some(association) = entry
-                    .relations
-                    .iter()
-                    .find(|r| r.name() == *relation && r.owner_foreign_key().is_some())
-                else {
-                    panic!(
-                        "{table}.{column}: association {relation} in on_change copy is not registered as belongsTo"
-                    );
-                };
-                if association.binding_key().is_some() {
-                    panic!(
-                        "{table}.{column}: association {relation} in on_change copy cannot be used because it has a bindingKey (the screen reads the target by primary key)"
-                    );
-                }
-                let Some(other) = self.meta(association.target()) else {
-                    panic!(
-                        "{table}.{column}: target {} of association {relation} in on_change copy is not registered",
-                        association.target()
-                    );
-                };
-                for (own, src) in map {
-                    let own_kind = kind_of(entry, own).expect("the column is in fields");
-                    let Some(src_kind) = kind_of(other, src) else {
-                        panic!(
-                            "{table}.{column}: on_change copy source {target}.{src} does not exist"
-                        );
-                    };
-                    if !same_kind(own_kind, src_kind) {
-                        panic!(
-                            "{table}.{own}: on_change copy type {} does not match the type {} of {target}.{src}",
-                            own_kind.as_str(),
-                            src_kind.as_str()
-                        );
-                    }
-                }
-            }
-        }
-        let edges = |column: &str| -> Vec<&'static str> {
-            let mut next = Vec::new();
-            for on_change in entry.on_change.iter().filter(|o| o.column == column) {
-                for effect in &on_change.effects {
-                    match effect {
-                        EffectMeta::Clear { field } => next.push(*field),
-                        EffectMeta::Copy { map, .. } => next.extend(map.iter().map(|(o, _)| *o)),
-                    }
-                }
-            }
-            next
-        };
-        fn walk<'a>(
-            column: &'a str,
-            edges: &dyn Fn(&str) -> Vec<&'static str>,
-            path: &mut Vec<&'a str>,
-            done: &mut Vec<&'a str>,
-        ) -> Option<Vec<&'a str>> {
-            if let Some(at) = path.iter().position(|c| *c == column) {
-                let mut cycle = path[at..].to_vec();
-                cycle.push(column);
-                return Some(cycle);
-            }
-            if done.contains(&column) {
-                return None;
-            }
-            path.push(column);
-            for next in edges(column) {
-                if let Some(cycle) = walk(next, edges, path, done) {
-                    return Some(cycle);
-                }
-            }
-            path.pop();
-            done.push(column);
-            None
-        }
-        let mut done = Vec::new();
-        for on_change in &entry.on_change {
-            if let Some(cycle) = walk(on_change.column, &edges, &mut Vec::new(), &mut done) {
-                panic!(
-                    "{}: on_change forms a cycle ({})",
-                    entry.name,
-                    cycle.join(" → ")
-                );
-            }
         }
     }
 

@@ -4,7 +4,7 @@ use cakedome::Context;
 use cakedome::policy::{Action, EntityPolicy, TablePolicy};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, Condition};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags};
@@ -49,9 +49,18 @@ async fn find_requires_view_permission() {
 
     let all = ctx.repo::<Customers>().find().all().await;
     let count = ctx.repo::<Customers>().find().count().await;
+    let subquery = ctx
+        .repo::<Customers>()
+        .find()
+        .subquery(customers::Column::Id)
+        .await;
 
     assert!(matches!(all, Err(RepoError::Forbidden)), "{all:?}");
     assert!(matches!(count, Err(RepoError::Forbidden)), "{count:?}");
+    assert!(
+        matches!(subquery, Err(RepoError::Forbidden)),
+        "{subquery:?}"
+    );
     assert!(!ctx.authz().is_marked(), "no mark when denied");
 }
 
@@ -120,6 +129,40 @@ async fn caller_or_condition_cannot_escape_the_scope() {
         .unwrap();
 
     assert_eq!(names(&rows), ["apple"]);
+}
+
+#[tokio::test]
+async fn all_count_and_subquery_select_the_same_rows() {
+    let db = db().await;
+    let apple = insert_customer(&db, "apple", true).await;
+    insert_customer(&db, "avocado", true).await;
+    insert_customer(&db, "apricot", false).await;
+    insert_customer(&db, "banana", true).await;
+    let mut r = registry();
+    r.add(ScopedCustomers);
+    let ctx = context(&db, identity(&["entity.customers.view"]), r);
+    let find = || {
+        ctx.repo::<ScopedCustomers>()
+            .find()
+            .filter(customers::Column::Name.ne("avocado"))
+    };
+
+    let all: Vec<i64> = find().all().await.unwrap().iter().map(|c| c.id).collect();
+    let count = find().count().await.unwrap();
+    let sub = find().subquery(customers::Column::Id).await.unwrap();
+    let mut by_subquery: Vec<i64> = customers::Entity::find()
+        .filter(customers::Column::Id.in_subquery(sub))
+        .all(&db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    by_subquery.sort();
+
+    assert_eq!(all, [apple.id]);
+    assert_eq!(count, 1);
+    assert_eq!(by_subquery, [apple.id]);
 }
 
 #[tokio::test]

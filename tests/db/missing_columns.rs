@@ -1,16 +1,18 @@
-//! A soft-delete table whose active column does not exist, registered without `verify`: reads and
-//! deletes stop with an error instead of reading every row or deleting rows physically.
+//! Spec columns that do not exist, registered without `verify`: a soft-delete table whose active
+//! column is missing stops reads and deletes instead of reading every row or deleting rows
+//! physically, and a unique or warning group naming a missing column (or empty) stops saves instead
+//! of skipping the check.
 
 use cakedome::association::HasManyOf;
 use cakedome::meta::TableSpec;
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set, Unchanged};
 
 use crate::common::registry;
-use crate::entities::{order_items, orders};
-use crate::support::{context, db, identity, insert_customer, past};
+use crate::entities::{master_tags, order_items, orders};
+use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
 const ALL: &[&str] = &["entity.orders.*", "entity.order_items.*"];
 
@@ -139,4 +141,139 @@ async fn a_bulk_dependent_delete_stops_and_rolls_the_parent_back() {
     assert!(matches!(deleted, Err(RepoError::Db(_))), "{deleted:?}");
     assert!(stored.is_active);
     assert_eq!(stored_items(&db).await, unchanged());
+}
+
+type Tags = DefaultRepo<master_tags::Entity>;
+
+fn tags_with(spec: impl FnOnce(TableSpec) -> TableSpec) -> Registry {
+    let mut r = registry();
+    r.add(Tags::new()).table_spec(spec);
+    r
+}
+
+fn new_tag(code: &str) -> master_tags::ActiveModel {
+    master_tags::ActiveModel {
+        code: Set(code.to_string()),
+        name: Set("n".to_string()),
+        ..Default::default()
+    }
+}
+
+fn is_db_error_naming(result: &Result<master_tags::Model, RepoError>, text: &str) -> bool {
+    matches!(result, Err(RepoError::Db(e)) if e.to_string().contains(text))
+}
+
+async fn stored_tags(db: &DatabaseConnection) -> Vec<master_tags::Model> {
+    master_tags::Entity::find().all(db).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_add_stops_when_a_unique_group_names_a_missing_column() {
+    let db = db().await;
+    let r = tags_with(|s| TableSpec {
+        uniques: vec![vec!["code"], vec!["name", "missing"]],
+        ..s
+    });
+    let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
+
+    let saved = ctx.repo::<Tags>().save(new_tag("a")).await;
+
+    assert!(
+        is_db_error_naming(&saved, "master_tags: unique column missing does not exist"),
+        "{saved:?}"
+    );
+    assert_eq!(stored_tags(&db).await, vec![]);
+}
+
+#[tokio::test]
+async fn an_update_stops_even_if_it_does_not_touch_the_misnamed_group() {
+    let db = db().await;
+    let tag = insert_tag(&db, "a", true).await;
+    let r = tags_with(|s| TableSpec {
+        uniques: vec![vec!["missing"]],
+        ..s
+    });
+    let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
+
+    let saved = ctx
+        .repo::<Tags>()
+        .save(master_tags::ActiveModel {
+            id: Unchanged(tag.id),
+            name: Set("renamed".to_string()),
+            ..Default::default()
+        })
+        .await;
+
+    assert!(is_db_error_naming(&saved, "missing"), "{saved:?}");
+    assert_eq!(stored_tags(&db).await, vec![tag]);
+}
+
+#[tokio::test]
+async fn an_unchecked_save_stops_too() {
+    let db = db().await;
+    let r = tags_with(|s| TableSpec {
+        uniques: vec![vec!["missing"]],
+        ..s
+    });
+    let ctx = context(&db, identity(&[]), r);
+
+    let saved = ctx.repo::<Tags>().unchecked().save(new_tag("a")).await;
+
+    assert!(is_db_error_naming(&saved, "missing"), "{saved:?}");
+    assert_eq!(stored_tags(&db).await, vec![]);
+}
+
+#[tokio::test]
+async fn a_save_stops_when_a_warning_group_names_a_missing_column() {
+    let db = db().await;
+    let r = tags_with(|s| TableSpec {
+        warn_duplicates: vec![vec!["name", "missing"]],
+        ..s
+    });
+    let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
+
+    let saved = ctx.repo::<Tags>().save(new_tag("a")).await;
+
+    assert!(
+        is_db_error_naming(
+            &saved,
+            "master_tags: warn_duplicates column missing does not exist"
+        ),
+        "{saved:?}"
+    );
+    assert_eq!(stored_tags(&db).await, vec![]);
+}
+
+#[tokio::test]
+async fn an_empty_group_is_an_error_instead_of_a_panic() {
+    let db = db().await;
+    let ctx = context(
+        &db,
+        identity(&["entity.master_tags.*"]),
+        tags_with(|s| TableSpec {
+            uniques: vec![vec![]],
+            ..s
+        }),
+    );
+    let warned = context(
+        &db,
+        identity(&["entity.master_tags.*"]),
+        tags_with(|s| TableSpec {
+            warn_duplicates: vec![vec![]],
+            ..s
+        }),
+    );
+
+    let unique = ctx.repo::<Tags>().save(new_tag("a")).await;
+    let warning = warned.repo::<Tags>().save(new_tag("b")).await;
+
+    assert!(
+        is_db_error_naming(&unique, "master_tags: empty unique group"),
+        "{unique:?}"
+    );
+    assert!(
+        is_db_error_naming(&warning, "master_tags: empty warn_duplicates group"),
+        "{warning:?}"
+    );
+    assert_eq!(stored_tags(&db).await, vec![]);
 }

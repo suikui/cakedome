@@ -7,11 +7,11 @@ use std::sync::Arc;
 use sea_orm::{EntityTrait, IdenStatic};
 use serde_json::Value;
 
-use super::{Effect, EffectMeta, EntityMeta, Entry, OnChange, Registry};
+use super::{EntityMeta, Entry, Registry};
 use crate::association::{Association, Declaration};
 use crate::defaults::DynamicDefault;
 use crate::json::LABEL_KEY;
-use crate::meta::{FieldMeta, TableSpec, column_named};
+use crate::meta::{FieldMeta, Lifecycle, TableSpec, column_named};
 use crate::repo::{GuardedRepo, MAX_CONTAIN_DEPTH};
 
 /// Settings of a registered entity, returned by `Registry::add` and received by `Repo::initialize`.
@@ -98,6 +98,149 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
         }
         self.meta().set_spec::<E>(spec);
         self
+    }
+
+    /// Makes `column` the active flag of an activatable table (`Lifecycle::Activatable`).
+    ///
+    /// This and the other managed column settings (`soft_delete`, `hard_delete`,
+    /// `created_column`, `modified_column`, `order_column`) go through `table_spec`, so the same
+    /// checks run (panics if the column type does not fit the role) and the later call among them
+    /// and `table_spec` wins. Clear a column with `table_spec`. A column of another entity fails to
+    /// compile.
+    ///
+    /// ```rust
+    /// # mod customers {
+    /// #     use sea_orm::entity::prelude::*;
+    /// #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    /// #     #[sea_orm(table_name = "customers")]
+    /// #     pub struct Model {
+    /// #         #[sea_orm(primary_key)]
+    /// #         pub id: i64,
+    /// #         pub is_active: bool,
+    /// #     }
+    /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    /// #     pub enum Relation {}
+    /// #     impl ActiveModelBehavior for ActiveModel {}
+    /// # }
+    /// # use cakedome::DefaultRepo;
+    /// # use cakedome::meta::{TableRules, TableSpec};
+    /// # use cakedome::registry::Registry;
+    /// # struct Rules;
+    /// # impl TableRules for Rules {
+    /// #     fn spec(&self, _: &str, _: &[&'static str]) -> Result<TableSpec, String> {
+    /// #         Ok(TableSpec::plain())
+    /// #     }
+    /// # }
+    /// let mut registry = Registry::new(Rules, &[], &[]);
+    /// registry
+    ///     .add(DefaultRepo::<customers::Entity>::new())
+    ///     .activatable(customers::Column::IsActive);
+    /// assert_eq!(
+    ///     registry.spec_of::<customers::Entity>().active_column,
+    ///     Some("is_active")
+    /// );
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// # mod customers {
+    /// #     use sea_orm::entity::prelude::*;
+    /// #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    /// #     #[sea_orm(table_name = "customers")]
+    /// #     pub struct Model {
+    /// #         #[sea_orm(primary_key)]
+    /// #         pub id: i64,
+    /// #         pub is_active: bool,
+    /// #     }
+    /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    /// #     pub enum Relation {}
+    /// #     impl ActiveModelBehavior for ActiveModel {}
+    /// # }
+    /// # mod orders {
+    /// #     use sea_orm::entity::prelude::*;
+    /// #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    /// #     #[sea_orm(table_name = "orders")]
+    /// #     pub struct Model {
+    /// #         #[sea_orm(primary_key)]
+    /// #         pub id: i64,
+    /// #         pub is_active: bool,
+    /// #     }
+    /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    /// #     pub enum Relation {}
+    /// #     impl ActiveModelBehavior for ActiveModel {}
+    /// # }
+    /// # use cakedome::DefaultRepo;
+    /// # use cakedome::meta::{TableRules, TableSpec};
+    /// # use cakedome::registry::Registry;
+    /// # struct Rules;
+    /// # impl TableRules for Rules {
+    /// #     fn spec(&self, _: &str, _: &[&'static str]) -> Result<TableSpec, String> {
+    /// #         Ok(TableSpec::plain())
+    /// #     }
+    /// # }
+    /// let mut registry = Registry::new(Rules, &[], &[]);
+    /// registry
+    ///     .add(DefaultRepo::<customers::Entity>::new())
+    ///     .activatable(orders::Column::IsActive);
+    /// ```
+    pub fn activatable(self, column: E::Column) -> Self {
+        self.table_spec(|s| TableSpec {
+            lifecycle: Lifecycle::Activatable,
+            active_column: Some(column.as_str()),
+            ..s
+        })
+    }
+
+    /// Makes `column` the soft-delete flag managed by the Repo (`Lifecycle::SoftDelete`).
+    ///
+    /// Goes through `table_spec` like `activatable`.
+    pub fn soft_delete(self, column: E::Column) -> Self {
+        self.table_spec(|s| TableSpec {
+            lifecycle: Lifecycle::SoftDelete,
+            active_column: Some(column.as_str()),
+            ..s
+        })
+    }
+
+    /// Makes deletes physical (`Lifecycle::HardDelete`) and clears the active flag column.
+    ///
+    /// Goes through `table_spec` like `activatable`.
+    pub fn hard_delete(self) -> Self {
+        self.table_spec(|s| TableSpec {
+            lifecycle: Lifecycle::HardDelete,
+            active_column: None,
+            ..s
+        })
+    }
+
+    /// Sets the creation time column, filled by the Repo.
+    ///
+    /// Goes through `table_spec` like `activatable`.
+    pub fn created_column(self, column: E::Column) -> Self {
+        self.table_spec(|s| TableSpec {
+            created_column: Some(column.as_str()),
+            ..s
+        })
+    }
+
+    /// Sets the update time column, filled by the Repo. The optimistic lock (`patch`,
+    /// `save_if_unmodified`) uses the same column.
+    ///
+    /// Goes through `table_spec` like `activatable`.
+    pub fn modified_column(self, column: E::Column) -> Self {
+        self.table_spec(|s| TableSpec {
+            modified_column: Some(column.as_str()),
+            ..s
+        })
+    }
+
+    /// Sets the order column, first in the default order (ascending).
+    ///
+    /// Goes through `table_spec` like `activatable`.
+    pub fn order_column(self, column: E::Column) -> Self {
+        self.table_spec(|s| TableSpec {
+            order_column: Some(column.as_str()),
+            ..s
+        })
     }
 
     /// Sets field labels, `[(column, "label"), ..]`; other fields keep the column name.
@@ -255,49 +398,6 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
             }
         }
         entry.default_contain = names;
-        self
-    }
-
-    /// Declares the effects of a change of `column` in the UI (shown as `onChange` in the schema).
-    ///
-    /// The UI runs them; they are not applied on save, so enforce rules in `validate` /
-    /// `before_save`. `Effect::clear(column)` clears the column; `Effect::copy(relation, [(own,
-    /// target)])` copies belongsTo target values. Panics if declared twice for a column or if the
-    /// foreign key of a `copy` relation is not `column`. `Registry::verify` checks associations,
-    /// column types and cycles.
-    ///
-    /// ```text
-    /// .on_change(Column::CustomerId, [Effect::clear(Column::StatusId)])
-    /// ```
-    pub fn on_change(
-        mut self,
-        column: E::Column,
-        effects: impl IntoIterator<Item = Effect<E>>,
-    ) -> Self {
-        let name = column.as_str();
-        let meta = self.meta();
-        let table = meta.name.clone();
-        if meta.on_change.iter().any(|o| o.column == name) {
-            panic!("{table}.{name}: on_change is declared twice");
-        }
-        let effects: Vec<EffectMeta> = effects.into_iter().map(|e| e.meta).collect();
-        for effect in &effects {
-            if let EffectMeta::Copy {
-                relation,
-                foreign_key,
-                ..
-            } = effect
-                && *foreign_key != name
-            {
-                panic!(
-                    "{table}.{name}: the foreign key of association {relation} in on_change copy is {foreign_key}"
-                );
-            }
-        }
-        meta.on_change.push(OnChange {
-            column: name,
-            effects,
-        });
         self
     }
 

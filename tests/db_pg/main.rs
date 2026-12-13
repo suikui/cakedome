@@ -16,6 +16,8 @@ mod association_conditions;
 mod before_find;
 #[path = "../db/bypass.rs"]
 mod bypass;
+#[path = "../db/child_order.rs"]
+mod child_order;
 #[path = "../db/chunks.rs"]
 mod chunks;
 #[path = "../db/contain.rs"]
@@ -26,6 +28,8 @@ mod declared_keys;
 mod edge_cases;
 #[path = "../db/extensions.rs"]
 mod extensions;
+#[path = "../db/hidden_columns.rs"]
+mod hidden_columns;
 #[path = "../db/hooks.rs"]
 mod hooks;
 #[path = "../db/isolation.rs"]
@@ -61,6 +65,8 @@ mod relations;
 mod row_lock;
 #[path = "../db/save_associations.rs"]
 mod save_associations;
+#[path = "../db/schema.rs"]
+mod schema;
 #[path = "../db/target_ops.rs"]
 mod target_ops;
 #[path = "../db/unique_and_warnings.rs"]
