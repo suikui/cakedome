@@ -10,7 +10,7 @@ use sea_orm::{ColumnTrait, Condition, DbErr, EntityTrait, QueryFilter, Value};
 use super::util::{ColumnOf, primary_column, row_id_of, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
-use crate::meta::{active_filter, column_named};
+use crate::meta::{active_column, active_filter, column_named};
 use crate::policy::{Action, resolve};
 use crate::repo::RepoError;
 
@@ -110,7 +110,7 @@ pub(crate) async fn ids_where<R: GuardedRepo>(
     if let Some(filter) = filter {
         select = select.filter(filter);
     }
-    if !include_deleted && let Some(alive) = not_soft_deleted::<R::Entity>(ctx) {
+    if !include_deleted && let Some(alive) = not_soft_deleted::<R::Entity>(ctx)? {
         select = select.filter(alive);
     }
     Ok(select
@@ -136,7 +136,7 @@ pub(crate) async fn links_where<R: GuardedRepo>(
         return Err(DbErr::Custom(format!("neither column {column} nor {other} exists")).into());
     };
     let mut select = R::Entity::find().filter(column.eq(Value::from(value)));
-    if !include_deleted && let Some(alive) = not_soft_deleted::<R::Entity>(ctx) {
+    if !include_deleted && let Some(alive) = not_soft_deleted::<R::Entity>(ctx)? {
         select = select.filter(alive);
     }
     Ok(select
@@ -206,7 +206,7 @@ pub(crate) async fn bulk_delete<R: GuardedRepo>(
     let values: Vec<Value> = ids.iter().map(Value::from).collect();
     let pk = primary_column::<R>();
     let spec = ctx.registry().spec_of::<R::Entity>();
-    let active = spec.active_column.and_then(column_named::<R::Entity>);
+    let active = active_column::<R::Entity>(&spec)?;
     match (spec.lifecycle == crate::meta::Lifecycle::SoftDelete, active) {
         (true, Some(active)) => {
             let mut update = R::Entity::update_many()
@@ -251,12 +251,11 @@ pub(crate) async fn bulk_nullify<R: GuardedRepo>(
 
 fn not_soft_deleted<E: sea_orm::EntityTrait>(
     ctx: &Context,
-) -> Option<sea_orm::sea_query::SimpleExpr> {
+) -> Result<Option<sea_orm::sea_query::SimpleExpr>, DbErr> {
     let spec = ctx.registry().spec_of::<E>();
+    let active = active_column::<E>(&spec)?;
     if spec.lifecycle != crate::meta::Lifecycle::SoftDelete {
-        return None;
+        return Ok(None);
     }
-    spec.active_column
-        .and_then(column_named::<E>)
-        .map(|c| c.eq(true))
+    Ok(active.map(|c| c.eq(true)))
 }

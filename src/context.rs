@@ -8,7 +8,8 @@ use std::ops::Deref;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbErr, EntityTrait, TransactionTrait,
+    DatabaseConnection, DatabaseConnectionType, DatabaseExecutor, DatabaseTransaction, DbBackend,
+    DbErr, EntityTrait, IsolationLevel, TransactionTrait,
 };
 
 use crate::marshal::WriteMode;
@@ -153,7 +154,42 @@ impl Context {
     /// ```
     pub async fn begin(&self) -> Result<Transaction, DbErr> {
         let tx = self.conn().begin().await?;
-        Ok(Transaction {
+        Ok(self.transaction(tx))
+    }
+
+    /// Begins a transaction with the isolation level `isolation`; otherwise the same as `begin`.
+    ///
+    /// Use it when separate reads must see the same point in time, such as the parent rows and the
+    /// aggregates of `with_count` and `with_exists`. Returns an error without starting anything
+    /// inside a transaction (a savepoint cannot take an isolation level) and on SQLite, which does
+    /// not support setting one.
+    ///
+    /// ```text
+    /// let tx = ctx.begin_with(IsolationLevel::RepeatableRead).await?;
+    /// let rows = tx.repo::<OrdersRepo>().find().with_count(OrdersRepo::ITEMS).all().await?;
+    /// tx.commit().await?;
+    /// ```
+    pub async fn begin_with(&self, isolation: IsolationLevel) -> Result<Transaction, DbErr> {
+        let Conn::Pool(pool) = &self.conn else {
+            return Err(DbErr::Custom(
+                "begin_with: the isolation level cannot be set inside a transaction".to_string(),
+            ));
+        };
+        // SeaORM only logs a warning on SQLite and begins without the isolation level. A
+        // disconnected pool is left to `begin_with_config`, as the backend lookup would panic.
+        if !matches!(pool.inner, DatabaseConnectionType::Disconnected)
+            && pool.get_database_backend() == DbBackend::Sqlite
+        {
+            return Err(DbErr::Custom(
+                "begin_with: SQLite does not support setting the isolation level".to_string(),
+            ));
+        }
+        let tx = self.conn().begin_with_config(Some(isolation), None).await?;
+        Ok(self.transaction(tx))
+    }
+
+    fn transaction(&self, tx: DatabaseTransaction) -> Transaction {
+        Transaction {
             ctx: Context {
                 identity: Arc::clone(&self.identity),
                 conn: Conn::Tx(tx),
@@ -166,7 +202,7 @@ impl Context {
             },
             // A nested transaction hands its hooks to the outer one on commit.
             parent: self.pending.clone(),
-        })
+        }
     }
 
     /// Runs the after-commit hook now outside a transaction, or holds it until commit inside one.

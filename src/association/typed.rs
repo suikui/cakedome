@@ -128,6 +128,10 @@ impl<S: GuardedRepo, T: GuardedRepo> BelongsToOf<S, T> {
 impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> BelongsToOf<S, T, K> {
     /// Points the foreign key at a non-primary-key column of the target. `K2` is the value type of
     /// both columns; `Registry::verify` checks it.
+    ///
+    /// When `contain` or `load` assigns the targets to the rows, the keys are compared exactly in
+    /// Rust, so under a case- or accent-insensitive collation a target the DB finds equal may not
+    /// be attached. `has` compares in the DB.
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <T::Entity as EntityTrait>::Column,
@@ -199,6 +203,10 @@ impl<S: GuardedRepo, T: GuardedRepo, C: Arity> HasOf<S, T, Key<S>, C> {
 impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     /// Points the child foreign key at a non-primary-key column of the parent. `K2` is the value
     /// type of both columns; `Registry::verify` checks it.
+    ///
+    /// When `contain` or `load` assigns the children to the rows, the keys are compared exactly in
+    /// Rust, so under a case- or accent-insensitive collation a child the DB finds equal may not
+    /// be attached. `has`, `with_count` and `with_exists` compare in the DB.
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <S::Entity as EntityTrait>::Column,
@@ -335,6 +343,10 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
     ManyToManyOf<S, J, T, K, TK>
 {
     /// Points the join table at a non-primary-key column of this entity.
+    ///
+    /// When `contain` or `load` assigns the targets to the rows, the keys are compared exactly in
+    /// Rust, so under a case- or accent-insensitive collation a target the DB finds equal may not
+    /// be attached. `has` compares in the DB.
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <S::Entity as EntityTrait>::Column,
@@ -357,6 +369,10 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
     }
 
     /// Points the join table at a non-primary-key column of the target.
+    ///
+    /// When `contain` or `load` assigns the targets to the rows, the keys are compared exactly in
+    /// Rust, so under a case- or accent-insensitive collation a target the DB finds equal may not
+    /// be attached. `has` compares in the DB.
     pub const fn target_binding_key<TK2: RowKey>(
         self,
         column: <T::Entity as EntityTrait>::Column,
@@ -980,6 +996,19 @@ pub(crate) fn resolve<'c, S: GuardedRepo, D: Association>(
         .as_any()
         .downcast_ref::<D>()
         .ok_or_else(|| mismatch::<S>(name, "the kind or type differs"))
+}
+
+/// Same checks as `resolve`, returning the registered association itself.
+pub(crate) fn registered<S: GuardedRepo, D: Association>(
+    ctx: &Context,
+    name: &str,
+) -> Result<Arc<dyn Association>, RepoError> {
+    let association = declared::<S>(ctx, name)?;
+    if association.as_any().is::<D>() {
+        Ok(Arc::clone(association))
+    } else {
+        Err(mismatch::<S>(name, "the kind or type differs"))
+    }
 }
 
 fn mismatch<S: GuardedRepo>(name: &str, reason: &str) -> RepoError {

@@ -8,7 +8,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait};
 
 use super::{ActiveModelOf, GuardedRepo, ModelOf, RepoError};
 use crate::context::Context;
-use crate::meta::{Lifecycle, column_named};
+use crate::meta::{Lifecycle, active_column};
 use crate::policy::{Action, ColumnAccess, EntityPolicy, resolve};
 
 // When unchecked, everything is allowed and scope adds no condition. `validate` is never skipped.
@@ -113,11 +113,15 @@ pub(super) async fn scoped_condition<E: EntityTrait>(
     action: Action,
     only_active: bool,
 ) -> Result<Condition, RepoError> {
-    let mut cond = Condition::all().add(guard.scope(ctx, action).await?);
     let spec = ctx.registry().spec_of::<E>();
-    if only_active
-        && spec.lifecycle == Lifecycle::SoftDelete
-        && let Some(is_active) = spec.active_column.and_then(column_named::<E>)
+    let active = if only_active {
+        active_column::<E>(&spec)?
+    } else {
+        None
+    };
+    let mut cond = Condition::all().add(guard.scope(ctx, action).await?);
+    if spec.lifecycle == Lifecycle::SoftDelete
+        && let Some(is_active) = active
     {
         cond = cond.add(is_active.eq(true));
     }

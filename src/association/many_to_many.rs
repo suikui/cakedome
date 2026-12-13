@@ -18,7 +18,7 @@ use super::reference::{
 use super::typed::require_id_key;
 use super::util::{
     ColumnOf, ModelOf, can_contain, can_view, handle_of, owner_value, primary_column,
-    require_parent, row_id_of, row_key, strip_same_values, target_subquery,
+    require_parent, row_id_of, row_key, strip_same_values, target_subquery_of,
 };
 use super::{
     Association, AssociationType, Cardinality, PreparedChildren, RelationCondition, RelationInput,
@@ -162,17 +162,15 @@ where
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError> {
-        let (filter, _) = self.association_query(ctx).await?;
-        let mut condition = Condition::all().add(target);
-        if let Some(filter) = filter {
-            condition = condition.add(filter);
-        }
-        let target =
-            target_subquery::<T>(ctx, self.target_binding_column().as_str(), condition).await?;
-        let to_target = Condition::all()
-            .add(Expr::col(Alias::new(self.target_foreign_key.as_str())).in_subquery(target));
-        let links = target_subquery::<J>(ctx, self.foreign_key.as_str(), to_target).await?;
-        Ok(Condition::all().add(self.binding_column().in_subquery(links)))
+        matching(self, ctx, target, false).await
+    }
+
+    async fn matching_condition_unchecked(
+        &self,
+        ctx: &Context,
+        target: Condition,
+    ) -> Result<Condition, RepoError> {
+        matching(self, ctx, target, true).await
     }
 
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
@@ -383,6 +381,26 @@ where
         }
         Ok(())
     }
+}
+
+async fn matching<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>(
+    association: &ManyToManyOf<S, J, T, K, TK>,
+    ctx: &Context,
+    target: Condition,
+    unchecked: bool,
+) -> Result<Condition, RepoError> {
+    let (filter, _) = association.association_query(ctx).await?;
+    let mut condition = Condition::all().add(target);
+    if let Some(filter) = filter {
+        condition = condition.add(filter);
+    }
+    let binding = association.target_binding_column().as_str();
+    let target = target_subquery_of::<T>(ctx, unchecked, binding, condition).await?;
+    let to_target = Condition::all()
+        .add(Expr::col(Alias::new(association.target_foreign_key.as_str())).in_subquery(target));
+    let column = association.foreign_key.as_str();
+    let links = target_subquery_of::<J>(ctx, unchecked, column, to_target).await?;
+    Ok(Condition::all().add(association.binding_column().in_subquery(links)))
 }
 
 pub(crate) fn link_columns<J: GuardedRepo>(

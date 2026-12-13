@@ -267,14 +267,17 @@ impl Registry {
     /// Checks the whole registration, to be called once after every entity is added; panics on a
     /// mistake.
     ///
-    /// It checks that association targets are registered (with the table name in the message), that
-    /// hasMany children have the foreign key column, the second and later levels of
-    /// `default_contain`, dynamic defaults (`DynamicDefault::verify`), `skip_observer` names, the
-    /// `on_change` declarations, and that the Repo types of typed declarations (including those added
-    /// with `RepoConfig::add_association`) match the registered Repo types.
+    /// It checks that the columns of each final `TableSpec` (managed columns, defaults, `uniques`
+    /// and `warn_duplicates`) exist and that no constraint group is empty, that association targets
+    /// are registered (with the table name in the message), that hasMany children have the foreign
+    /// key column, the second and later levels of `default_contain`, dynamic defaults
+    /// (`DynamicDefault::verify`), `skip_observer` names, the `on_change` declarations, and that the
+    /// Repo types of typed declarations (including those added with `RepoConfig::add_association`)
+    /// match the registered Repo types.
     pub fn verify(&self) {
         for full in self.entries.values() {
             let entry = &full.meta;
+            entry.verify_spec();
             for name in &full.skipped_observers {
                 if !self.observers.iter().any(|o| o.name() == *name) {
                     panic!("{}: skip_observer {name} is not registered", entry.name);
