@@ -14,18 +14,28 @@ mod support;
 mod association_conditions;
 #[path = "../db/before_find.rs"]
 mod before_find;
+#[path = "../db/bypass.rs"]
+mod bypass;
+#[path = "../db/chunks.rs"]
+mod chunks;
 #[path = "../db/contain.rs"]
 mod contain;
+#[path = "../db/declared_keys.rs"]
+mod declared_keys;
 #[path = "../db/edge_cases.rs"]
 mod edge_cases;
 #[path = "../db/extensions.rs"]
 mod extensions;
 #[path = "../db/hooks.rs"]
 mod hooks;
+#[path = "../db/isolation.rs"]
+mod isolation;
 #[path = "../db/keys.rs"]
 mod keys;
 #[path = "../db/lookups.rs"]
 mod lookups;
+#[path = "../db/missing_columns.rs"]
+mod missing_columns;
 #[path = "../db/observers.rs"]
 mod observers;
 #[path = "../db/patch.rs"]
@@ -42,6 +52,10 @@ mod policy_matrix;
 mod purge;
 #[path = "../db/read.rs"]
 mod read;
+#[path = "../db/relation_aggregates.rs"]
+mod relation_aggregates;
+#[path = "../db/relation_queries.rs"]
+mod relation_queries;
 #[path = "../db/relations.rs"]
 mod relations;
 #[path = "../db_pg/row_lock.rs"]

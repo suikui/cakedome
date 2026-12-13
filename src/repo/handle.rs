@@ -23,7 +23,7 @@ use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::{FieldErrors, WriteMode};
 use crate::messages::params;
-use crate::meta::{Lifecycle, TableSpec, column_named};
+use crate::meta::{Lifecycle, TableSpec, active_column, column_named};
 use crate::observer::{Change, ChangeKind};
 use crate::policy::resolve as policy_resolve;
 use crate::policy::{Action, ColumnAccess};
@@ -135,6 +135,10 @@ where
             offset: None,
             options: self.options.clone(),
             primary: true,
+            relations: Vec::new(),
+            aggregated: Vec::new(),
+            relation_error: None,
+            drop_found_orders: false,
         }
     }
 
@@ -578,9 +582,7 @@ where
         };
         let pk = primary_column::<R>();
         let mut warnings = Vec::new();
-        let active = (spec.lifecycle == Lifecycle::SoftDelete)
-            .then(|| spec.active_column.and_then(column_named::<E>))
-            .flatten();
+        let active = active_column::<E>(spec)?.filter(|_| spec.lifecycle == Lifecycle::SoftDelete);
         for (key, condition) in Self::set_checks(&spec.warn_duplicates, before, am) {
             let mut select = E::find().filter(condition);
             if let Some(before) = before {
@@ -628,6 +630,7 @@ where
     ) -> Result<E::Model, RepoError> {
         let pk = primary_column::<R>();
         let spec = self.ctx.registry().spec_of::<E>();
+        let active = active_column::<E>(&spec)?;
         let modified_column = spec.modified_column.and_then(column_named::<E>);
         if expected_modified.is_some() {
             if adding {
@@ -672,7 +675,7 @@ where
                     am.try_set(column, now.clone())?;
                 }
             }
-            if let Some(column) = spec.active_column.and_then(column_named::<E>) {
+            if let Some(column) = active {
                 let unset = matches!(am.get(column), ActiveValue::NotSet);
                 if spec.lifecycle == Lifecycle::SoftDelete || unset {
                     am.try_set(column, Value::from(true))?;
@@ -896,6 +899,12 @@ where
         if !purge && spec.lifecycle == Lifecycle::Activatable {
             return Err(RepoError::NotDeletable);
         }
+        // An explicit purge deletes physically and does not need the flag.
+        let active = if purge {
+            None
+        } else {
+            active_column::<E>(&spec)?
+        };
         let guard = authorize::<R>(ctx, Action::Delete, self.unchecked).await?;
         let condition = scoped_condition::<E>(ctx, &guard, Action::Delete, !purge).await?;
         let found = self
@@ -912,11 +921,8 @@ where
         }
         guard.repo.before_delete(ctx, &model).await?;
         self.delete_dependents(ctx, &id, &model, purge).await?;
-        match (
-            spec.lifecycle,
-            spec.active_column.and_then(column_named::<E>),
-        ) {
-            (Lifecycle::SoftDelete, Some(is_active)) if !purge => {
+        match (spec.lifecycle, active) {
+            (Lifecycle::SoftDelete, Some(is_active)) => {
                 let mut am = model.clone().into_active_model();
                 am.try_set(is_active, Value::from(false))?;
                 if let Some(modified) = spec.modified_column.and_then(column_named::<E>) {

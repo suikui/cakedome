@@ -9,7 +9,9 @@ use serde_json::Value as Json;
 
 use super::reference::{bulk_delete, bulk_purge, delete, ids_where, purge};
 use super::typed::require_id_key;
-use super::util::{can_contain, can_view, current_children, owner_value, row_key, target_subquery};
+use super::util::{
+    can_contain, can_view, current_children, owner_value, row_key, target_subquery_of,
+};
 use super::{
     Association, AssociationType, Cardinality, HasOf, NestedScope, RelationCondition, RelationInfo,
     RelationInput, RelationKind, SaveStrategy, prepare_fn,
@@ -353,13 +355,15 @@ where
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError> {
-        let (filter, _) = self.association_query(ctx).await?;
-        let mut condition = Condition::all().add(target);
-        if let Some(filter) = filter {
-            condition = condition.add(filter);
-        }
-        let sub = target_subquery::<T>(ctx, self.foreign_key.as_str(), condition).await?;
-        Ok(Condition::all().add(self.binding_column().in_subquery(sub)))
+        matching(self, ctx, target, false).await
+    }
+
+    async fn matching_condition_unchecked(
+        &self,
+        ctx: &Context,
+        target: Condition,
+    ) -> Result<Condition, RepoError> {
+        matching(self, ctx, target, true).await
     }
 
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
@@ -405,6 +409,22 @@ where
         }
         Ok(())
     }
+}
+
+async fn matching<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity>(
+    association: &HasOf<S, T, K, C>,
+    ctx: &Context,
+    target: Condition,
+    unchecked: bool,
+) -> Result<Condition, RepoError> {
+    let (filter, _) = association.association_query(ctx).await?;
+    let mut condition = Condition::all().add(target);
+    if let Some(filter) = filter {
+        condition = condition.add(filter);
+    }
+    let column = association.foreign_key.as_str();
+    let sub = target_subquery_of::<T>(ctx, unchecked, column, condition).await?;
+    Ok(Condition::all().add(association.binding_column().in_subquery(sub)))
 }
 
 async fn current_target<S: GuardedRepo, T: GuardedRepo>(

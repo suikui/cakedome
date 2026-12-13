@@ -83,7 +83,7 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     ///
     /// The spec is checked (panics if `lifecycle` is not `HardDelete` and `active_column` is
     /// `None`) and `managed` / `internal` and rule defaults are rebuilt; labels and defaults set
-    /// explicitly are kept.
+    /// explicitly are kept. `Registry::verify` checks that the columns it names exist.
     pub fn table_spec(mut self, f: impl FnOnce(TableSpec) -> TableSpec) -> Self {
         let mut spec = f(self.meta().spec.clone());
         for set in self.entry().own_uniques.clone() {

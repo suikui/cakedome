@@ -142,8 +142,27 @@ pub async fn target_subquery<T: GuardedRepo>(
     column: &str,
     condition: Condition,
 ) -> Result<SelectStatement, RepoError> {
+    target_subquery_of::<T>(ctx, false, column, condition).await
+}
+
+/// Same as `target_subquery`, but reads the target `unchecked`: the Policy checks and the scope
+/// are skipped, while soft delete and `before_find` still apply.
+pub async fn target_subquery_unchecked<T: GuardedRepo>(
+    ctx: &Context,
+    column: &str,
+    condition: Condition,
+) -> Result<SelectStatement, RepoError> {
+    target_subquery_of::<T>(ctx, true, column, condition).await
+}
+
+pub(super) async fn target_subquery_of<T: GuardedRepo>(
+    ctx: &Context,
+    unchecked: bool,
+    column: &str,
+    condition: Condition,
+) -> Result<SelectStatement, RepoError> {
     let column = own_column::<T>(column)?;
-    ctx.repo::<T>()
+    handle_of::<T>(ctx, unchecked)
         .find()
         .for_association()
         .filter(condition)

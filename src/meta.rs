@@ -4,13 +4,32 @@
 
 use sea_orm::sea_query::{SimpleExpr, StringLen};
 use sea_orm::{
-    ColumnTrait, ColumnType, EntityTrait, IdenStatic, Iterable, Order, PrimaryKeyToColumn,
+    ColumnTrait, ColumnType, DbErr, EntityTrait, IdenStatic, Iterable, Order, PrimaryKeyToColumn,
 };
 use serde_json::Value;
 
 /// Returns the column of `E` named `name`, or `None`.
 pub fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
     E::Column::iter().find(|c| c.as_str() == name)
+}
+
+/// Returns the active flag column of `E`, if it resolves.
+///
+/// Fails when the table is not `HardDelete` and `active_column` names no column of `E`, so a
+/// misconfigured table is neither read without the flag nor deleted physically.
+pub(crate) fn active_column<E: EntityTrait>(spec: &TableSpec) -> Result<Option<E::Column>, DbErr> {
+    let column = spec.active_column.and_then(column_named::<E>);
+    if column.is_none() && spec.lifecycle != Lifecycle::HardDelete {
+        let table = E::default().table_name();
+        return Err(DbErr::Custom(match spec.active_column {
+            Some(name) => format!("{table}: active column {name} does not exist"),
+            None => format!(
+                "{table}: lifecycle is {:?} but active_column is missing",
+                spec.lifecycle
+            ),
+        }));
+    }
+    Ok(column)
 }
 
 /// What the active flag column means for a table, decided by the app's rules.

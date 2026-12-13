@@ -4,6 +4,7 @@
 //! Supported Entities have a single-column primary key of type `i64`, `Uuid` or `String`.
 
 mod before_find;
+mod chunks;
 pub(crate) mod contain;
 mod find;
 mod guard;
@@ -13,6 +14,7 @@ mod loaded;
 mod save_with;
 
 pub use before_find::{FindOptions, FindQuery};
+pub use chunks::Chunks;
 pub use contain::{
     Containable, FindWith, MAX_CONTAIN_DEPTH, MAX_CONTAIN_PATHS, With, typed_contain,
 };

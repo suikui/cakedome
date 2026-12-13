@@ -305,3 +305,113 @@ fn display_field_of_the_rules_must_be_a_column() {
     let mut r = Registry::new(MissingColumnRules, &[], &[]);
     r.add(DefaultRepo::<widgets::Entity>::new());
 }
+
+/// Rules naming a creation column that `widgets` does not have; `initialize` can still fix it.
+struct MisnamedRules;
+
+impl TableRules for MisnamedRules {
+    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
+        Ok(TableSpec {
+            created_column: Some("created"),
+            ..OddRules.spec(table, columns)?
+        })
+    }
+}
+
+/// Registers `widgets` with `OddRules` and `f` applied to its spec, then verifies.
+fn verify_with(f: impl FnOnce(TableSpec) -> TableSpec) {
+    let mut r = Registry::new(OddRules, &[], &[]);
+    r.add(DefaultRepo::<widgets::Entity>::new()).table_spec(f);
+    r.verify();
+}
+
+#[test]
+fn a_rule_column_fixed_in_initialize_passes_verify() {
+    let mut r = Registry::new(MisnamedRules, &[], &[]);
+    r.add(DefaultRepo::<widgets::Entity>::new())
+        .table_spec(|s| TableSpec {
+            created_column: Some("inserted_at"),
+            ..s
+        });
+    r.verify();
+}
+
+#[test]
+#[should_panic(expected = "widgets: created column created does not exist")]
+fn verify_rejects_a_rule_column_left_missing() {
+    let mut r = Registry::new(MisnamedRules, &[], &[]);
+    r.add(DefaultRepo::<widgets::Entity>::new());
+    r.verify();
+}
+
+#[test]
+#[should_panic(expected = "widgets: active column missing does not exist")]
+fn verify_rejects_a_missing_active_column() {
+    verify_with(|s| TableSpec {
+        active_column: Some("missing"),
+        ..s
+    });
+}
+
+#[test]
+#[should_panic(expected = "widgets: modified column missing does not exist")]
+fn verify_rejects_a_missing_modified_column() {
+    verify_with(|s| TableSpec {
+        modified_column: Some("missing"),
+        ..s
+    });
+}
+
+#[test]
+#[should_panic(expected = "widgets: order column missing does not exist")]
+fn verify_rejects_a_missing_order_column() {
+    verify_with(|s| TableSpec {
+        order_column: Some("missing"),
+        ..s
+    });
+}
+
+#[test]
+#[should_panic(expected = "widgets: default column missing does not exist")]
+fn verify_rejects_a_default_for_a_missing_column() {
+    verify_with(|s| TableSpec {
+        defaults: vec![("missing", json!(1))],
+        ..s
+    });
+}
+
+#[test]
+#[should_panic(expected = "widgets: unique column missing does not exist")]
+fn verify_rejects_a_unique_group_with_a_missing_column() {
+    verify_with(|s| TableSpec {
+        uniques: vec![vec!["title", "missing"]],
+        ..s
+    });
+}
+
+#[test]
+#[should_panic(expected = "widgets: warn_duplicates column missing does not exist")]
+fn verify_rejects_a_warning_group_with_a_missing_column() {
+    verify_with(|s| TableSpec {
+        warn_duplicates: vec![vec!["missing"]],
+        ..s
+    });
+}
+
+#[test]
+#[should_panic(expected = "widgets: empty unique group")]
+fn verify_rejects_an_empty_unique_group() {
+    verify_with(|s| TableSpec {
+        uniques: vec![vec![]],
+        ..s
+    });
+}
+
+#[test]
+#[should_panic(expected = "widgets: empty warn_duplicates group")]
+fn verify_rejects_an_empty_warning_group() {
+    verify_with(|s| TableSpec {
+        warn_duplicates: vec![vec![]],
+        ..s
+    });
+}

@@ -1,7 +1,7 @@
 //! `Loaded`, a row with its contained associations, and `Related` for typed access to them.
 
 use crate::repo::GuardedRepo;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -12,11 +12,14 @@ use sea_orm::DbErr;
 use serde_json::Value as Json;
 
 use super::RepoError;
-use crate::association::{Arity, BelongsToOf, HasOf, ManyToManyOf, ModelOf};
+use crate::association::{Arity, BelongsToOf, HasManyOf, HasOf, ManyToManyOf, ModelOf};
 use crate::context::Context;
 use crate::key::RowKey;
 
 type Value = Box<dyn Any + Send + Sync>;
+
+/// The name and the declaration type of an association given to `with_count` or `with_exists`.
+pub(crate) type AggregateKey = (&'static str, TypeId);
 
 pub(crate) type JoinJson =
     for<'a> fn(
@@ -30,6 +33,8 @@ pub struct Loaded<M> {
     related: HashMap<&'static str, Value>,
     // The join row (type erased; a `J` Model) of the link a many-to-many contain read.
     join: Option<(Value, JoinJson)>,
+    counts: HashMap<AggregateKey, u64>,
+    exists: HashMap<AggregateKey, bool>,
 }
 
 impl<M> Loaded<M> {
@@ -38,6 +43,8 @@ impl<M> Loaded<M> {
             model,
             related: HashMap::new(),
             join: None,
+            counts: HashMap::new(),
+            exists: HashMap::new(),
         }
     }
 
@@ -60,6 +67,14 @@ impl<M> Loaded<M> {
 
     pub(crate) fn related_raw(&self, name: &str) -> Option<&(dyn Any + Send + Sync)> {
         self.related.get(name).map(|v| &**v)
+    }
+
+    pub(crate) fn set_count(&mut self, key: AggregateKey, count: u64) {
+        self.counts.insert(key, count);
+    }
+
+    pub(crate) fn set_exists(&mut self, key: AggregateKey, exists: bool) {
+        self.exists.insert(key, exists);
     }
 
     /// Returns the Model.
@@ -100,6 +115,38 @@ impl<M> Loaded<M> {
             .map(A::pick)
             .ok_or(NotLoaded { name })
     }
+
+    /// Returns the number of rows of `association` read by `with_count`, or `NotLoaded` if
+    /// `with_count` was not given for a declaration of the same name and type.
+    pub fn count<S, T, K>(&self, association: HasManyOf<S, T, K>) -> Result<u64, NotLoaded>
+    where
+        S: GuardedRepo,
+        T: GuardedRepo,
+        K: RowKey,
+        HasManyOf<S, T, K>: Related<M>,
+    {
+        let name = association.name();
+        let key = (name, TypeId::of::<HasManyOf<S, T, K>>());
+        self.counts.get(&key).copied().ok_or(NotLoaded { name })
+    }
+
+    /// Returns whether a row of `association` exists, as read by `with_exists`, or `NotLoaded` if
+    /// `with_exists` was not given for a declaration of the same name and type (`with_count`
+    /// alone does not load it).
+    pub fn exists<S, T, K, C: Arity>(
+        &self,
+        association: HasOf<S, T, K, C>,
+    ) -> Result<bool, NotLoaded>
+    where
+        S: GuardedRepo,
+        T: GuardedRepo,
+        K: RowKey,
+        HasOf<S, T, K, C>: Related<M>,
+    {
+        let name = association.name();
+        let key = (name, TypeId::of::<HasOf<S, T, K, C>>());
+        self.exists.get(&key).copied().ok_or(NotLoaded { name })
+    }
 }
 
 impl<M> From<M> for Loaded<M> {
@@ -132,7 +179,8 @@ pub trait Is<X> {}
 
 impl<X> Is<X> for X {}
 
-/// Error from `related` for an association that was not contained.
+/// Error from `related` for an association that was not contained, and from `count` or `exists`
+/// for one not given to `with_count` or `with_exists`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotLoaded {
     /// The association name.

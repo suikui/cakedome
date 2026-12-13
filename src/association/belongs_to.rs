@@ -10,7 +10,7 @@ use serde_json::Value as Json;
 
 use super::reference::{selectable, selectable_by};
 use super::typed::require_id_key;
-use super::util::{can_contain, can_view, own_column, target_subquery};
+use super::util::{can_contain, can_view, own_column, target_subquery_of};
 use super::util::{handle_of, primary_column};
 use super::{
     Association, AssociationType, BelongsToOf, Cardinality, NestedScope, PreparedChildren,
@@ -163,16 +163,33 @@ where
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError> {
-        let column = self.binding_column().as_str();
-        let (extra, _) = self.association_query(ctx).await?;
-        let mut condition = Condition::all().add(target);
-        if let Some(extra) = extra {
-            condition = condition.add(extra);
-        }
-        let sub = target_subquery::<T>(ctx, column, condition).await?;
-        let foreign_key = own_column::<S>(self.foreign_key.as_str())?;
-        Ok(Condition::all().add(foreign_key.in_subquery(sub)))
+        matching::<S, T, K>(self, ctx, target, false).await
     }
+
+    async fn matching_condition_unchecked(
+        &self,
+        ctx: &Context,
+        target: Condition,
+    ) -> Result<Condition, RepoError> {
+        matching::<S, T, K>(self, ctx, target, true).await
+    }
+}
+
+async fn matching<S: GuardedRepo, T: GuardedRepo, K: RowKey>(
+    association: &BelongsToOf<S, T, K>,
+    ctx: &Context,
+    target: Condition,
+    unchecked: bool,
+) -> Result<Condition, RepoError> {
+    let column = association.binding_column().as_str();
+    let (extra, _) = association.association_query(ctx).await?;
+    let mut condition = Condition::all().add(target);
+    if let Some(extra) = extra {
+        condition = condition.add(extra);
+    }
+    let sub = target_subquery_of::<T>(ctx, unchecked, column, condition).await?;
+    let foreign_key = own_column::<S>(association.foreign_key.as_str())?;
+    Ok(Condition::all().add(foreign_key.in_subquery(sub)))
 }
 
 pub(crate) struct ParentRow<T: GuardedRepo> {

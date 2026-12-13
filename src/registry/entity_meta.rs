@@ -154,6 +154,40 @@ impl EntityMeta {
         self.spec = spec;
     }
 
+    /// Panics if a column of the final spec is not a column of the entity, or a `uniques` or
+    /// `warn_duplicates` group is empty. Run by `Registry::verify`, after `initialize` has had its
+    /// chance to fix what the rules returned.
+    pub(crate) fn verify_spec(&self) {
+        let name = &self.name;
+        let spec = &self.spec;
+        let mut columns: Vec<(&str, &str)> = [
+            ("active", spec.active_column),
+            ("created", spec.created_column),
+            ("modified", spec.modified_column),
+            ("order", spec.order_column),
+        ]
+        .into_iter()
+        .filter_map(|(role, column)| Some((role, column?)))
+        .collect();
+        columns.extend(spec.defaults.iter().map(|(column, _)| ("default", *column)));
+        for (role, groups) in [
+            ("unique", &spec.uniques),
+            ("warn_duplicates", &spec.warn_duplicates),
+        ] {
+            for group in groups {
+                if group.is_empty() {
+                    panic!("{name}: empty {role} group");
+                }
+                columns.extend(group.iter().map(|column| (role, *column)));
+            }
+        }
+        for (role, column) in columns {
+            if !self.fields.iter().any(|f| f.name == column) {
+                panic!("{name}: {role} column {column} does not exist");
+            }
+        }
+    }
+
     pub(crate) fn set_label(&mut self, column: &'static str, label: &str) {
         self.field_mut(column).label = label.to_string();
     }
