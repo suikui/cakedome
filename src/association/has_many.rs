@@ -13,7 +13,7 @@ use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::meta::column_named;
-use crate::repo::{Repo, RepoEntity, RepoError};
+use crate::repo::{Repo, RepoEntity, RepoError, RowHooks};
 
 /// How a hasMany saves the children sent in the body. Without one, children are not saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +131,7 @@ where
             let number = <i32 as TryFrom<usize>>::try_from(position + 1).unwrap_or(i32::MAX);
             let (parents, prepared) = (row.parents, row.prepared);
             let adding = row.id.is_none();
-            let (am, modified_row) = match row.id {
+            let am = match row.id {
                 Some(id) => {
                     let in_current = positions.get(&id).map(|&i| &current[i]);
                     // `link` also re-parents rows that are not current children.
@@ -169,8 +169,8 @@ where
                         am.try_set(seq, Value::from(number))?;
                     }
                     // Drop `Set`s equal to current values so unchanged rows are not written.
-                    let any = strip_same_values::<R>(&mut am, now);
-                    (am, any)
+                    strip_same_values::<R>(&mut am, now);
+                    am
                 }
                 None => {
                     let Some(mut am) = row.am else { continue };
@@ -178,14 +178,21 @@ where
                     if let Some(seq) = seq {
                         am.try_set(seq, Value::from(number))?;
                     }
-                    (am, true)
+                    am
                 }
             };
             let saved = handle_of::<R>(tx, unchecked)
-                .save_associated_inner(am, None, parents, prepared, adding)
+                .save_associated_inner(
+                    am,
+                    None,
+                    parents,
+                    prepared,
+                    adding,
+                    RowHooks::WithAssociations,
+                )
                 .await;
             match saved {
-                Ok((_, nested_changed)) => changed |= modified_row || nested_changed,
+                Ok((_, row_changed)) => changed |= row_changed,
                 Err(RepoError::Validation(e)) => {
                     errors.merge_prefixed(&prefix, e);
                 }

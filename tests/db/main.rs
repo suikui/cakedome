@@ -9,6 +9,7 @@ mod entities;
 mod support;
 
 mod association_conditions;
+mod association_hooks;
 mod before_find;
 mod bypass;
 mod child_order;

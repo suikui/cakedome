@@ -375,6 +375,13 @@ let saved = orders.save_patch(patch).await?;
 
 何が起きたかは `PatchError` で分かります。`Invalid(FieldErrors)`・`Conflict { current }`・`Warnings(..)`・`BadRequest(..)`・`Repo(RepoError)` です。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
 
+**保存後に親を再取得するとき**　`save_patch` と `save_with(…).save()` は、すべてのフックが終わった時点で親を自動的に読み直しません。
+例えば、明細の `after_save` が注文の合計金額を別途更新すると、戻り値の合計金額や `modified` が古いままのことがあります。
+その日時を次の編集に使うと、ほかの人が編集していなくても競合することがあります。
+
+最新の値が必要な場合は、保存後にアプリ側で `let current = orders.get(saved.id).await?;` として読み直します。
+通常の閲覧権限と `before_find` の絞り込みが適用されます。次の編集には、読み直した内容とその `modified` を一緒に使います。
+
 ## 9. フックと observer
 
 | フック | 呼ばれるとき |
@@ -387,6 +394,10 @@ let saved = orders.save_patch(patch).await?;
 | `before_save`・`after_save` | 書き込みの前と後（トランザクションの中） |
 | `after_save_commit`・`after_delete_commit` | いちばん外のトランザクションが確定した後 |
 | `before_delete`・`after_delete` | 削除と purge の前と後 |
+
+**関連付きの保存**　`save_with(…).save()` と `save_patch` では、親の `before_save` → 子の保存（入れ子の行も同じ順）→ 親の `after_save` の順に呼ばれます。親の `after_save` からは、保存した子を同じトランザクションで読めます。belongsTo の相手は、親の `before_save` より前に保存します（CakePHP は親の `beforeSave` の後に保存します）。関連だけを変えても、親の `before_save`・`after_save` は呼ばれます。Repo のハンドルの `link`・`unlink`・`replace`・`replace_links` などの関連だけの操作では呼ばれません。
+
+関連だけを変えた更新では、親の `before_rules` か `before_save` が今の行と違う値を入れた列があるときだけ、親の行を書きます。今と同じ値を入れるだけなら書きません。関連を渡さない更新で書く列が無いとき（主キーだけを送ったとき）は、`before_rules` が値を入れても書きません。
 
 observer は、すべての Entity の保存と削除で、トランザクションの中で呼ばれます。
 

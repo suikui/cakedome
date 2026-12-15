@@ -1,5 +1,6 @@
 //! `RepoHandle::link`, `unlink`, `replace` and `replace_links`: connect or detach associated rows
-//! without saving the parent's own columns. They run the same way as `save_with`.
+//! without saving the parent's own columns. They run through `save_with`, without the parent's save
+//! hooks.
 
 use sea_orm::IntoActiveModel;
 
@@ -70,15 +71,18 @@ where
     ///   failure adds `invalid_ref` under `name.index` and writes nothing.
     ///
     /// Checks the parent's `can(Edit)` (unless `unchecked`) and runs in one transaction (a
-    /// savepoint inside an existing one). Advances the parent's `modified` when children or links
-    /// change. A null `bindingKey` value adds `invalid` under `name`.
+    /// savepoint inside an existing one). The parent's `before_save`/`after_save` and observers do
+    /// not run; its `modified` advances when children or links change. The children's and join
+    /// rows' own hooks run. A null `bindingKey` value adds `invalid` under `name`.
     pub async fn link<D: Linkable<R>>(
         &self,
         association: D,
         parent: &E::Model,
         rows: Vec<D::LinkRow>,
     ) -> Result<(), RepoError> {
-        let with = self.save_with(parent.clone().into_active_model());
+        let with = self
+            .save_with(parent.clone().into_active_model())
+            .only_associations();
         association.link_into(with, rows).save().await?;
         Ok(())
     }
@@ -89,13 +93,18 @@ where
     ///   match the association's condition, the same way `Replace` drops children (set the key to
     ///   NULL if it is nullable and not `dependent`, otherwise delete). Other keys are ignored.
     /// - many-to-many: deletes the links to the given targets; the target rows stay.
+    ///
+    /// Like `link`, the parent's save hooks do not run; its `modified` advances when children or
+    /// links change.
     pub async fn unlink<D: Linkable<R>>(
         &self,
         association: D,
         parent: &E::Model,
         rows: Vec<D::UnlinkRow>,
     ) -> Result<(), RepoError> {
-        let with = self.save_with(parent.clone().into_active_model());
+        let with = self
+            .save_with(parent.clone().into_active_model())
+            .only_associations();
         association.unlink_from(with, rows).save().await?;
         Ok(())
     }
@@ -103,7 +112,8 @@ where
     /// Replaces the parent's hasMany children with `rows`, whatever the declaration's save mode.
     ///
     /// Children not in `rows` get a NULL foreign key if it is nullable and not `dependent`, and are
-    /// deleted otherwise.
+    /// deleted otherwise. Like `link`, the parent's save hooks do not run; its `modified` advances
+    /// when children change. `save_with(..).replace(..)` runs them.
     pub async fn replace<C: GuardedRepo, K: RowKey>(
         &self,
         association: HasManyOf<R, C, K>,
@@ -111,6 +121,7 @@ where
         rows: Vec<<C::Entity as sea_orm::EntityTrait>::ActiveModel>,
     ) -> Result<(), RepoError> {
         self.save_with(parent.clone().into_active_model())
+            .only_associations()
             .replace(association, rows)
             .save()
             .await?;
@@ -118,6 +129,8 @@ where
     }
 
     /// Relinks the parent's many-to-many targets to exactly `target_ids`, in that order.
+    ///
+    /// Like `link`, the parent's save hooks do not run; its `modified` advances when links change.
     pub async fn replace_links<J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>(
         &self,
         association: ManyToManyOf<R, J, T, K, TK>,
@@ -125,6 +138,7 @@ where
         target_ids: Vec<Key<T>>,
     ) -> Result<(), RepoError> {
         self.save_with(parent.clone().into_active_model())
+            .only_associations()
             .replace_links(association, target_ids)
             .save()
             .await?;

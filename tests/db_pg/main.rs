@@ -12,6 +12,8 @@ mod support;
 
 #[path = "../db/association_conditions.rs"]
 mod association_conditions;
+#[path = "../db/association_hooks.rs"]
+mod association_hooks;
 #[path = "../db/before_find.rs"]
 mod before_find;
 #[path = "../db/bypass.rs"]

@@ -24,7 +24,7 @@ use crate::meta::column_named;
 use crate::patch::{PatchError, prepare_parent};
 use crate::policy::resolve;
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoEntity, RepoError, typed_contain};
+use crate::repo::{Repo, RepoEntity, RepoError, RowHooks, typed_contain};
 
 /// Whether the viewer may read the foreign key column of `S` in every row: it exists, is not
 /// `hidden`, the column Policy lets it be read and sets no `read_where` on it.
@@ -249,7 +249,14 @@ where
         } = *self;
         let adding = matches!(am.get(primary_column::<T>()), sea_orm::ActiveValue::NotSet);
         match handle_of::<T>(ctx, unchecked)
-            .save_associated(am, None, parents, prepared, adding)
+            .save_associated(
+                am,
+                None,
+                parents,
+                prepared,
+                adding,
+                RowHooks::WithAssociations,
+            )
             .await
         {
             Ok(model) => {

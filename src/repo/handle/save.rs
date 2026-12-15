@@ -10,6 +10,7 @@ use sea_orm::{
 };
 
 use super::RepoHandle;
+use crate::association::util::strip_same_values;
 use crate::association::{PreparedChildren, PreparedParent, primary_column, row_id_of_value};
 use crate::clock;
 use crate::key::{Key, RowKey};
@@ -19,6 +20,17 @@ use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::repo::guard::{authorize, base_condition};
 use crate::repo::{GuardedRepo, RepoEntity, RepoError};
+
+/// When a row saved with its associations runs its save hooks on an update with no column to
+/// write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RowHooks {
+    /// The row itself is saved: passing any association runs its hooks.
+    WithAssociations,
+    /// Only the associations change (`link`, `replace`, ..): the hooks run only if the row is
+    /// written.
+    OnlyWhenWritten,
+}
 
 impl<'c, R, E> RepoHandle<'c, R>
 where
@@ -33,14 +45,16 @@ where
         parents: Vec<Box<dyn PreparedParent>>,
         prepared: Vec<Box<dyn PreparedChildren>>,
         adding: bool,
+        hooks: RowHooks,
     ) -> Result<E::Model, RepoError> {
-        self.save_associated_inner(am, expected_modified, parents, prepared, adding)
+        self.save_associated_inner(am, expected_modified, parents, prepared, adding, hooks)
             .await
             .map(|(model, _)| model)
     }
 
-    // Also returns whether children or links changed (not belongsTo targets), to decide whether the
-    // parent's `modified` advances.
+    // Also returns whether the row, its children or its links were written (not belongsTo targets),
+    // so that the row's own parent can advance its `modified`. The row's `after_save` runs after
+    // its children and links.
     pub(crate) async fn save_associated_inner(
         &self,
         am: E::ActiveModel,
@@ -48,8 +62,11 @@ where
         parents: Vec<Box<dyn PreparedParent>>,
         prepared: Vec<Box<dyn PreparedChildren>>,
         adding: bool,
+        hooks: RowHooks,
     ) -> Result<(E::Model, bool), RepoError> {
         let pk = primary_column::<R>();
+        let hook_unwritten =
+            hooks == RowHooks::WithAssociations && !(parents.is_empty() && prepared.is_empty());
         let mut am = am;
         // Written before the parent so the new id can fill its foreign key.
         let mut parent_errors = FieldErrors::default();
@@ -71,7 +88,10 @@ where
             return Err(RepoError::Validation(parent_errors));
         }
         let expected_modified = if adding { None } else { expected_modified };
-        let (mut model, written) = self.save_inner(am, expected_modified, adding).await?;
+        let mut saved = self
+            .save_inner(am, expected_modified, adding, hook_unwritten)
+            .await?;
+        let model = &saved.model;
         let parent_id = <Key<R> as ValueType>::try_from(model.get(pk))
             .map_err(|_| DbErr::Custom("cannot read the primary key".to_string()))?;
         let mut errors = FieldErrors::default();
@@ -93,25 +113,31 @@ where
         if !errors.is_empty() {
             return Err(RepoError::Validation(errors));
         }
-        // A written parent already has the new `modified` that its `after_save` and observers saw.
-        if changed && !adding && !written {
-            model = self.touch(parent_id).await?;
+        // A written parent already has the new `modified`.
+        if changed && !adding && !saved.written {
+            saved.model = self.touch(parent_id).await?;
         }
-        Ok((model, changed))
+        let written = saved.written;
+        let model = self.finish_save(saved).await?;
+        Ok((model, written || changed))
     }
 
-    // Also returns whether the row was written: false for an update with no column to write.
+    // Runs up to the write; `finish_save` runs `after_save`, the observers and the commit hook.
+    // With `hook_unwritten`, an update with no column to write still runs `before_save`, and is
+    // written if `before_save` changes a column.
     pub(super) async fn save_inner(
         &self,
         am: E::ActiveModel,
         expected_modified: Option<DateTime<Utc>>,
         adding: bool,
-    ) -> Result<(E::Model, bool), RepoError> {
+        hook_unwritten: bool,
+    ) -> Result<Saved<R>, RepoError> {
         let setup = self.save_setup(&am, expected_modified, adding)?;
         if adding {
-            self.add_row(am, &setup).await.map(|model| (model, true))
+            self.add_row(am, &setup).await
         } else {
-            self.update_row(am, &setup, expected_modified).await
+            self.update_row(am, &setup, expected_modified, hook_unwritten)
+                .await
         }
     }
 
@@ -158,7 +184,7 @@ where
         &self,
         mut am: E::ActiveModel,
         setup: &SaveSetup<E>,
-    ) -> Result<E::Model, RepoError> {
+    ) -> Result<Saved<R>, RepoError> {
         let pk = setup.pk;
         let spec = &setup.spec;
         let guard = authorize::<R>(self.ctx, Action::Add, self.unchecked).await?;
@@ -213,10 +239,15 @@ where
                 }
             }
         }
-        let saved = am.insert(&self.ctx.conn()).await?;
-        self.finish_save(&guard.repo, &saved, WriteMode::Add, None)
-            .await?;
-        Ok(saved)
+        let model = am.insert(&self.ctx.conn()).await?;
+        Ok(Saved {
+            model,
+            written: true,
+            repo: guard.repo,
+            mode: WriteMode::Add,
+            before: None,
+            hooked: true,
+        })
     }
 
     async fn update_row(
@@ -224,7 +255,8 @@ where
         mut am: E::ActiveModel,
         setup: &SaveSetup<E>,
         expected_modified: Option<DateTime<Utc>>,
-    ) -> Result<(E::Model, bool), RepoError> {
+        hook_unwritten: bool,
+    ) -> Result<Saved<R>, RepoError> {
         let pk = setup.pk;
         let db = &self.ctx.conn();
         let guard = authorize::<R>(self.ctx, Action::Edit, self.unchecked).await?;
@@ -258,8 +290,15 @@ where
             &mut am,
         )
         .await?;
-        if !changed {
-            return Ok((before, false));
+        if !changed && !hook_unwritten {
+            return Ok(Saved {
+                model: before.clone(),
+                written: false,
+                repo: guard.repo,
+                mode: WriteMode::Edit,
+                before: Some(before),
+                hooked: false,
+            });
         }
         self.check_warnings(
             &guard.repo,
@@ -274,35 +313,74 @@ where
             .repo
             .before_save(self.ctx, &mut am, WriteMode::Edit, Some(&before))
             .await?;
+        // Without input columns, only values the hooks changed from the current row are written.
+        if !changed && !strip_same_values::<R>(&mut am, &before) {
+            return Ok(Saved {
+                model: before.clone(),
+                written: false,
+                repo: guard.repo,
+                mode: WriteMode::Edit,
+                before: Some(before),
+                hooked: true,
+            });
+        }
         if let Some(column) = setup.modified_column {
             am.try_set(column, Value::from(clock::now()))?;
         }
-        let saved = am.update(db).await?;
-        self.finish_save(&guard.repo, &saved, WriteMode::Edit, Some(&before))
-            .await?;
-        Ok((saved, true))
+        let model = am.update(db).await?;
+        Ok(Saved {
+            model,
+            written: true,
+            repo: guard.repo,
+            mode: WriteMode::Edit,
+            before: Some(before),
+            hooked: true,
+        })
     }
 
-    // The commit hooks are handed to `after_save_commit`, so they never run before the commit.
-    async fn finish_save(
-        &self,
-        repo: &Arc<R>,
-        saved: &E::Model,
-        mode: WriteMode,
-        before: Option<&E::Model>,
-    ) -> Result<(), RepoError> {
-        repo.after_save(self.ctx, saved, mode, before).await?;
-        let saved_id = crate::association::row_key::<R>(saved)
-            .ok_or_else(|| DbErr::Custom("the saved row has no id".to_string()))?;
-        let kind = match mode {
-            WriteMode::Add => ChangeKind::Add,
-            WriteMode::Edit => ChangeKind::Edit,
-        };
-        self.notify(self.ctx, kind, saved_id, before, Some(saved))
-            .await?;
-        self.ctx.after_save_commit(repo.clone(), saved, mode).await;
-        Ok(())
+    // `after_save` and the commit hook run for a row whose `before_save` ran, the observers only
+    // for a row that was inserted or updated. The commit hooks are handed to `after_save_commit`,
+    // so they never run before the commit.
+    pub(super) async fn finish_save(&self, saved: Saved<R>) -> Result<E::Model, RepoError> {
+        let Saved {
+            model,
+            written,
+            repo,
+            mode,
+            before,
+            hooked,
+        } = saved;
+        if hooked {
+            repo.after_save(self.ctx, &model, mode, before.as_ref())
+                .await?;
+        }
+        if written {
+            let id = crate::association::row_key::<R>(&model)
+                .ok_or_else(|| DbErr::Custom("the saved row has no id".to_string()))?;
+            let kind = match mode {
+                WriteMode::Add => ChangeKind::Add,
+                WriteMode::Edit => ChangeKind::Edit,
+            };
+            self.notify(self.ctx, kind, id, before.as_ref(), Some(&model))
+                .await?;
+        }
+        if hooked {
+            self.ctx.after_save_commit(repo, &model, mode).await;
+        }
+        Ok(model)
     }
+}
+
+/// What `save_inner` leaves for `finish_save`.
+pub(super) struct Saved<R: GuardedRepo> {
+    // The last state of the row: written, touched, or the current row if neither.
+    model: <R::Entity as EntityTrait>::Model,
+    written: bool,
+    repo: Arc<R>,
+    mode: WriteMode,
+    before: Option<<R::Entity as EntityTrait>::Model>,
+    // `before_save` ran, so `after_save` and the commit hook run too.
+    hooked: bool,
 }
 
 /// What `save_inner` resolves before either flow: the spec and the columns it names.
