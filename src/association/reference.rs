@@ -157,7 +157,7 @@ pub(crate) async fn delete<R: GuardedRepo>(
     };
     super::util::handle_of::<R>(ctx, unchecked)
         .without_before_find()
-        .delete(id)
+        .remove_without_transaction(id, false)
         .await
 }
 
@@ -171,7 +171,7 @@ pub(crate) async fn purge<R: GuardedRepo>(
     };
     super::util::handle_of::<R>(ctx, unchecked)
         .without_before_find()
-        .purge(id)
+        .remove_without_transaction(id, true)
         .await
 }
 

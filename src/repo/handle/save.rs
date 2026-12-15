@@ -122,6 +122,27 @@ where
         Ok((model, written || changed))
     }
 
+    // `save` for callers that already hold a transaction, so no savepoint is added.
+    pub(crate) async fn save_without_transaction(
+        &self,
+        am: E::ActiveModel,
+    ) -> Result<E::Model, RepoError> {
+        let adding = matches!(am.get(primary_column::<R>()), ActiveValue::NotSet);
+        self.save_row(am, None, adding).await
+    }
+
+    pub(super) async fn save_row(
+        &self,
+        am: E::ActiveModel,
+        expected_modified: Option<DateTime<Utc>>,
+        adding: bool,
+    ) -> Result<E::Model, RepoError> {
+        let saved = self
+            .save_inner(am, expected_modified, adding, false)
+            .await?;
+        self.finish_save(saved).await
+    }
+
     // Runs up to the write; `finish_save` runs `after_save`, the observers and the commit hook.
     // With `hook_unwritten`, an update with no column to write still runs `before_save`, and is
     // written if `before_save` changes a column.

@@ -12,12 +12,12 @@ use sea_orm::{DatabaseConnection, EntityTrait};
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{Log, context, db, identity, insert_customer};
+use crate::support::{Log, context, db, identity, insert_customer, raw_customer};
 
 /// Records hook calls.
 /// - `validate` errors on name `ng`.
 /// - `before_save` derives `email` from the name.
-/// - `after_save` returns `Err` on name `after_ng`.
+/// - `after_save` returns `Err` on name `after_ng`, `after_delete` on name `delete_ng`.
 /// - Post-commit hooks also record whether the committed row is visible through the given `ctx`.
 struct Hooked {
     log: Log,
@@ -130,6 +130,9 @@ impl Repo for Hooked {
         model: &customers::Model,
     ) -> Result<(), RepoError> {
         self.log.push(format!("after_delete:{}", model.name));
+        if model.name == "delete_ng" {
+            return Err(RepoError::Forbidden);
+        }
         Ok(())
     }
 
@@ -346,6 +349,78 @@ async fn after_save_error_in_a_transaction_rolls_back_with_finish() {
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     assert!(log.take().iter().all(|e| !e.starts_with("commit:")));
     assert!(names(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_after_save_error_outside_a_transaction_leaves_no_change() {
+    let db = db().await;
+    let row = insert_customer(&db, "before", true).await;
+    let (ctx, log) = hooked(&db);
+    let repo = ctx.repo::<Hooked>();
+    let rename = || customers::ActiveModel {
+        id: Unchanged(row.id),
+        name: Set("after_ng".to_string()),
+        ..Default::default()
+    };
+
+    let results = [
+        repo.save(new_customer("after_ng")).await,
+        repo.insert(new_customer("after_ng")).await,
+        repo.save(rename()).await,
+        repo.save_if_unmodified(rename(), row.modified).await,
+    ];
+
+    for res in &results {
+        assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    }
+    assert_eq!(names(&db).await, ["before"]);
+    assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
+    let entries = log.take();
+    assert!(
+        entries.iter().all(|e| !e.starts_with("commit:")),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_after_delete_error_outside_a_transaction_keeps_the_row() {
+    let db = db().await;
+    let row = insert_customer(&db, "delete_ng", true).await;
+    let (ctx, log) = hooked(&db);
+    let repo = ctx.repo::<Hooked>();
+
+    let deleted = repo.delete(row.id).await;
+    let purged = repo.purge(row.id).await;
+
+    assert!(matches!(deleted, Err(RepoError::Forbidden)), "{deleted:?}");
+    assert!(matches!(purged, Err(RepoError::Forbidden)), "{purged:?}");
+    assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
+    let entries = log.take();
+    assert!(
+        entries.iter().all(|e| !e.starts_with("delete_commit:")),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_save_inside_a_transaction_rolls_back_only_itself() {
+    let db = db().await;
+    let (ctx, log) = hooked(&db);
+
+    let tx = ctx.begin().await.unwrap();
+    let repo = tx.repo::<Hooked>();
+    repo.save(new_customer("kept")).await.unwrap();
+    let failed = repo.save(new_customer("after_ng")).await;
+    tx.commit().await.unwrap();
+
+    assert!(matches!(failed, Err(RepoError::Forbidden)), "{failed:?}");
+    assert_eq!(names(&db).await, ["kept"]);
+    let commits: Vec<String> = log
+        .take()
+        .into_iter()
+        .filter(|e| e.starts_with("commit:"))
+        .collect();
+    assert_eq!(commits, ["commit:add:kept:true"]);
 }
 
 #[tokio::test]

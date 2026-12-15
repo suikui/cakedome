@@ -37,7 +37,8 @@ struct Seen {
     after: Option<Map<String, Value>>,
 }
 
-/// Records every change; returns `Err` when the row after the change has the name `fail_on`.
+/// Records every change; returns `Err` when the changed row (the row before, for a delete) has the
+/// name `fail_on`.
 struct Recorder {
     name: &'static str,
     log: Log,
@@ -77,8 +78,9 @@ impl ChangeObserver for Recorder {
             before: change.before.cloned(),
             after: change.after.cloned(),
         });
-        if let (Some(fail), Some(after)) = (self.fail_on, change.after)
-            && after.get("name") == Some(&json!(fail))
+        let row = change.after.or(change.before);
+        if let (Some(fail), Some(row)) = (self.fail_on, row)
+            && row.get("name") == Some(&json!(fail))
         {
             return Err(RepoError::Forbidden);
         }
@@ -264,6 +266,33 @@ async fn observer_error_rolls_back_the_save_and_skips_later_observers() {
     let entries = log.take();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert!(entries[0].starts_with("a:customers:add:"), "{entries:?}");
+}
+
+#[tokio::test]
+async fn an_observer_error_outside_a_transaction_leaves_no_change() {
+    let db = db().await;
+    let log = Log::default();
+    let mut failing = Recorder::new("a", &log);
+    failing.fail_on = Some("ob_fail");
+    let mut r = registry();
+    r.add(Customers::new());
+    r.observe(failing);
+    r.verify();
+    let ctx = context(&db, identity(CUSTOMERS), r);
+    let existing = insert_customer(&db, "ob_fail", true).await;
+    let repo = ctx.repo::<Customers>();
+
+    let saved = repo.save(new_customer("ob_fail")).await;
+    let deleted = repo.delete(existing.id).await;
+
+    assert!(matches!(saved, Err(RepoError::Forbidden)), "{saved:?}");
+    assert!(matches!(deleted, Err(RepoError::Forbidden)), "{deleted:?}");
+    let rows = customers::Entity::find()
+        .filter(customers::Column::Name.eq("ob_fail"))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(rows, [existing]);
 }
 
 #[tokio::test]

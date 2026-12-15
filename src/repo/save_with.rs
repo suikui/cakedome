@@ -40,7 +40,7 @@ where
     /// `replace_nested` / `append_nested` for `Nested` rows. Error keys are paths such as
     /// `orders.1.items.0.quantity` or `orders.0.tags.1`. Any failure rolls everything back.
     ///
-    /// - `save` opens its own transaction (a savepoint inside one), unlike `RepoHandle::save`.
+    /// - `save` opens its own transaction (a savepoint inside one), like `RepoHandle::save`.
     /// - `save_with` sets the child's foreign key and order column; a row with the foreign key `Set`
     ///   is a `ManagedColumn`. `replace` and `replace_links` renumber the order column, if the table
     ///   has one, in the order sent; `append`

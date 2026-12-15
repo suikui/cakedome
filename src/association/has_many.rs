@@ -297,13 +297,18 @@ where
             let mut am = <E::ActiveModel as ActiveModelTrait>::default();
             am.try_set(pk, id.into())?;
             am.try_set(fk, now.get(fk).as_null())?;
-            match handle_of::<R>(tx, unchecked).save(am).await {
+            match handle_of::<R>(tx, unchecked)
+                .save_without_transaction(am)
+                .await
+            {
                 Ok(_) => {}
                 Err(RepoError::Validation(e)) => errors.merge_prefixed(name, e),
                 Err(e) => return Err(e),
             }
         } else {
-            handle_of::<R>(tx, unchecked).delete(id).await?;
+            handle_of::<R>(tx, unchecked)
+                .remove_without_transaction(id, false)
+                .await?;
         }
         changed = true;
     }

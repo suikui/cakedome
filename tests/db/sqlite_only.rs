@@ -1,11 +1,18 @@
 //! Tests that only hold on SQLite; the row-lock DBs are in `db_pg/row_lock.rs`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use cakedome::Context;
 use cakedome::association::HasManyOf;
+use cakedome::marshal::WriteMode;
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::RepoConfig;
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::ConnectionTrait;
+use sea_orm::prelude::async_trait::async_trait;
 
 use crate::backend::FileDb;
 use crate::common::registry;
@@ -57,6 +64,73 @@ async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
 
     let name = raw_customer(db, row.id).await.map(|c| c.name);
     assert_eq!(name.as_deref(), Some("first"));
+}
+
+/// Each `before_save` waits up to 500 ms for the other save to reach its own `before_save`.
+struct Racing(Arc<AtomicUsize>);
+
+#[async_trait]
+impl Repo for Racing {
+    type Entity = customers::Entity;
+
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        _am: &mut customers::ActiveModel,
+        _mode: WriteMode,
+        _before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        for _ in 0..50 {
+            if self.0.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+}
+
+impl TablePolicy for Racing {}
+impl EntityPolicy for Racing {}
+
+/// Runs two `save_if_unmodified` calls on the same row at once, outside any transaction.
+async fn race(
+    db: &sea_orm::DatabaseConnection,
+    row: &customers::Model,
+) -> (Result<String, RepoError>, Result<String, RepoError>) {
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let save = |name: &'static str| {
+        let mut r = registry();
+        r.add(Racing(arrived.clone()));
+        let ctx = context(db, identity(ALL), r);
+        let (id, modified) = (row.id, row.modified);
+        async move {
+            ctx.repo::<Racing>()
+                .save_if_unmodified(rename(id, name), modified)
+                .await
+                .map(|m| m.name)
+        }
+    };
+    tokio::join!(save("a"), save("b"))
+}
+
+/// Each save runs in its own transaction, so the one that writes second cannot take the write lock.
+#[tokio::test]
+async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
+    let file = FileDb::new().await;
+    let db = &file.db;
+    let row = insert_customer(db, "row", true).await;
+
+    let results = race(db, &row).await;
+
+    let stored = raw_customer(db, row.id).await.unwrap().name;
+    match results {
+        (Ok(won), Err(RepoError::Db(_))) | (Err(RepoError::Db(_)), Ok(won)) => {
+            assert_eq!(stored, won);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

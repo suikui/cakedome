@@ -39,10 +39,10 @@ pub struct Change<'a> {
 /// An observer called right after a save or delete.
 ///
 /// It runs after `Repo::after_save` / `Repo::after_delete`, in the same transaction, in
-/// registration order. An `Err` is returned to the caller (rolling back the save inside a
-/// transaction) and later observers are skipped. Not called for no-op updates, `touch`, or writes
-/// that bypass Repo (`update_many`, raw SQL, unregistered entities). Writing through a Repo from an
-/// observer triggers observers again, so write with SeaORM directly.
+/// registration order. An `Err` is returned to the caller, rolling back the save or delete, and
+/// later observers are skipped. Not called for no-op updates, `touch`, or writes that bypass Repo
+/// (`update_many`, raw SQL, unregistered entities). Writing through a Repo from an observer
+/// triggers observers again, so write with SeaORM directly.
 #[async_trait]
 pub trait ChangeObserver: Send + Sync + 'static {
     /// The observer's unique name, used by `RepoConfig::skip_observer`.

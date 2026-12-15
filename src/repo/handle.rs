@@ -5,14 +5,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ActiveModelTrait, ActiveValue, Condition, DbErr, IntoActiveModel, QueryFilter, Value,
-};
+use sea_orm::{ActiveModelTrait, Condition, DbErr, IntoActiveModel, QueryFilter, Value};
 
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition, registered};
 use super::{Find, FindOptions, GuardedRepo, Loaded, RepoEntity, RepoError};
-use crate::association::{LoadQuery, Loadable, primary_column};
+use crate::association::{LoadQuery, Loadable};
 use crate::clock;
 use crate::context::Context;
 use crate::key::Key;
@@ -263,18 +261,23 @@ where
     /// `Repo::validate` runs after `can_add`/`can_edit`, also when `unchecked`, and belongsTo
     /// targets are checked with `invalid_ref` (skipped when `unchecked`). Errors are returned
     /// together as `Validation`. For a caller-chosen primary key on insert, use `insert`.
+    ///
+    /// Runs in one transaction (a savepoint inside one), so an `Err` from `after_save` or an
+    /// observer leaves no change. A failed save inside a transaction rolls back only its
+    /// savepoint, and the outer transaction can go on.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        let adding = matches!(am.get(primary_column::<R>()), ActiveValue::NotSet);
-        let saved = self.save_inner(am, None, adding, false).await?;
-        self.finish_save(saved).await
+        let tx = self.ctx.begin().await?;
+        let result = self.with_context(&tx).save_without_transaction(am).await;
+        tx.finish(result).await
     }
 
     /// Inserts a row whether or not the primary key is `Set`, for caller-supplied (e.g. string)
     /// keys. A `NotSet` key comes from `new_key`. A duplicate is a `unique` validation error.
-    /// Otherwise it behaves like the insert path of `save`.
+    /// Otherwise it behaves like the insert path of `save`, in one transaction as `save`.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, None, true, false).await?;
-        self.finish_save(saved).await
+        let tx = self.ctx.begin().await?;
+        let result = self.with_context(&tx).save_row(am, None, true).await;
+        tx.finish(result).await
     }
 
     /// Updates a row only if its `modified` equals `expected_modified` (optimistic locking).
@@ -282,20 +285,23 @@ where
     /// Updates only: a `NotSet` primary key or an Entity without `modified` is a `Db(Custom)`
     /// error. Order: `can(Edit)`, read the row under `scope(Edit)` with `SELECT .. FOR UPDATE`
     /// (`NotFound` if missing), `Conflict` if `modified` differs, then as the update path of
-    /// `save`.
+    /// `save`, in one transaction as `save`.
     ///
-    /// Call it inside a transaction (`ctx.begin()`) so the row lock holds. On MySQL and PostgreSQL
-    /// a concurrent save waits for the first to commit, then gets `Conflict`. SQLite has no row
-    /// lock: the later save fails with `Db` (`database is locked`) instead, and never overwrites.
+    /// The row lock holds until the save ends, also without an outer transaction. On MySQL and
+    /// PostgreSQL a concurrent save waits for the first to commit, then gets `Conflict`. SQLite has
+    /// no row lock: the later save fails with `Db` (`database is locked`) instead, and never
+    /// overwrites.
     pub async fn save_if_unmodified(
         &self,
         am: E::ActiveModel,
         expected_modified: DateTime<Utc>,
     ) -> Result<E::Model, RepoError> {
-        let saved = self
-            .save_inner(am, Some(expected_modified), false, false)
-            .await?;
-        self.finish_save(saved).await
+        let tx = self.ctx.begin().await?;
+        let result = self
+            .with_context(&tx)
+            .save_row(am, Some(expected_modified), false)
+            .await;
+        tx.finish(result).await
     }
 
     /// Checks only registration and `can(action)`, and marks the request as authorized.
@@ -382,7 +388,7 @@ where
 
     /// Deletes a row, depending on its lifecycle.
     ///
-    /// - `Activatable`: never deletes; returns `NotDeletable` before any check or DB access. Set
+    /// - `Activatable`: never deletes; returns `NotDeletable` before any check or read. Set
     ///   `is_active` to false with `save` instead.
     /// - `SoftDelete`: `can(Delete)`, reads under `scope(Delete)` (`NotFound` if missing),
     ///   `can_delete` (`Forbidden`), then sets `is_active = FALSE` and `modified`.
@@ -391,10 +397,18 @@ where
     /// For associations with `dependent`, children (for many-to-many, the join rows) are deleted
     /// one by one through their own Repo's `delete` after the parent's `before_delete` and before
     /// the parent is removed, with the same `unchecked` mode. A child's error aborts everything.
-    /// Such a `delete` opens its own transaction (a savepoint inside one), and commit hooks run
-    /// after commit.
+    ///
+    /// Runs in one transaction (a savepoint inside one) with the dependent children, so an `Err`
+    /// from `after_delete` or an observer leaves no change. A failed delete inside a transaction
+    /// rolls back only its savepoint, and the outer transaction can go on. Commit hooks run after
+    /// the outermost commit.
     pub async fn delete(&self, id: Key<R>) -> Result<(), RepoError> {
-        self.remove(id, false).await
+        let tx = self.ctx.begin().await?;
+        let result = self
+            .with_context(&tx)
+            .remove_without_transaction(id, false)
+            .await;
+        tx.finish(result).await
     }
 
     /// Physically deletes the row whatever the table lifecycle, including soft-deleted rows and
@@ -402,8 +416,14 @@ where
     ///
     /// Checks run as in `delete` (`can(Delete)`, `scope(Delete)` and `before_find`, `can_delete`),
     /// but without the active-flag filter. Dependent children and join rows are purged too,
-    /// including deactivated ones. Delete hooks and observers run with `ChangeKind::Delete`.
+    /// including deactivated ones. Delete hooks and observers run with `ChangeKind::Delete`. Runs
+    /// in one transaction as `delete`.
     pub async fn purge(&self, id: Key<R>) -> Result<(), RepoError> {
-        self.remove(id, true).await
+        let tx = self.ctx.begin().await?;
+        let result = self
+            .with_context(&tx)
+            .remove_without_transaction(id, true)
+            .await;
+        tx.finish(result).await
     }
 }
