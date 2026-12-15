@@ -18,20 +18,13 @@ where
     R: GuardedRepo<Entity = E>,
     E: RepoEntity,
 {
-    pub(super) async fn remove(&self, id: Key<R>, purge: bool) -> Result<(), RepoError> {
-        let has_dependent = self
-            .ctx
-            .registry()
-            .relations_of::<E>()
-            .unwrap_or_default()
-            .iter()
-            .any(|a| a.dependent());
-        if !has_dependent {
-            return self.delete_inner(self.ctx, id, purge).await;
-        }
-        let tx = self.ctx.begin().await?;
-        let result = self.delete_inner(&tx, id, purge).await;
-        tx.finish(result).await
+    // `delete` or `purge` for callers that already hold a transaction, so no savepoint is added.
+    pub(crate) async fn remove_without_transaction(
+        &self,
+        id: Key<R>,
+        purge: bool,
+    ) -> Result<(), RepoError> {
+        self.delete_inner(self.ctx, id, purge).await
     }
 
     async fn delete_inner(&self, ctx: &Context, id: Key<R>, purge: bool) -> Result<(), RepoError> {

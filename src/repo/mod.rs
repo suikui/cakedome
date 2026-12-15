@@ -305,9 +305,9 @@ pub trait Repo: Send + Sync + 'static {
     /// `after_save` is skipped. The hook can read the saved children and links.
     ///
     /// `model` is the row after the write or touch, or the current row if neither was needed.
-    /// `before` is the row before the save (`None` on insert). `Err` is returned to the caller.
-    /// For saves with associations it rolls back the transaction, children included.
-    /// Called also when `unchecked`.
+    /// `before` is the row before the save (`None` on insert). `Err` is returned to the caller and
+    /// rolls back the save's transaction (a savepoint inside one), children included, so nothing
+    /// is left. Called also when `unchecked`.
     async fn after_save(
         &self,
         _ctx: &Context,
@@ -320,11 +320,12 @@ pub trait Repo: Send + Sync + 'static {
 
     /// Runs after the outermost transaction commits. Does nothing by default.
     ///
-    /// Called for each row whose `after_save` ran, in that order; for a save outside a
-    /// transaction, right after `after_save`. Not called for rolled-back saves (a nested commit
-    /// waits for the outer one). `ctx` is the Context outside the transaction, so the committed row
-    /// is readable. The save is already committed, so `Err` is logged and the remaining hooks still
-    /// run. Called also when `unchecked`.
+    /// Called for each row whose `after_save` ran, in that order. A save called outside a
+    /// transaction runs in its own, so the hook runs after that commit, before the save returns.
+    /// Not called for rolled-back saves (a nested commit waits for the outer one). `ctx` is the
+    /// Context outside the transaction, so the committed row is readable. The save is already
+    /// committed, so `Err` is logged and the remaining hooks still run. Called also when
+    /// `unchecked`.
     async fn after_save_commit(
         &self,
         _ctx: &Context,
@@ -360,8 +361,9 @@ pub trait Repo: Send + Sync + 'static {
 
     /// Runs right after a delete, before the Registry observers. Does nothing by default.
     ///
-    /// `model` is the row read before the delete (also for soft delete). `Err` is returned, and
-    /// inside a transaction the delete is rolled back. Called also when `unchecked`.
+    /// `model` is the row read before the delete (also for soft delete). `Err` is returned to the
+    /// caller and rolls back the delete's transaction (a savepoint inside one), dependent children
+    /// included, so nothing is left. Called also when `unchecked`.
     async fn after_delete(
         &self,
         _ctx: &Context,

@@ -616,7 +616,10 @@ pub(crate) async fn replace_links<J: GuardedRepo, T: GuardedRepo, TK: RowKey>(
                 (am, true)
             }
         };
-        match handle_of::<J>(ctx, unchecked).save(am).await {
+        match handle_of::<J>(ctx, unchecked)
+            .save_without_transaction(am)
+            .await
+        {
             Ok(_) => {
                 changed = true;
                 if adding {
@@ -638,7 +641,9 @@ pub(crate) async fn replace_links<J: GuardedRepo, T: GuardedRepo, TK: RowKey>(
             continue;
         };
         if !sent.contains(&target_id) && state.in_association(&target_id) {
-            handle_of::<J>(ctx, unchecked).delete(id).await?;
+            handle_of::<J>(ctx, unchecked)
+                .remove_without_transaction(id, false)
+                .await?;
             changed = true;
         }
     }
