@@ -396,6 +396,16 @@ let saved = orders.save_patch(patch).await?;
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
+**When to reload the parent.** Neither `save_patch` nor `save_with(…).save()` automatically
+reloads the parent after all hooks have run. For example, if an item's `after_save` updates
+the order total in a separate write, the returned order can still carry the old total and
+`modified`. Using that timestamp for the next edit can cause a conflict even without another
+user editing the order.
+
+If the application needs the latest values, reload the order after saving with
+`let current = orders.get(saved.id).await?;`. This read uses the usual view permissions and
+`before_find` filters. Use the reloaded values and their `modified` together for the next edit.
+
 ## 9. Hooks and observers
 
 | Hook | When |
@@ -408,6 +418,19 @@ let saved = orders.save_patch(patch).await?;
 | `before_save`, `after_save` | Around the write, inside the transaction |
 | `after_save_commit`, `after_delete_commit` | After the outermost transaction commits |
 | `before_delete`, `after_delete` | Around a delete or purge |
+
+**Saving with associations.** In `save_with(…).save()` and `save_patch`, the parent's
+`before_save` runs, then its children are saved (nested rows in the same order), then the
+parent's `after_save`, which can read the saved children in the same transaction. belongsTo
+targets are saved before the parent's `before_save` (CakePHP saves them after the parent's
+`beforeSave`). Changing only associations still runs the parent's `before_save` and `after_save`;
+operations on associations alone, such as `link`, `unlink`, `replace` and `replace_links` on the
+Repo handle, do not.
+
+When only associations change, the parent row is written only if its `before_rules` or
+`before_save` sets a column to a value different from the current row; setting the same value
+writes nothing. An update without associations and without a column to write (only the primary
+key) is not written, even if `before_rules` sets a value.
 
 Observers run for every entity's saves and deletes, inside the transaction:
 

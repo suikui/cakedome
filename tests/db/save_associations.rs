@@ -1705,10 +1705,7 @@ async fn changing_only_a_child_advances_the_parent_under_its_lock() {
     assert_eq!(statements(&sql, "UPDATE", "orders"), 1, "{sql:#?}");
     assert!(stored.modified > past());
     assert_eq!(saved.modified, stored.modified);
-    assert!(
-        stamps.lock().unwrap().is_empty(),
-        "the parent itself is not saved"
-    );
+    assert_eq!(*stamps.lock().unwrap(), [stored.modified]);
 }
 
 #[tokio::test]
@@ -1746,6 +1743,6 @@ async fn resending_unchanged_children_writes_nothing_and_reads_each_child_once()
             "n={n}: {sql:#?}"
         );
         assert_eq!(saved.modified, past());
-        assert!(stamps.lock().unwrap().is_empty());
+        assert_eq!(*stamps.lock().unwrap(), [past()]);
     }
 }

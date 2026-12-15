@@ -25,6 +25,8 @@ mod delete;
 mod notify;
 mod save;
 
+pub(crate) use save::RowHooks;
+
 /// Reads and writes the rows of Repo `R`'s Entity through its Policy. Created by `ctx.repo::<R>()`.
 ///
 /// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`.
@@ -263,18 +265,16 @@ where
     /// together as `Validation`. For a caller-chosen primary key on insert, use `insert`.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         let adding = matches!(am.get(primary_column::<R>()), ActiveValue::NotSet);
-        self.save_inner(am, None, adding)
-            .await
-            .map(|(model, _)| model)
+        let saved = self.save_inner(am, None, adding, false).await?;
+        self.finish_save(saved).await
     }
 
     /// Inserts a row whether or not the primary key is `Set`, for caller-supplied (e.g. string)
     /// keys. A `NotSet` key comes from `new_key`. A duplicate is a `unique` validation error.
     /// Otherwise it behaves like the insert path of `save`.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        self.save_inner(am, None, true)
-            .await
-            .map(|(model, _)| model)
+        let saved = self.save_inner(am, None, true, false).await?;
+        self.finish_save(saved).await
     }
 
     /// Updates a row only if its `modified` equals `expected_modified` (optimistic locking).
@@ -292,9 +292,10 @@ where
         am: E::ActiveModel,
         expected_modified: DateTime<Utc>,
     ) -> Result<E::Model, RepoError> {
-        self.save_inner(am, Some(expected_modified), false)
-            .await
-            .map(|(model, _)| model)
+        let saved = self
+            .save_inner(am, Some(expected_modified), false, false)
+            .await?;
+        self.finish_save(saved).await
     }
 
     /// Checks only registration and `can(action)`, and marks the request as authorized.

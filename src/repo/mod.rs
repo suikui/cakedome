@@ -22,6 +22,7 @@ pub(crate) use contain::{NameTree, load_related};
 pub(crate) use contain::{TypedDecl, typed_decl_of};
 pub use find::Find;
 pub use handle::RepoHandle;
+pub(crate) use handle::RowHooks;
 pub use link::Linkable;
 pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
@@ -222,7 +223,9 @@ pub trait Repo: Send + Sync + 'static {
     /// Returns Warnings: things that can be saved but a person should confirm. Empty by default.
     ///
     /// Called only by layers that save from request data, after `warn_duplicate` and only when
-    /// there are no validation errors. Rules that must hold belong in `validate`.
+    /// there are no validation errors. `save_patch` checks the parent's warnings before
+    /// `before_save` even when the patch supplies only associations. Rules that must hold
+    /// belong in `validate`.
     async fn warnings(
         &self,
         _ctx: &Context,
@@ -242,11 +245,14 @@ pub trait Repo: Send + Sync + 'static {
 
     /// Runs just before a save. Does nothing by default.
     ///
-    /// Insert: after `can_add` and `validate`, before `created` is set. Update: after `validate`
-    /// (not called when no column is written), before `modified` is set. Values added to `am` skip
-    /// `can_write` and `validate`, and managed columns (`created`, `modified`, `is_active`) are set
-    /// afterwards and overwrite them. `Err` aborts the save. Called also when `unchecked`; writes
-    /// join the surrounding transaction.
+    /// Insert: after `can_add` and `validate`, before `created` is set. Update: after `validate`,
+    /// before `modified` is set; not called when no column is written, except in a save with
+    /// associations (`save_with(..).save()`, `save_patch`) that passes at least one association.
+    /// In that case the row is written only if this hook or `before_rules` leaves a column with a
+    /// value different from the current row. Values added to `am` skip `can_write` and `validate`,
+    /// and managed columns (`created`, `modified`, `is_active`) are set afterwards and overwrite
+    /// them. `Err` aborts the save. Called also when `unchecked`; writes join the surrounding
+    /// transaction.
     ///
     /// `before` is the row before the save (`None` on insert), without a re-read.
     async fn before_save(
@@ -264,7 +270,9 @@ pub trait Repo: Send + Sync + 'static {
     /// Called on every save, also when `unchecked`, after `can_add`/`can_edit`. Order:
     /// `before_rules`, rules (`validate`, references, unique), `after_rules`, errors, Warnings,
     /// `before_save`. Values added here skip `can_write`. `Err` aborts the save. On updates it is
-    /// called even when no column is written, wherever the rules stage runs.
+    /// called even when no column is written, wherever the rules stage runs. Its values are then
+    /// written only in a save with associations that passes an association (where `before_save`
+    /// also runs), and only if they differ from the current row.
     async fn before_rules(
         &self,
         _ctx: &Context,
@@ -290,12 +298,16 @@ pub trait Repo: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Runs right after an insert or update, before the Registry observers. Does nothing by
-    /// default.
+    /// Runs after a successful save, before the Registry observers. Does nothing by default.
     ///
-    /// `model` is the saved row; `before` is the row before the save (`None` on insert). `Err` is
-    /// returned, and inside a transaction the caller rolls the save back. Called also when
-    /// `unchecked`.
+    /// Called if `before_save` ran and the row and its associations were saved successfully,
+    /// even when no update was needed. If a child or link fails to save, the parent's
+    /// `after_save` is skipped. The hook can read the saved children and links.
+    ///
+    /// `model` is the row after the write or touch, or the current row if neither was needed.
+    /// `before` is the row before the save (`None` on insert). `Err` is returned to the caller.
+    /// For saves with associations it rolls back the transaction, children included.
+    /// Called also when `unchecked`.
     async fn after_save(
         &self,
         _ctx: &Context,
@@ -308,10 +320,11 @@ pub trait Repo: Send + Sync + 'static {
 
     /// Runs after the outermost transaction commits. Does nothing by default.
     ///
-    /// Called in save order; for a save outside a transaction, right after `after_save`. Not called
-    /// for rolled-back saves (a nested commit waits for the outer one). `ctx` is the Context
-    /// outside the transaction, so the committed row is readable. The save is already committed, so
-    /// `Err` is logged and the remaining hooks still run. Called also when `unchecked`.
+    /// Called for each row whose `after_save` ran, in that order; for a save outside a
+    /// transaction, right after `after_save`. Not called for rolled-back saves (a nested commit
+    /// waits for the outer one). `ctx` is the Context outside the transaction, so the committed row
+    /// is readable. The save is already committed, so `Err` is logged and the remaining hooks still
+    /// run. Called also when `unchecked`.
     async fn after_save_commit(
         &self,
         _ctx: &Context,

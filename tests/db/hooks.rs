@@ -365,3 +365,57 @@ async fn delete_runs_hooks_in_order() {
         ]
     );
 }
+
+/// `before_rules` always sets the name to "hook".
+struct NamingRules;
+
+#[async_trait]
+impl Repo for NamingRules {
+    type Entity = customers::Entity;
+
+    async fn before_rules(
+        &self,
+        _ctx: &Context,
+        am: &mut customers::ActiveModel,
+        _mode: WriteMode,
+        _before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        am.name = Set("hook".to_string());
+        Ok(())
+    }
+}
+
+impl TablePolicy for NamingRules {}
+impl EntityPolicy for NamingRules {}
+
+#[tokio::test]
+async fn a_before_rules_value_is_written_only_with_a_column_to_write() {
+    let db = db().await;
+    let c = insert_customer(&db, "initial", true).await;
+    let mut r = registry();
+    r.add(NamingRules);
+    r.verify();
+    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let repo = ctx.repo::<NamingRules>();
+
+    let saved = repo
+        .save(customers::ActiveModel {
+            id: Unchanged(c.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.name, "initial");
+    assert_eq!(names(&db).await, ["initial"]);
+
+    let saved = repo
+        .save(customers::ActiveModel {
+            id: Unchanged(c.id),
+            email: Set(Some("new@site.org".to_string())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.name, "hook");
+    assert_eq!(names(&db).await, ["hook"]);
+}

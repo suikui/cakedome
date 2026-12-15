@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::ValueType;
 use sea_orm::{ActiveModelTrait, ActiveValue, DbErr, EntityTrait, IdenStatic};
 
-use super::{Repo, RepoEntity, RepoError, RepoHandle};
+use super::{Repo, RepoEntity, RepoError, RepoHandle, RowHooks};
 use crate::association::{
     Association, BelongsToOf, ChildRow, ChildRows, HasManyOf, HasOneOf, LinkSpec, LinksOf,
     ManyToManyOf, ParentRow, PreparedChildren, PreparedParent, RelationCondition, SaveStrategy,
@@ -47,8 +47,9 @@ where
     ///   leaves it.
     /// - Children and join rows are written through their own Repo, so its permissions, `validate`
     ///   and hooks apply. From an `unchecked()` handle they are written unchecked too.
-    /// - The parent's `before_save`/`after_save` run before the children's. If only children or
-    ///   links changed in an update, the parent's `modified` advances last.
+    /// - Each row's `before_save` runs before its children are written and its `after_save` after
+    ///   them. If only children or links changed in an update, the parent's `modified` advances
+    ///   before its `after_save`.
     /// - Errors: second-stage validation is `Validation` (keys `items.N.field`, `tags.N`), an
     ///   optimistic-lock failure `Conflict`, a missing permission `Forbidden`. A declaration that
     ///   does not match the registry, or a repeated association, is a `Db` error returned by `save`.
@@ -57,6 +58,7 @@ where
             handle: self.with_context(self.context()),
             root: Nested::new(am),
             expected: None,
+            only_associations: false,
         }
     }
 }
@@ -299,6 +301,9 @@ pub struct SaveWith<'c, R: GuardedRepo> {
     handle: RepoHandle<'c, R>,
     root: Nested<R>,
     expected: Option<DateTime<Utc>>,
+    // Made by `link`, `unlink`, `replace` or `replace_links`: the parent's save hooks run only if
+    // the parent row is written.
+    only_associations: bool,
 }
 
 impl<'c, R, E> SaveWith<'c, R>
@@ -308,6 +313,11 @@ where
 {
     fn root(mut self, f: impl FnOnce(Nested<R>) -> Nested<R>) -> Self {
         self.root = f(self.root);
+        self
+    }
+
+    pub(crate) fn only_associations(mut self) -> Self {
+        self.only_associations = true;
         self
     }
 
@@ -431,6 +441,15 @@ where
 
     /// Writes the parent, then the associations, in one transaction and returns the saved parent.
     ///
+    /// Order for each row, nested rows included: belongsTo targets (before the row's permission
+    /// and rule checks), the row's `before_save` and write, its children and links, then its
+    /// `after_save` and observers; `after_save_commit` runs after the commit, in the same order. An
+    /// update that passes any association runs the row's `before_save`/`after_save` even with no
+    /// column to write; the row is then written only if `before_rules` or `before_save` sets a
+    /// value different from the current row. If only children or links changed and the row was
+    /// not written, its `modified` advances without notifying the observers. `link`, `unlink`, `replace` and `replace_links` on `RepoHandle`
+    /// skip the parent's save hooks.
+    ///
     /// Commits on success. On failure rolls back and returns the error as is (`Conflict`,
     /// `Validation`, `Forbidden`, ..). Preparation errors (declaration mismatch, `ManagedColumn`)
     /// and input mistakes are returned before any DB access, the first one first.
@@ -439,6 +458,7 @@ where
             handle,
             root,
             expected,
+            only_associations,
         } = self;
         let ctx = handle.context();
         let (
@@ -457,10 +477,15 @@ where
             am.get(crate::association::primary_column::<R>()),
             sea_orm::ActiveValue::NotSet
         );
+        let hooks = if only_associations {
+            RowHooks::OnlyWhenWritten
+        } else {
+            RowHooks::WithAssociations
+        };
         let tx = ctx.begin().await?;
         let result = handle
             .with_context(&tx)
-            .save_associated(am, expected, parents, prepared, adding)
+            .save_associated(am, expected, parents, prepared, adding, hooks)
             .await;
         tx.finish(result).await
     }

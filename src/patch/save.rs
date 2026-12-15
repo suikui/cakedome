@@ -19,6 +19,7 @@ use crate::registry::EntityMeta;
 use crate::repo::FindOptions;
 use crate::repo::RepoEntity;
 use crate::repo::RepoError;
+use crate::repo::RowHooks;
 
 pub(super) struct SaveBody {
     // The whole `data` after `before_marshal`, association keys included.
@@ -415,7 +416,14 @@ where
             .repo::<R>()
             .with_find_options(options.clone())
             .accepting_warnings(accepted)
-            .save_associated(am, expected, parents, prepared, id.is_none())
+            .save_associated(
+                am,
+                expected,
+                parents,
+                prepared,
+                id.is_none(),
+                RowHooks::WithAssociations,
+            )
             .await;
         match (tx.finish(written).await, id) {
             (Ok(model), _) => Ok(model),
