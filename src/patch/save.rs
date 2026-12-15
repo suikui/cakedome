@@ -16,6 +16,7 @@ use crate::key::{Key, RowKey};
 use crate::marshal::{FieldErrors, MarshalOptions, WriteMode, try_from_json};
 use crate::policy::{self, Action, resolve};
 use crate::registry::EntityMeta;
+use crate::repo::FindOptions;
 use crate::repo::RepoEntity;
 use crate::repo::RepoError;
 
@@ -398,6 +399,7 @@ where
         &self,
         ctx: &Context,
         meta: &EntityMeta,
+        options: &FindOptions,
         patch: Patch<R>,
     ) -> Result<E::Model, PatchError> {
         let Patch {
@@ -411,22 +413,36 @@ where
         let tx = ctx.begin().await?;
         let written = tx
             .repo::<R>()
+            .with_find_options(options.clone())
             .accepting_warnings(accepted)
             .save_associated(am, expected, parents, prepared, id.is_none())
             .await;
         match (tx.finish(written).await, id) {
             (Ok(model), _) => Ok(model),
-            (Err(RepoError::Conflict), Some(id)) => Err(self.conflict(ctx, meta, id).await),
+            (Err(RepoError::Conflict), Some(id)) => {
+                Err(self.conflict(ctx, meta, options, id).await)
+            }
             (Err(e), _) => Err(e.into()),
         }
     }
 
-    async fn conflict(&self, ctx: &Context, meta: &EntityMeta, id: Key<R>) -> PatchError {
+    async fn conflict(
+        &self,
+        ctx: &Context,
+        meta: &EntityMeta,
+        options: &FindOptions,
+        id: Key<R>,
+    ) -> PatchError {
         let tree = match default_contain_tree(ctx, meta).await {
             Ok(tree) => tree,
             Err(e) => return e.into(),
         };
-        let current = match ctx.repo::<R>().get(id).await {
+        let current = match ctx
+            .repo::<R>()
+            .with_find_options(options.clone())
+            .get(id)
+            .await
+        {
             Ok(current) => current,
             Err(e) => return e.into(),
         };

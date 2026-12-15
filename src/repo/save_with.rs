@@ -13,7 +13,7 @@ use super::{Repo, RepoEntity, RepoError, RepoHandle};
 use crate::association::{
     Association, BelongsToOf, ChildRow, ChildRows, HasManyOf, HasOneOf, LinkSpec, LinksOf,
     ManyToManyOf, ParentRow, PreparedChildren, PreparedParent, RelationCondition, SaveStrategy,
-    UnlinkChildren, UnlinkLinks, fk_column, handle_of, primary_column, resolve, row_prefix,
+    UnlinkChildren, UnlinkLinks, fk_column, primary_column, resolve, row_prefix,
 };
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
@@ -54,8 +54,7 @@ where
     ///   does not match the registry, or a repeated association, is a `Db` error returned by `save`.
     pub fn save_with(&self, am: E::ActiveModel) -> SaveWith<'c, R> {
         SaveWith {
-            ctx: self.context(),
-            unchecked: self.is_unchecked(),
+            handle: self.with_context(self.context()),
             root: Nested::new(am),
             expected: None,
         }
@@ -296,8 +295,8 @@ impl<T: GuardedRepo> Nested<T> {
 
 /// The builder returned by `save_with`. Nothing touches the DB until `save`.
 pub struct SaveWith<'c, R: GuardedRepo> {
-    ctx: &'c Context,
-    unchecked: bool,
+    // The caller's handle, so the parent is read with its mode and `option` values.
+    handle: RepoHandle<'c, R>,
     root: Nested<R>,
     expected: Option<DateTime<Utc>>,
 }
@@ -437,11 +436,11 @@ where
     /// and input mistakes are returned before any DB access, the first one first.
     pub async fn save(self) -> Result<E::Model, RepoError> {
         let SaveWith {
-            ctx,
-            unchecked,
+            handle,
             root,
             expected,
         } = self;
+        let ctx = handle.context();
         let (
             am,
             Prep {
@@ -459,7 +458,8 @@ where
             sea_orm::ActiveValue::NotSet
         );
         let tx = ctx.begin().await?;
-        let result = handle_of::<R>(&tx, unchecked)
+        let result = handle
+            .with_context(&tx)
             .save_associated(am, expected, parents, prepared, adding)
             .await;
         tx.finish(result).await

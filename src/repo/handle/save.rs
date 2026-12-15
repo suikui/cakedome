@@ -70,12 +70,8 @@ where
         if !parent_errors.is_empty() {
             return Err(RepoError::Validation(parent_errors));
         }
-        let updating = !adding;
-        let mut model = match expected_modified {
-            _ if adding => self.insert(am).await?,
-            Some(expected) => self.save_if_unmodified(am, expected).await?,
-            None => self.save(am).await?,
-        };
+        let expected_modified = if adding { None } else { expected_modified };
+        let (mut model, written) = self.save_inner(am, expected_modified, adding).await?;
         let parent_id = <Key<R> as ValueType>::try_from(model.get(pk))
             .map_err(|_| DbErr::Custom("cannot read the primary key".to_string()))?;
         let mut errors = FieldErrors::default();
@@ -97,21 +93,23 @@ where
         if !errors.is_empty() {
             return Err(RepoError::Validation(errors));
         }
-        if changed && updating {
+        // A written parent already has the new `modified` that its `after_save` and observers saw.
+        if changed && !adding && !written {
             model = self.touch(parent_id).await?;
         }
         Ok((model, changed))
     }
 
+    // Also returns whether the row was written: false for an update with no column to write.
     pub(super) async fn save_inner(
         &self,
         am: E::ActiveModel,
         expected_modified: Option<DateTime<Utc>>,
         adding: bool,
-    ) -> Result<E::Model, RepoError> {
+    ) -> Result<(E::Model, bool), RepoError> {
         let setup = self.save_setup(&am, expected_modified, adding)?;
         if adding {
-            self.add_row(am, &setup).await
+            self.add_row(am, &setup).await.map(|model| (model, true))
         } else {
             self.update_row(am, &setup, expected_modified).await
         }
@@ -226,7 +224,7 @@ where
         mut am: E::ActiveModel,
         setup: &SaveSetup<E>,
         expected_modified: Option<DateTime<Utc>>,
-    ) -> Result<E::Model, RepoError> {
+    ) -> Result<(E::Model, bool), RepoError> {
         let pk = setup.pk;
         let db = &self.ctx.conn();
         let guard = authorize::<R>(self.ctx, Action::Edit, self.unchecked).await?;
@@ -261,7 +259,7 @@ where
         )
         .await?;
         if !changed {
-            return Ok(before);
+            return Ok((before, false));
         }
         self.check_warnings(
             &guard.repo,
@@ -282,7 +280,7 @@ where
         let saved = am.update(db).await?;
         self.finish_save(&guard.repo, &saved, WriteMode::Edit, Some(&before))
             .await?;
-        Ok(saved)
+        Ok((saved, true))
     }
 
     // The commit hooks are handed to `after_save_commit`, so they never run before the commit.

@@ -3,12 +3,14 @@
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::marshal::FieldErrors;
+use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig, SaveStrategy};
 use cakedome::repo::{DefaultRepo, Nested, Repo, RepoError};
 use cakedome::validate::ValidationInput;
-use chrono::Duration;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, Utc};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
@@ -1565,4 +1567,185 @@ async fn binding_key_children_follow_the_bound_column_and_a_null_key_is_an_error
         [unrelated.id],
         "only the notes bound to the deleted customer's email go"
     );
+}
+
+// ---- the parent's modified when its children change ----
+
+type Stamps = Arc<Mutex<Vec<DateTime<Utc>>>>;
+
+/// Records the `modified` that each `after_save` receives.
+struct StampedOrders {
+    stamps: Stamps,
+}
+
+impl StampedOrders {
+    const ITEMS: HasManyOf<Self, ItemsRepo> =
+        HasManyOf::new("items", order_items::Column::OrderId).save(SaveStrategy::Replace);
+}
+
+#[async_trait]
+impl Repo for StampedOrders {
+    type Entity = orders::Entity;
+
+    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+        e.association(Self::ITEMS)
+    }
+
+    async fn after_save(
+        &self,
+        _ctx: &Context,
+        model: &orders::Model,
+        _mode: WriteMode,
+        _before: Option<&orders::Model>,
+    ) -> Result<(), RepoError> {
+        self.stamps.lock().unwrap().push(model.modified);
+        Ok(())
+    }
+}
+
+impl TablePolicy for StampedOrders {}
+impl EntityPolicy for StampedOrders {}
+
+fn stamped_context(db: &DatabaseConnection) -> (Context, Stamps) {
+    let stamps = Stamps::default();
+    let mut r: Registry = registry();
+    r.add(TagsRepo);
+    r.add(ItemsRepo {
+        log: Log::default(),
+    });
+    r.add(StampedOrders {
+        stamps: stamps.clone(),
+    });
+    r.verify();
+    (context(db, identity(ALL), r), stamps)
+}
+
+/// Records the SQL of every statement run from now on, by contexts made after this call.
+fn record_sql(db: &mut DatabaseConnection) -> Log {
+    let sql = Log::default();
+    let seen = sql.clone();
+    db.set_metric_callback(move |info| seen.push(info.statement.sql.clone()));
+    sql
+}
+
+fn statements(sql: &[String], verb: &str, table: &str) -> usize {
+    sql.iter()
+        .filter(|q| q.starts_with(verb) && q.contains(table))
+        .count()
+}
+
+fn renamed_item(id: i64, name: &str) -> order_items::ActiveModel {
+    order_items::ActiveModel {
+        id: Unchanged(id),
+        name: Set(name.to_string()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn changing_the_parent_and_a_child_writes_the_parent_once() {
+    let mut db = db().await;
+    let c = insert_customer(&db, "c", true).await;
+    let o = insert_order(&db, c.id, "o").await;
+    let a = insert_item(&db, o.id, "a", 1, true).await;
+    let sql = record_sql(&mut db);
+    let (ctx, stamps) = stamped_context(&db);
+
+    let saved = ctx
+        .repo::<StampedOrders>()
+        .save_with(orders::ActiveModel {
+            id: Unchanged(o.id),
+            title: Set("o2".to_string()),
+            ..Default::default()
+        })
+        .replace(StampedOrders::ITEMS, vec![renamed_item(a.id, "a2")])
+        .save()
+        .await
+        .unwrap();
+
+    let sql = sql.take();
+    let stored = raw_order(&db, o.id).await;
+    assert_eq!(statements(&sql, "UPDATE", "orders"), 1, "{sql:#?}");
+    assert_eq!(statements(&sql, "UPDATE", "order_items"), 1, "{sql:#?}");
+    assert!(stored.modified > past());
+    assert_eq!(saved.modified, stored.modified);
+    assert_eq!(*stamps.lock().unwrap(), [stored.modified]);
+    assert_eq!(raw_item(&db, a.id).await.name, "a2");
+}
+
+#[tokio::test]
+async fn changing_only_a_child_advances_the_parent_under_its_lock() {
+    let mut db = db().await;
+    let c = insert_customer(&db, "c", true).await;
+    let o = insert_order(&db, c.id, "o").await;
+    let a = insert_item(&db, o.id, "a", 1, true).await;
+    let sql = record_sql(&mut db);
+    let (ctx, stamps) = stamped_context(&db);
+    let save = |expected| {
+        ctx.repo::<StampedOrders>()
+            .save_with(orders::ActiveModel {
+                id: Unchanged(o.id),
+                ..Default::default()
+            })
+            .replace(StampedOrders::ITEMS, vec![renamed_item(a.id, "a2")])
+            .if_unmodified(expected)
+            .save()
+    };
+
+    let stale = save(o.modified - Duration::seconds(1)).await;
+    let untouched = (raw_order(&db, o.id).await, raw_item(&db, a.id).await.name);
+    sql.take();
+    let saved = save(o.modified).await.unwrap();
+
+    let sql = sql.take();
+    let stored = raw_order(&db, o.id).await;
+    assert!(matches!(stale, Err(RepoError::Conflict)), "{stale:?}");
+    assert_eq!(untouched.0.modified, past());
+    assert_eq!(untouched.1, "a");
+    assert_eq!(statements(&sql, "UPDATE", "orders"), 1, "{sql:#?}");
+    assert!(stored.modified > past());
+    assert_eq!(saved.modified, stored.modified);
+    assert!(
+        stamps.lock().unwrap().is_empty(),
+        "the parent itself is not saved"
+    );
+}
+
+#[tokio::test]
+async fn resending_unchanged_children_writes_nothing_and_reads_each_child_once() {
+    for n in [1, 10] {
+        let mut db = db().await;
+        let c = insert_customer(&db, "c", true).await;
+        let o = insert_order(&db, c.id, "o").await;
+        let mut rows = Vec::new();
+        for i in 1..=n {
+            let item = insert_item(&db, o.id, "x", i, true).await;
+            rows.push(renamed_item(item.id, "x"));
+        }
+        let sql = record_sql(&mut db);
+        let (ctx, stamps) = stamped_context(&db);
+
+        let saved = ctx
+            .repo::<StampedOrders>()
+            .save_with(orders::ActiveModel {
+                id: Unchanged(o.id),
+                ..Default::default()
+            })
+            .replace(StampedOrders::ITEMS, rows)
+            .save()
+            .await
+            .unwrap();
+
+        let sql = sql.take();
+        assert_eq!(statements(&sql, "UPDATE", ""), 0, "n={n}: {sql:#?}");
+        assert_eq!(statements(&sql, "DELETE", ""), 0, "n={n}: {sql:#?}");
+        // The current children once, then each child before its (empty) update.
+        assert_eq!(
+            statements(&sql, "SELECT", "order_items"),
+            n as usize + 1,
+            "n={n}: {sql:#?}"
+        );
+        assert_eq!(saved.modified, past());
+        assert!(stamps.lock().unwrap().is_empty());
+    }
 }

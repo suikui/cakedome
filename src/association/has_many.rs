@@ -1,5 +1,5 @@
 use crate::repo::GuardedRepo;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, ModelTrait, Value};
@@ -121,6 +121,7 @@ where
         } else {
             Vec::new()
         };
+        let positions = positions_of::<R>(&current);
         let mut changed = false;
         let mut sent: HashSet<Key<R>> = HashSet::new();
         let mut marked: Vec<Key<R>> = Vec::new();
@@ -132,9 +133,7 @@ where
             let adding = row.id.is_none();
             let (am, modified_row) = match row.id {
                 Some(id) => {
-                    let in_current = current
-                        .iter()
-                        .find(|m| row_key::<R>(m).as_ref() == Some(&id));
+                    let in_current = positions.get(&id).map(|&i| &current[i]);
                     // `link` also re-parents rows that are not current children.
                     let fetched = if in_current.is_none() && link {
                         handle_of::<R>(tx, unchecked)
@@ -277,13 +276,15 @@ where
         }
         return Ok(true);
     }
+    let positions = if nullify {
+        positions_of::<R>(current)
+    } else {
+        HashMap::new()
+    };
     for id in deletes {
         if nullify {
             // Only the primary key and the NULL foreign key are `Set`, then saved via the child.
-            let Some(now) = current
-                .iter()
-                .find(|m| row_key::<R>(m).as_ref() == Some(&id))
-            else {
+            let Some(now) = positions.get(&id).map(|&i| &current[i]) else {
                 continue;
             };
             let mut am = <E::ActiveModel as ActiveModelTrait>::default();
@@ -300,6 +301,16 @@ where
         changed = true;
     }
     Ok(changed)
+}
+
+/// The position of each row in `rows` by primary key.
+fn positions_of<R: GuardedRepo>(
+    rows: &[<R::Entity as EntityTrait>::Model],
+) -> HashMap<Key<R>, usize> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, m)| row_key::<R>(m).map(|id| (id, i)))
+        .collect()
 }
 
 pub(crate) struct UnlinkChildren<R: GuardedRepo> {

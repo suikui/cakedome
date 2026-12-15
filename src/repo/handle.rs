@@ -63,9 +63,32 @@ where
 
     /// Passes a value to `before_find`, looked up by type. It reaches `get`, the reads before
     /// updates and deletes, and any `find` made from this handle.
+    ///
+    /// The reads before updates include the parent row read by `save_with`, `link`, `unlink`,
+    /// `replace`, `replace_links` and `save_patch`. Associated rows (children, belongsTo targets,
+    /// join rows and many-to-many targets) are read through their own Repo without these values.
     pub fn option<T: Any + Send + Sync>(mut self, value: T) -> Self {
         self.options.insert(value);
         self
+    }
+
+    pub(crate) fn find_options(&self) -> &FindOptions {
+        &self.options
+    }
+
+    pub(crate) fn with_find_options(self, options: FindOptions) -> Self {
+        Self { options, ..self }
+    }
+
+    pub(crate) fn with_context<'t>(&self, ctx: &'t Context) -> RepoHandle<'t, R> {
+        RepoHandle {
+            ctx,
+            _repo: PhantomData,
+            unchecked: self.unchecked,
+            accepted_warnings: self.accepted_warnings.clone(),
+            options: self.options.clone(),
+            before_find: self.before_find,
+        }
     }
 
     pub(crate) fn without_before_find(mut self) -> Self {
@@ -240,14 +263,18 @@ where
     /// together as `Validation`. For a caller-chosen primary key on insert, use `insert`.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         let adding = matches!(am.get(primary_column::<R>()), ActiveValue::NotSet);
-        self.save_inner(am, None, adding).await
+        self.save_inner(am, None, adding)
+            .await
+            .map(|(model, _)| model)
     }
 
     /// Inserts a row whether or not the primary key is `Set`, for caller-supplied (e.g. string)
     /// keys. A `NotSet` key comes from `new_key`. A duplicate is a `unique` validation error.
     /// Otherwise it behaves like the insert path of `save`.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        self.save_inner(am, None, true).await
+        self.save_inner(am, None, true)
+            .await
+            .map(|(model, _)| model)
     }
 
     /// Updates a row only if its `modified` equals `expected_modified` (optimistic locking).
@@ -265,7 +292,9 @@ where
         am: E::ActiveModel,
         expected_modified: DateTime<Utc>,
     ) -> Result<E::Model, RepoError> {
-        self.save_inner(am, Some(expected_modified), false).await
+        self.save_inner(am, Some(expected_modified), false)
+            .await
+            .map(|(model, _)| model)
     }
 
     /// Checks only registration and `can(action)`, and marks the request as authorized.
