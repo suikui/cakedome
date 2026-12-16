@@ -164,6 +164,11 @@ pub trait Patching<R: GuardedRepo> {
 
     /// Saves a converted body in one transaction, checking the optimistic lock and Warnings.
     /// On a conflict it returns `Conflict` with the current row.
+    ///
+    /// On update, values equal to the current row are omitted after permission checks,
+    /// before the rules run. This includes values set on `Patch::am` in code. With no
+    /// changed columns and no associations, the rules still run but the row is not
+    /// written and the save hooks and observers are skipped.
     async fn save_patch(
         &self,
         patch: Patch<R>,

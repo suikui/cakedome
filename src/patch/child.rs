@@ -15,7 +15,7 @@ use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::{FieldErrors, MarshalOptions, WriteMode};
 use crate::registry::SaveStrategy;
-use crate::repo::{GuardedRepo, RepoEntity};
+use crate::repo::{GuardedRepo, RepoEntity, SaveSource};
 
 pub(crate) struct ChildSpec<'a> {
     pub(crate) name: &'static str,
@@ -288,6 +288,7 @@ where
             .await?;
         match out {
             Some(out) if errors.is_empty() => Ok(Box::new(ChildRows::<R> {
+                source: SaveSource::Patch,
                 name: spec.name.to_string(),
                 column: spec.column.to_string(),
                 binding_key: spec.binding_key,
@@ -340,6 +341,7 @@ where
             .await?;
         match out {
             Some(out) if errors.is_empty() => Ok(Box::new(ParentRow::<R> {
+                source: SaveSource::Patch,
                 name,
                 foreign_key,
                 binding_key,
@@ -399,6 +401,7 @@ where
             return Err(PatchError::Invalid(errors));
         }
         Ok(Box::new(ChildRows::<R> {
+            source: SaveSource::Patch,
             name: spec.name.to_string(),
             column: spec.column.to_string(),
             binding_key: spec.binding_key,

@@ -13,7 +13,7 @@ use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::meta::column_named;
-use crate::repo::{Repo, RepoEntity, RepoError, RowHooks};
+use crate::repo::{Repo, RepoEntity, RepoError, SaveSource};
 
 /// How a hasMany saves the children sent in the body. Without one, children are not saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +38,7 @@ pub(crate) struct ChildRow<R: GuardedRepo> {
 }
 
 pub(crate) struct ChildRows<R: GuardedRepo> {
+    pub(crate) source: SaveSource,
     pub(crate) name: String,
     pub(crate) column: String,
     pub(crate) binding_key: Option<&'static str>,
@@ -79,6 +80,7 @@ where
         errors: &mut FieldErrors,
     ) -> Result<bool, RepoError> {
         let ChildRows {
+            source,
             name,
             column,
             binding_key,
@@ -182,14 +184,7 @@ where
                 }
             };
             let saved = handle_of::<R>(tx, unchecked)
-                .save_associated_inner(
-                    am,
-                    None,
-                    parents,
-                    prepared,
-                    adding,
-                    RowHooks::WithAssociations,
-                )
+                .save_associated_inner(am, None, parents, prepared, adding, source)
                 .await;
             match saved {
                 Ok((_, row_changed)) => changed |= row_changed,

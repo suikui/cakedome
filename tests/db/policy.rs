@@ -1,11 +1,13 @@
 //! Per-row Policy (`EntityPolicy`) and `unchecked()`, which skips it.
 
 use cakedome::Context;
+use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
 use cakedome::repo::{Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition};
+use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::customers;
@@ -80,6 +82,36 @@ async fn can_edit_is_checked_even_if_nothing_changes() {
         .await;
 
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+}
+
+#[tokio::test]
+async fn unchanged_patch_still_checks_row_and_column_permissions() {
+    let db = db().await;
+    let c = insert_customer(&db, "a_locked", true).await;
+    let mut r = registry();
+    r.add(Guarded);
+    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let repo = ctx.repo::<Guarded>();
+    let body = json!({"data": {"name": c.name}, "modified": c.modified.to_rfc3339()});
+    let patch = repo.patch(Some(c.id), &body).await.unwrap();
+    let result = repo.save_patch(patch).await;
+    assert!(
+        matches!(result, Err(PatchError::Repo(RepoError::Forbidden))),
+        "{result:?}"
+    );
+
+    let mut r = registry();
+    r.add(Columned);
+    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let repo = ctx.repo::<Columned>();
+    let body = json!({"data": {}, "modified": c.modified.to_rfc3339()});
+    let mut patch = repo.patch(Some(c.id), &body).await.unwrap();
+    patch.am.name = Set(c.name.clone());
+    let result = repo.save_patch(patch).await;
+    assert!(
+        matches!(result, Err(PatchError::Repo(RepoError::Forbidden))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]

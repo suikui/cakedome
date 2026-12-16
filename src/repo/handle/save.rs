@@ -21,15 +21,21 @@ use crate::policy::{Action, ColumnAccess};
 use crate::repo::guard::{authorize, base_condition};
 use crate::repo::{GuardedRepo, RepoEntity, RepoError};
 
-/// When a row saved with its associations runs its save hooks on an update with no column to
-/// write.
+/// How to treat input columns and associations on an update.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum RowHooks {
-    /// The row itself is saved: passing any association runs its hooks.
-    WithAssociations,
-    /// Only the associations change (`link`, `replace`, ..): the hooks run only if the row is
-    /// written.
-    OnlyWhenWritten,
+pub(crate) enum SaveSource {
+    /// Explicit ActiveModel values, including those set to their current values.
+    Model,
+    /// Request data: an unchanged column is like an omitted column.
+    Patch,
+    /// A link or replacement operation skips the unwritten parent's save hooks.
+    AssociationsOnly,
+}
+
+#[derive(Default)]
+struct UpdateOptions {
+    skip_unchanged: bool,
+    hook_unwritten: bool,
 }
 
 impl<'c, R, E> RepoHandle<'c, R>
@@ -45,9 +51,9 @@ where
         parents: Vec<Box<dyn PreparedParent>>,
         prepared: Vec<Box<dyn PreparedChildren>>,
         adding: bool,
-        hooks: RowHooks,
+        source: SaveSource,
     ) -> Result<E::Model, RepoError> {
-        self.save_associated_inner(am, expected_modified, parents, prepared, adding, hooks)
+        self.save_associated_inner(am, expected_modified, parents, prepared, adding, source)
             .await
             .map(|(model, _)| model)
     }
@@ -62,11 +68,14 @@ where
         parents: Vec<Box<dyn PreparedParent>>,
         prepared: Vec<Box<dyn PreparedChildren>>,
         adding: bool,
-        hooks: RowHooks,
+        source: SaveSource,
     ) -> Result<(E::Model, bool), RepoError> {
         let pk = primary_column::<R>();
-        let hook_unwritten =
-            hooks == RowHooks::WithAssociations && !(parents.is_empty() && prepared.is_empty());
+        let options = UpdateOptions {
+            skip_unchanged: source == SaveSource::Patch,
+            hook_unwritten: source != SaveSource::AssociationsOnly
+                && !(parents.is_empty() && prepared.is_empty()),
+        };
         let mut am = am;
         // Written before the parent so the new id can fill its foreign key.
         let mut parent_errors = FieldErrors::default();
@@ -89,7 +98,7 @@ where
         }
         let expected_modified = if adding { None } else { expected_modified };
         let mut saved = self
-            .save_inner(am, expected_modified, adding, hook_unwritten)
+            .save_inner(am, expected_modified, adding, options)
             .await?;
         let model = &saved.model;
         let parent_id = <Key<R> as ValueType>::try_from(model.get(pk))
@@ -138,26 +147,26 @@ where
         adding: bool,
     ) -> Result<E::Model, RepoError> {
         let saved = self
-            .save_inner(am, expected_modified, adding, false)
+            .save_inner(am, expected_modified, adding, UpdateOptions::default())
             .await?;
         self.finish_save(saved).await
     }
 
     // Runs up to the write; `finish_save` runs `after_save`, the observers and the commit hook.
     // With `hook_unwritten`, an update with no column to write still runs `before_save`, and is
-    // written if `before_save` changes a column.
-    pub(super) async fn save_inner(
+    // written if either hook changes a column.
+    async fn save_inner(
         &self,
         am: E::ActiveModel,
         expected_modified: Option<DateTime<Utc>>,
         adding: bool,
-        hook_unwritten: bool,
+        options: UpdateOptions,
     ) -> Result<Saved<R>, RepoError> {
         let setup = self.save_setup(&am, expected_modified, adding)?;
         if adding {
             self.add_row(am, &setup).await
         } else {
-            self.update_row(am, &setup, expected_modified, hook_unwritten)
+            self.update_row(am, &setup, expected_modified, options)
                 .await
         }
     }
@@ -276,7 +285,7 @@ where
         mut am: E::ActiveModel,
         setup: &SaveSetup<E>,
         expected_modified: Option<DateTime<Utc>>,
-        hook_unwritten: bool,
+        options: UpdateOptions,
     ) -> Result<Saved<R>, RepoError> {
         let pk = setup.pk;
         let db = &self.ctx.conn();
@@ -303,6 +312,13 @@ where
         if !guard.can_edit(self.ctx, &before, &am).await? {
             return Err(RepoError::Forbidden);
         }
+        // Check permissions on the full input, then compare with the row already
+        // read for this update. Rules see only the patch columns that changed.
+        let changed = if options.skip_unchanged && changed {
+            strip_same_values::<R>(&mut am, &before)
+        } else {
+            changed
+        };
         self.run_rules(
             &guard.repo,
             &setup.uniques,
@@ -311,7 +327,7 @@ where
             &mut am,
         )
         .await?;
-        if !changed && !hook_unwritten {
+        if !changed && !options.hook_unwritten {
             return Ok(Saved {
                 model: before.clone(),
                 written: false,

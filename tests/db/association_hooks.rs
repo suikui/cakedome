@@ -985,6 +985,145 @@ async fn a_customer_saved_through_the_order_is_saved_before_the_order_hooks() {
 }
 
 #[tokio::test]
+async fn unchanged_patch_ignores_values_added_by_rules_without_associations() {
+    let mut db = db().await;
+    let (c, o, _) = order_with_items(&db, &[]).await;
+    let other = insert_customer(&db, "other", true).await;
+    let sql = record_sql(&mut db);
+    let (ctx, log, _) = hooked_context(
+        &db,
+        Setup {
+            customer_in_rules: Some(other.id),
+            ..Setup::default()
+        },
+    );
+    let repo = ctx.repo::<Orders>();
+    let body = json!({
+        "data": {"title": o.title, "customer_id": c.id},
+        "modified": o.modified.to_rfc3339(),
+    });
+    let patch = repo.patch(Some(o.id), &body).await.unwrap();
+    let saved = repo.save_patch(patch).await.unwrap();
+    assert_eq!(saved, o);
+    assert_eq!(raw_order(&db, o.id).await, o);
+    assert_eq!(updates_of(&sql.take(), "orders"), 0);
+    assert!(log.take().is_empty());
+}
+
+#[tokio::test]
+async fn unchanged_patch_checks_the_lock_before_comparing_values() {
+    let db = db().await;
+    let (_, o, _) = order_with_items(&db, &[]).await;
+    let (ctx, log, _) = hooked_context(&db, Setup::default());
+    let repo = ctx.repo::<Orders>();
+    let body = json!({
+        "data": {"title": o.title},
+        "modified": (o.modified - chrono::Duration::seconds(1)).to_rfc3339(),
+    });
+    let patch = repo.patch(Some(o.id), &body).await.unwrap();
+    let result = repo.save_patch(patch).await;
+    assert!(
+        matches!(result, Err(PatchError::Conflict { .. })),
+        "{result:?}"
+    );
+    assert!(log.take().is_empty());
+}
+
+#[tokio::test]
+async fn unchanged_patch_writes_neither_the_order_nor_its_belongs_to_target() {
+    let mut db = db().await;
+    let (c, o, _) = order_with_items(&db, &[]).await;
+    let sql = record_sql(&mut db);
+    let (ctx, log, _) = hooked_context(&db, Setup::default());
+    let repo = ctx.repo::<Orders>();
+    let body = json!({
+        "data": {"customer": {"id": c.id, "name": c.name, "email": null}},
+        "modified": o.modified.to_rfc3339(),
+    });
+    let patch = repo.patch(Some(o.id), &body).await.unwrap();
+    let saved = repo.save_patch(patch).await.unwrap();
+    let statements = sql.take();
+    assert_eq!(updates_of(&statements, "customers"), 0);
+    assert_eq!(updates_of(&statements, "orders"), 0);
+    assert_eq!(saved, o);
+    assert_eq!(raw_customer(&db, c.id).await, Some(c));
+    assert_eq!(
+        log.take(),
+        [
+            "orders:before_save:Edit",
+            "orders:after_save:Edit:",
+            "orders:commit"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unchanged_patch_columns_and_a_changed_item_only_touch_the_order() {
+    let db = db().await;
+    let (_, o, items) = order_with_items(&db, &["a"]).await;
+    let (ctx, log, _) = hooked_context(&db, Setup::default());
+    let repo = ctx.repo::<Orders>();
+    let body = json!({
+        "data": {"title": o.title, "items": [{"id": items[0].id, "name": "a2"}]},
+        "modified": o.modified.to_rfc3339(),
+    });
+    let patch = repo.patch(Some(o.id), &body).await.unwrap();
+    let saved = repo.save_patch(patch).await.unwrap();
+    assert_eq!(item_names(&db, o.id).await, ["a2"]);
+    assert!(saved.modified > o.modified);
+    let entries = log.take();
+    assert!(entries.contains(&"orders:after_save:Edit:a2".to_string()));
+    assert!(!entries.contains(&"observe:orders:edit".to_string()));
+}
+
+#[tokio::test]
+async fn unchanged_patch_columns_are_omitted_from_a_partial_update() {
+    let mut db = db().await;
+    let (c, o, _) = order_with_items(&db, &[]).await;
+    let sql = record_sql(&mut db);
+    let (ctx, log, _) = hooked_context(&db, Setup::default());
+    let repo = ctx.repo::<Orders>();
+    let body = json!({
+        "data": {"title": "changed", "customer_id": c.id},
+        "modified": o.modified.to_rfc3339(),
+    });
+    let patch = repo.patch(Some(o.id), &body).await.unwrap();
+    let saved = repo.save_patch(patch).await.unwrap();
+    let statements = sql.take();
+    assert_eq!(updates_of(&statements, "orders"), 1);
+    let update = statements.iter().find(|q| q.starts_with("UPDATE")).unwrap();
+    let assignments = update.split(" WHERE ").next().unwrap();
+    assert!(assignments.contains("title"), "{update}");
+    assert!(!assignments.contains("customer_id"), "{update}");
+    assert_eq!(saved.title, "changed");
+    assert!(saved.modified > o.modified);
+    assert!(log.take().contains(&"observe:orders:edit".to_string()));
+}
+
+#[tokio::test]
+async fn explicit_sets_of_the_same_value_still_write_in_save_and_save_with() {
+    let mut db = db().await;
+    let (_, o, _) = order_with_items(&db, &[]).await;
+    let sql = record_sql(&mut db);
+    let (ctx, log, _) = hooked_context(&db, Setup::default());
+    let repo = ctx.repo::<Orders>();
+    let am = orders::ActiveModel {
+        title: Set(o.title.clone()),
+        ..order_id_only(o.id)
+    };
+    repo.save(am.clone()).await.unwrap();
+    repo.save_with(am).save().await.unwrap();
+    assert_eq!(updates_of(&sql.take(), "orders"), 2);
+    assert_eq!(
+        log.take()
+            .iter()
+            .filter(|e| *e == "observe:orders:edit")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn an_items_only_patch_checks_order_warnings_before_running_save_hooks() {
     let db = db().await;
     let (_, o, items) = order_with_items(&db, &["a"]).await;

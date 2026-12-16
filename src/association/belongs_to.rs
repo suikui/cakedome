@@ -24,7 +24,7 @@ use crate::meta::column_named;
 use crate::patch::{PatchError, prepare_parent};
 use crate::policy::resolve;
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoEntity, RepoError, RowHooks, typed_contain};
+use crate::repo::{Repo, RepoEntity, RepoError, SaveSource, typed_contain};
 
 /// Whether the viewer may read the foreign key column of `S` in every row: it exists, is not
 /// `hidden`, the column Policy lets it be read and sets no `read_where` on it.
@@ -214,6 +214,7 @@ async fn matching<S: GuardedRepo, T: GuardedRepo, K: RowKey>(
 }
 
 pub(crate) struct ParentRow<T: GuardedRepo> {
+    pub(crate) source: SaveSource,
     pub(crate) name: &'static str,
     pub(crate) foreign_key: &'static str,
     pub(crate) binding_key: Option<&'static str>,
@@ -240,6 +241,7 @@ where
         errors: &mut FieldErrors,
     ) -> Result<Option<sea_orm::Value>, RepoError> {
         let ParentRow {
+            source,
             name,
             binding_key,
             am,
@@ -249,14 +251,7 @@ where
         } = *self;
         let adding = matches!(am.get(primary_column::<T>()), sea_orm::ActiveValue::NotSet);
         match handle_of::<T>(ctx, unchecked)
-            .save_associated(
-                am,
-                None,
-                parents,
-                prepared,
-                adding,
-                RowHooks::WithAssociations,
-            )
+            .save_associated(am, None, parents, prepared, adding, source)
             .await
         {
             Ok(model) => {
