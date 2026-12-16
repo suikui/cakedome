@@ -12,6 +12,8 @@ use sea_orm::{
     DbErr, EntityTrait, IsolationLevel, TransactionTrait,
 };
 
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
 use crate::marshal::WriteMode;
 use crate::policy::resolve::PolicyCache;
 use crate::policy::{AuthzMark, Identity};
@@ -55,7 +57,10 @@ type Pending = Arc<Mutex<Vec<Box<dyn Deferred>>>>;
 enum Conn {
     Pool(DatabaseConnection),
     /// A transaction; every operation uses the same connection until commit or rollback.
-    Tx(DatabaseTransaction),
+    Tx {
+        tx: DatabaseTransaction,
+        writes: Arc<AsyncMutex<()>>,
+    },
 }
 
 /// Holds the identity, connection, authz mark and registry that Repo operations need.
@@ -137,7 +142,7 @@ impl Context {
     pub fn conn(&self) -> DatabaseExecutor<'_> {
         match &self.conn {
             Conn::Pool(db) => DatabaseExecutor::Connection(db),
-            Conn::Tx(tx) => DatabaseExecutor::Transaction(tx),
+            Conn::Tx { tx, .. } => DatabaseExecutor::Transaction(tx),
         }
     }
 
@@ -145,6 +150,10 @@ impl Context {
     ///
     /// Identity, authz mark and registry are inherited. Dropping the `Transaction` without
     /// `commit` rolls back, including an early return through `?`.
+    ///
+    /// Concurrent Repo saves and deletes on the same transaction run one at a time.
+    /// Hooks can save through the Context they receive. When managing savepoints
+    /// explicitly, use the innermost transaction until it commits or rolls back.
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
@@ -155,6 +164,19 @@ impl Context {
     pub async fn begin(&self) -> Result<Transaction, DbErr> {
         let tx = self.conn().begin().await?;
         Ok(self.transaction(tx))
+    }
+
+    // Savepoints share a stack on one connection. Keep siblings apart from BEGIN
+    // through finish, including the handoff of commit hooks. Each child has its
+    // own lock so that a hook can open another savepoint through its Context.
+    pub(crate) async fn begin_write(&self) -> Result<Transaction, DbErr> {
+        let guard = match &self.conn {
+            Conn::Pool(_) => None,
+            Conn::Tx { writes, .. } => Some(writes.clone().lock_owned().await),
+        };
+        let mut tx = self.begin().await?;
+        tx.write_guard = guard;
+        Ok(tx)
     }
 
     /// Begins a transaction with the isolation level `isolation`; otherwise the same as `begin`.
@@ -192,7 +214,10 @@ impl Context {
         Transaction {
             ctx: Context {
                 identity: Arc::clone(&self.identity),
-                conn: Conn::Tx(tx),
+                conn: Conn::Tx {
+                    tx,
+                    writes: Arc::default(),
+                },
                 pool: self.pool.clone(),
                 pending: Some(Pending::default()),
                 authz: self.authz.clone(),
@@ -202,6 +227,7 @@ impl Context {
             },
             // A nested transaction hands its hooks to the outer one on commit.
             parent: self.pending.clone(),
+            write_guard: None,
         }
     }
 
@@ -290,13 +316,19 @@ async fn run_hooks(ctx: &Context, hooks: Vec<Box<dyn Deferred>>) {
 pub struct Transaction {
     ctx: Context,
     parent: Option<Pending>,
+    // Drop after the DB transaction, also when a pending save is cancelled.
+    write_guard: Option<OwnedMutexGuard<()>>,
 }
 
 impl Transaction {
     /// Commits. At the outermost level, runs after-commit hooks afterwards (their `Err` is not
     /// returned).
     pub async fn commit(self) -> Result<(), DbErr> {
-        let Transaction { ctx, parent } = self;
+        let Transaction {
+            ctx,
+            parent,
+            write_guard: _guard,
+        } = self;
         let Context {
             identity,
             conn,
@@ -307,7 +339,7 @@ impl Transaction {
             policy_cache,
             extensions,
         } = ctx;
-        let Conn::Tx(tx) = conn else {
+        let Conn::Tx { tx, .. } = conn else {
             unreachable!("a Transaction always holds a transaction connection")
         };
         tx.commit().await?;
@@ -341,7 +373,7 @@ impl Transaction {
     /// Rolls back without running after-commit hooks.
     pub async fn rollback(self) -> Result<(), DbErr> {
         match self.ctx.conn {
-            Conn::Tx(tx) => tx.rollback().await,
+            Conn::Tx { tx, .. } => tx.rollback().await,
             Conn::Pool(_) => unreachable!("a Transaction always holds a transaction connection"),
         }
     }

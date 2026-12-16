@@ -19,7 +19,7 @@ use crate::registry::EntityMeta;
 use crate::repo::FindOptions;
 use crate::repo::RepoEntity;
 use crate::repo::RepoError;
-use crate::repo::RowHooks;
+use crate::repo::SaveSource;
 
 pub(super) struct SaveBody {
     // The whole `data` after `before_marshal`, association keys included.
@@ -411,7 +411,7 @@ where
             prepared,
             accepted,
         } = patch;
-        let tx = ctx.begin().await?;
+        let tx = ctx.begin_write().await?;
         let written = tx
             .repo::<R>()
             .with_find_options(options.clone())
@@ -422,7 +422,7 @@ where
                 parents,
                 prepared,
                 id.is_none(),
-                RowHooks::WithAssociations,
+                SaveSource::Patch,
             )
             .await;
         match (tx.finish(written).await, id) {

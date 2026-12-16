@@ -343,6 +343,8 @@ tx.commit().await?;
 
 `commit` せずに `Transaction` を捨てると、取り消されます。入れ子の `begin` は savepoint になります。
 
+同じトランザクションで Repo の保存・削除を並行して呼ぶと、先の処理が savepoint を確定するか取り消すまで、次の処理は待ちます。失敗した処理の変更だけが取り消されます。フックの中でさらに保存するときは、フックに渡された `Context` を使ってください。自分で savepoint を開いたときは、確定または取り消しまで、いちばん内側のトランザクションを使ってください。
+
 削除:
 
 | メソッド | `SoftDelete` | `Activatable` | `HardDelete` |
@@ -374,6 +376,8 @@ let saved = orders.save_patch(patch).await?;
 | `acceptWarnings` | ユーザーが受け入れた Warning のキー |
 
 何が起きたかは `PatchError` で分かります。`Invalid(FieldErrors)`・`Conflict { current }`・`Warnings(..)`・`BadRequest(..)`・`Repo(RepoError)` です。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
+
+更新時の `save_patch` は、楽観ロックと権限を確かめてから、今の行と同じ値を入力から外します。同じ値だけを送り、関連を渡さなかった場合もルールの段は実行しますが、UPDATE は行わず、`modified` も変わらず、observer も呼びません。明細も一緒に送れば、関連付きの保存のフックが動きます。コードから `save`・`save_with` で親の列を明示的に `Set` した場合は、今と同じ値でも書き込みます。
 
 **保存後に親を再取得するとき**　`save_patch` と `save_with(…).save()` は、すべてのフックが終わった時点で親を自動的に読み直しません。
 例えば、明細の `after_save` が注文の合計金額を別途更新すると、戻り値の合計金額や `modified` が古いままのことがあります。

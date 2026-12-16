@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::ValueType;
 use sea_orm::{ActiveModelTrait, ActiveValue, DbErr, EntityTrait, IdenStatic};
 
-use super::{Repo, RepoEntity, RepoError, RepoHandle, RowHooks};
+use super::{Repo, RepoEntity, RepoError, RepoHandle, SaveSource};
 use crate::association::{
     Association, BelongsToOf, ChildRow, ChildRows, HasManyOf, HasOneOf, LinkSpec, LinksOf,
     ManyToManyOf, ParentRow, PreparedChildren, PreparedParent, RelationCondition, SaveStrategy,
@@ -477,15 +477,15 @@ where
             am.get(crate::association::primary_column::<R>()),
             sea_orm::ActiveValue::NotSet
         );
-        let hooks = if only_associations {
-            RowHooks::OnlyWhenWritten
+        let source = if only_associations {
+            SaveSource::AssociationsOnly
         } else {
-            RowHooks::WithAssociations
+            SaveSource::Model
         };
-        let tx = ctx.begin().await?;
+        let tx = ctx.begin_write().await?;
         let result = handle
             .with_context(&tx)
-            .save_associated(am, expected, parents, prepared, adding, hooks)
+            .save_associated(am, expected, parents, prepared, adding, source)
             .await;
         tx.finish(result).await
     }
@@ -600,6 +600,7 @@ fn prep_belongs_to<R: GuardedRepo, T: GuardedRepo, K: RowKey>(
     let (am, inner) = target.prepare(ctx)?;
     prep.input_errors.merge_prefixed(name, inner.input_errors);
     prep.parents.push(Box::new(ParentRow::<T> {
+        source: SaveSource::Model,
         name,
         foreign_key,
         binding_key,
@@ -732,6 +733,7 @@ fn prep_child_rows<T: GuardedRepo>(
         });
     }
     prep.prepared.push(Box::new(ChildRows::<T> {
+        source: SaveSource::Model,
         name: name.to_string(),
         column: foreign_key.to_string(),
         binding_key,

@@ -22,7 +22,7 @@ pub(crate) use contain::{NameTree, load_related};
 pub(crate) use contain::{TypedDecl, typed_decl_of};
 pub use find::Find;
 pub use handle::RepoHandle;
-pub(crate) use handle::RowHooks;
+pub(crate) use handle::SaveSource;
 pub use link::Linkable;
 pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};

@@ -1,5 +1,7 @@
 //! Hook order for save/delete and transactions (post-commit hooks, rollback, savepoints).
 
+use std::time::Duration;
+
 use cakedome::Context;
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::policy::{EntityPolicy, TablePolicy};
@@ -9,6 +11,8 @@ use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{self, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{DatabaseConnection, EntityTrait};
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::registry;
 use crate::entities::customers;
@@ -77,12 +81,20 @@ impl Repo for Hooked {
 
     async fn before_save(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         am: &mut customers::ActiveModel,
         m: WriteMode,
         _before: Option<&customers::Model>,
     ) -> Result<(), RepoError> {
         let name = name_of(am);
+        if let Some(race) = ctx.extension::<Race>() {
+            if name != race.first {
+                race.second_started.notify_one();
+                race.first_done.notified().await;
+            } else if name == "kept" {
+                race.start_second().await;
+            }
+        }
         self.log.push(format!("before_save:{}:{name}", mode(m)));
         am.email = Set(Some(format!("{name}@hook")));
         Ok(())
@@ -90,7 +102,7 @@ impl Repo for Hooked {
 
     async fn after_save(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         model: &customers::Model,
         m: WriteMode,
         _before: Option<&customers::Model>,
@@ -98,7 +110,15 @@ impl Repo for Hooked {
         self.log
             .push(format!("after_save:{}:{}", mode(m), model.name));
         if model.name == "after_ng" {
+            if let Some(race) = ctx.extension::<Race>()
+                && race.first == model.name
+            {
+                race.start_second().await;
+            }
             return Err(RepoError::Forbidden);
+        }
+        if model.name == "outer" {
+            ctx.repo::<Self>().save(new_customer("nested")).await?;
         }
         Ok(())
     }
@@ -421,6 +441,81 @@ async fn a_failed_save_inside_a_transaction_rolls_back_only_itself() {
         .filter(|e| e.starts_with("commit:"))
         .collect();
     assert_eq!(commits, ["commit:add:kept:true"]);
+}
+
+/// Try to open the second savepoint before the first rolls back (after its INSERT)
+/// or commits (before its INSERT). A serialized second save waits outside the hook.
+#[derive(Default)]
+struct Race {
+    first: &'static str,
+    ready: Notify,
+    second_started: Notify,
+    first_done: Notify,
+}
+
+impl Race {
+    async fn start_second(&self) {
+        self.ready.notify_one();
+        let _ = timeout(Duration::from_millis(200), self.second_started.notified()).await;
+    }
+}
+
+async fn overlapping_saves(first: &'static str, second: &'static str) {
+    let db = db().await;
+    let (ctx, log) = hooked(&db);
+    let ctx = ctx.with_extension(Race {
+        first,
+        ..Race::default()
+    });
+    let race = ctx.extension::<Race>().unwrap();
+    let tx = ctx.begin().await.unwrap();
+    let repo = tx.repo::<Hooked>();
+    let (a, b) = tokio::join!(
+        async {
+            let result = repo.save(new_customer(first)).await;
+            race.first_done.notify_one();
+            result
+        },
+        async {
+            race.ready.notified().await;
+            repo.save(new_customer(second)).await
+        }
+    );
+    let (kept, failed) = if first == "kept" { (a, b) } else { (b, a) };
+    assert_eq!(kept.unwrap().name, "kept");
+    assert!(matches!(failed, Err(RepoError::Forbidden)));
+    assert!(log.take().iter().all(|e| !e.starts_with("commit:")));
+    tx.commit().await.unwrap();
+    assert_eq!(names(&db).await, ["kept"]);
+    assert_eq!(log.take(), ["commit:add:kept:true"]);
+}
+
+#[tokio::test]
+async fn overlapping_saves_do_not_commit_a_failed_insert() {
+    overlapping_saves("after_ng", "kept").await;
+}
+
+#[tokio::test]
+async fn overlapping_saves_do_not_undo_a_successful_insert() {
+    overlapping_saves("kept", "after_ng").await;
+}
+
+#[tokio::test]
+async fn a_save_from_a_hook_can_open_its_own_savepoint() {
+    let db = db().await;
+    let (ctx, log) = hooked(&db);
+    let tx = ctx.begin().await.unwrap();
+    let repo = tx.repo::<Hooked>();
+    timeout(Duration::from_secs(5), repo.save(new_customer("outer")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(log.take().iter().all(|e| !e.starts_with("commit:")));
+    tx.commit().await.unwrap();
+    assert_eq!(
+        log.take(),
+        ["commit:add:nested:true", "commit:add:outer:true"]
+    );
 }
 
 #[tokio::test]

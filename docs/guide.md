@@ -359,6 +359,11 @@ tx.commit().await?;
 
 Dropping a `Transaction` without `commit` rolls back. Nested `begin` uses a savepoint.
 
+If you start several Repo saves or deletes on the same transaction, each waits for the
+previous savepoint to finish. A failed operation rolls back only its own changes. In a hook,
+use the `Context` passed to the hook for nested saves. If you open a savepoint yourself, use
+the innermost transaction until you commit or roll it back.
+
 Deleting:
 
 | Method | `SoftDelete` | `Activatable` | `HardDelete` |
@@ -390,6 +395,13 @@ let saved = orders.save_patch(patch).await?;
 | `modified` | The `modified` value read before editing; required on updates while the optimistic lock is on |
 | `associated` | Association paths to save (`"items"`, `"orders.items"`); defaults to one level |
 | `acceptWarnings` | Warning keys the user has accepted |
+
+On updates, `save_patch` checks the optimistic lock and permissions, then drops input
+values equal to the current row before running the rules. If the form sends only unchanged
+values and no associations, the rules still run, but there is no UPDATE, change to
+`modified`, or observer notification. If it also sends items, the usual association
+hooks still run. In code, `save` and `save_with` honor an explicit `Set` on the parent
+even when the value is unchanged.
 
 `PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict { current }`,
 `Warnings(..)`, `BadRequest(..)` or `Repo(RepoError)`. `FieldErrors` serializes as

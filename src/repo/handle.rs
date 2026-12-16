@@ -23,7 +23,7 @@ mod delete;
 mod notify;
 mod save;
 
-pub(crate) use save::RowHooks;
+pub(crate) use save::SaveSource;
 
 /// Reads and writes the rows of Repo `R`'s Entity through its Policy. Created by `ctx.repo::<R>()`.
 ///
@@ -266,7 +266,7 @@ where
     /// observer leaves no change. A failed save inside a transaction rolls back only its
     /// savepoint, and the outer transaction can go on.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        let tx = self.ctx.begin().await?;
+        let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_without_transaction(am).await;
         tx.finish(result).await
     }
@@ -275,7 +275,7 @@ where
     /// keys. A `NotSet` key comes from `new_key`. A duplicate is a `unique` validation error.
     /// Otherwise it behaves like the insert path of `save`, in one transaction as `save`.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        let tx = self.ctx.begin().await?;
+        let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_row(am, None, true).await;
         tx.finish(result).await
     }
@@ -296,7 +296,7 @@ where
         am: E::ActiveModel,
         expected_modified: DateTime<Utc>,
     ) -> Result<E::Model, RepoError> {
-        let tx = self.ctx.begin().await?;
+        let tx = self.ctx.begin_write().await?;
         let result = self
             .with_context(&tx)
             .save_row(am, Some(expected_modified), false)
@@ -403,7 +403,7 @@ where
     /// rolls back only its savepoint, and the outer transaction can go on. Commit hooks run after
     /// the outermost commit.
     pub async fn delete(&self, id: Key<R>) -> Result<(), RepoError> {
-        let tx = self.ctx.begin().await?;
+        let tx = self.ctx.begin_write().await?;
         let result = self
             .with_context(&tx)
             .remove_without_transaction(id, false)
@@ -419,7 +419,7 @@ where
     /// including deactivated ones. Delete hooks and observers run with `ChangeKind::Delete`. Runs
     /// in one transaction as `delete`.
     pub async fn purge(&self, id: Key<R>) -> Result<(), RepoError> {
-        let tx = self.ctx.begin().await?;
+        let tx = self.ctx.begin_write().await?;
         let result = self
             .with_context(&tx)
             .remove_without_transaction(id, true)
