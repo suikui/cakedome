@@ -73,7 +73,6 @@ fn i64_does_not_generate_values() {
 fn i64_round_trips_through_row_id() {
     assert_eq!(12_i64.into_row_id(), RowId::Int(12));
     assert_eq!(i64::from_row_id(&RowId::Int(5)), Some(5));
-    assert_eq!(i64::from_row_id(&RowId::Str("5".to_string())), None);
     assert_eq!(
         i64::from_row_id(&RowId::Uuid(uuid::Uuid::from_u128(5))),
         None
@@ -89,7 +88,6 @@ fn row_id_is_built_from_i64() {
 fn row_id_to_string() {
     // Used in change history and logs: UUIDs are lowercase and hyphenated.
     assert_eq!(RowId::Int(12).to_string(), "12");
-    assert_eq!(RowId::Str("JP".to_string()).to_string(), "JP");
     let uuid = uuid::Uuid::parse_str("0192F5C4-7A1B-7C3D-8E4F-0123456789AB").unwrap();
     assert_eq!(
         RowId::Uuid(uuid).to_string(),
@@ -100,7 +98,6 @@ fn row_id_to_string() {
 #[test]
 fn row_id_to_json() {
     assert_eq!(RowId::Int(12).to_json(), json!(12));
-    assert_eq!(RowId::Str("JP".to_string()).to_json(), json!("JP"));
     let uuid = uuid::Uuid::from_u128(1);
     assert_eq!(
         RowId::Uuid(uuid).to_json(),
@@ -110,8 +107,12 @@ fn row_id_to_json() {
 
 #[test]
 fn row_id_works_as_a_set_key() {
-    let ids: HashSet<RowId> = [RowId::Int(1), RowId::Int(1), RowId::Str("1".to_string())]
-        .into_iter()
-        .collect();
+    let ids: HashSet<RowId> = [
+        RowId::Int(1),
+        RowId::Int(1),
+        RowId::Uuid(uuid::Uuid::from_u128(1)),
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(ids.len(), 2);
 }

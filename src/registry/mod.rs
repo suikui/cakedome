@@ -156,28 +156,18 @@ impl Registry {
                 key.as_str()
             );
         }
-        let mut meta = EntityMeta::new::<R::Entity>(
+        let meta = EntityMeta::new::<R::Entity>(
             &name,
             key,
             &*self.rules,
             &self.base_entity_labels,
             &self.base_labels,
         );
-        // A string key is sent by the client, so a duplicate key becomes a 422 `unique` on the key
-        // column before the DB's primary key conflict (409). Kept in `own_uniques` across
-        // `table_spec`.
-        let mut own_uniques = Vec::new();
-        if key == KeyKind::String
-            && let Some(primary) = meta.fields.iter().find(|f| f.primary_key).map(|f| f.name)
-        {
-            meta.spec.uniques.push(vec![primary]);
-            own_uniques.push(vec![primary]);
-        }
         let entry = Entry {
             meta,
             repo: Box::new(repo.clone()),
             dynamic_defaults: Vec::new(),
-            own_uniques,
+            own_uniques: Vec::new(),
             own_warn_duplicates: Vec::new(),
             repo_type: RepoType::of::<R>(),
             skipped_observers: Vec::new(),

@@ -10,8 +10,8 @@ use cakedome::repo::{FindOptions, FindQuery, Loaded, Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait,
-    IsolationLevel, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IsolationLevel,
+    QueryFilter, Set,
 };
 
 use crate::common::registry;
@@ -27,14 +27,14 @@ const ALL: &[&str] = &[
     "entity.documents.*",
 ];
 
-/// The order (id, new title) that the next child read renames, as a concurrent change would.
-type Retitle = Arc<Mutex<Option<(i64, String)>>>;
+/// The order (id, new customer id) that the next child read updates, as a concurrent change would.
+type Reassign = Arc<Mutex<Option<(i64, i64)>>>;
 
 /// Items named "secret" are hidden by the scope; `before_find` drops those named "bf_hidden",
-/// logs `primary` and, when reading for an association, applies `retitle`.
+/// logs `primary` and, when reading for an association, applies `reassign`.
 struct ItemsRepo {
     log: Log,
-    retitle: Retitle,
+    reassign: Reassign,
 }
 
 #[async_trait]
@@ -50,10 +50,10 @@ impl Repo for ItemsRepo {
     ) -> Result<(), RepoError> {
         self.log.push(format!("items:{primary}"));
         query.filter(order_items::Column::Name.ne("bf_hidden"));
-        let retitle = self.retitle.lock().unwrap().take();
-        if let (false, Some((id, title))) = (primary, retitle) {
+        let reassign = self.reassign.lock().unwrap().take();
+        if let (false, Some((id, customer))) = (primary, reassign) {
             orders::Entity::update_many()
-                .col_expr(orders::Column::Title, Expr::value(title))
+                .col_expr(orders::Column::CustomerId, Expr::value(customer))
                 .filter(orders::Column::Id.eq(id))
                 .exec(&ctx.conn())
                 .await?;
@@ -83,12 +83,13 @@ impl OrdersRepo {
         HasManyOf::new("pending", order_items::Column::OrderId).filter(not_done);
     const FIRST_ITEM: HasOneOf<Self, ItemsRepo> =
         HasOneOf::new("first_item", order_items::Column::OrderId);
-    /// Items whose name is the order's title.
-    const NAMED_ITEMS: HasManyOf<Self, ItemsRepo, String> =
-        HasManyOf::new("named_items", order_items::Column::Name).binding_key(orders::Column::Title);
-    /// Orders with the same title, the order itself included.
-    const SAME_TITLE: HasManyOf<Self, OrdersRepo, String> =
-        HasManyOf::new("same_title", orders::Column::Title).binding_key(orders::Column::Title);
+    /// Items whose order id matches the customer number.
+    const CUSTOMER_ITEMS: HasManyOf<Self, ItemsRepo> =
+        HasManyOf::new("customer_items", order_items::Column::OrderId)
+            .binding_key(orders::Column::CustomerId);
+    const SAME_CUSTOMER: HasManyOf<Self, OrdersRepo> =
+        HasManyOf::new("same_customer", orders::Column::CustomerId)
+            .binding_key(orders::Column::CustomerId);
     /// Not registered: the name of `ITEMS` with other types.
     const ITEMS_AS_NOTES: HasManyOf<Self, NotesRepo> =
         HasManyOf::new("items", customer_notes::Column::CustomerId);
@@ -103,8 +104,8 @@ impl Repo for OrdersRepo {
         e.association(Self::ITEMS)
             .association(Self::PENDING)
             .association(Self::FIRST_ITEM)
-            .association(Self::NAMED_ITEMS)
-            .association(Self::SAME_TITLE)
+            .association(Self::CUSTOMER_ITEMS)
+            .association(Self::SAME_CUSTOMER)
     }
 }
 
@@ -125,55 +126,56 @@ struct CustomersRepo;
 impl CustomersRepo {
     const NOTES: HasManyOf<Self, NotesRepo> =
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
-    const EMAIL_NOTES: HasManyOf<Self, NotesRepo, String> =
-        HasManyOf::new("email_notes", customer_notes::Column::Body)
-            .binding_key(customers::Column::Email);
+    const ACCOUNT_NOTES: HasManyOf<Self, NotesRepo> =
+        HasManyOf::new("account_notes", customer_notes::Column::CustomerId)
+            .binding_key(customers::Column::AccountNo);
 }
 
 impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES).association(Self::EMAIL_NOTES)
+        e.association(Self::NOTES).association(Self::ACCOUNT_NOTES)
     }
 }
 
 impl TablePolicy for CustomersRepo {}
 impl EntityPolicy for CustomersRepo {}
 
-/// A String primary key: countries with the same name.
+/// An integer primary key: countries in the same region.
 struct CountriesRepo;
 
 impl CountriesRepo {
-    const SAME_NAME: HasManyOf<Self, CountriesRepo, String> =
-        HasManyOf::new("same_name", countries::Column::Name).binding_key(countries::Column::Name);
+    const SAME_REGION: HasManyOf<Self, CountriesRepo> =
+        HasManyOf::new("same_region", countries::Column::RegionId)
+            .binding_key(countries::Column::RegionId);
 }
 
 impl Repo for CountriesRepo {
     type Entity = countries::Entity;
 
     fn initialize(e: RepoConfig<'_, countries::Entity>) -> RepoConfig<'_, countries::Entity> {
-        e.association(Self::SAME_NAME)
+        e.association(Self::SAME_REGION)
     }
 }
 
 impl TablePolicy for CountriesRepo {}
 impl EntityPolicy for CountriesRepo {}
 
-/// A Uuid primary key: documents with the same title.
+/// A UUID primary key with a different UUID as the binding key.
 struct DocumentsRepo;
 
 impl DocumentsRepo {
-    const SAME_TITLE: HasManyOf<Self, DocumentsRepo, String> =
-        HasManyOf::new("same_title", documents::Column::Title)
-            .binding_key(documents::Column::Title);
+    const SAME_FOLDER: HasManyOf<Self, DocumentsRepo> =
+        HasManyOf::new("same_folder", documents::Column::FolderId)
+            .binding_key(documents::Column::FolderId);
 }
 
 impl Repo for DocumentsRepo {
     type Entity = documents::Entity;
 
     fn initialize(e: RepoConfig<'_, documents::Entity>) -> RepoConfig<'_, documents::Entity> {
-        e.association(Self::SAME_TITLE)
+        e.association(Self::SAME_FOLDER)
     }
 }
 
@@ -183,7 +185,7 @@ impl EntityPolicy for DocumentsRepo {}
 struct Setup {
     ctx: Context,
     log: Log,
-    retitle: Retitle,
+    reassign: Reassign,
 }
 
 fn setup(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
@@ -192,11 +194,11 @@ fn setup(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
 
 fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
     let log = Log::default();
-    let retitle = Retitle::default();
+    let reassign = Reassign::default();
     let mut r: Registry = registry();
     r.add(ItemsRepo {
         log: log.clone(),
-        retitle: retitle.clone(),
+        reassign: reassign.clone(),
     });
     r.add(OrdersRepo);
     r.add(NotesRepo);
@@ -207,7 +209,7 @@ fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
     Setup {
         ctx: context(db, identity, r),
         log,
-        retitle,
+        reassign,
     }
 }
 
@@ -589,9 +591,9 @@ async fn unchecked_counts_children_the_policy_hides_but_keeps_the_other_conditio
 #[tokio::test]
 async fn null_and_non_key_binding_columns_count_as_no_children() {
     let db = db().await;
-    let mailed = customers::ActiveModel {
-        name: Set("mailed".to_string()),
-        email: Set(Some("m@example.com".to_string())),
+    let numbered = customers::ActiveModel {
+        name: Set("numbered".to_string()),
+        account_no: Set(Some(42)),
         is_active: Set(true),
         created: Set(past()),
         modified: Set(past()),
@@ -600,11 +602,13 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
     .insert(&db)
     .await
     .unwrap();
-    insert_customer(&db, "unmailed", true).await;
+    insert_customer(&db, "unnumbered", true).await;
     for (customer, body) in [
-        (Some(mailed.id), "m@example.com"),
-        (Some(mailed.id), "m@example.com"),
-        (None, "m@example.com"),
+        (Some(numbered.id), "by id"),
+        (Some(numbered.id), "by id"),
+        (Some(42), "by number"),
+        (Some(42), "by number"),
+        (Some(42), "by number"),
         (None, "orphan"),
     ] {
         customer_notes::ActiveModel {
@@ -625,7 +629,7 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
         .repo::<CustomersRepo>()
         .find()
         .with_count(CustomersRepo::NOTES)
-        .with_count(CustomersRepo::EMAIL_NOTES)
+        .with_count(CustomersRepo::ACCOUNT_NOTES)
         .all()
         .await
         .unwrap();
@@ -636,14 +640,17 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
             (
                 r.name.clone(),
                 r.count(CustomersRepo::NOTES).unwrap(),
-                r.count(CustomersRepo::EMAIL_NOTES).unwrap(),
+                r.count(CustomersRepo::ACCOUNT_NOTES).unwrap(),
             )
         })
         .collect();
     got.sort();
     assert_eq!(
         got,
-        [("mailed".to_string(), 2, 3), ("unmailed".to_string(), 0, 0)]
+        [
+            ("numbered".to_string(), 2, 3),
+            ("unnumbered".to_string(), 0, 0)
+        ]
     );
 }
 
@@ -758,15 +765,14 @@ async fn begin_with_inside_a_transaction_is_an_error_and_the_outer_one_goes_on()
 }
 
 #[tokio::test]
-async fn keys_that_differ_only_in_case_are_counted_as_the_db_compares_them() {
+async fn shared_binding_keys_agree_across_count_has_and_contain() {
     let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let upper = insert_order(&db, c.id, "A").await;
-    let upper_too = insert_order(&db, c.id, "A").await;
-    let lower = insert_order(&db, c.id, "a").await;
-    let other = insert_order(&db, c.id, "b").await;
-    for name in ["a", "A", "a"] {
-        insert_item(&db, other.id, name, true).await;
+    let first = insert_order(&db, 11, "A").await;
+    let second = insert_order(&db, 11, "A").await;
+    let third = insert_order(&db, 22, "a").await;
+    let other = insert_order(&db, 33, "b").await;
+    for id in [22, 11, 22] {
+        insert_item(&db, id, "item", true).await;
     }
     let s = setup(&db, ALL);
     let repo = || s.ctx.repo::<OrdersRepo>();
@@ -774,15 +780,15 @@ async fn keys_that_differ_only_in_case_are_counted_as_the_db_compares_them() {
     let rows = repo()
         .find()
         .order_by_asc(orders::Column::Id)
-        .with_count(OrdersRepo::NAMED_ITEMS)
-        .with_exists(OrdersRepo::NAMED_ITEMS)
-        .with_count(OrdersRepo::SAME_TITLE)
+        .with_count(OrdersRepo::CUSTOMER_ITEMS)
+        .with_exists(OrdersRepo::CUSTOMER_ITEMS)
+        .with_count(OrdersRepo::SAME_CUSTOMER)
         .all()
         .await
         .unwrap();
     let with_items: Vec<i64> = repo()
         .find()
-        .has(OrdersRepo::NAMED_ITEMS)
+        .has(OrdersRepo::CUSTOMER_ITEMS)
         .order_by_asc(orders::Column::Id)
         .all()
         .await
@@ -796,28 +802,18 @@ async fn keys_that_differ_only_in_case_are_counted_as_the_db_compares_them() {
         .map(|o| {
             (
                 o.id,
-                o.count(OrdersRepo::NAMED_ITEMS).unwrap(),
-                o.exists(OrdersRepo::NAMED_ITEMS).unwrap(),
-                o.count(OrdersRepo::SAME_TITLE).unwrap(),
+                o.count(OrdersRepo::CUSTOMER_ITEMS).unwrap(),
+                o.exists(OrdersRepo::CUSTOMER_ITEMS).unwrap(),
+                o.count(OrdersRepo::SAME_CUSTOMER).unwrap(),
             )
         })
         .collect();
-    // The MySQL test DB compares case-insensitively; SQLite and PostgreSQL do not.
-    let expected = if db.get_database_backend() == DbBackend::MySql {
-        [
-            (upper.id, 3, true, 3),
-            (upper_too.id, 3, true, 3),
-            (lower.id, 3, true, 3),
-            (other.id, 0, false, 1),
-        ]
-    } else {
-        [
-            (upper.id, 1, true, 2),
-            (upper_too.id, 1, true, 2),
-            (lower.id, 2, true, 1),
-            (other.id, 0, false, 1),
-        ]
-    };
+    let expected = [
+        (first.id, 1, true, 2),
+        (second.id, 1, true, 2),
+        (third.id, 2, true, 1),
+        (other.id, 0, false, 1),
+    ];
     assert_eq!(got, expected);
     let counted: Vec<i64> = got
         .iter()
@@ -825,6 +821,25 @@ async fn keys_that_differ_only_in_case_are_counted_as_the_db_compares_them() {
         .map(|(id, ..)| *id)
         .collect();
     assert_eq!(counted, with_items);
+    let contained = repo()
+        .find()
+        .order_by_asc(orders::Column::Id)
+        .contain(OrdersRepo::CUSTOMER_ITEMS)
+        .contain(OrdersRepo::SAME_CUSTOMER)
+        .all()
+        .await
+        .unwrap();
+    for row in contained {
+        let &(_, count, _, peers) = expected.iter().find(|(id, ..)| *id == row.id).unwrap();
+        assert_eq!(
+            u64::try_from(row.related(OrdersRepo::CUSTOMER_ITEMS).unwrap().len()).unwrap(),
+            count
+        );
+        assert_eq!(
+            u64::try_from(row.related(OrdersRepo::SAME_CUSTOMER).unwrap().len()).unwrap(),
+            peers
+        );
+    }
 }
 
 #[tokio::test]
@@ -864,28 +879,25 @@ async fn a_declaration_of_another_type_or_name_reads_no_aggregate() {
 }
 
 #[tokio::test]
-async fn string_and_uuid_primary_keys_carry_the_counts_back_to_their_rows() {
+async fn integer_and_uuid_primary_keys_carry_the_counts_back_to_their_rows() {
     let db = db().await;
-    for (code, name) in [
-        ("jp", "Japan"),
-        ("jj", "Japan"),
-        ("us", "japan"),
-        ("fr", "France"),
-    ] {
+    for (id, region) in [(3, 10), (2, 10), (4, 20), (1, 30)] {
         countries::ActiveModel {
-            id: Set(code.to_string()),
-            name: Set(name.to_string()),
+            id: Set(id),
+            region_id: Set(Some(region)),
+            name: Set(format!("country{id}")),
         }
         .insert(&db)
         .await
         .unwrap();
     }
     let mut documents = Vec::new();
-    for title in ["T", "T", "t", "x"] {
+    for folder in [1, 1, 2, 3] {
         let id = uuid::Uuid::new_v4();
         documents::ActiveModel {
             id: Set(id),
-            title: Set(title.to_string()),
+            folder_id: Set(Some(uuid::Uuid::from_u128(folder))),
+            title: Set(format!("doc{folder}")),
         }
         .insert(&db)
         .await
@@ -894,47 +906,34 @@ async fn string_and_uuid_primary_keys_carry_the_counts_back_to_their_rows() {
     }
     let s = setup(&db, ALL);
 
-    let countries: Vec<(String, u64)> = s
+    let countries: Vec<(i64, u64)> = s
         .ctx
         .repo::<CountriesRepo>()
         .find()
         .order_by_asc(countries::Column::Id)
-        .with_count(CountriesRepo::SAME_NAME)
+        .with_count(CountriesRepo::SAME_REGION)
         .all()
         .await
         .unwrap()
         .iter()
-        .map(|c| (c.id.clone(), c.count(CountriesRepo::SAME_NAME).unwrap()))
+        .map(|c| (c.id, c.count(CountriesRepo::SAME_REGION).unwrap()))
         .collect();
     let read = s
         .ctx
         .repo::<DocumentsRepo>()
         .find()
-        .with_count(DocumentsRepo::SAME_TITLE)
+        .with_count(DocumentsRepo::SAME_FOLDER)
         .all()
         .await
         .unwrap();
     let by_id: std::collections::HashMap<uuid::Uuid, u64> = read
         .iter()
-        .map(|d| (d.id, d.count(DocumentsRepo::SAME_TITLE).unwrap()))
+        .map(|d| (d.id, d.count(DocumentsRepo::SAME_FOLDER).unwrap()))
         .collect();
     let documents: Vec<u64> = documents.iter().map(|id| by_id[id]).collect();
 
-    // The MySQL test DB compares case-insensitively; SQLite and PostgreSQL do not.
-    let ignores_case = db.get_database_backend() == DbBackend::MySql;
-    let same = |sensitive: u64, insensitive: u64| {
-        if ignores_case { insensitive } else { sensitive }
-    };
-    assert_eq!(
-        countries,
-        [
-            ("fr".to_string(), 1),
-            ("jj".to_string(), same(2, 3)),
-            ("jp".to_string(), same(2, 3)),
-            ("us".to_string(), same(1, 3)),
-        ]
-    );
-    assert_eq!(documents, [same(2, 3), same(2, 3), same(1, 3), 1]);
+    assert_eq!(countries, [(1, 1), (2, 2), (3, 2), (4, 1)]);
+    assert_eq!(documents, [2, 2, 1, 1]);
 }
 
 #[tokio::test]
@@ -942,28 +941,25 @@ async fn a_binding_key_changed_after_the_rows_are_read_is_counted_with_its_new_v
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let order = insert_order(&db, c.id, "A").await;
-    let holder = insert_order(&db, c.id, "holder").await;
-    for name in ["A", "B"] {
-        insert_item(&db, holder.id, name, true).await;
-    }
+    insert_item(&db, 42, "B", true).await;
     let s = setup(&db, ALL);
-    *s.retitle.lock().unwrap() = Some((order.id, "B".to_string()));
+    *s.reassign.lock().unwrap() = Some((order.id, 42));
 
     let rows = s
         .ctx
         .repo::<OrdersRepo>()
         .find()
         .filter(orders::Column::Id.eq(order.id))
-        .with_count(OrdersRepo::NAMED_ITEMS)
-        .with_exists(OrdersRepo::NAMED_ITEMS)
+        .with_count(OrdersRepo::CUSTOMER_ITEMS)
+        .with_exists(OrdersRepo::CUSTOMER_ITEMS)
         .all()
         .await
         .unwrap();
 
-    assert!(s.retitle.lock().unwrap().is_none());
-    assert_eq!(rows[0].title, "A");
-    assert_eq!(rows[0].count(OrdersRepo::NAMED_ITEMS), Ok(1));
-    assert_eq!(rows[0].exists(OrdersRepo::NAMED_ITEMS), Ok(true));
+    assert!(s.reassign.lock().unwrap().is_none());
+    assert_eq!(rows[0].customer_id, c.id);
+    assert_eq!(rows[0].count(OrdersRepo::CUSTOMER_ITEMS), Ok(1));
+    assert_eq!(rows[0].exists(OrdersRepo::CUSTOMER_ITEMS), Ok(true));
 }
 
 #[tokio::test]

@@ -15,12 +15,24 @@ use crate::repo::Repo;
 pub enum KeyKind {
     BigInteger,
     Uuid,
-    String,
 }
 
-/// A type usable as a primary key; implemented by `i64`, `Uuid` and `String`.
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for i64 {}
+    impl Sealed for uuid::Uuid {}
+}
+
+/// A primary or association key. Sealed to `i64` and `Uuid`.
+///
+/// ```compile_fail
+/// use cakedome::key::RowKey;
+/// fn require_key<K: RowKey>() {}
+/// require_key::<String>();
+/// ```
 pub trait RowKey:
-    Clone
+    sealed::Sealed
+    + Clone
     + Eq
     + Hash
     + Ord
@@ -83,33 +95,6 @@ impl RowKey for uuid::Uuid {
     }
 }
 
-impl RowKey for String {
-    const KIND: KeyKind = KeyKind::String;
-
-    fn to_json(&self) -> serde_json::Value {
-        self.clone().into()
-    }
-
-    fn from_json(value: &serde_json::Value) -> Option<Self> {
-        value.as_str().filter(|s| !s.is_empty()).map(str::to_string)
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        (!s.is_empty()).then(|| s.to_string())
-    }
-
-    fn into_row_id(self) -> RowId {
-        RowId::Str(self)
-    }
-
-    fn from_row_id(id: &RowId) -> Option<Self> {
-        match id {
-            RowId::Str(v) => Some(v.clone()),
-            _ => None,
-        }
-    }
-}
-
 impl RowKey for i64 {
     const KIND: KeyKind = KeyKind::BigInteger;
 
@@ -143,26 +128,24 @@ impl KeyKind {
         match self {
             KeyKind::BigInteger => "big_integer",
             KeyKind::Uuid => "uuid",
-            KeyKind::String => "string",
         }
     }
 }
 
 /// A primary key in type-erased layers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum RowId {
     Int(i64),
     Uuid(uuid::Uuid),
-    Str(String),
 }
 
 impl RowId {
-    /// Converts to JSON (integers as numbers, others as strings).
+    /// Converts to JSON (integers as numbers, UUIDs as strings).
     pub fn to_json(&self) -> serde_json::Value {
         match self {
             RowId::Int(v) => (*v).into(),
             RowId::Uuid(v) => v.to_string().into(),
-            RowId::Str(v) => v.clone().into(),
         }
     }
 }
@@ -172,7 +155,6 @@ impl fmt::Display for RowId {
         match self {
             RowId::Int(v) => write!(f, "{v}"),
             RowId::Uuid(v) => write!(f, "{v}"),
-            RowId::Str(v) => f.write_str(v),
         }
     }
 }
@@ -184,7 +166,6 @@ impl From<&RowId> for sea_orm::Value {
         match id {
             RowId::Int(v) => (*v).into(),
             RowId::Uuid(v) => (*v).into(),
-            RowId::Str(v) => v.clone().into(),
         }
     }
 }
@@ -192,12 +173,6 @@ impl From<&RowId> for sea_orm::Value {
 impl From<i64> for RowId {
     fn from(v: i64) -> Self {
         RowId::Int(v)
-    }
-}
-
-impl From<String> for RowId {
-    fn from(v: String) -> Self {
-        RowId::Str(v)
     }
 }
 

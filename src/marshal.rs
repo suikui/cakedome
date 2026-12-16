@@ -211,8 +211,8 @@ fn decimal_digits(s: &str) -> (usize, usize) {
 /// Converts JSON to an ActiveModel (first validation stage), checking every field before returning
 /// all errors.
 ///
-/// - Error codes: `unknown` for a missing or hidden column; `read_only` for a primary key (except a
-///   string key on add), a managed column or a non-writable one; `required` for null in a NOT NULL
+/// - Error codes: `unknown` for a missing or hidden column; `read_only` for a primary key,
+///   a managed column or a non-writable one; `required` for null in a NOT NULL
 ///   column (also an empty string there; for a nullable string it becomes NULL); `type` for a
 ///   wrong type.
 /// - Integers must be JSON integers in range. Dates are `YYYY-MM-DD`; datetimes are RFC 3339 with
@@ -261,10 +261,7 @@ pub fn try_from_json<E: EntityTrait>(
             errors.add(key, "unknown", &messages.text("unknown", &[]));
             continue;
         };
-        // A primary key is writable only as a string on add; other types come from new_key or the
-        // DB.
-        let writable_key = mode == WriteMode::Add && matches!(f.kind, FieldKind::String { .. });
-        if (f.primary_key && !writable_key) || f.managed || !writable(f) {
+        if f.primary_key || f.managed || !writable(f) {
             errors.add(key, "read_only", &messages.text("read_only", &[]));
             continue;
         }
@@ -496,19 +493,14 @@ fn null_value(kind: FieldKind) -> Value {
 /// Returns the initial values of a new row: defaults or null, without managed, hidden and
 /// unreadable columns.
 ///
-/// A primary key is left out (it is generated), except a string one, which the input decides.
+/// Primary keys are generated and left out.
 pub fn defaults_json(
     fields: &[FieldMeta],
     readable: impl Fn(&FieldMeta) -> bool,
 ) -> Map<String, Json> {
     fields
         .iter()
-        .filter(|f| {
-            (!f.primary_key || matches!(f.kind, FieldKind::String { .. }))
-                && !f.managed
-                && !f.hidden
-                && readable(f)
-        })
+        .filter(|f| !f.primary_key && !f.managed && !f.hidden && readable(f))
         .map(|f| (f.name.to_string(), f.default.clone().unwrap_or(Json::Null)))
         .collect()
 }

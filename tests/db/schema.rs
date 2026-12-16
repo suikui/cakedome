@@ -412,6 +412,8 @@ async fn types_and_sizes_follow_the_column_types() {
             "fields": [
                 {"name": "id", "type": "uuid", "label": "id",
                  "required": false, "nullable": false, "readOnly": true},
+                {"name": "folder_id", "type": "uuid", "label": "folder_id",
+                 "required": false, "nullable": true, "readOnly": false},
                 {"name": "title", "type": "string", "label": "title",
                  "required": true, "nullable": false, "readOnly": false, "maxLength": 50},
             ],
@@ -422,7 +424,7 @@ async fn types_and_sizes_follow_the_column_types() {
 }
 
 #[tokio::test]
-async fn a_string_key_can_be_entered_only_in_the_schema_of_a_new_row() {
+async fn primary_keys_are_read_only_in_both_new_and_existing_schemas() {
     let db = db().await;
     let ctx = context(&db, ALL);
     let repo = ctx.repo::<Countries>();
@@ -432,15 +434,11 @@ async fn a_string_key_can_be_entered_only_in_the_schema_of_a_new_row() {
 
     assert_eq!(
         field(&existing, "id"),
-        &json!({"name": "id", "type": "string", "label": "id",
-                "required": false, "nullable": false, "readOnly": true, "maxLength": 2})
+        &json!({"name": "id", "type": "big_integer", "label": "id",
+                "required": false, "nullable": false, "readOnly": true})
     );
-    assert_eq!(
-        field(&adding, "id"),
-        &json!({"name": "id", "type": "string", "label": "id",
-                "required": true, "nullable": false, "readOnly": false, "maxLength": 2})
-    );
-    assert_eq!(existing["entity"]["key"], "string");
+    assert_eq!(field(&adding, "id"), field(&existing, "id"));
+    assert_eq!(existing["entity"]["key"], "big_integer");
 }
 
 #[tokio::test]
@@ -689,7 +687,7 @@ async fn each_usage_checks_its_own_action() {
         .unwrap();
 
     assert_eq!(field(&to_json(&after_add), "id")["readOnly"], true);
-    assert_eq!(field(&to_json(&new), "id")["readOnly"], false);
+    assert_eq!(field(&to_json(&new), "id")["readOnly"], true);
     assert_eq!(field(&to_json(&after_edit), "id")["readOnly"], true);
     assert!(matches!(read, Err(RepoError::Forbidden)), "{read:?}");
     assert!(

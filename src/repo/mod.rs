@@ -1,7 +1,7 @@
 //! `Repo`, the trait that bundles an Entity's configuration, Policy and validation, and
 //! `RepoHandle`, which applies the Policy to reads and writes.
 //!
-//! Supported Entities have a single-column primary key of type `i64`, `Uuid` or `String`.
+//! Supported Entities have a single-column primary key of type `i64` or `Uuid`.
 
 mod before_find;
 mod chunks;
@@ -235,7 +235,7 @@ pub trait Repo: Send + Sync + 'static {
     }
 
     /// Returns the primary key of a new row. Defaults to the type's default: `None` for `i64`
-    /// (AUTO_INCREMENT), a v7 UUID for `Uuid`, `None` for `String` (the input must supply it).
+    /// (AUTO_INCREMENT), a v7 UUID for `Uuid`.
     fn new_key(&self) -> Option<Key<Self>>
     where
         Self: Sized,

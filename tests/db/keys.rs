@@ -1,4 +1,4 @@
-//! Writing and reading UUID and string primary keys through the DB.
+//! Writing and reading UUID and integer primary keys through the DB.
 
 use cakedome::repo::{DefaultRepo, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -14,7 +14,7 @@ type Notes = DefaultRepo<notes::Entity>;
 fn keys_registry() -> cakedome::registry::Registry {
     let mut r = registry();
     r.add(Documents::new());
-    r.add(Countries::new());
+    r.add(Countries::new()).unique([countries::Column::Id]);
     r
 }
 
@@ -39,17 +39,18 @@ async fn uuid_key_is_made_as_v7_and_read_back() {
 }
 
 #[tokio::test]
-async fn string_key_is_inserted_and_a_second_insert_is_unique_error() {
+async fn assigned_key_is_inserted_and_a_second_insert_is_unique_error() {
     let db = db().await;
     let ctx = context(&db, identity(ALL), keys_registry());
     let repo = ctx.repo::<Countries>();
     let japan = || countries::ActiveModel {
-        id: Set("JP".to_string()),
+        id: Set(81),
         name: Set("日本".to_string()),
+        ..Default::default()
     };
 
     let saved = repo.insert(japan()).await.unwrap();
-    assert_eq!(repo.get("JP".to_string()).await.unwrap(), saved);
+    assert_eq!(repo.get(81).await.unwrap(), saved);
 
     match repo.insert(japan()).await {
         Err(RepoError::Validation(errors)) => {
@@ -62,22 +63,22 @@ async fn string_key_is_inserted_and_a_second_insert_is_unique_error() {
 
 fn notes_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Notes::new());
+    r.add(Notes::new()).unique([notes::Column::Code]);
     r.verify();
     r
 }
 
 const NOTES: &[&str] = &["entity.notes.*"];
 
-fn note(code: Option<&str>) -> notes::ActiveModel {
+fn note(code: Option<i64>) -> notes::ActiveModel {
     notes::ActiveModel {
-        code: code.map_or(NotSet, |c| Set(c.to_string())),
+        code: code.map_or(NotSet, Set),
         body: Set("memo".to_string()),
     }
 }
 
 #[tokio::test]
-async fn a_string_key_not_named_id_is_registered_and_unique_on_its_own_column() {
+async fn an_assigned_key_not_named_id_is_registered_and_unique_on_its_own_column() {
     let db = db().await;
     let ctx = context(&db, identity(NOTES), notes_registry());
     let repo = ctx.repo::<Notes>();
@@ -86,10 +87,10 @@ async fn a_string_key_not_named_id_is_registered_and_unique_on_its_own_column() 
         vec![vec!["code"]]
     );
 
-    let saved = repo.insert(note(Some("A1"))).await.unwrap();
-    assert_eq!(repo.get("A1".to_string()).await.unwrap(), saved);
+    let saved = repo.insert(note(Some(101))).await.unwrap();
+    assert_eq!(repo.get(101).await.unwrap(), saved);
 
-    match repo.insert(note(Some("A1"))).await {
+    match repo.insert(note(Some(101))).await {
         Err(RepoError::Validation(errors)) => {
             let fields: Vec<&str> = errors.0.keys().map(String::as_str).collect();
             assert_eq!(fields, ["code"]);
@@ -101,7 +102,7 @@ async fn a_string_key_not_named_id_is_registered_and_unique_on_its_own_column() 
 }
 
 #[tokio::test]
-async fn a_missing_string_key_is_required_on_its_own_column() {
+async fn a_missing_assigned_key_is_required_on_its_own_column() {
     let db = db().await;
     let ctx = context(&db, identity(NOTES), notes_registry());
 

@@ -1,5 +1,5 @@
 //! Branches and public functions that no other DB test reaches: reference checks on save, unique
-//! groups with NULL, a string primary key without `new_key`, empty and UUID keys, `before_find`
+//! groups with NULL, an assigned primary key without `new_key`, empty and UUID keys, `before_find`
 //! ordering, a nested many-to-many `with` and a malformed `modified`.
 
 use cakedome::Context;
@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::{
-    countries, customers, documents, master_tags, order_items, order_tag_links, orders,
+    customers, documents, master_tags, notes, order_items, order_tag_links, orders,
 };
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
@@ -25,7 +25,7 @@ const ALL: &[&str] = &[
     "entity.order_items.*",
     "entity.order_tag_links.*",
     "entity.master_tags.*",
-    "entity.countries.*",
+    "entity.notes.*",
     "entity.documents.*",
     "entity.doc_refs.*",
 ];
@@ -64,24 +64,24 @@ impl Repo for ItemsByTag {
 impl TablePolicy for ItemsByTag {}
 impl EntityPolicy for ItemsByTag {}
 
-struct ItemsByCode;
+struct ItemsByCustomer;
 
-impl ItemsByCode {
-    const TAG: BelongsToOf<Self, Tags, String> =
-        BelongsToOf::new("tag_by_code", order_items::Column::Name)
-            .binding_key(master_tags::Column::Code);
+impl ItemsByCustomer {
+    const CUSTOMER: BelongsToOf<Self, DefaultRepo<orders::Entity>> =
+        BelongsToOf::new("by_customer", order_items::Column::TagId)
+            .binding_key(orders::Column::CustomerId);
 }
 
-impl Repo for ItemsByCode {
+impl Repo for ItemsByCustomer {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::TAG)
+        e.association(Self::CUSTOMER)
     }
 }
 
-impl TablePolicy for ItemsByCode {}
-impl EntityPolicy for ItemsByCode {}
+impl TablePolicy for ItemsByCustomer {}
+impl EntityPolicy for ItemsByCustomer {}
 
 fn item(name: &str, tag_id: Option<i64>) -> order_items::ActiveModel {
     order_items::ActiveModel {
@@ -95,15 +95,26 @@ fn item(name: &str, tag_id: Option<i64>) -> order_items::ActiveModel {
 #[tokio::test]
 async fn a_foreign_key_with_a_binding_key_is_checked_by_the_bound_column() {
     let db = db().await;
-    insert_tag(&db, "bk_ok", true).await;
+    orders::ActiveModel {
+        customer_id: Set(42),
+        title: Set("order".into()),
+        created: Set(past()),
+        modified: Set(past()),
+        is_active: Set(true),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
     let mut r = registry();
-    r.add(ItemsByCode);
-    r.add(Tags::new());
+    r.add(ItemsByCustomer);
+    r.add(DefaultRepo::<orders::Entity>::new());
+    r.verify();
     let ctx = ctx_with(&db, r);
-    let repo = ctx.repo::<ItemsByCode>();
+    let repo = ctx.repo::<ItemsByCustomer>();
 
-    repo.save(item("bk_ok", None)).await.unwrap();
-    invalid_ref(repo.save(item("bk_missing", None)).await, "name");
+    repo.save(item("bk_ok", Some(42))).await.unwrap();
+    invalid_ref(repo.save(item("bk_missing", Some(43))).await, "tag_id");
 }
 
 fn tag_registry() -> Registry {
@@ -173,27 +184,27 @@ async fn a_unique_group_with_a_null_column_is_not_checked() {
 }
 
 #[tokio::test]
-async fn adding_without_an_id_to_a_string_key_without_new_key_is_required() {
+async fn an_assigned_key_without_new_key_is_required_on_save_and_insert() {
     let db = db().await;
     let mut r = registry();
-    r.add(DefaultRepo::<countries::Entity>::new());
+    r.add(DefaultRepo::<notes::Entity>::new());
     let ctx = ctx_with(&db, r);
-    let repo = ctx.repo::<DefaultRepo<countries::Entity>>();
-    let nameless = || countries::ActiveModel {
-        name: Set("Japan".to_string()),
+    let repo = ctx.repo::<DefaultRepo<notes::Entity>>();
+    let nameless = || notes::ActiveModel {
+        body: Set("memo".to_string()),
         ..Default::default()
     };
 
     for res in [repo.save(nameless()).await, repo.insert(nameless()).await] {
         match res {
             Err(RepoError::Validation(errors)) => {
-                assert_eq!(errors.0["id"][0].code, "required", "{errors:?}");
+                assert_eq!(errors.0["code"][0].code, "required", "{errors:?}");
             }
             other => panic!("expected Validation: {other:?}"),
         }
     }
-    repo.insert(countries::ActiveModel {
-        id: Set("JP".to_string()),
+    repo.insert(notes::ActiveModel {
+        code: Set(81),
         ..nameless()
     })
     .await
@@ -261,6 +272,7 @@ async fn a_uuid_binding_key_is_checked_against_the_target() {
     let doc = documents::ActiveModel {
         id: Set(uuid::Uuid::now_v7()),
         title: Set("doc".to_string()),
+        ..Default::default()
     }
     .insert(&db)
     .await

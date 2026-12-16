@@ -1178,7 +1178,7 @@ async fn json_of_a_row_with_nested_associations() {
             "id": o.id, "customer_id": c.id, "title": "注文1",
             "created": TS, "modified": TS,
             "customer": {
-                "id": c.id, "name": "顧客A", "email": null,
+                "id": c.id, "name": "顧客A", "email": null, "account_no": null,
                 "created": TS, "modified": TS, "_label": "顧客A",
             },
             "items": [

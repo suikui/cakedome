@@ -18,24 +18,11 @@ pub fn field_schemas(
     readable: impl Fn(&FieldMeta) -> bool,
     writable: impl Fn(&FieldMeta) -> bool,
 ) -> Vec<FieldSchema> {
-    field_schemas_for(false, fields, readable, writable)
-}
-
-/// `adding` (the schema of a new row) makes a string primary key enterable, as it is given by the
-/// client; it stays `readOnly` on updates and in children.
-pub(crate) fn field_schemas_for(
-    adding: bool,
-    fields: &[FieldMeta],
-    readable: impl Fn(&FieldMeta) -> bool,
-    writable: impl Fn(&FieldMeta) -> bool,
-) -> Vec<FieldSchema> {
     fields
         .iter()
         .filter(|f| !f.hidden && !f.internal && readable(f))
         .map(|f| {
-            let enterable_key =
-                adding && f.primary_key && matches!(f.kind, FieldKind::String { .. });
-            let read_only = (f.primary_key && !enterable_key) || f.managed || !writable(f);
+            let read_only = f.primary_key || f.managed || !writable(f);
             FieldSchema {
                 name: f.name.to_string(),
                 kind: f.kind.as_str(),

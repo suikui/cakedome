@@ -238,13 +238,13 @@ impl Repo for BulkCustomersRepo {
 impl TablePolicy for BulkCustomersRepo {}
 impl EntityPolicy for BulkCustomersRepo {}
 
-// Notes are bound to a customer by `body = customers.email`.
+// Notes are bound to a customer by `customer_id = customers.account_no`.
 struct BoundCustomersRepo;
 
 impl BoundCustomersRepo {
-    const NOTES: HasManyOf<Self, Notes, String> =
-        HasManyOf::new("notes", customer_notes::Column::Body)
-            .binding_key::<String>(customers::Column::Email)
+    const NOTES: HasManyOf<Self, Notes> =
+        HasManyOf::new("notes", customer_notes::Column::CustomerId)
+            .binding_key(customers::Column::AccountNo)
             .dependent(true);
 }
 
@@ -1495,9 +1495,9 @@ async fn deleting_or_purging_a_parent_without_children_is_fine_in_bulk() {
 #[tokio::test]
 async fn binding_key_children_follow_the_bound_column_and_a_null_key_is_an_error() {
     let db = db().await;
-    let with_email = customers::ActiveModel {
-        name: Set("メールあり".to_string()),
-        email: Set(Some("a@example.com".to_string())),
+    let with_account = customers::ActiveModel {
+        name: Set("Numbered".to_string()),
+        account_no: Set(Some(42)),
         is_active: Set(true),
         created: Set(past()),
         modified: Set(past()),
@@ -1506,38 +1506,38 @@ async fn binding_key_children_follow_the_bound_column_and_a_null_key_is_an_error
     .insert(&db)
     .await
     .unwrap();
-    let without_email = insert_customer(&db, "メールなし", true).await;
-    let unrelated = insert_note(&db, without_email.id, "a@example.com 以外").await;
+    let without_account = insert_customer(&db, "Unnumbered", true).await;
+    let unrelated = insert_note(&db, without_account.id, "unrelated").await;
     let ctx = bound_context(&db);
     let repo = ctx.repo::<BoundCustomersRepo>();
 
     repo.link(
         BoundCustomersRepo::NOTES,
-        &with_email,
+        &with_account,
         vec![customer_notes::ActiveModel {
-            customer_id: Set(None),
+            body: Set("note".into()),
             ..Default::default()
         }],
     )
     .await
     .unwrap();
     let notes = customer_notes::Entity::find()
-        .filter(customer_notes::Column::Body.eq("a@example.com"))
+        .filter(customer_notes::Column::CustomerId.eq(42i64))
         .all(&db)
         .await
         .unwrap();
     assert_eq!(
         notes.len(),
         1,
-        "the child's bound column takes the parent's email"
+        "the child's bound column takes the parent's account number"
     );
 
     let linked = repo
         .link(
             BoundCustomersRepo::NOTES,
-            &without_email,
+            &without_account,
             vec![customer_notes::ActiveModel {
-                customer_id: Set(None),
+                body: Set("note".into()),
                 ..Default::default()
             }],
         )
@@ -1549,7 +1549,7 @@ async fn binding_key_children_follow_the_bound_column_and_a_null_key_is_an_error
     let unlinked = repo
         .unlink(
             BoundCustomersRepo::NOTES,
-            &without_email,
+            &without_account,
             vec![unrelated.id],
         )
         .await;
@@ -1558,14 +1558,14 @@ async fn binding_key_children_follow_the_bound_column_and_a_null_key_is_an_error
         [("notes".to_string(), "invalid")]
     );
 
-    repo.delete(without_email.id).await.unwrap();
+    repo.delete(without_account.id).await.unwrap();
     assert_eq!(count::<customer_notes::Entity>(&db).await, 2);
-    repo.delete(with_email.id).await.unwrap();
+    repo.delete(with_account.id).await.unwrap();
     let left = customer_notes::Entity::find().all(&db).await.unwrap();
     assert_eq!(
         left.iter().map(|n| n.id).collect::<Vec<_>>(),
         [unrelated.id],
-        "only the notes bound to the deleted customer's email go"
+        "only the notes bound to the deleted customer's account number go"
     );
 }
 
