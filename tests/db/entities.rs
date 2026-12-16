@@ -13,6 +13,7 @@ pub mod customers {
         pub name: String,
         #[sea_orm(column_type = "String(StringLen::N(100))", unique)]
         pub email: Option<String>,
+        pub account_no: Option<i64>,
         pub is_active: bool,
         pub created: DateTimeUtc,
         pub modified: DateTimeUtc,
@@ -72,6 +73,7 @@ pub mod documents {
     pub struct Model {
         #[sea_orm(primary_key)]
         pub id: Uuid,
+        pub folder_id: Option<Uuid>,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub title: String,
     }
@@ -88,8 +90,9 @@ pub mod countries {
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
     #[sea_orm(table_name = "countries")]
     pub struct Model {
-        #[sea_orm(primary_key, column_type = "Char(Some(2))")]
-        pub id: String,
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        pub region_id: Option<i64>,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub name: String,
     }
@@ -100,15 +103,15 @@ pub mod countries {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-/// A string primary key whose column is not named `id`, without associations.
+/// An assigned integer primary key whose column is not named `id`, without associations.
 pub mod notes {
     use sea_orm::entity::prelude::*;
 
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
     #[sea_orm(table_name = "notes")]
     pub struct Model {
-        #[sea_orm(primary_key, column_type = "String(StringLen::N(20))")]
-        pub code: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub code: i64,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub body: String,
     }

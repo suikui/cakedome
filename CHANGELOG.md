@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking**. Primary keys, foreign keys and association binding keys now use only `i64` or
+  `Uuid`. `RowKey` is sealed. `RowId` is non-exhaustive, like `KeyKind`. Include a wildcard arm
+  when matching either enum. JSON input treats primary keys as read-only on both create and
+  edit. Use `Repo::new_key` or a typed `insert` to supply application-assigned keys.
+- To migrate a string identifier, keep it as a unique business code. Add an integer or UUID
+  primary key and backfill referencing columns with the corresponding typed values before
+  switching associations. Update callers that pass string IDs, including `BasicIdentity::user`.
+  UUIDs still serialize as strings in JSON.
+
+### Removed
+
+- `RowKey for String`, `KeyKind::String`, `RowId::Str` and `From<String> for RowId`. Registration
+  no longer adds a uniqueness check for a client-supplied string primary key.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
@@ -118,6 +136,7 @@ All notable changes to this project are documented in this file. The format is b
 
 First release.
 
+[Unreleased]: https://github.com/suikui/cakedome/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/suikui/cakedome/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/suikui/cakedome/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/suikui/cakedome/compare/v0.1.0...v0.1.1

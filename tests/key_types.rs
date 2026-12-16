@@ -1,4 +1,4 @@
-//! UUID and string primary keys. No DB.
+//! UUID and integer primary keys. No DB.
 
 mod common;
 
@@ -41,8 +41,10 @@ mod countries {
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
     #[sea_orm(table_name = "countries")]
     pub struct Model {
-        #[sea_orm(primary_key, column_type = "Char(Some(2))")]
-        pub id: String,
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        #[sea_orm(column_type = "Char(Some(2))")]
+        pub code: String,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub name: String,
     }
@@ -63,8 +65,7 @@ mod orders {
         pub id: i64,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub note: String,
-        #[sea_orm(column_type = "Char(Some(2))", nullable)]
-        pub country_id: Option<String>,
+        pub country_id: Option<i64>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -102,7 +103,8 @@ mod bad_refs {
         pub id: i64,
         pub order_id: i64,
         pub doc_id: Option<i64>,
-        pub country_id: Option<i64>,
+        #[sea_orm(column_type = "Char(Some(2))", nullable)]
+        pub country_id: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -145,7 +147,7 @@ const ORDER_LINKED_DOCS: ManyToManyOf<Orders, OrderDocs, Docs> = ManyToManyOf::n
 
 fn registry() -> Registry {
     let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(Countries::new());
+    r.add(Countries::new()).unique([countries::Column::Code]);
     r.add(Docs::new()).association(DOC_ORDER);
     r.add(OrderDocs::new());
     r.add(Orders::new())
@@ -233,45 +235,49 @@ fn uuid_round_trips_through_row_id() {
     assert_eq!(sample().into_row_id(), RowId::Uuid(sample()));
     assert_eq!(Uuid::from_row_id(&RowId::Uuid(sample())), Some(sample()));
     assert_eq!(Uuid::from_row_id(&RowId::Int(1)), None);
-    assert_eq!(Uuid::from_row_id(&RowId::Str(SAMPLE.to_string())), None);
 }
 
-// ---- RowKey: String ----
-
+// String business codes remain ordinary fields.
 #[test]
-fn string_kind_and_json() {
-    assert_eq!(<String as RowKey>::KIND, KeyKind::String);
-    assert_eq!("JP".to_string().to_json(), json!("JP"));
-}
-
-#[test]
-fn string_reads_only_non_empty_strings() {
-    assert_eq!(String::from_json(&json!("JP")), Some("JP".to_string()));
-    assert_eq!(String::from_json(&json!("")), None);
-    assert_eq!(String::from_json(&json!(12)), None, "numbers are rejected");
-    assert_eq!(String::from_json(&json!(null)), None);
-    assert_eq!(String::parse("JP"), Some("JP".to_string()));
-    assert_eq!(
-        String::parse("001"),
-        Some("001".to_string()),
-        "digits-only stays a string"
-    );
-    assert_eq!(String::parse(""), None);
+fn a_string_code_has_no_key_semantics() {
+    let r = registry();
+    let code = field(&r.meta_of::<countries::Entity>().unwrap().fields, "code");
+    assert!(!code.primary_key);
+    assert_eq!(code.kind.as_str(), "string");
 }
 
 #[test]
-fn string_does_not_generate_values() {
-    assert_eq!(<String as RowKey>::generate(), None);
+fn arbitrary_codes_are_rejected_by_both_key_types() {
+    for s in ["JP", "", "example"] {
+        assert_eq!(Uuid::parse(s), None);
+        assert_eq!(i64::parse(s), None);
+        assert_eq!(Uuid::from_json(&json!(s)), None);
+        assert_eq!(i64::from_json(&json!(s)), None);
+    }
 }
 
 #[test]
-fn string_round_trips_through_row_id() {
-    assert_eq!("JP".to_string().into_row_id(), RowId::Str("JP".to_string()));
-    assert_eq!(
-        String::from_row_id(&RowId::Str("JP".to_string())),
-        Some("JP".to_string())
-    );
-    assert_eq!(String::from_row_id(&RowId::Int(1)), None);
+fn primary_keys_are_excluded_from_defaults_but_codes_are_present() {
+    let r = registry();
+    let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
+    let defaults = cakedome::marshal::defaults_json(fields, |_| true);
+    assert!(!defaults.contains_key("id"));
+    assert_eq!(defaults.get("code"), Some(&json!(null)));
+}
+
+#[test]
+fn a_business_code_round_trips_without_becoming_a_key() {
+    let r = registry();
+    let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
+    let am = from_json::<countries::Entity>(
+        fields,
+        &obj(json!({"code":"01", "name":"test"})),
+        WriteMode::Add,
+        all,
+    )
+    .unwrap();
+    assert_eq!(am.id, NotSet);
+    assert_eq!(am.code, Set("01".to_string()));
 }
 
 #[test]
@@ -279,16 +285,12 @@ fn row_id_sql_value_follows_its_type() {
     // UUID is compared against a BINARY(16) column, so bind a UUID value, not a string.
     assert_eq!(Value::from(&RowId::Uuid(sample())), Value::from(sample()));
     assert_eq!(Value::from(&RowId::Int(3)), Value::from(3_i64));
-    assert_eq!(
-        Value::from(&RowId::Str("JP".to_string())),
-        Value::from("JP".to_string())
-    );
 }
 
 #[test]
 fn repo_primary_key_types() {
     let _: Key<Docs> = sample();
-    let _: Key<Countries> = "JP".to_string();
+    let _: Key<Countries> = 81_i64;
     let _: Key<Orders> = 1_i64;
 }
 
@@ -300,14 +302,14 @@ fn new_key_defaults_to_the_type_default() {
     assert_eq!(Orders::new().new_key(), None);
 }
 
-/// Overrides `new_key` to build string keys itself (ULID, Snowflake…; fixed values here).
+/// Supplies an application-assigned integer key.
 struct NumberedCountries;
 
 impl Repo for NumberedCountries {
     type Entity = countries::Entity;
 
     fn new_key(&self) -> Option<Key<Self>> {
-        Some("ZZ".to_string())
+        Some(81)
     }
 }
 
@@ -317,7 +319,7 @@ impl cakedome::policy::EntityPolicy for NumberedCountries {}
 
 #[test]
 fn new_key_can_be_overridden() {
-    assert_eq!(NumberedCountries.new_key(), Some("ZZ".to_string()));
+    assert_eq!(NumberedCountries.new_key(), Some(81));
 }
 
 #[test]
@@ -333,13 +335,13 @@ fn char_column_is_a_string_with_max_length() {
     let r = registry();
     let countries = r.meta_of::<countries::Entity>().unwrap();
     assert_eq!(
-        field(&countries.fields, "id").kind,
+        field(&countries.fields, "code").kind,
         FieldKind::String { max_length: 2 }
     );
     let orders = r.meta_of::<orders::Entity>().unwrap();
     assert_eq!(
         field(&orders.fields, "country_id").kind,
-        FieldKind::String { max_length: 2 }
+        FieldKind::BigInteger
     );
 }
 
@@ -349,7 +351,7 @@ fn entity_primary_key_kinds() {
     assert_eq!(r.meta_of::<docs::Entity>().unwrap().key, KeyKind::Uuid);
     assert_eq!(
         r.meta_of::<countries::Entity>().unwrap().key,
-        KeyKind::String
+        KeyKind::BigInteger
     );
     assert_eq!(
         r.meta_of::<orders::Entity>().unwrap().key,
@@ -357,19 +359,14 @@ fn entity_primary_key_kinds() {
     );
     assert_eq!(KeyKind::BigInteger.as_str(), "big_integer");
     assert_eq!(KeyKind::Uuid.as_str(), "uuid");
-    assert_eq!(KeyKind::String.as_str(), "string");
 }
 
 #[test]
-fn string_primary_key_is_checked_for_uniqueness() {
-    // Report duplicate ids as 422 `unique` before the DB's primary-key 409.
+fn only_the_declared_business_code_is_checked_for_uniqueness() {
     let r = registry();
-    assert!(
-        r.meta_of::<countries::Entity>()
-            .unwrap()
-            .spec
-            .uniques
-            .contains(&vec!["id"])
+    assert_eq!(
+        r.meta_of::<countries::Entity>().unwrap().spec.uniques,
+        vec![vec!["code"]]
     );
     assert!(
         !r.meta_of::<docs::Entity>()
@@ -456,40 +453,40 @@ fn uuid_primary_key_cannot_be_sent() {
 }
 
 #[test]
-fn string_primary_key_can_be_sent_only_on_add() {
+fn a_string_code_is_writable_and_the_primary_key_is_read_only() {
     let r = registry();
     let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
 
     let am = from_json::<countries::Entity>(
         fields,
-        &obj(json!({"id": "JP", "name": "日本"})),
+        &obj(json!({"code": "JP", "name": "日本"})),
         WriteMode::Add,
         all,
     )
     .unwrap();
-    assert_eq!(am.id, Set("JP".to_string()));
+    assert_eq!(am.code, Set("JP".to_string()));
 
     let errors = from_json::<countries::Entity>(
         fields,
-        &obj(json!({"id": "JPN", "name": "日本"})),
+        &obj(json!({"code": "JPN", "name": "日本"})),
         WriteMode::Add,
         all,
     )
     .unwrap_err();
     assert_eq!(
-        errors.0["id"][0].code, "max_length",
+        errors.0["code"][0].code, "max_length",
         "checks the column length"
     );
 
-    // Omitted is not `required` at the first stage: `new_key` may fill it, else required on save.
     let am =
-        from_json::<countries::Entity>(fields, &obj(json!({"name": "日本"})), WriteMode::Add, all)
+        from_json::<countries::Entity>(fields, &obj(json!({"code":"US"})), WriteMode::Edit, all)
             .unwrap();
+    assert_eq!(am.code, Set("US".to_string()));
     assert_eq!(am.id, NotSet);
 
     let errors = from_json::<countries::Entity>(
         fields,
-        &obj(json!({"id": "US", "name": "米国"})),
+        &obj(json!({"id": 1, "name": "米国"})),
         WriteMode::Edit,
         all,
     )
@@ -542,9 +539,9 @@ fn belongs_to_foreign_key_type_mismatch_panics() {
 
 #[test]
 #[should_panic(expected = "country_id")]
-fn integer_foreign_key_to_string_primary_key_panics() {
+fn string_foreign_key_to_integer_primary_key_panics() {
     let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(Countries::new());
+    r.add(Countries::new()).unique([countries::Column::Code]);
     r.add(BadRefs::new())
         .association(BelongsToOf::<BadRefs, Countries>::new(
             "country",

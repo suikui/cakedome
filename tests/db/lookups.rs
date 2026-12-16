@@ -180,7 +180,7 @@ async fn ref_by_is_null_without_a_visible_active_match() {
 }
 
 #[tokio::test]
-async fn ref_by_yields_uuid_and_string_ids_as_json_strings() {
+async fn ref_by_yields_uuid_and_integer_ids_with_their_json_types() {
     let db = db().await;
     let mut r = registry();
     r.add(Documents::new());
@@ -200,7 +200,8 @@ async fn ref_by_yields_uuid_and_string_ids_as_json_strings() {
         .unwrap();
     ctx.repo::<Countries>()
         .insert(countries::ActiveModel {
-            id: Set("JP".to_string()),
+            id: Set(81),
+            region_id: Set(None),
             name: Set("lk_japan".to_string()),
         })
         .await
@@ -215,7 +216,7 @@ async fn ref_by_yields_uuid_and_string_ids_as_json_strings() {
         .value(&ctx)
         .await
         .unwrap();
-    assert_eq!(value, json!("JP"));
+    assert_eq!(value, json!(81));
 }
 
 // ---- trees, load and identities ----

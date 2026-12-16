@@ -249,7 +249,7 @@ where
     /// not `usable`; `unchecked` skips that and reads the children `unchecked`. The children are
     /// counted with their scope, soft delete, `before_find` and the association `filter` and
     /// `finder`, in one statement per association whatever the number of rows. A child belongs to
-    /// a row when the DB finds their key columns equal (under the column collation), as in `has`.
+    /// a row when the DB finds their key columns equal, as in `has`.
     /// It is a statement apart from the rows, so read inside `Context::begin_with` when both must
     /// see the same point in time.
     pub fn with_count<T: GuardedRepo, K: RowKey>(

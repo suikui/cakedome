@@ -509,7 +509,7 @@ impl<R: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> ErasedAggregate<R> for
             .collect();
 
         // The DB matches the children to the rows on the parent's column, which is on the left as
-        // in `has` (SQLite compares with the collation of the left column). The children are not
+        // in `has`. The children are not
         // narrowed by the keys read: those may have changed, and binding them again doubles the
         // values. The parent table is aliased in case it is also the child table.
         let parent = Alias::new("cakedome_parent");
@@ -551,7 +551,6 @@ async fn counts_by_id<K: RowKey>(
             let id: DbValue = match K::KIND {
                 KeyKind::BigInteger => row.try_get_by_index::<i64>(0)?.into(),
                 KeyKind::Uuid => row.try_get_by_index::<uuid::Uuid>(0)?.into(),
-                KeyKind::String => row.try_get_by_index::<String>(0)?.into(),
             };
             let id = <K as ValueType>::try_from(id)
                 .map_err(|e| DbErr::Type(format!("aggregate key: {e}")))?;

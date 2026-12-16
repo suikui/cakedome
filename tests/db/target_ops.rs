@@ -343,7 +343,7 @@ async fn rows_json_reads_the_rows_by_id_with_labels_and_the_tree() {
     assert_eq!(
         Value::Object(row(&rows, with.id).clone()),
         json!({
-            "id": with.id, "name": "顧客A", "created": TS, "modified": TS,
+            "id": with.id, "name": "顧客A", "account_no": null, "created": TS, "modified": TS,
             "_label": "顧客A",
             "billing": {
                 "id": billing.id, "billing_name": "請求先A", "address": null,
@@ -407,7 +407,7 @@ async fn rows_json_skips_ids_of_another_key_type_and_reads_nothing_for_none() {
     let rows = ops
         .rows_json(
             &ctx,
-            &[RowId::Str(c.id.to_string())],
+            &[RowId::Uuid(uuid::Uuid::from_u128(c.id.try_into().unwrap()))],
             &ContainTree::default(),
         )
         .await

@@ -1,5 +1,5 @@
 //! Uniqueness checks before a write (`unique`, with column groups) and duplicate / Repo warnings,
-//! on integer, UUID and string primary keys.
+//! on integer and UUID primary keys.
 
 use cakedome::Context;
 use cakedome::key::Key;
@@ -197,7 +197,7 @@ async fn a_column_group_compares_the_unchanged_column_with_the_current_row() {
 }
 
 #[tokio::test]
-async fn unique_on_uuid_and_string_keys_ignores_the_row_itself_and_finds_others() {
+async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others() {
     let db = db().await;
     let mut r = registry();
     r.add(Documents::new()).unique([documents::Column::Title]);
@@ -213,6 +213,7 @@ async fn unique_on_uuid_and_string_keys_ignores_the_row_itself_and_finds_others(
     let rename = |title: &str| documents::ActiveModel {
         id: Unchanged(d2.id),
         title: Set(title.to_string()),
+        ..Default::default()
     };
 
     assert_eq!(unique_keys(docs.save(new_doc("un_t1")).await), ["title"]);
@@ -221,19 +222,21 @@ async fn unique_on_uuid_and_string_keys_ignores_the_row_itself_and_finds_others(
     docs.save(rename("un_t3")).await.unwrap();
 
     let countries = ctx.repo::<Countries>();
-    let country = |id: &str, name: &str| countries::ActiveModel {
-        id: Set(id.to_string()),
+    let country = |id: i64, name: &str| countries::ActiveModel {
+        id: Set(id),
+        region_id: Set(None),
         name: Set(name.to_string()),
     };
-    countries.insert(country("JP", "un_Japan")).await.unwrap();
-    countries.insert(country("US", "un_USA")).await.unwrap();
+    countries.insert(country(81, "un_Japan")).await.unwrap();
+    countries.insert(country(1, "un_USA")).await.unwrap();
     assert_eq!(
-        unique_keys(countries.insert(country("XX", "un_Japan")).await),
+        unique_keys(countries.insert(country(99, "un_Japan")).await),
         ["name"]
     );
     let rename_us = |name: &str| countries::ActiveModel {
-        id: Unchanged("US".to_string()),
+        id: Unchanged(1),
         name: Set(name.to_string()),
+        ..Default::default()
     };
     assert_eq!(
         unique_keys(countries.save(rename_us("un_Japan")).await),
@@ -492,7 +495,7 @@ async fn a_warning_group_compares_the_unchanged_column_with_the_current_row() {
 }
 
 #[tokio::test]
-async fn warnings_on_uuid_and_string_keys_ignore_the_row_itself_and_find_others() {
+async fn warnings_on_uuid_and_integer_keys_ignore_the_row_itself_and_find_others() {
     let db = db().await;
     let mut r = registry();
     r.add(Documents::new())
@@ -521,23 +524,23 @@ async fn warnings_on_uuid_and_string_keys_ignore_the_row_itself_and_find_others(
     rename("wn_t2").await.unwrap();
     rename("wn_t3").await.unwrap();
 
-    let add_country = |id: &str, name: &str| {
+    let add_country = |name: &str| {
         patch_save::<Countries>(
             &ctx,
             None,
-            json!({"data": {"id": id, "name": name}, "acceptWarnings": []}),
+            json!({"data": {"name": name}, "acceptWarnings": []}),
         )
     };
-    add_country("JP", "wn_Japan").await.unwrap();
-    add_country("US", "wn_USA").await.unwrap();
+    add_country("wn_Japan").await.unwrap();
+    let us = add_country("wn_USA").await.unwrap();
     assert_eq!(
-        warning_keys(add_country("XX", "wn_Japan").await),
+        warning_keys(add_country("wn_Japan").await),
         ["name.duplicate"]
     );
     let rename_us = |name: &str| {
         patch_save::<Countries>(
             &ctx,
-            Some("US".to_string()),
+            Some(us.id),
             json!({"data": {"name": name}, "acceptWarnings": []}),
         )
     };

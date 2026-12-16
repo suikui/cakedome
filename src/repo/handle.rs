@@ -271,9 +271,9 @@ where
         tx.finish(result).await
     }
 
-    /// Inserts a row whether or not the primary key is `Set`, for caller-supplied (e.g. string)
-    /// keys. A `NotSet` key comes from `new_key`. A duplicate is a `unique` validation error.
-    /// Otherwise it behaves like the insert path of `save`, in one transaction as `save`.
+    /// Inserts a row even with a caller-supplied primary key. When the key is `NotSet`,
+    /// `new_key` or the database supplies it.
+    /// Like the insert path of `save`, this runs in one transaction.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_row(am, None, true).await;

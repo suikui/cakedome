@@ -204,12 +204,9 @@ fn basic_identity_keeps_its_behavior() {
 }
 
 #[test]
-fn basic_identity_user_id_may_be_a_string_or_uuid() {
-    let s = BasicIdentity::user("u-001".to_string(), None, PermissionSet::empty());
-    assert_eq!(
-        (&s as &dyn Identity).user_id(),
-        Some(RowId::Str("u-001".to_string()))
-    );
+fn basic_identity_user_id_may_be_an_integer_or_uuid() {
+    let s = BasicIdentity::user(1_i64, None, PermissionSet::empty());
+    assert_eq!((&s as &dyn Identity).user_id(), Some(RowId::Int(1)));
     let u = BasicIdentity::user(Uuid::parse_str(ID).unwrap(), None, PermissionSet::empty());
     assert_eq!(
         (&u as &dyn Identity).user_id(),

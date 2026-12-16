@@ -150,15 +150,17 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
         documents::ActiveModel {
             id: Set(uuid::Uuid::new_v4()),
             title: Set(format!("d{i}")),
+            ..Default::default()
         }
         .insert(&db)
         .await
         .unwrap();
     }
-    for code in ["us", "fr", "jp", "de", "br", "cn", "in"] {
+    for code in [7, 4, 6, 3, 1, 2, 5] {
         countries::ActiveModel {
-            id: Set(code.to_string()),
-            name: Set(code.to_uppercase()),
+            id: Set(code),
+            name: Set(format!("c{code}")),
+            ..Default::default()
         }
         .insert(&db)
         .await
@@ -208,8 +210,8 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
     let (sizes, countries) = read_all(ctx.repo::<Countries>().find().chunk_by_id(3).unwrap()).await;
     assert_eq!(sizes, [3, 3, 1]);
     assert_eq!(
-        countries.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-        ["br", "cn", "de", "fr", "in", "jp", "us"]
+        countries.iter().map(|c| c.id).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7]
     );
 }
 

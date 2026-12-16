@@ -135,17 +135,17 @@ struct CustomersRepo;
 impl CustomersRepo {
     const NOTES: HasManyOf<Self, NotesRepo> =
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
-    // Joined on a nullable, non-key column: notes whose body is the customer's email.
-    const EMAIL_NOTES: HasManyOf<Self, NotesRepo, String> =
-        HasManyOf::new("email_notes", customer_notes::Column::Body)
-            .binding_key(customers::Column::Email);
+    // Joined on a nullable, non-key column: notes with the customer's account number.
+    const ACCOUNT_NOTES: HasManyOf<Self, NotesRepo> =
+        HasManyOf::new("account_notes", customer_notes::Column::CustomerId)
+            .binding_key(customers::Column::AccountNo);
 }
 
 impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES).association(Self::EMAIL_NOTES)
+        e.association(Self::NOTES).association(Self::ACCOUNT_NOTES)
     }
 }
 
@@ -346,14 +346,14 @@ async fn insert_note(db: &DatabaseConnection, customer: Option<i64>, body: &str)
     .unwrap();
 }
 
-async fn insert_customer_with_email(
+async fn insert_customer_with_account(
     db: &DatabaseConnection,
     name: &str,
-    email: Option<&str>,
+    account_no: Option<i64>,
 ) -> customers::Model {
     customers::ActiveModel {
         name: Set(name.to_string()),
-        email: Set(email.map(str::to_string)),
+        account_no: Set(account_no),
         is_active: Set(true),
         created: Set(past()),
         modified: Set(past()),
@@ -619,9 +619,9 @@ async fn doesnt_have_keeps_parents_whose_own_column_is_null() {
     let tag = insert_tag(&db, "t1", true).await;
     insert_item(&db, order.id, "tagged", true, Some(tag.id)).await;
     insert_item(&db, order.id, "untagged", true, None).await;
-    let mailed = insert_customer_with_email(&db, "mailed", Some("m@example.com")).await;
-    insert_customer_with_email(&db, "unmailed", None).await;
-    insert_note(&db, Some(mailed.id), "m@example.com").await;
+    insert_customer_with_account(&db, "numbered", Some(42)).await;
+    insert_customer_with_account(&db, "unnumbered", None).await;
+    insert_note(&db, Some(42), "note").await;
     let s = setup(&db, ALL);
 
     let tagged = s
@@ -640,19 +640,19 @@ async fn doesnt_have_keeps_parents_whose_own_column_is_null() {
         .all()
         .await
         .unwrap();
-    let with_mail_note = s
+    let with_account_note = s
         .ctx
         .repo::<CustomersRepo>()
         .find()
-        .has(CustomersRepo::EMAIL_NOTES)
+        .has(CustomersRepo::ACCOUNT_NOTES)
         .all()
         .await
         .unwrap();
-    let without_mail_note = s
+    let without_account_note = s
         .ctx
         .repo::<CustomersRepo>()
         .find()
-        .doesnt_have(CustomersRepo::EMAIL_NOTES)
+        .doesnt_have(CustomersRepo::ACCOUNT_NOTES)
         .all()
         .await
         .unwrap();
@@ -662,8 +662,8 @@ async fn doesnt_have_keeps_parents_whose_own_column_is_null() {
     };
     assert_eq!(item_names(tagged), ["tagged"]);
     assert_eq!(item_names(untagged), ["untagged"]);
-    assert_eq!(names(&with_mail_note), ["mailed"]);
-    assert_eq!(names(&without_mail_note), ["c", "unmailed"]);
+    assert_eq!(names(&with_account_note), ["numbered"]);
+    assert_eq!(names(&without_account_note), ["c", "unnumbered"]);
 }
 
 #[tokio::test]

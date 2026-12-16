@@ -21,6 +21,9 @@ Claude) under the maintainer's direction.
   written (`columns`). `EntityPolicy` looks at a row's values to decide whether it may be added,
   edited or deleted. Reads and writes through `ctx.repo::<R>()` cannot skip the Policy; only a
   handle explicitly made with `unchecked()` (for seeds and batches) does.
+- **Keys.** Each entity has one `i64` or `Uuid` primary key. Foreign keys and alternate binding
+  keys use the same type as the column they reference. Store business codes in ordinary string
+  columns with a unique constraint.
 - **Typed associations.** `BelongsToOf`, `HasManyOf`, `HasOneOf` and `ManyToManyOf` are declared
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
   `IN` query per association (`load`, `contain`), filter across associations, and save nested

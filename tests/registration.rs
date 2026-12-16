@@ -117,6 +117,7 @@ mod accounts {
     pub struct Model {
         #[sea_orm(primary_key)]
         pub id: i64,
+        pub public_id: Uuid,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub username: String,
         pub employee_no: i64,
@@ -139,8 +140,7 @@ mod posts {
         #[sea_orm(primary_key)]
         pub id: i64,
         pub account_id: i64,
-        #[sea_orm(column_type = "String(StringLen::N(50))")]
-        pub author_name: String,
+        pub author_key: Uuid,
         pub reviewer_no: i64,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub title: String,
@@ -160,8 +160,9 @@ mod groups {
     pub struct Model {
         #[sea_orm(primary_key)]
         pub id: i64,
-        #[sea_orm(column_type = "String(StringLen::N(50))")]
-        pub code: String,
+        pub code: Uuid,
+        #[sea_orm(column_type = "String(StringLen::N(20))")]
+        pub label: String,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -178,10 +179,8 @@ mod account_groups {
     pub struct Model {
         #[sea_orm(primary_key)]
         pub id: i64,
-        #[sea_orm(column_type = "String(StringLen::N(50))")]
-        pub username: String,
-        #[sea_orm(column_type = "String(StringLen::N(50))")]
-        pub group_code: String,
+        pub public_id: Uuid,
+        pub group_code: Uuid,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -223,40 +222,38 @@ fn bound_registry(f: impl FnOnce(&mut Registry)) -> Registry {
 
 #[test]
 fn matching_binding_keys_are_accepted() {
-    const BY_NAME: BelongsToOf<Posts, Accounts, String> =
-        BelongsToOf::new("by_name", posts::Column::AuthorName)
-            .binding_key(accounts::Column::Username);
+    const BY_KEY: BelongsToOf<Posts, Accounts, uuid::Uuid> =
+        BelongsToOf::new("by_key", posts::Column::AuthorKey)
+            .binding_key(accounts::Column::PublicId);
     const BY_NO: BelongsToOf<Posts, Accounts, i64> =
         BelongsToOf::new("by_no", posts::Column::ReviewerNo)
             .binding_key(accounts::Column::EmployeeNo);
-    const WRITTEN: HasManyOf<Accounts, Posts, String> =
-        HasManyOf::new("written", posts::Column::AuthorName)
-            .binding_key(accounts::Column::Username);
-    const GROUPS: ManyToManyOf<Accounts, AccountGroups, Groups, String, String> =
+    const WRITTEN: HasManyOf<Accounts, Posts, uuid::Uuid> =
+        HasManyOf::new("written", posts::Column::AuthorKey).binding_key(accounts::Column::PublicId);
+    const GROUPS: ManyToManyOf<Accounts, AccountGroups, Groups, uuid::Uuid, uuid::Uuid> =
         ManyToManyOf::new(
             "groups",
-            account_groups::Column::Username,
+            account_groups::Column::PublicId,
             account_groups::Column::GroupCode,
         )
-        .binding_key(accounts::Column::Username)
+        .binding_key(accounts::Column::PublicId)
         .target_binding_key(groups::Column::Code);
     bound_registry(|r| {
         r.add(Accounts::new())
             .association(WRITTEN)
             .association(GROUPS);
-        r.add(Posts::new()).association(BY_NAME).association(BY_NO);
+        r.add(Posts::new()).association(BY_KEY).association(BY_NO);
     })
     .verify();
 }
 
 #[test]
 #[should_panic(
-    expected = "posts.author_name: foreign key column type string does not match bindingKey column accounts.employee_no of type big_integer"
+    expected = "posts.author_key: foreign key column type uuid does not match bindingKey column accounts.employee_no of type big_integer"
 )]
 fn belongs_to_foreign_key_of_another_type_than_the_binding_key_panics() {
     const BAD: BelongsToOf<Posts, Accounts, i64> =
-        BelongsToOf::new("bad", posts::Column::AuthorName)
-            .binding_key(accounts::Column::EmployeeNo);
+        BelongsToOf::new("bad", posts::Column::AuthorKey).binding_key(accounts::Column::EmployeeNo);
     bound_registry(|r| {
         r.add(Accounts::new());
         r.add(Posts::new()).association(BAD);
@@ -266,10 +263,10 @@ fn belongs_to_foreign_key_of_another_type_than_the_binding_key_panics() {
 
 #[test]
 #[should_panic(
-    expected = "posts.reviewer_no: association value type string does not match bindingKey column accounts.employee_no of type big_integer"
+    expected = "posts.reviewer_no: association value type uuid does not match bindingKey column accounts.employee_no of type big_integer"
 )]
 fn belongs_to_value_type_that_does_not_match_the_binding_key_panics() {
-    const BAD: BelongsToOf<Posts, Accounts, String> =
+    const BAD: BelongsToOf<Posts, Accounts, uuid::Uuid> =
         BelongsToOf::new("bad", posts::Column::ReviewerNo)
             .binding_key(accounts::Column::EmployeeNo);
     bound_registry(|r| {
@@ -309,11 +306,11 @@ fn binding_key_on_a_datetime_column_panics() {
 
 #[test]
 #[should_panic(
-    expected = "posts.author_name: foreign key column type string does not match bindingKey column accounts.employee_no of type big_integer"
+    expected = "posts.author_key: foreign key column type uuid does not match bindingKey column accounts.employee_no of type big_integer"
 )]
 fn has_many_foreign_key_of_another_type_than_the_binding_key_panics() {
     const BAD: HasManyOf<Accounts, Posts, i64> =
-        HasManyOf::new("bad", posts::Column::AuthorName).binding_key(accounts::Column::EmployeeNo);
+        HasManyOf::new("bad", posts::Column::AuthorKey).binding_key(accounts::Column::EmployeeNo);
     bound_registry(|r| {
         r.add(Accounts::new()).association(BAD);
         r.add(Posts::new());
@@ -323,11 +320,11 @@ fn has_many_foreign_key_of_another_type_than_the_binding_key_panics() {
 
 #[test]
 #[should_panic(
-    expected = "posts.author_name: association value type big_integer does not match bindingKey column accounts.username of type string"
+    expected = "posts.author_key: association value type big_integer does not match bindingKey column accounts.public_id of type uuid"
 )]
 fn has_many_value_type_that_does_not_match_the_binding_key_panics() {
     const BAD: HasManyOf<Accounts, Posts, i64> =
-        HasManyOf::new("bad", posts::Column::AuthorName).binding_key(accounts::Column::Username);
+        HasManyOf::new("bad", posts::Column::AuthorKey).binding_key(accounts::Column::PublicId);
     bound_registry(|r| {
         r.add(Accounts::new()).association(BAD);
         r.add(Posts::new());
@@ -337,12 +334,12 @@ fn has_many_value_type_that_does_not_match_the_binding_key_panics() {
 
 #[test]
 #[should_panic(
-    expected = "account_groups.username: foreign key column type string does not match bindingKey column accounts.employee_no of type big_integer"
+    expected = "account_groups.public_id: foreign key column type uuid does not match bindingKey column accounts.employee_no of type big_integer"
 )]
 fn many_to_many_join_column_of_another_type_than_the_binding_key_panics() {
-    const BAD: ManyToManyOf<Accounts, AccountGroups, Groups, i64, String> = ManyToManyOf::new(
+    const BAD: ManyToManyOf<Accounts, AccountGroups, Groups, i64, uuid::Uuid> = ManyToManyOf::new(
         "bad",
-        account_groups::Column::Username,
+        account_groups::Column::PublicId,
         account_groups::Column::GroupCode,
     )
     .binding_key(accounts::Column::EmployeeNo)
@@ -355,15 +352,15 @@ fn many_to_many_join_column_of_another_type_than_the_binding_key_panics() {
 
 #[test]
 #[should_panic(
-    expected = "account_groups.group_code: foreign key column type string does not match bindingKey column groups.id of type big_integer"
+    expected = "account_groups.group_code: foreign key column type uuid does not match bindingKey column groups.id of type big_integer"
 )]
 fn many_to_many_target_join_column_of_another_type_than_the_binding_key_panics() {
-    const BAD: ManyToManyOf<Accounts, AccountGroups, Groups, String, i64> = ManyToManyOf::new(
+    const BAD: ManyToManyOf<Accounts, AccountGroups, Groups, uuid::Uuid, i64> = ManyToManyOf::new(
         "bad",
-        account_groups::Column::Username,
+        account_groups::Column::PublicId,
         account_groups::Column::GroupCode,
     )
-    .binding_key(accounts::Column::Username)
+    .binding_key(accounts::Column::PublicId)
     .target_binding_key(groups::Column::Id);
     bound_registry(|r| {
         r.add(Accounts::new()).association(BAD);
@@ -373,16 +370,48 @@ fn many_to_many_target_join_column_of_another_type_than_the_binding_key_panics()
 
 #[test]
 #[should_panic(
-    expected = "account_groups.group_code: association value type big_integer does not match bindingKey column groups.code of type string"
+    expected = "account_groups.group_code: association value type big_integer does not match bindingKey column groups.code of type uuid"
 )]
 fn many_to_many_target_value_type_that_does_not_match_panics() {
-    const BAD: ManyToManyOf<Accounts, AccountGroups, Groups, String, i64> = ManyToManyOf::new(
+    const BAD: ManyToManyOf<Accounts, AccountGroups, Groups, uuid::Uuid, i64> = ManyToManyOf::new(
         "bad",
-        account_groups::Column::Username,
+        account_groups::Column::PublicId,
         account_groups::Column::GroupCode,
     )
-    .binding_key(accounts::Column::Username)
+    .binding_key(accounts::Column::PublicId)
     .target_binding_key(groups::Column::Code);
+    bound_registry(|r| {
+        r.add(Accounts::new()).association(BAD);
+    })
+    .verify();
+}
+
+#[test]
+#[should_panic(
+    expected = "bindingKey column accounts.username has type string, which is not usable as a key"
+)]
+fn a_string_binding_key_is_rejected() {
+    const BAD: BelongsToOf<Posts, Accounts> =
+        BelongsToOf::new("bad", posts::Column::AccountId).binding_key(accounts::Column::Username);
+    bound_registry(|r| {
+        r.add(Accounts::new());
+        r.add(Posts::new()).association(BAD);
+    })
+    .verify();
+}
+
+#[test]
+#[should_panic(
+    expected = "bindingKey column groups.label has type string, which is not usable as a key"
+)]
+fn a_string_target_binding_key_is_rejected() {
+    const BAD: ManyToManyOf<Accounts, AccountGroups, Groups, uuid::Uuid, i64> = ManyToManyOf::new(
+        "bad",
+        account_groups::Column::PublicId,
+        account_groups::Column::GroupCode,
+    )
+    .binding_key(accounts::Column::PublicId)
+    .target_binding_key(groups::Column::Label);
     bound_registry(|r| {
         r.add(Accounts::new()).association(BAD);
     })
@@ -466,7 +495,7 @@ fn association_labels_are_read_from_the_declaration() {
         HasOneOf::new("latest", posts::Column::AccountId).label("最新の投稿");
     const GROUPS_LABELLED: ManyToManyOf<Accounts, AccountGroups, Groups> = ManyToManyOf::new(
         "groups",
-        account_groups::Column::Username,
+        account_groups::Column::PublicId,
         account_groups::Column::GroupCode,
     )
     .label("所属");
@@ -476,7 +505,7 @@ fn association_labels_are_read_from_the_declaration() {
         HasOneOf::new("plain_latest", posts::Column::AccountId);
     const PLAIN_GROUPS: ManyToManyOf<Accounts, AccountGroups, Groups> = ManyToManyOf::new(
         "plain_groups",
-        account_groups::Column::Username,
+        account_groups::Column::PublicId,
         account_groups::Column::GroupCode,
     );
 
@@ -756,13 +785,13 @@ other_repo!(OtherAccountGroups, account_groups::Entity);
 fn a_matching_declaration_added_with_add_association_passes_verify() {
     const AUTHOR_OK: BelongsToOf<Posts, Accounts> =
         BelongsToOf::new("author_ok", posts::Column::AccountId);
-    const GROUPS_OK: ManyToManyOf<Accounts, AccountGroups, Groups, String, String> =
+    const GROUPS_OK: ManyToManyOf<Accounts, AccountGroups, Groups, uuid::Uuid, uuid::Uuid> =
         ManyToManyOf::new(
             "groups_ok",
-            account_groups::Column::Username,
+            account_groups::Column::PublicId,
             account_groups::Column::GroupCode,
         )
-        .binding_key(accounts::Column::Username)
+        .binding_key(accounts::Column::PublicId)
         .target_binding_key(groups::Column::Code);
     let mut r = bound_registry(|_| {});
     r.add(Accounts::new()).add_association(GROUPS_OK);
@@ -797,7 +826,7 @@ fn belongs_to_with_another_target_type_added_with_add_association_panics() {
 fn many_to_many_with_another_join_table_type_added_with_add_association_panics() {
     const BAD: ManyToManyOf<Accounts, OtherAccountGroups, Groups> = ManyToManyOf::new(
         "bad",
-        account_groups::Column::Username,
+        account_groups::Column::PublicId,
         account_groups::Column::GroupCode,
     );
     let mut r = bound_registry(|_| {});

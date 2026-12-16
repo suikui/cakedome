@@ -53,7 +53,6 @@ pub(crate) fn row_id_of_value(value: Value) -> Option<RowId> {
     match value {
         Value::BigInt(Some(v)) => Some(RowId::Int(v)),
         Value::Uuid(Some(v)) => Some(RowId::Uuid(v)),
-        Value::String(Some(v)) => Some(RowId::Str(v.to_string())),
         _ => None,
     }
 }
