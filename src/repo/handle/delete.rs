@@ -54,6 +54,7 @@ where
         }
         guard.repo.before_delete(ctx, &model).await?;
         self.delete_dependents(ctx, &id, &model, purge).await?;
+        ctx.check_usable()?;
         match (spec.lifecycle, active) {
             (Lifecycle::SoftDelete, Some(is_active)) => {
                 let mut am = model.clone().into_active_model();

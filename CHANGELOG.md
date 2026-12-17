@@ -6,21 +6,52 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- `Registry::verify_keys`: checks on a connection that every string key column (a string primary
+  key, and the string columns of associations) compares and stores values exactly as Rust does,
+  and returns a `context::Connection` for `Context::new`. It reports all unusable columns at once
+  (`VerifyKeysError::Columns`), and runs no query when no string key is registered. Usable columns
+  are `VARCHAR` with the collation `utf8mb4_0900_bin` on MySQL, `varchar` or `text` with a
+  deterministic collation in a UTF-8 database on PostgreSQL, and a column with TEXT affinity
+  and the built-in `BINARY` collation on SQLite. SQLite primary keys and unique indexes must
+  also use `BINARY` for these columns.
+- Enable the `sqlite` feature for string keys on SQLite. It reads column metadata through
+  SQLite's native API. Other databases and registries without string keys do not need it.
+
 ### Changed
 
-- **Breaking**. Primary keys, foreign keys and association binding keys now use only `i64` or
-  `Uuid`. `RowKey` is sealed. `RowId` is non-exhaustive, like `KeyKind`. Include a wildcard arm
-  when matching either enum. JSON input treats primary keys as read-only on both create and
-  edit. Use `Repo::new_key` or a typed `insert` to supply application-assigned keys.
-- To migrate a string identifier, keep it as a unique business code. Add an integer or UUID
-  primary key and backfill referencing columns with the corresponding typed values before
-  switching associations. Update callers that pass string IDs, including `BasicIdentity::user`.
-  UUIDs still serialize as strings in JSON.
-
-### Removed
-
-- `RowKey for String`, `KeyKind::String`, `RowId::Str` and `From<String> for RowId`. Registration
-  no longer adds a uniqueness check for a client-supplied string primary key.
+- **Breaking**. A registry with a string key needs a verified connection: every read and write of
+  a Repo fails with the new `RepoError::UnverifiedKeys` on any other one. Before, a collation that
+  ignores case could leave children out of `contain`, and saving the list back with
+  `SaveStrategy::Replace` deleted them. To migrate, change the key columns to a usable definition,
+  call `registry.verify_keys(&db).await?` once per pool after `registry.verify()`, and pass the
+  result to `Context::new`. Registries with only `i64` and `Uuid` keys need no change.
+- **Breaking**. `Context::new` and `new_shared` take `impl Into<context::Connection>`. A
+  `DatabaseConnection` still works as it is.
+- **Breaking**. `RowKey` is sealed to `i64`, `Uuid` and `String`, and `RowId` is non-exhaustive,
+  like `KeyKind`. Include a wildcard arm when matching it.
+- **Breaking**. `Registry::add` panics for a `String` primary key with the column type `Text`.
+  Declare its length with `String(StringLen::N(n))`.
+- Rows inside an association no longer take a new string primary key from JSON (`read_only`),
+  also when the column is not named `id`. Use `Repo::new_key`.
+- Typed saves reject empty string keys with `required` and oversized ones with `max_length`
+  before checking references. A nullable foreign key may still be `None`. The same checks run
+  just before writing, since MySQL and PostgreSQL can silently truncate trailing spaces.
+- A string primary key assigned by `before_save` or `new_key` that already exists produces
+  the same `unique` field error as a key from the caller.
+- On PostgreSQL, a save, delete or `Transaction::commit` returns an error when a hook, an observer
+  or the application ignored a failed statement in its transaction, because PostgreSQL then commits
+  nothing. Run a statement whose error you want to ignore in a savepoint (`ctx.begin()`).
+- A transaction that the database ended (such as a deadlock on MySQL), or whose savepoint was
+  cancelled while it was being opened, refuses every later Repo operation and `commit`. Before,
+  later writes could be committed on their own and survive a `rollback`.
+- `touch` waits for a save or delete in progress on the same transaction, so it is not undone when
+  that one fails.
+- Single saves and deletes now read and write in one transaction, so on SQLite they can fail with
+  `database is locked` when another connection writes at the same time. Try them again.
+- `SaveStrategy::Replace` removes the missing children first, so it fails while a kept child still
+  refers to a removed one by a foreign key. Clear the reference in an earlier save.
 
 ## [0.2.0] - 2026-12-13
 

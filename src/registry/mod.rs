@@ -4,24 +4,28 @@
 
 mod config;
 mod entity_meta;
+mod string_keys;
 
 pub use crate::association::SaveStrategy;
 use crate::messages::Messages;
 pub use config::{FieldConfig, RepoConfig};
 pub use entity_meta::EntityMeta;
+pub(crate) use string_keys::StringKeys;
+pub use string_keys::{KeyColumnProblem, VerifyKeysError};
 
 use crate::repo::GuardedRepo;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use sea_orm::{EntityName, EntityTrait, PrimaryKeyTrait};
+use sea_orm::{DatabaseConnection, EntityName, EntityTrait, PrimaryKeyTrait};
 
 use crate::association::Association;
+use crate::context::Connection;
 use crate::defaults::DynamicDefault;
 use crate::key::{Key, KeyKind, RowKey};
-use crate::meta::{FieldMeta, TableRules, TableSpec, spec_for};
+use crate::meta::{FieldKind, FieldMeta, TableRules, TableSpec, spec_for};
 use crate::observer::ChangeObserver;
 use crate::repo::{Repo, TypedDecl, typed_decl_of};
 
@@ -56,6 +60,9 @@ struct Entry {
     /// The registered Repo type, compared by `verify` with the types of typed declarations.
     repo_type: RepoType,
     skipped_observers: Vec<&'static str>,
+    /// The DB table of the entity; the Repo name may differ.
+    schema_name: Option<String>,
+    table_name: &'static str,
 }
 
 /// The registry: entity type to registration. Built at startup, then read-only (shared by `Arc`
@@ -68,6 +75,8 @@ pub struct Registry {
     base_entity_labels: HashMap<String, String>,
     observers: Vec<Arc<dyn ChangeObserver>>,
     messages: Messages,
+    /// Built on first use and reset by `add`.
+    string_keys: OnceLock<Arc<StringKeys>>,
 }
 
 impl Registry {
@@ -102,6 +111,7 @@ impl Registry {
             base_entity_labels: to_map(entity_labels),
             observers: Vec::new(),
             messages: Messages::default(),
+            string_keys: OnceLock::new(),
         }
     }
 
@@ -139,6 +149,7 @@ impl Registry {
     /// registry.add(DefaultRepo::<master_colors::Entity>::new());
     /// ```
     pub fn add<R: GuardedRepo>(&mut self, repo: R) -> RepoConfig<'_, R::Entity> {
+        self.string_keys = OnceLock::new();
         let name = <R as Repo>::repo_name().to_string();
         if self.entries.values().any(|e| e.meta.name == name)
             && !self.entries.contains_key(&TypeId::of::<R::Entity>())
@@ -156,21 +167,44 @@ impl Registry {
                 key.as_str()
             );
         }
-        let meta = EntityMeta::new::<R::Entity>(
+        let mut meta = EntityMeta::new::<R::Entity>(
             &name,
             key,
             &*self.rules,
             &self.base_entity_labels,
             &self.base_labels,
         );
+        if key == KeyKind::String
+            && let Some(primary) = meta.fields.iter().find(|f| f.primary_key)
+            && !matches!(primary.kind, FieldKind::String { .. })
+        {
+            panic!(
+                "{name}: the primary key {} has type {}, but a string key needs a length (String(StringLen::N(n)))",
+                primary.name,
+                primary.kind.as_str()
+            );
+        }
+        // A string key is sent by the client, so a duplicate key becomes a 422 `unique` on the key
+        // column before the DB's primary key conflict (409). Kept in `own_uniques` across
+        // `table_spec`.
+        let mut own_uniques = Vec::new();
+        if key == KeyKind::String
+            && let Some(primary) = meta.fields.iter().find(|f| f.primary_key).map(|f| f.name)
+        {
+            meta.spec.uniques.push(vec![primary]);
+            own_uniques.push(vec![primary]);
+        }
+        let table = <R::Entity as Default>::default();
         let entry = Entry {
             meta,
             repo: Box::new(repo.clone()),
             dynamic_defaults: Vec::new(),
-            own_uniques: Vec::new(),
+            own_uniques,
             own_warn_duplicates: Vec::new(),
             repo_type: RepoType::of::<R>(),
             skipped_observers: Vec::new(),
+            schema_name: table.schema_name().map(str::to_string),
+            table_name: table.table_name(),
         };
         if self
             .entries
@@ -264,6 +298,8 @@ impl Registry {
     /// (`DynamicDefault::verify`), `skip_observer` names, and that the
     /// Repo types of typed declarations (including those added with `RepoConfig::add_association`)
     /// match the registered Repo types.
+    ///
+    /// It does not use the DB. With string keys, call `verify_keys` on the connection as well.
     pub fn verify(&self) {
         for full in self.entries.values() {
             let entry = &full.meta;
@@ -299,6 +335,55 @@ impl Registry {
                 }
             }
         }
+    }
+
+    /// Checks that the DB compares and stores the string keys as Rust does, and returns the
+    /// connection to pass to `Context::new`.
+    ///
+    /// Call it once per connection pool, after `verify`, and keep the result. While a registry has
+    /// string keys, every read and write on any other connection fails with
+    /// `RepoError::UnverifiedKeys`. Without string keys it runs no query.
+    ///
+    /// ```text
+    /// registry.verify();
+    /// let db = registry.verify_keys(&db).await?;
+    /// // For each request; `registry` is the same one, in an `Arc`.
+    /// let ctx = Context::new(identity, db.clone(), authz, registry.clone());
+    /// ```
+    ///
+    /// The string keys are the `String` primary keys and the string columns that associations join
+    /// on (foreign keys, also those of join tables, and the columns they point at). Accepted
+    /// columns:
+    ///
+    /// - MySQL: `VARCHAR` with the collation `utf8mb4_0900_bin`.
+    /// - PostgreSQL: `varchar` or `text` with a deterministic collation, in a UTF-8 database. A
+    ///   foreign key and the column it points at have the same collation, or one of them has the
+    ///   default one.
+    /// - SQLite: enable cakedome's `sqlite` feature. Use a type with TEXT affinity (such as
+    ///   `VARCHAR` or `TEXT`) and the built-in `BINARY` collation on both the column and its
+    ///   entries in primary keys and unique indexes. Do not override `BINARY` on the connection.
+    ///
+    /// On MySQL and PostgreSQL the column must also hold as many characters as the entity allows;
+    /// SQLite does not limit the length. All columns that are missing or not accepted are returned
+    /// together in `VerifyKeysError::Columns`.
+    ///
+    /// Check again after changing the columns or indexes.
+    pub async fn verify_keys(
+        &self,
+        db: &DatabaseConnection,
+    ) -> Result<Connection, VerifyKeysError> {
+        let keys = self.string_keys();
+        let problems = keys.problems(db).await?;
+        if problems.is_empty() {
+            Ok(Connection::verified(db.clone(), Arc::clone(keys)))
+        } else {
+            Err(VerifyKeysError::Columns(problems))
+        }
+    }
+
+    pub(crate) fn string_keys(&self) -> &Arc<StringKeys> {
+        self.string_keys
+            .get_or_init(|| Arc::new(StringKeys::of(self)))
     }
 
     /// Panics if the Repo type `R` declared by an association differs from the one registered for

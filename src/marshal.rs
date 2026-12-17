@@ -211,8 +211,8 @@ fn decimal_digits(s: &str) -> (usize, usize) {
 /// Converts JSON to an ActiveModel (first validation stage), checking every field before returning
 /// all errors.
 ///
-/// - Error codes: `unknown` for a missing or hidden column; `read_only` for a primary key,
-///   a managed column or a non-writable one; `required` for null in a NOT NULL
+/// - Error codes: `unknown` for a missing or hidden column; `read_only` for a primary key (except a
+///   string key on add), a managed column or a non-writable one; `required` for null in a NOT NULL
 ///   column (also an empty string there; for a nullable string it becomes NULL); `type` for a
 ///   wrong type.
 /// - Integers must be JSON integers in range. Dates are `YYYY-MM-DD`; datetimes are RFC 3339 with
@@ -222,8 +222,8 @@ fn decimal_digits(s: &str) -> (usize, usize) {
 ///   `precision - scale` (no rounding; trailing zeros do not count). `max_length` if a string
 ///   exceeds its length, or TEXT exceeds 65,535 bytes.
 /// - `Add` fills omitted columns with defaults (also non-writable ones) and reports `required` for
-///   writable NOT NULL columns without one; `Edit` leaves omitted columns `NotSet`. Primary keys
-///   are never taken from JSON.
+///   writable NOT NULL columns without one, but not for a primary key, which may still come from
+///   `Repo::new_key`; `Edit` leaves omitted columns `NotSet`.
 ///
 /// A value that does not match the column's Rust type becomes a `type_mismatch` error under key
 /// `""`; use `try_from_json` to keep that apart from input errors.
@@ -261,7 +261,10 @@ pub fn try_from_json<E: EntityTrait>(
             errors.add(key, "unknown", &messages.text("unknown", &[]));
             continue;
         };
-        if f.primary_key || f.managed || !writable(f) {
+        // A primary key is writable only as a string on add; other types come from new_key or the
+        // DB.
+        let writable_key = mode == WriteMode::Add && matches!(f.kind, FieldKind::String { .. });
+        if (f.primary_key && !writable_key) || f.managed || !writable(f) {
             errors.add(key, "read_only", &messages.text("read_only", &[]));
             continue;
         }
@@ -333,13 +336,8 @@ pub(crate) fn json_to_value(
     match f.kind {
         FieldKind::String { max_length } => {
             let s = value.as_str().ok_or_else(invalid)?;
-            if s.chars().count() > max_length as usize {
-                return Err(rejected(
-                    messages,
-                    "max_length",
-                    "max_length",
-                    params([("max", max_length.into()), ("unit", "chars".into())]),
-                ));
+            if let Some(too_long) = too_long(s, max_length, messages) {
+                return Err(too_long);
             }
             Ok(text_value(f, s))
         }
@@ -458,6 +456,18 @@ pub(crate) fn json_to_value(
     }
 }
 
+/// The `max_length` error of a string column, if `s` has more than `max_length` characters.
+pub(crate) fn too_long(s: &str, max_length: u32, messages: &Messages) -> Option<Rejected> {
+    (s.chars().count() > max_length as usize).then(|| {
+        rejected(
+            messages,
+            "max_length",
+            "max_length",
+            params([("max", max_length.into()), ("unit", "chars".into())]),
+        )
+    })
+}
+
 fn rejected(
     messages: &Messages,
     code: &'static str,
@@ -493,14 +503,19 @@ fn null_value(kind: FieldKind) -> Value {
 /// Returns the initial values of a new row: defaults or null, without managed, hidden and
 /// unreadable columns.
 ///
-/// Primary keys are generated and left out.
+/// A primary key is left out (it is generated), except a string one, which the input decides.
 pub fn defaults_json(
     fields: &[FieldMeta],
     readable: impl Fn(&FieldMeta) -> bool,
 ) -> Map<String, Json> {
     fields
         .iter()
-        .filter(|f| !f.primary_key && !f.managed && !f.hidden && readable(f))
+        .filter(|f| {
+            (!f.primary_key || matches!(f.kind, FieldKind::String { .. }))
+                && !f.managed
+                && !f.hidden
+                && readable(f)
+        })
         .map(|f| (f.name.to_string(), f.default.clone().unwrap_or(Json::Null)))
         .collect()
 }

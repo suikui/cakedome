@@ -64,6 +64,7 @@ pub(crate) async fn matching_by<R: GuardedRepo, K: RowKey>(
     ids: &[RowId],
     filter: Condition,
 ) -> Result<HashSet<RowId>, RepoError> {
+    ctx.check_usable()?;
     let ids: Vec<K> = ids.iter().filter_map(K::from_row_id).collect();
     if ids.is_empty() {
         return Ok(HashSet::new());
@@ -81,6 +82,7 @@ pub(crate) async fn binding_values<R: GuardedRepo>(
     column: ColumnOf<R>,
     ids: &[RowId],
 ) -> Result<HashMap<RowId, RowId>, RepoError> {
+    ctx.check_usable()?;
     let ids: Vec<Key<R>> = ids.iter().filter_map(Key::<R>::from_row_id).collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
@@ -104,6 +106,7 @@ pub(crate) async fn ids_where<R: GuardedRepo>(
     filter: Option<Condition>,
     include_deleted: bool,
 ) -> Result<Vec<RowId>, RepoError> {
+    ctx.check_usable()?;
     let column = column_named::<R::Entity>(column)
         .ok_or_else(|| DbErr::Custom(format!("column {column} does not exist")))?;
     let mut select = R::Entity::find().filter(column.eq(Value::from(value)));
@@ -129,6 +132,7 @@ pub(crate) async fn links_where<R: GuardedRepo>(
     other: &str,
     include_deleted: bool,
 ) -> Result<Vec<(RowId, RowId)>, RepoError> {
+    ctx.check_usable()?;
     let (Some(column), Some(other)) = (
         column_named::<R::Entity>(column),
         column_named::<R::Entity>(other),

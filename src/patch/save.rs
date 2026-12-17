@@ -287,7 +287,13 @@ where
             &input_fields,
             &rest,
             spec.mode,
-            |f| policy::table_writable::<E>(&access, f) && spec.read_only_column != Some(f.name),
+            |f| {
+                // In the row of an association `id` names an existing row, so a key sent for a new
+                // one could not be told from it.
+                !(f.primary_key && spec.association.is_some())
+                    && policy::table_writable::<E>(&access, f)
+                    && spec.read_only_column != Some(f.name)
+            },
             ctx.registry().messages(),
         )?;
         let mut parents: Vec<Box<dyn PreparedParent>> = Vec::new();

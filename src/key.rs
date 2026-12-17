@@ -15,20 +15,25 @@ use crate::repo::Repo;
 pub enum KeyKind {
     BigInteger,
     Uuid,
+    String,
 }
 
 mod sealed {
     pub trait Sealed {}
     impl Sealed for i64 {}
     impl Sealed for uuid::Uuid {}
+    impl Sealed for String {}
 }
 
-/// A primary or association key. Sealed to `i64` and `Uuid`.
+/// A primary or association key. Sealed to `i64`, `Uuid` and `String`.
+///
+/// A `String` is compared exactly, as Rust compares it, so its columns must do the same; see
+/// `Registry::verify_keys`.
 ///
 /// ```compile_fail
 /// use cakedome::key::RowKey;
 /// fn require_key<K: RowKey>() {}
-/// require_key::<String>();
+/// require_key::<i32>();
 /// ```
 pub trait RowKey:
     sealed::Sealed
@@ -46,13 +51,14 @@ pub trait RowKey:
 {
     const KIND: KeyKind;
 
-    /// Converts to JSON (`i64` as a number).
+    /// Converts to JSON (`i64` as a number, others as strings).
     fn to_json(&self) -> serde_json::Value;
-    /// Reads from JSON; `None` for a string or fraction given for `i64`, or out of range.
+    /// Reads from JSON; `None` for a string or fraction given for `i64`, or out of range, and for
+    /// a number or an empty string given for `String`.
     fn from_json(value: &serde_json::Value) -> Option<Self>;
-    /// Reads from a URL string.
+    /// Reads from a URL string; an empty one is not a key.
     fn parse(s: &str) -> Option<Self>;
-    /// Generates the key of a new row; `None` (the default) leaves it to the DB.
+    /// Generates the key of a new row; `None` (the default) leaves it to the DB or the caller.
     fn generate() -> Option<Self> {
         None
     }
@@ -95,6 +101,33 @@ impl RowKey for uuid::Uuid {
     }
 }
 
+impl RowKey for String {
+    const KIND: KeyKind = KeyKind::String;
+
+    fn to_json(&self) -> serde_json::Value {
+        self.clone().into()
+    }
+
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        Self::parse(value.as_str()?)
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        (!s.is_empty()).then(|| s.to_string())
+    }
+
+    fn into_row_id(self) -> RowId {
+        RowId::Str(self)
+    }
+
+    fn from_row_id(id: &RowId) -> Option<Self> {
+        match id {
+            RowId::Str(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+}
+
 impl RowKey for i64 {
     const KIND: KeyKind = KeyKind::BigInteger;
 
@@ -128,6 +161,7 @@ impl KeyKind {
         match self {
             KeyKind::BigInteger => "big_integer",
             KeyKind::Uuid => "uuid",
+            KeyKind::String => "string",
         }
     }
 }
@@ -138,14 +172,16 @@ impl KeyKind {
 pub enum RowId {
     Int(i64),
     Uuid(uuid::Uuid),
+    Str(String),
 }
 
 impl RowId {
-    /// Converts to JSON (integers as numbers, UUIDs as strings).
+    /// Converts to JSON (integers as numbers, others as strings).
     pub fn to_json(&self) -> serde_json::Value {
         match self {
             RowId::Int(v) => (*v).into(),
             RowId::Uuid(v) => v.to_string().into(),
+            RowId::Str(v) => v.clone().into(),
         }
     }
 }
@@ -155,6 +191,7 @@ impl fmt::Display for RowId {
         match self {
             RowId::Int(v) => write!(f, "{v}"),
             RowId::Uuid(v) => write!(f, "{v}"),
+            RowId::Str(v) => f.write_str(v),
         }
     }
 }
@@ -166,6 +203,7 @@ impl From<&RowId> for sea_orm::Value {
         match id {
             RowId::Int(v) => (*v).into(),
             RowId::Uuid(v) => (*v).into(),
+            RowId::Str(v) => v.clone().into(),
         }
     }
 }
@@ -173,6 +211,12 @@ impl From<&RowId> for sea_orm::Value {
 impl From<i64> for RowId {
     fn from(v: i64) -> Self {
         RowId::Int(v)
+    }
+}
+
+impl From<String> for RowId {
+    fn from(v: String) -> Self {
+        RowId::Str(v)
     }
 }
 

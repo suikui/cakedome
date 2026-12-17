@@ -56,12 +56,13 @@ pub fn repo_of<R: GuardedRepo>(config: &RepoConfig<'_, R::Entity>) -> Arc<R> {
     config.repo_of::<R>()
 }
 
-/// The response determines which action the schema checks.
+/// What a layer answers with the schema: decides the action checked and whether a string primary
+/// key is enterable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaUsage {
     /// Existing rows and lists; checks `can(View)`.
     Read,
-    /// The form of a new row; checks `can(Add)`.
+    /// The form of a new row; checks `can(Add)` and makes a string primary key enterable.
     New,
     /// The response of an add; checks `can(Add)`.
     AfterAdd,
@@ -109,5 +110,5 @@ pub async fn schema_for_response<R: GuardedRepo>(
             relations.push(relation.clone());
         }
     }
-    build_schema::<R>(ctx, &relations).await
+    build_schema::<R>(ctx, usage == SchemaUsage::New, &relations).await
 }

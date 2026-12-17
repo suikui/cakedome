@@ -13,7 +13,7 @@
 ## 特徴
 
 - **読み書きは、必ず Policy を通ります。** `TablePolicy` は、操作をしてよいか（`can`）、どの行を見たり変えたりできるか（`scope`）、どの列を読み書きできるか（`columns`）を決めます。`EntityPolicy` は、行の値を見て、その行を追加・変更・削除してよいかを決めます。`ctx.repo::<R>()` で行う読み書きは、Policy を省けません。省けるのは、`unchecked()` と明示して作ったハンドル（シードやバッチ用）だけです。
-- **キー。** 主キーは `i64` または `Uuid` の1列です。外部キーとその参照先（`binding_key` を含む）には同じ型を使います。国コードなどは一意制約のある文字列の列に保存できます。
+- **キー。** 主キーは `i64`・`Uuid`・`String` のどれかの1列です。外部キーとその参照先（`binding_key` を含む）には同じ型を使います。文字列のキーは完全一致で比べるので、`Registry::verify_keys` で、キーの列が同じ比べ方をするかを接続ごとに検査します（MySQL では、照合順序が `utf8mb4_0900_bin` の `VARCHAR`）。SQLite で文字列キーを使う場合は、cakedome の `sqlite` feature を有効にし、列と主キー・一意索引の該当列に組み込みの `BINARY` を使います。
 - **型付きの関連。** `BelongsToOf`・`HasManyOf`・`HasOneOf`・`ManyToManyOf` を、型付きの列で定数として宣言します。外部キーを間違えるとコンパイルが通りません。関連ごとに `IN` の1回のクエリで読み（`load`・`contain`）、関連をまたいで絞り込み、入れ子の行を保存します（`save_with`・`link`・`unlink`）。
 - **テーブルの扱い方。** 論理削除・有効フラグを持つマスタ・物理削除を、アプリのテーブルの規則で決めます。作成日時と更新日時は cakedome が入れます。
 - **JSON の入出力。** リクエストの値を ActiveModel にし、検証のエラーをコードと値（`required`、`max_length {max}` など）で返します。行は、Policy で読める列だけの JSON にします。既定の文言は英語で、表を渡せば訳せます。
@@ -147,7 +147,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 ## DB ごとの注意
 
 - MySQL では、日時の列を `DATETIME(6)` にしてください。`TIMESTAMP`・`DATETIME` は秒に丸めるので、楽観ロックが効かなくなります。
-- SQLite には行のロックがありません。同時の `save_if_unmodified` は、`Conflict` ではなく `database is locked` で失敗します。先の保存を上書きはしません。
+- SQLite には行のロックがありません。同時の `save_if_unmodified` は、`Conflict` ではなく `database is locked` で失敗します。先の保存を上書きはしません。ほかの保存・削除も、別の接続が同時に書くと同じエラーになることがあります。もう一度実行してください。
 
 ## 開発
 

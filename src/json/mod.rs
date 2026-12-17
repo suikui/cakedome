@@ -150,6 +150,7 @@ where
         }
         let mut readable: HashMap<&'static str, HashSet<Key<R>>> = HashMap::new();
         if !scoped.is_empty() && !ids.is_empty() {
+            ctx.check_usable()?;
             for (name, condition) in scoped {
                 let rows = E::find()
                     .filter(primary_column::<R>().is_in(ids.iter().cloned()))

@@ -1,7 +1,8 @@
 //! `Repo`, the trait that bundles an Entity's configuration, Policy and validation, and
 //! `RepoHandle`, which applies the Policy to reads and writes.
 //!
-//! Supported Entities have a single-column primary key of type `i64` or `Uuid`.
+//! Supported Entities have a single-column primary key of type `i64`, `Uuid` or `String`. With
+//! string keys, the connection must be one that `Registry::verify_keys` returned.
 
 mod before_find;
 mod chunks;
@@ -69,6 +70,11 @@ pub enum RepoError {
     Duplicate,
     #[error(transparent)]
     Db(DbErr),
+    /// The registry has string keys, and the connection was not checked by its `verify_keys`.
+    #[error(
+        "the registry has string keys, so pass the connection returned by its Registry::verify_keys to Context::new"
+    )]
+    UnverifiedKeys,
     /// `before_find` read the same Entity again.
     #[error("before_find read the same entity again: {0}")]
     BeforeFindReentered(String),
@@ -235,7 +241,8 @@ pub trait Repo: Send + Sync + 'static {
     }
 
     /// Returns the primary key of a new row. Defaults to the type's default: `None` for `i64`
-    /// (AUTO_INCREMENT), a v7 UUID for `Uuid`.
+    /// (AUTO_INCREMENT), a v7 UUID for `Uuid`, `None` for `String` (the caller must supply it;
+    /// otherwise the save fails with `required`).
     fn new_key(&self) -> Option<Key<Self>>
     where
         Self: Sized,
@@ -308,6 +315,9 @@ pub trait Repo: Send + Sync + 'static {
     /// `before` is the row before the save (`None` on insert). `Err` is returned to the caller and
     /// rolls back the save's transaction (a savepoint inside one), children included, so nothing
     /// is left. Called also when `unchecked`.
+    ///
+    /// The hook always runs in a transaction, so see `Context::conn` before ignoring the error of a
+    /// statement.
     async fn after_save(
         &self,
         _ctx: &Context,

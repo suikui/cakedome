@@ -387,11 +387,32 @@ fn many_to_many_target_value_type_that_does_not_match_panics() {
 }
 
 #[test]
+fn string_binding_keys_are_accepted_on_both_sides_of_a_join() {
+    const BY_NAME: BelongsToOf<Posts, Accounts, String> =
+        BelongsToOf::new("by_name", posts::Column::Title).binding_key(accounts::Column::Username);
+    const TITLED: HasManyOf<Accounts, Posts, String> =
+        HasManyOf::new("titled", posts::Column::Title).binding_key(accounts::Column::Username);
+    // `accounts` stands in for a join table.
+    const LABELS: ManyToManyOf<Posts, Accounts, Groups, String, String> = ManyToManyOf::new(
+        "labels",
+        accounts::Column::Username,
+        accounts::Column::Username,
+    )
+    .binding_key(posts::Column::Title)
+    .target_binding_key(groups::Column::Label);
+    let r = bound_registry(|r| {
+        r.add(Accounts::new()).association(TITLED);
+        r.add(Posts::new()).association(BY_NAME).association(LABELS);
+    });
+    r.verify();
+}
+
+#[test]
 #[should_panic(
-    expected = "bindingKey column accounts.username has type string, which is not usable as a key"
+    expected = "posts.account_id: foreign key column type big_integer does not match bindingKey column accounts.username of type string"
 )]
-fn a_string_binding_key_is_rejected() {
-    const BAD: BelongsToOf<Posts, Accounts> =
+fn an_integer_foreign_key_to_a_string_binding_key_panics() {
+    const BAD: BelongsToOf<Posts, Accounts, String> =
         BelongsToOf::new("bad", posts::Column::AccountId).binding_key(accounts::Column::Username);
     bound_registry(|r| {
         r.add(Accounts::new());
@@ -402,20 +423,15 @@ fn a_string_binding_key_is_rejected() {
 
 #[test]
 #[should_panic(
-    expected = "bindingKey column groups.label has type string, which is not usable as a key"
+    expected = "bindingKey column products.memo has type text, which is not usable as a key (big_integer, uuid, string)"
 )]
-fn a_string_target_binding_key_is_rejected() {
-    const BAD: ManyToManyOf<Accounts, AccountGroups, Groups, uuid::Uuid, i64> = ManyToManyOf::new(
-        "bad",
-        account_groups::Column::PublicId,
-        account_groups::Column::GroupCode,
-    )
-    .binding_key(accounts::Column::PublicId)
-    .target_binding_key(groups::Column::Label);
-    bound_registry(|r| {
-        r.add(Accounts::new()).association(BAD);
-    })
-    .verify();
+fn a_text_binding_key_is_rejected() {
+    const BAD: BelongsToOf<Lines, Products, String> =
+        BelongsToOf::new("bad", lines::Column::Name).binding_key(products::Column::Memo);
+    let mut r = common::registry();
+    r.add(Products::new());
+    r.add(Lines::new()).association(BAD);
+    r.verify();
 }
 
 // ---- RepoConfig settings ----

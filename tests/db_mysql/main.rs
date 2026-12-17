@@ -72,8 +72,12 @@ mod row_lock;
 mod save_associations;
 #[path = "../db/schema.rs"]
 mod schema;
+#[path = "../db/string_keys.rs"]
+mod string_keys;
 #[path = "../db/target_ops.rs"]
 mod target_ops;
+#[path = "../db/transactions.rs"]
+mod transactions;
 #[path = "../db/unique_and_warnings.rs"]
 mod unique_and_warnings;
 #[path = "../db/unordered_links.rs"]
