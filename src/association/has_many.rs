@@ -1,5 +1,5 @@
 use crate::repo::GuardedRepo;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, ModelTrait, Value};
@@ -18,7 +18,8 @@ use crate::repo::{Repo, RepoEntity, RepoError, SaveSource};
 /// How a hasMany saves the children sent in the body. Without one, children are not saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveStrategy {
-    /// The sent list is authoritative: missing children are removed, new ones are added.
+    /// The sent list is authoritative: missing children are removed, new ones are added. The
+    /// missing children are removed first, then the sent ones are saved in order.
     Replace,
     /// Adds and updates the sent children; never removes any.
     Append,
@@ -124,12 +125,66 @@ where
             Vec::new()
         };
         let positions = positions_of::<R>(&current);
+        let not_found = |index: usize, errors: &mut FieldErrors| {
+            errors.add(
+                &format!("{}.id", row_prefix(&name, index, single)),
+                "not_found",
+                &tx.registry().messages().text("not_found", &[]),
+            );
+        };
+        let removal = RemoveSpec {
+            name: &name,
+            column: &column,
+            dependent,
+            cascade_callbacks,
+            replace_rule: save == SaveStrategy::Replace,
+        };
         let mut changed = false;
-        let mut sent: HashSet<Key<R>> = HashSet::new();
+        if save == SaveStrategy::Replace {
+            let mut failed = FieldErrors::default();
+            let mut sent: HashMap<&Key<R>, usize> = HashMap::new();
+            for row in &rows {
+                match &row.id {
+                    Some(id) if positions.contains_key(id) => {
+                        sent.insert(id, row.index);
+                    }
+                    Some(_) => not_found(row.index, &mut failed),
+                    None => {}
+                }
+            }
+            if !failed.is_empty() {
+                errors.merge(failed);
+                return Ok(false);
+            }
+            // Removed before the saves, so a sent row can take over a removed row's unique value.
+            let deletes: Vec<Key<R>> = current
+                .iter()
+                .filter_map(row_key::<R>)
+                .filter(|id| !sent.contains_key(id))
+                .collect();
+            changed =
+                remove_children::<R, E>(tx, unchecked, &removal, deletes, &current, &mut failed)
+                    .await?;
+            if changed && failed.is_empty() && !sent.is_empty() {
+                // A removal hook or trigger can move a sibling or take it out of the filter.
+                // Recheck membership before any saves, keeping the original values for dirty checks.
+                let remaining =
+                    current_children::<R>(tx, unchecked, fk, &parent_id, &filter).await?;
+                for id in remaining.iter().filter_map(row_key::<R>) {
+                    sent.remove(&id);
+                }
+                for index in sent.into_values() {
+                    not_found(index, &mut failed);
+                }
+            }
+            if !failed.is_empty() {
+                errors.merge(failed);
+                return Ok(changed);
+            }
+        }
         let mut marked: Vec<Key<R>> = Vec::new();
         for (position, row) in rows.into_iter().enumerate() {
             let prefix = row_prefix(&name, row.index, single);
-            let key = |field: &str| format!("{prefix}.{field}");
             let number = <i32 as TryFrom<usize>>::try_from(position + 1).unwrap_or(i32::MAX);
             let (parents, prepared) = (row.parents, row.prepared);
             let adding = row.id.is_none();
@@ -150,14 +205,9 @@ where
                         None
                     };
                     let Some(now) = in_current.or(fetched.as_ref()) else {
-                        errors.add(
-                            &key("id"),
-                            "not_found",
-                            &tx.registry().messages().text("not_found", &[]),
-                        );
+                        not_found(row.index, errors);
                         continue;
                     };
-                    sent.insert(id.clone());
                     if row.delete {
                         marked.push(id);
                         continue;
@@ -194,32 +244,11 @@ where
                 Err(e) => return Err(e),
             }
         }
-        let deletes: Vec<Key<R>> = match save {
-            SaveStrategy::Replace => current
-                .iter()
-                .filter_map(row_key::<R>)
-                .filter(|id| !sent.contains(id))
-                .collect(),
-            SaveStrategy::AppendWithDelete => marked,
-            SaveStrategy::Append => Vec::new(),
-        };
-        let rule = save == SaveStrategy::Replace;
-        remove_children::<R, E>(
-            tx,
-            unchecked,
-            RemoveSpec {
-                name: &name,
-                column: &column,
-                dependent,
-                cascade_callbacks,
-                replace_rule: rule,
-            },
-            deletes,
-            &current,
-            errors,
-            changed,
-        )
-        .await
+        if save == SaveStrategy::AppendWithDelete {
+            changed |=
+                remove_children::<R, E>(tx, unchecked, &removal, marked, &current, errors).await?;
+        }
+        Ok(changed)
     }
 }
 
@@ -234,15 +263,14 @@ pub(crate) struct RemoveSpec<'a> {
 }
 
 /// Removes the children `deletes` per `replace_rule`; `current` supplies the NULL value type.
-/// Returns true if `changed` was already true or anything was removed.
+/// Returns whether anything was removed.
 pub(crate) async fn remove_children<R, E>(
     tx: &Context,
     unchecked: bool,
-    spec: RemoveSpec<'_>,
+    spec: &RemoveSpec<'_>,
     deletes: Vec<Key<R>>,
     current: &[E::Model],
     errors: &mut FieldErrors,
-    mut changed: bool,
 ) -> Result<bool, RepoError>
 where
     R: GuardedRepo<Entity = E>,
@@ -254,7 +282,7 @@ where
         dependent,
         cascade_callbacks,
         replace_rule,
-    } = spec;
+    } = *spec;
     let fk = column_named::<E>(column)
         .ok_or_else(|| DbErr::Custom(format!("foreign key column {column} does not exist")))?;
     let pk = primary_column::<R>();
@@ -267,7 +295,7 @@ where
         .is_some_and(|f| f.nullable);
     let nullify = replace_rule && !dependent && nullable;
     if deletes.is_empty() {
-        return Ok(changed);
+        return Ok(false);
     }
     if replace_rule && !cascade_callbacks {
         let ids: Vec<RowId> = deletes.into_iter().map(RowKey::into_row_id).collect();
@@ -278,6 +306,7 @@ where
         }
         return Ok(true);
     }
+    let mut changed = false;
     let positions = if nullify {
         positions_of::<R>(current)
     } else {
@@ -378,7 +407,7 @@ where
         remove_children::<R, E>(
             tx,
             unchecked,
-            RemoveSpec {
+            &RemoveSpec {
                 name: &name,
                 column: &column,
                 dependent,
@@ -388,7 +417,6 @@ where
             doomed,
             &current,
             errors,
-            false,
         )
         .await
     }

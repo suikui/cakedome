@@ -34,6 +34,7 @@ mod read;
 mod relation_aggregates;
 mod relation_queries;
 mod relations;
+mod replace_order;
 mod save_associations;
 mod schema;
 mod sqlite_only;
