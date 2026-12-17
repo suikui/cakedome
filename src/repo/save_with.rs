@@ -321,9 +321,10 @@ where
         self
     }
 
-    /// hasMany: the rows sent are authoritative. Rows with a primary key are updated, others
-    /// inserted, and current children not sent are deleted. The order column, if any, is
-    /// renumbered from 1 in the order sent. Rows are plain `ActiveModel`s.
+    /// hasMany: first detach children not sent by setting their foreign key to NULL if it is
+    /// nullable and the association is not `dependent`, or delete them otherwise. Then save the
+    /// supplied `ActiveModel`s in order, updating rows with a primary key and inserting the rest.
+    /// The order column, if any, is renumbered from 1 in the order sent.
     pub fn replace<T: GuardedRepo, K: RowKey>(
         self,
         association: HasManyOf<R, T, K>,

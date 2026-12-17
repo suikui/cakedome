@@ -64,6 +64,8 @@ mod relation_aggregates;
 mod relation_queries;
 #[path = "../db/relations.rs"]
 mod relations;
+#[path = "../db/replace_order.rs"]
+mod replace_order;
 mod row_lock;
 #[path = "../db/save_associations.rs"]
 mod save_associations;

@@ -112,8 +112,9 @@ where
     /// Replaces the parent's hasMany children with `rows`, whatever the declaration's save mode.
     ///
     /// Children not in `rows` get a NULL foreign key if it is nullable and not `dependent`, and are
-    /// deleted otherwise. Like `link`, the parent's save hooks do not run; its `modified` advances
-    /// when children change. `save_with(..).replace(..)` runs them.
+    /// deleted otherwise. They are removed first, then `rows` are saved in order. Like `link`, the
+    /// parent's save hooks do not run; its `modified` advances when children change.
+    /// `save_with(..).replace(..)` runs them.
     pub async fn replace<C: GuardedRepo, K: RowKey>(
         &self,
         association: HasManyOf<R, C, K>,
