@@ -264,16 +264,23 @@ where
     ///
     /// Runs in one transaction (a savepoint inside one), so an `Err` from `after_save` or an
     /// observer leaves no change. A failed save inside a transaction rolls back only its
-    /// savepoint, and the outer transaction can go on.
+    /// savepoint, and the outer transaction can go on unless it was lost (see `Context::begin`).
+    ///
+    /// On SQLite the write follows the reads, so if another connection writes in between, the save
+    /// fails at once with `Db` (`database is locked`) instead of waiting. Retry it, or the whole
+    /// transaction it is in.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_without_transaction(am).await;
         tx.finish(result).await
     }
 
-    /// Inserts a row even with a caller-supplied primary key. When the key is `NotSet`,
-    /// `new_key` or the database supplies it.
-    /// Like the insert path of `save`, this runs in one transaction.
+    /// Inserts a row even with a caller-supplied primary key, such as a string one. When the key
+    /// is `NotSet`, `new_key` or AUTO_INCREMENT supplies it; without either it is `required`.
+    /// String keys must be nonempty (`required`) and fit their declared length (`max_length`).
+    /// A string primary key already in use is a `unique` validation error, including a key
+    /// supplied by `new_key`. A concurrent insert after the check may still cause `Duplicate`.
+    /// Like the insert path of `save`, this runs in one transaction; see `save` for its failures.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_row(am, None, true).await;
@@ -383,6 +390,10 @@ where
         };
         let mut am = before.into_active_model();
         am.try_set(modified, Value::from(clock::now()))?;
+        // Otherwise a failing save running at the same time would roll this back with its savepoint.
+        // Locked after the Policy and `before_find`, which may save through the same Context.
+        let _guard = self.ctx.lock_writes().await;
+        self.ctx.check_usable()?;
         Ok(am.update(&self.ctx.conn()).await?)
     }
 
@@ -400,8 +411,9 @@ where
     ///
     /// Runs in one transaction (a savepoint inside one) with the dependent children, so an `Err`
     /// from `after_delete` or an observer leaves no change. A failed delete inside a transaction
-    /// rolls back only its savepoint, and the outer transaction can go on. Commit hooks run after
-    /// the outermost commit.
+    /// rolls back only its savepoint, and the outer transaction can go on unless it was lost (see
+    /// `Context::begin`). On SQLite it can fail like `save`. Commit hooks run after the outermost
+    /// commit.
     pub async fn delete(&self, id: Key<R>) -> Result<(), RepoError> {
         let tx = self.ctx.begin_write().await?;
         let result = self
@@ -417,7 +429,7 @@ where
     /// Checks run as in `delete` (`can(Delete)`, `scope(Delete)` and `before_find`, `can_delete`),
     /// but without the active-flag filter. Dependent children and join rows are purged too,
     /// including deactivated ones. Delete hooks and observers run with `ChangeKind::Delete`. Runs
-    /// in one transaction as `delete`.
+    /// in one transaction as `delete`; see `save` for its failures.
     pub async fn purge(&self, id: Key<R>) -> Result<(), RepoError> {
         let tx = self.ctx.begin_write().await?;
         let result = self

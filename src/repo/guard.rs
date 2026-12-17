@@ -78,14 +78,15 @@ pub(super) fn registered<R: GuardedRepo>(ctx: &Context) -> Result<Arc<R>, RepoEr
         .ok_or_else(|| RepoError::NotRegistered(<R as super::Repo>::repo_name().to_string()))
 }
 
-// Not registered fails with `NotRegistered` even when unchecked, without marking.
-// Unchecked skips `can` but still marks.
+// Not registered fails with `NotRegistered`, and an unusable connection with the error of
+// `check_usable`, even when unchecked, without marking. Unchecked skips `can` but still marks.
 pub(super) async fn authorize<R: GuardedRepo>(
     ctx: &Context,
     action: Action,
     unchecked: bool,
 ) -> Result<Guard<R>, RepoError> {
     let repo = registered::<R>(ctx)?;
+    ctx.check_usable()?;
     if !unchecked && !resolve::can(ctx, &*repo, action).await? {
         return Err(if ctx.identity().is_authenticated() {
             RepoError::Forbidden

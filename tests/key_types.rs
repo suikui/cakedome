@@ -129,6 +129,22 @@ mod auto_uuid {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod text_key {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "text_key")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
+        pub id: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 type Docs = DefaultRepo<docs::Entity>;
 type Countries = DefaultRepo<countries::Entity>;
 type Orders = DefaultRepo<orders::Entity>;
@@ -583,4 +599,13 @@ fn many_to_many_join_foreign_key_type_mismatch_panics() {
 fn auto_increment_on_non_integer_key_panics() {
     let mut r = Registry::new(common::TestRules, &[], &[]);
     r.add(DefaultRepo::<auto_uuid::Entity>::new());
+}
+
+#[test]
+#[should_panic(
+    expected = "text_key: the primary key id has type text, but a string key needs a length"
+)]
+fn a_text_primary_key_panics() {
+    let mut r = Registry::new(common::TestRules, &[], &[]);
+    r.add(DefaultRepo::<text_key::Entity>::new());
 }

@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use self::field::mark_references;
+use self::field::{field_schemas_for, mark_references};
 use self::permission::permissions_of;
 use self::relation::relation_schema;
 use crate::association::{Association, Loadable, registered};
@@ -57,7 +57,7 @@ pub struct EntityInfo {
     pub label: String,
     #[serde(rename = "displayField")]
     pub display_field: String,
-    /// The kind of the primary key (`big_integer` or `uuid`).
+    /// The kind of the primary key (`big_integer`, `uuid` or `string`).
     pub key: &'static str,
 }
 
@@ -191,7 +191,8 @@ impl<'c, R: GuardedRepo> RepoHandle<'c, R> {
         self.schema_builder(false)
     }
 
-    /// Starts the schema of a new row; `build` checks `can(Add)`.
+    /// Starts the schema of a new row; `build` checks `can(Add)`, and a string primary key is
+    /// enterable.
     ///
     /// Follows the Identity like `schema`.
     pub fn new_schema(&self) -> SchemaBuilder<'c, R> {
@@ -264,7 +265,7 @@ impl<'c, R: GuardedRepo> SchemaBuilder<'c, R> {
                 relations
             }
         };
-        build_schema::<R>(ctx, &relations).await
+        build_schema::<R>(ctx, self.adding, &relations).await
     }
 }
 
@@ -282,9 +283,11 @@ fn not_registered<R: GuardedRepo>() -> RepoError {
 /// Builds the schema of `R` with `relations` as its associations; no action is checked here.
 ///
 /// Field access and `permissions` follow the `TablePolicy`. A foreign key field gets `ref` when its
-/// association is usable, whether contained or not.
+/// association is usable, whether contained or not. `adding` makes a string primary key
+/// enterable.
 pub(crate) async fn build_schema<R: GuardedRepo>(
     ctx: &Context,
+    adding: bool,
     relations: &[Arc<dyn Association>],
 ) -> Result<Schema, RepoError> {
     let meta = ctx
@@ -292,7 +295,8 @@ pub(crate) async fn build_schema<R: GuardedRepo>(
         .meta_of::<R::Entity>()
         .ok_or_else(not_registered::<R>)?;
     let access = ctx.repo::<R>().columns().await?;
-    let mut fields = field_schemas(
+    let mut fields = field_schemas_for(
+        adding,
         &meta.fields,
         |f| table_readable::<R::Entity>(&access, f),
         |f| table_writable::<R::Entity>(&access, f),

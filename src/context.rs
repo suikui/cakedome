@@ -2,14 +2,16 @@
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::ops::Deref;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    DatabaseConnection, DatabaseConnectionType, DatabaseExecutor, DatabaseTransaction, DbBackend,
-    DbErr, EntityTrait, IsolationLevel, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseConnectionType, DatabaseExecutor,
+    DatabaseTransaction, DbBackend, DbErr, EntityTrait, IsolationLevel, TransactionTrait,
 };
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -17,7 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use crate::marshal::WriteMode;
 use crate::policy::resolve::PolicyCache;
 use crate::policy::{AuthzMark, Identity};
-use crate::registry::Registry;
+use crate::registry::{Registry, StringKeys};
 use crate::repo::{GuardedRepo, Repo, RepoError, RepoHandle};
 
 #[async_trait]
@@ -54,13 +56,77 @@ impl<R: Repo> Deferred for DeleteCommit<R> {
 
 type Pending = Arc<Mutex<Vec<Box<dyn Deferred>>>>;
 
+/// The connection of a `Context`: a plain `DatabaseConnection`, or one that
+/// `Registry::verify_keys` has checked.
+///
+/// A registry with string keys refuses every read and write on a plain one
+/// (`RepoError::UnverifiedKeys`). Cheap to clone, like `DatabaseConnection`.
+#[derive(Clone)]
+pub struct Connection {
+    db: DatabaseConnection,
+    keys: Option<Arc<StringKeys>>,
+}
+
+impl Connection {
+    /// Returns the connection itself.
+    pub fn db(&self) -> &DatabaseConnection {
+        &self.db
+    }
+
+    pub(crate) fn verified(db: DatabaseConnection, keys: Arc<StringKeys>) -> Self {
+        Self {
+            db,
+            keys: Some(keys),
+        }
+    }
+}
+
+impl From<DatabaseConnection> for Connection {
+    fn from(db: DatabaseConnection) -> Self {
+        Self { db, keys: None }
+    }
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("db", &self.db)
+            .field("verified", &self.keys.is_some())
+            .finish()
+    }
+}
+
 enum Conn {
     Pool(DatabaseConnection),
     /// A transaction; every operation uses the same connection until commit or rollback.
     Tx {
         tx: DatabaseTransaction,
         writes: Arc<AsyncMutex<()>>,
+        /// The database no longer holds the whole transaction. Shared by all its levels.
+        lost: Arc<AtomicBool>,
     },
+}
+
+/// Sets `lost` when dropped before `done`, as a cancelled future is only seen by its drop.
+struct LostUnlessDone<'a> {
+    lost: &'a AtomicBool,
+    done: bool,
+}
+
+impl Drop for LostUnlessDone<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.lost.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Returns the error of an aborted PostgreSQL transaction; other databases have no such state.
+async fn check_not_aborted(tx: &DatabaseTransaction) -> Result<(), DbErr> {
+    if tx.get_database_backend() == DbBackend::Postgres {
+        tx.execute_unprepared("SELECT 1").await?;
+    }
+    Ok(())
 }
 
 /// Holds the identity, connection, authz mark and registry that Repo operations need.
@@ -71,6 +137,8 @@ pub struct Context {
     conn: Conn,
     /// The connection outside any transaction, used for the Context of after-commit hooks.
     pool: DatabaseConnection,
+    /// The string keys `Registry::verify_keys` checked on the connection.
+    verified_keys: Option<Arc<StringKeys>>,
     /// Hooks to run after commit; `None` for a pool, where they run right after the save.
     pending: Option<Pending>,
     authz: AuthzMark,
@@ -82,9 +150,12 @@ pub struct Context {
 
 impl Context {
     /// Creates a Context on a connection pool.
+    ///
+    /// `db` is a `DatabaseConnection`, or the `Connection` that `Registry::verify_keys` returned,
+    /// which a registry with string keys needs.
     pub fn new(
         identity: impl Identity,
-        db: DatabaseConnection,
+        db: impl Into<Connection>,
         authz: AuthzMark,
         registry: Arc<Registry>,
     ) -> Self {
@@ -94,14 +165,16 @@ impl Context {
     /// Like `new`, from an `Arc<dyn Identity>`.
     pub fn new_shared(
         identity: Arc<dyn Identity>,
-        db: DatabaseConnection,
+        db: impl Into<Connection>,
         authz: AuthzMark,
         registry: Arc<Registry>,
     ) -> Self {
+        let Connection { db, keys } = db.into();
         Self {
             identity,
             conn: Conn::Pool(db.clone()),
             pool: db,
+            verified_keys: keys,
             pending: None,
             authz,
             registry,
@@ -139,6 +212,9 @@ impl Context {
     }
 
     /// Returns the connection (pool or transaction) that Repo operations use.
+    ///
+    /// On PostgreSQL a failed statement makes the whole transaction unusable. To ignore its error,
+    /// run it inside a savepoint from `begin`.
     pub fn conn(&self) -> DatabaseExecutor<'_> {
         match &self.conn {
             Conn::Pool(db) => DatabaseExecutor::Connection(db),
@@ -151,9 +227,17 @@ impl Context {
     /// Identity, authz mark and registry are inherited. Dropping the `Transaction` without
     /// `commit` rolls back, including an early return through `?`.
     ///
-    /// Concurrent Repo saves and deletes on the same transaction run one at a time.
+    /// Concurrent Repo saves, deletes and `touch` calls on the same transaction run one at a time.
     /// Hooks can save through the Context they receive. When managing savepoints
     /// explicitly, use the innermost transaction until it commits or rolls back.
+    ///
+    /// Reads do not wait for them. Await saves and reads one after another: dropping an unfinished
+    /// future that reads while another saves can panic, and can return the connection to the pool
+    /// with its transaction still open.
+    ///
+    /// Once a save or delete finds that the database ended the transaction (such as a MySQL
+    /// deadlock), or is cancelled while it opens its savepoint, the transaction is lost: later Repo
+    /// operations and `commit` return an `Err`. Roll back and start over.
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
@@ -162,18 +246,31 @@ impl Context {
     /// tx.commit().await?;
     /// ```
     pub async fn begin(&self) -> Result<Transaction, DbErr> {
-        let tx = self.conn().begin().await?;
-        Ok(self.transaction(tx))
+        let Conn::Tx { tx, lost, .. } = &self.conn else {
+            let tx = self.conn().begin().await?;
+            return Ok(self.transaction(tx, Arc::default()));
+        };
+        self.check_not_lost()?;
+        // SeaORM rolls back one level too many if the savepoint fails, so stop before it.
+        check_not_aborted(tx).await?;
+        let mut opening = LostUnlessDone { lost, done: false };
+        let savepoint = tx.begin().await?;
+        opening.done = true;
+        Ok(self.transaction(savepoint, Arc::clone(lost)))
     }
 
     // Savepoints share a stack on one connection. Keep siblings apart from BEGIN
     // through finish, including the handoff of commit hooks. Each child has its
     // own lock so that a hook can open another savepoint through its Context.
-    pub(crate) async fn begin_write(&self) -> Result<Transaction, DbErr> {
-        let guard = match &self.conn {
+    pub(crate) async fn lock_writes(&self) -> Option<OwnedMutexGuard<()>> {
+        match &self.conn {
             Conn::Pool(_) => None,
             Conn::Tx { writes, .. } => Some(writes.clone().lock_owned().await),
-        };
+        }
+    }
+
+    pub(crate) async fn begin_write(&self) -> Result<Transaction, DbErr> {
+        let guard = self.lock_writes().await;
         let mut tx = self.begin().await?;
         tx.write_guard = guard;
         Ok(tx)
@@ -207,18 +304,20 @@ impl Context {
             ));
         }
         let tx = self.conn().begin_with_config(Some(isolation), None).await?;
-        Ok(self.transaction(tx))
+        Ok(self.transaction(tx, Arc::default()))
     }
 
-    fn transaction(&self, tx: DatabaseTransaction) -> Transaction {
+    fn transaction(&self, tx: DatabaseTransaction, lost: Arc<AtomicBool>) -> Transaction {
         Transaction {
             ctx: Context {
                 identity: Arc::clone(&self.identity),
                 conn: Conn::Tx {
                     tx,
                     writes: Arc::default(),
+                    lost,
                 },
                 pool: self.pool.clone(),
+                verified_keys: self.verified_keys.clone(),
                 pending: Some(Pending::default()),
                 authz: self.authz.clone(),
                 registry: self.registry.clone(),
@@ -279,6 +378,33 @@ impl Context {
         &self.registry
     }
 
+    fn check_not_lost(&self) -> Result<(), DbErr> {
+        match &self.conn {
+            Conn::Tx { lost, .. } if lost.load(Ordering::SeqCst) => Err(DbErr::Custom(
+                "the transaction was lost, so its changes cannot be committed; roll it back and \
+                 start over"
+                    .to_string(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails in a lost transaction, and when the registry has string keys that its `verify_keys`
+    /// has not checked on this connection. Call it before reading or writing any row.
+    pub(crate) fn check_usable(&self) -> Result<(), RepoError> {
+        self.check_not_lost()?;
+        let keys = self.registry.string_keys();
+        let verified = self
+            .verified_keys
+            .as_ref()
+            .is_some_and(|verified| Arc::ptr_eq(verified, keys));
+        if keys.is_empty() || verified {
+            Ok(())
+        } else {
+            Err(RepoError::UnverifiedKeys)
+        }
+    }
+
     pub(crate) fn policy_cache(&self) -> &PolicyCache {
         &self.policy_cache
     }
@@ -323,7 +449,11 @@ pub struct Transaction {
 impl Transaction {
     /// Commits. At the outermost level, runs after-commit hooks afterwards (their `Err` is not
     /// returned).
+    ///
+    /// On PostgreSQL, returns an `Err` and commits nothing if the error of a failed statement was
+    /// ignored. An `Err` here rolls back and runs no after-commit hooks.
     pub async fn commit(self) -> Result<(), DbErr> {
+        self.check_not_lost()?;
         let Transaction {
             ctx,
             parent,
@@ -333,6 +463,7 @@ impl Transaction {
             identity,
             conn,
             pool,
+            verified_keys,
             pending,
             authz,
             registry,
@@ -342,6 +473,10 @@ impl Transaction {
         let Conn::Tx { tx, .. } = conn else {
             unreachable!("a Transaction always holds a transaction connection")
         };
+        if parent.is_none() {
+            // PostgreSQL answers COMMIT with a silent ROLLBACK after a failed statement.
+            check_not_aborted(&tx).await?;
+        }
         tx.commit().await?;
         let hooks = pending
             .map(|p| {
@@ -358,6 +493,7 @@ impl Transaction {
                     identity,
                     conn: Conn::Pool(pool.clone()),
                     pool,
+                    verified_keys,
                     pending: None,
                     authz,
                     registry,
@@ -372,10 +508,15 @@ impl Transaction {
 
     /// Rolls back without running after-commit hooks.
     pub async fn rollback(self) -> Result<(), DbErr> {
-        match self.ctx.conn {
-            Conn::Tx { tx, .. } => tx.rollback().await,
-            Conn::Pool(_) => unreachable!("a Transaction always holds a transaction connection"),
+        let Conn::Tx { tx, lost, .. } = self.ctx.conn else {
+            unreachable!("a Transaction always holds a transaction connection")
+        };
+        let result = tx.rollback().await;
+        // The savepoint is gone because the database ended the whole transaction.
+        if result.is_err() && self.parent.is_some() {
+            lost.store(true, Ordering::SeqCst);
         }
+        result
     }
 
     /// Commits if `result` is `Ok`; otherwise rolls back and returns the error.

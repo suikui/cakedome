@@ -551,6 +551,7 @@ async fn counts_by_id<K: RowKey>(
             let id: DbValue = match K::KIND {
                 KeyKind::BigInteger => row.try_get_by_index::<i64>(0)?.into(),
                 KeyKind::Uuid => row.try_get_by_index::<uuid::Uuid>(0)?.into(),
+                KeyKind::String => row.try_get_by_index::<String>(0)?.into(),
             };
             let id = <K as ValueType>::try_from(id)
                 .map_err(|e| DbErr::Type(format!("aggregate key: {e}")))?;

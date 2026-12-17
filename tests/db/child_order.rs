@@ -7,9 +7,11 @@ use cakedome::association::{Association, FinderFuture, HasManyOf, LoadQuery, Sor
 use cakedome::patch::Patching;
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{RepoConfig, SaveStrategy};
-use cakedome::repo::{Containable, DefaultRepo, GuardedRepo, Repo};
+use cakedome::repo::{Containable, DefaultRepo, GuardedRepo, Repo, RepoError};
 use cakedome::schema::RelationSchema;
-use sea_orm::ColumnTrait;
+use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::sea_query::{Expr, ExprTrait};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::json;
 
 use crate::common::registry;
@@ -157,4 +159,100 @@ async fn a_finder_that_only_filters_keeps_the_saved_order() {
         ["Z", "A"],
     )
     .await;
+}
+
+/// Closes the gap that a removed item leaves in `seq`.
+struct Renumbered;
+
+#[async_trait]
+impl Repo for Renumbered {
+    type Entity = order_items::Entity;
+
+    async fn after_delete(
+        &self,
+        ctx: &Context,
+        model: &order_items::Model,
+    ) -> Result<(), RepoError> {
+        order_items::Entity::update_many()
+            .col_expr(
+                order_items::Column::Seq,
+                Expr::col(order_items::Column::Seq).sub(1),
+            )
+            .filter(order_items::Column::OrderId.eq(model.order_id))
+            .filter(order_items::Column::Seq.gt(model.seq))
+            .exec(&ctx.conn())
+            .await?;
+        Ok(())
+    }
+}
+
+impl TablePolicy for Renumbered {}
+impl EntityPolicy for Renumbered {}
+
+struct RenumberedOrders;
+
+impl RenumberedOrders {
+    const ITEMS: HasManyOf<Self, Renumbered> =
+        HasManyOf::new("items", order_items::Column::OrderId).save(SaveStrategy::Replace);
+}
+
+impl Repo for RenumberedOrders {
+    type Entity = orders::Entity;
+
+    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+        e.association(Self::ITEMS)
+    }
+}
+
+impl TablePolicy for RenumberedOrders {}
+impl EntityPolicy for RenumberedOrders {}
+
+#[tokio::test]
+async fn children_renumbered_by_a_removal_hook_still_follow_the_order_sent() {
+    let db = db().await;
+    let customer = insert_customer(&db, "c", true).await;
+    let mut r = registry();
+    r.add(RenumberedOrders);
+    r.add(Renumbered);
+    r.verify();
+    let ctx = context(&db, identity(&["*"]), r);
+    let repo = ctx.repo::<RenumberedOrders>();
+    let save = async |id: Option<i64>, body: serde_json::Value| {
+        let modified = match id {
+            Some(id) => json!(repo.get(id).await.unwrap().modified),
+            None => json!(null),
+        };
+        let body = json!({"data": body, "modified": modified});
+        let patch = repo.patch(id, &body).await.unwrap();
+        repo.save_patch(patch).await.unwrap().id
+    };
+    let items = async |id: i64| -> Vec<(i64, String, i32)> {
+        let order = repo.get(id).await.unwrap();
+        let items = repo.load(&[order], RenumberedOrders::ITEMS).await.unwrap();
+        items[&id]
+            .iter()
+            .map(|i| (i.id, i.name.clone(), i.seq))
+            .collect()
+    };
+    let id = save(
+        None,
+        json!({"customer_id": customer.id, "title": "t",
+               "items": [{"name": "a"}, {"name": "b"}, {"name": "c"}]}),
+    )
+    .await;
+    let before = items(id).await;
+
+    save(
+        Some(id),
+        json!({"items": [{"name": "new"}, {"id": before[1].0}, {"id": before[2].0}]}),
+    )
+    .await;
+
+    let after: Vec<(String, i32)> = items(id)
+        .await
+        .into_iter()
+        .map(|(_, name, seq)| (name, seq))
+        .collect();
+    let expected = [("new", 1), ("b", 2), ("c", 3)];
+    assert_eq!(after, expected.map(|(name, seq)| (name.to_string(), seq)));
 }

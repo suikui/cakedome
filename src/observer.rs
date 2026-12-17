@@ -48,6 +48,7 @@ pub trait ChangeObserver: Send + Sync + 'static {
     /// The observer's unique name, used by `RepoConfig::skip_observer`.
     fn name(&self) -> &'static str;
 
-    /// Receives the change of one row.
+    /// Receives the change of one row. It always runs in a transaction, so see `Context::conn`
+    /// before ignoring the error of a statement.
     async fn on_change(&self, ctx: &Context, change: &Change<'_>) -> Result<(), RepoError>;
 }

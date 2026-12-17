@@ -5,12 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cakedome::Context;
-use cakedome::association::HasManyOf;
 use cakedome::marshal::WriteMode;
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
-use sea_orm::ConnectionTrait;
 use sea_orm::prelude::async_trait::async_trait;
 
 use crate::backend::FileDb;
@@ -146,25 +144,93 @@ async fn begin_with_is_an_error_on_sqlite_and_begin_still_works() {
     assert!(with_level.is_err());
 }
 
-/// Even if SQLite accepts a join on these columns, the registry must reject it.
-#[tokio::test]
-#[should_panic(
-    expected = "bindingKey column customers.email has type string, which is not usable as a key"
-)]
-async fn a_text_binding_key_cannot_reach_aggregate_or_contain_queries() {
-    let db = crate::support::db().await;
-    let row = db
-        .query_one_raw(sea_orm::Statement::from_string(
-            sea_orm::DbBackend::Sqlite,
-            "SELECT 'JP' COLLATE NOCASE = 'jp' AS equal",
-        ))
+mod string_keys {
+    use cakedome::association::HasManyOf;
+    use cakedome::policy::{EntityPolicy, TablePolicy};
+    use cakedome::registry::{Registry, RepoConfig, VerifyKeysError};
+    use cakedome::repo::Repo;
+    use sea_orm::entity::prelude::*;
+    use sea_orm::{ConnectOptions, ConnectionTrait, DatabaseConnection};
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "p")]
+    pub struct Model {
+        #[sea_orm(
+            primary_key,
+            auto_increment = false,
+            column_type = "String(StringLen::N(10))"
+        )]
+        pub id: String,
+        #[sea_orm(column_type = "String(StringLen::N(10))", nullable)]
+        pub parent: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+
+    struct Nodes;
+    impl Repo for Nodes {
+        type Entity = Entity;
+
+        fn initialize(e: RepoConfig<'_, Entity>) -> RepoConfig<'_, Entity> {
+            e.association(HasManyOf::<Self, Self>::new("children", Column::Parent))
+        }
+    }
+    impl TablePolicy for Nodes {}
+    impl EntityPolicy for Nodes {}
+
+    fn registry() -> Registry {
+        let mut r = crate::common::registry();
+        r.add(Nodes);
+        r.verify();
+        r
+    }
+
+    async fn refused(db: &DatabaseConnection, column: &str, collation: &str) {
+        let Err(VerifyKeysError::Columns(problems)) = registry().verify_keys(db).await else {
+            panic!("expected p.{column} to be refused");
+        };
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].column, column);
+        assert!(problems[0].reason.contains(collation), "{problems:?}");
+    }
+
+    #[tokio::test]
+    async fn a_table_named_p_and_an_unrelated_lookup_index_are_allowed() {
+        let db = crate::support::db().await;
+        db.execute_unprepared(
+            "CREATE TABLE p(id TEXT PRIMARY KEY, parent TEXT COLLATE binary); \
+             CREATE INDEX lookup ON p(parent COLLATE NOCASE)",
+        )
         .await
-        .unwrap()
         .unwrap();
-    assert!(row.try_get::<bool>("", "equal").unwrap());
-    let mut r = registry();
-    let pairs: HasManyOf<Customers, Customers> =
-        HasManyOf::new("pairs", customers::Column::Name).binding_key(customers::Column::Email);
-    r.add(Customers::new()).association(pairs);
-    r.verify();
+        registry().verify_keys(&db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unindexed_foreign_key_cannot_use_a_custom_collation() {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1).map_sqlx_sqlite_opts(|o| {
+            o.collation("sku", |a, b| a.replace('-', "").cmp(&b.replace('-', "")))
+        });
+        let db = crate::support::connect(options).await;
+        // SQL would find A-B as a child of AB, but Rust would omit it on a round trip.
+        db.execute_unprepared("CREATE TABLE p(id TEXT PRIMARY KEY, parent TEXT COLLATE sku)")
+            .await
+            .unwrap();
+        refused(&db, "parent", "sku").await;
+    }
+
+    #[tokio::test]
+    async fn a_primary_key_index_cannot_override_the_column_collation() {
+        let db = crate::support::db().await;
+        db.execute_unprepared(
+            "CREATE TABLE p(id TEXT COLLATE BINARY NOT NULL, parent TEXT, \
+             PRIMARY KEY(id COLLATE NOCASE))",
+        )
+        .await
+        .unwrap();
+        refused(&db, "id", "NOCASE").await;
+    }
 }

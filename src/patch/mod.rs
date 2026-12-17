@@ -187,6 +187,7 @@ impl<'c, R: GuardedRepo> Patching<R> for RepoHandle<'c, R> {
         let marshaller = marshaller_of::<R>(ctx)
             .ok_or_else(|| RepoError::NotRegistered(R::repo_name().to_string()))?;
         let meta = marshaller.meta(ctx)?;
+        ctx.check_usable()?;
         let read = marshaller
             .read_body(ctx, meta, id.as_ref(), body, &options)
             .await?;
@@ -201,6 +202,7 @@ impl<'c, R: GuardedRepo> Patching<R> for RepoHandle<'c, R> {
         let marshaller = marshaller_of::<R>(ctx)
             .ok_or_else(|| RepoError::NotRegistered(R::repo_name().to_string()))?;
         let meta = marshaller.meta(ctx)?;
+        ctx.check_usable()?;
         marshaller
             .persist(ctx, meta, self.find_options(), patch)
             .await

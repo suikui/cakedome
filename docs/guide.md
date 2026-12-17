@@ -36,8 +36,9 @@ cakedome = "0.1"
 sea-orm = { version = "2.0", features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
 ```
 
-cakedome does not pick a database driver or an async runtime; enable the ones your application
-uses on SeaORM. Most items come in with:
+Enable the database driver and async runtime your application uses on SeaORM. For string keys
+on SQLite, also enable the `sqlite` feature on cakedome so `Registry::verify_keys` can read
+the column collations. Most items come in with:
 
 ```rust
 use cakedome::prelude::*;
@@ -163,6 +164,10 @@ Associations are constants on the Repo, so foreign keys are typed columns:
 `SaveStrategy::Replace` makes the sent children the full set (others are dropped and the order
 column, if any, is renumbered); `Append` only adds and updates. `dependent(true)` deletes the children with
 the parent.
+
+`Replace` drops the missing children before it saves the sent ones. If children of one list refer
+to each other with a foreign key, first save the list without the reference to the child you want
+to drop, then save it without that child.
 
 Other settings in `initialize`:
 
@@ -364,6 +369,16 @@ previous savepoint to finish. A failed operation rolls back only its own changes
 use the `Context` passed to the hook for nested saves. If you open a savepoint yourself, use
 the innermost transaction until you commit or roll it back.
 
+Reads do not wait for a save on the same transaction. Await saves and reads one after the other:
+if a save and a read running together are cancelled, for example when the client disconnects, the
+connection can return to the pool with its transaction still open.
+
+A transaction can become unusable, such as after a deadlock on MySQL. Every later Repo operation
+on it and `commit` then return an error. Roll back and start the whole transaction again.
+
+On SQLite, a save or delete can fail at once with `database is locked` when another connection
+writes between its read and its write. Try it again.
+
 Deleting:
 
 | Method | `SoftDelete` | `Activatable` | `HardDelete` |
@@ -464,6 +479,18 @@ impl ChangeObserver for AuditLog {
 
 `change.before` and `change.after` hold the row as JSON. Write with SeaORM directly inside an
 observer; writing through a Repo would call the observers again.
+
+Hooks and observers run in the transaction of the save. On PostgreSQL, a failed statement makes
+that whole transaction unusable, so a hook that ignores the error still makes the save fail. To go
+on after an error, run the statement in a savepoint:
+
+```rust
+let savepoint = ctx.begin().await?;
+let written = log.insert(&savepoint.conn()).await;
+if let Err(error) = savepoint.finish(written).await {
+    tracing::warn!(%error, "audit log not written");
+}
+```
 
 ## 10. Messages
 

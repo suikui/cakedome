@@ -21,9 +21,12 @@ Claude) under the maintainer's direction.
   written (`columns`). `EntityPolicy` looks at a row's values to decide whether it may be added,
   edited or deleted. Reads and writes through `ctx.repo::<R>()` cannot skip the Policy; only a
   handle explicitly made with `unchecked()` (for seeds and batches) does.
-- **Keys.** Each entity has one `i64` or `Uuid` primary key. Foreign keys and alternate binding
-  keys use the same type as the column they reference. Store business codes in ordinary string
-  columns with a unique constraint.
+- **Keys.** Each entity has one `i64`, `Uuid` or `String` primary key. Foreign keys and alternate
+  binding keys use the same type as the column they reference. String keys match exactly, so
+  `Registry::verify_keys` checks on each connection that the key columns compare that way (on
+  MySQL, `VARCHAR` with the collation `utf8mb4_0900_bin`). For string keys on SQLite, enable
+  cakedome's `sqlite` feature and use the built-in `BINARY` collation for the columns and their
+  entries in primary keys and unique indexes.
 - **Typed associations.** `BelongsToOf`, `HasManyOf`, `HasOneOf` and `ManyToManyOf` are declared
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
   `IN` query per association (`load`, `contain`), filter across associations, and save nested
@@ -176,7 +179,8 @@ saving request data, hooks and messages.
 - On MySQL use `DATETIME(6)` for timestamp columns; `TIMESTAMP` and `DATETIME` round to seconds,
   which breaks optimistic locking.
 - SQLite has no row locks. A concurrent `save_if_unmodified` fails with `database is locked`
-  instead of `Conflict`; it never overwrites the first save.
+  instead of `Conflict`; it never overwrites the first save. Other saves and deletes can fail the
+  same way when another connection writes at the same time; try them again.
 
 ## Development
 

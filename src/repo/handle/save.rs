@@ -10,10 +10,11 @@ use sea_orm::{
 };
 
 use super::RepoHandle;
+use super::checks::KeyCheck;
 use crate::association::util::strip_same_values;
 use crate::association::{PreparedChildren, PreparedParent, primary_column, row_id_of_value};
 use crate::clock;
-use crate::key::{Key, RowKey};
+use crate::key::{Key, KeyKind, RowKey};
 use crate::marshal::{FieldErrors, WriteMode};
 use crate::meta::{Lifecycle, TableSpec, active_column, column_named, resolve_groups};
 use crate::observer::ChangeKind;
@@ -234,6 +235,7 @@ where
             &am,
         )
         .await?;
+        let checked_key = (Key::<R>::KIND == KeyKind::String).then(|| am.get(pk).into_value());
         guard
             .repo
             .before_save(self.ctx, &mut am, WriteMode::Add, None)
@@ -269,6 +271,14 @@ where
                 }
             }
         }
+        self.check_string_keys(&am, KeyCheck::Write(WriteMode::Add))?;
+        if let Some(checked) = checked_key
+            && checked != am.get(pk).into_value()
+        {
+            self.check_new_primary_key(&am).await?;
+        }
+        // A hook may have ignored that its own save lost the transaction.
+        self.ctx.check_usable()?;
         let model = am.insert(&self.ctx.conn()).await?;
         Ok(Saved {
             model,
@@ -290,6 +300,9 @@ where
         let pk = setup.pk;
         let db = &self.ctx.conn();
         let guard = authorize::<R>(self.ctx, Action::Edit, self.unchecked).await?;
+        if Key::<R>::KIND == KeyKind::String {
+            self.check_string_keys(&am, KeyCheck::Lookup)?;
+        }
         let id = primary_key_value::<R>(&am, pk)?;
         let condition = base_condition::<E>(self.ctx, &guard, Action::Edit).await?;
         let found = self
@@ -364,6 +377,8 @@ where
         if let Some(column) = setup.modified_column {
             am.try_set(column, Value::from(clock::now()))?;
         }
+        self.check_string_keys(&am, KeyCheck::Write(WriteMode::Edit))?;
+        self.ctx.check_usable()?;
         let model = am.update(db).await?;
         Ok(Saved {
             model,

@@ -35,7 +35,7 @@ cakedome = "0.1"
 sea-orm = { version = "2.0", features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
 ```
 
-cakedome は、DB のドライバーと非同期のランタイムを選びません。アプリが使うものを SeaORM の側で有効にしてください。よく使う部品は、次の2行で入ります。
+アプリが使う DB ドライバーと非同期ランタイムを SeaORM の側で有効にしてください。SQLite で文字列キーを使う場合は、`Registry::verify_keys` が列の照合順序を読み取れるように、cakedome の `sqlite` feature も有効にします。よく使う部品は、次の2行で入ります。
 
 ```rust
 use cakedome::prelude::*;
@@ -155,6 +155,8 @@ impl Repo for OrdersRepo {
 | `ManyToManyOf<S, J, T>` | `J`（中間テーブル） | `save(方式)`・`dependent`・`cascade_callbacks`・`filter`・`sort`・`label`・`binding_key`・`finder` |
 
 `SaveStrategy::Replace` は、送った子を全体とします（送らなかった子は外し、並び順の列があれば振り直します）。`Append` は足すか直すだけです。`dependent(true)` にすると、親と一緒に子も消します。
+
+`Replace` は、送らなかった子を先に外してから、送った子を保存します。同じ一覧の子どうしが外部キーで参照しているときは、先に、外したい子への参照を消して保存し、その後でその子を外して保存してください。
 
 `initialize` で使えるほかの設定:
 
@@ -345,6 +347,12 @@ tx.commit().await?;
 
 同じトランザクションで Repo の保存・削除を並行して呼ぶと、先の処理が savepoint を確定するか取り消すまで、次の処理は待ちます。失敗した処理の変更だけが取り消されます。フックの中でさらに保存するときは、フックに渡された `Context` を使ってください。自分で savepoint を開いたときは、確定または取り消しまで、いちばん内側のトランザクションを使ってください。
 
+読み取りは、同じトランザクションの保存を待ちません。保存と読み取りは、1つずつ順に await してください。並行に動かしている途中でクライアントの切断などにより打ち切られると、トランザクションが開いたままの接続がプールに戻ることがあります。
+
+MySQL のデッドロックなどで、トランザクションが使えなくなることがあります。その後の Repo の操作と `commit` はエラーになるので、取り消して、トランザクションの最初からやり直してください。
+
+SQLite では、保存・削除の読み取りと書き込みの間に別の接続が書くと、待たずに `database is locked` で失敗することがあります。もう一度実行してください。
+
 削除:
 
 | メソッド | `SoftDelete` | `Activatable` | `HardDelete` |
@@ -422,6 +430,16 @@ impl ChangeObserver for AuditLog {
 ```
 
 `change.before` と `change.after` に、行が JSON で入ります。observer の中では SeaORM で直接書いてください。Repo を通して書くと、その書き込みでもう一度 observer が呼ばれます。
+
+フックと observer は、保存のトランザクションの中で動きます。PostgreSQL では、文が1つ失敗するとトランザクション全体が使えなくなるので、フックがエラーを無視しても、保存は失敗します。エラーの後も続けたいときは、savepoint の中で実行してください。
+
+```rust
+let savepoint = ctx.begin().await?;
+let written = log.insert(&savepoint.conn()).await;
+if let Err(error) = savepoint.finish(written).await {
+    tracing::warn!(%error, "audit log not written");
+}
+```
 
 ## 10. 文言
 

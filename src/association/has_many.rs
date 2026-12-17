@@ -20,6 +20,9 @@ use crate::repo::{Repo, RepoEntity, RepoError, SaveSource};
 pub enum SaveStrategy {
     /// The sent list is authoritative: missing children are removed, new ones are added. The
     /// missing children are removed first, then the sent ones are saved in order.
+    ///
+    /// So the save fails while a kept child still refers to a removed one by a foreign key, even if
+    /// the same list clears that reference. Clear it in an earlier save.
     Replace,
     /// Adds and updates the sent children; never removes any.
     Append,
@@ -140,6 +143,8 @@ where
             replace_rule: save == SaveStrategy::Replace,
         };
         let mut changed = false;
+        // The current children read again after a removal; empty if they were not.
+        let mut remaining = Vec::new();
         if save == SaveStrategy::Replace {
             let mut failed = FieldErrors::default();
             let mut sent: HashMap<&Key<R>, usize> = HashMap::new();
@@ -168,8 +173,7 @@ where
             if changed && failed.is_empty() && !sent.is_empty() {
                 // A removal hook or trigger can move a sibling or take it out of the filter.
                 // Recheck membership before any saves, keeping the original values for dirty checks.
-                let remaining =
-                    current_children::<R>(tx, unchecked, fk, &parent_id, &filter).await?;
+                remaining = current_children::<R>(tx, unchecked, fk, &parent_id, &filter).await?;
                 for id in remaining.iter().filter_map(row_key::<R>) {
                     sent.remove(&id);
                 }
@@ -182,6 +186,7 @@ where
                 return Ok(changed);
             }
         }
+        let remaining_positions = positions_of::<R>(&remaining);
         let mut marked: Vec<Key<R>> = Vec::new();
         for (position, row) in rows.into_iter().enumerate() {
             let prefix = row_prefix(&name, row.index, single);
@@ -213,15 +218,22 @@ where
                         continue;
                     }
                     let Some(mut am) = row.am else { continue };
+                    let latest = remaining_positions.get(&id).map_or(now, |&i| &remaining[i]);
                     am.try_set(pk, id.into())?;
                     if link {
                         am.try_set(fk, Value::from(&parent_id))?;
                     }
-                    if let Some(seq) = seq {
-                        am.try_set(seq, Value::from(number))?;
-                    }
                     // Drop `Set`s equal to current values so unchanged rows are not written.
                     strip_same_values::<R>(&mut am, now);
+                    // A removal hook may have renumbered the row, so compare with what is stored now.
+                    if let Some(seq) = seq {
+                        let number = Value::from(number);
+                        if latest.get(seq) == number {
+                            am.not_set(seq);
+                        } else {
+                            am.try_set(seq, number)?;
+                        }
+                    }
                     am
                 }
                 None => {

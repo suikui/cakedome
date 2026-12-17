@@ -501,6 +501,31 @@ async fn overlapping_saves_do_not_undo_a_successful_insert() {
 }
 
 #[tokio::test]
+async fn a_touch_is_not_undone_by_an_overlapping_save_that_fails() {
+    let db = db().await;
+    let row = insert_customer(&db, "touched", true).await;
+    let (ctx, _) = hooked(&db);
+    let ctx = ctx.with_extension(Race {
+        first: "after_ng",
+        ..Race::default()
+    });
+    let race = ctx.extension::<Race>().unwrap();
+    let tx = ctx.begin().await.unwrap();
+    let repo = tx.repo::<Hooked>();
+    let (failed, touched) = tokio::join!(repo.save(new_customer("after_ng")), async {
+        race.ready.notified().await;
+        repo.touch(row.id).await
+    });
+    assert!(matches!(failed, Err(RepoError::Forbidden)), "{failed:?}");
+    let touched = touched.unwrap();
+    tx.commit().await.unwrap();
+
+    assert!(touched.modified > row.modified);
+    let stored = raw_customer(&db, row.id).await.unwrap();
+    assert_eq!(stored.modified, touched.modified);
+}
+
+#[tokio::test]
 async fn a_save_from_a_hook_can_open_its_own_savepoint() {
     let db = db().await;
     let (ctx, log) = hooked(&db);

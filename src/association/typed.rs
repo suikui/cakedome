@@ -130,7 +130,8 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> BelongsToOf<S, T, K> {
     /// Points the foreign key at a non-primary-key column of the target. `K2` is the value type of
     /// both columns; `Registry::verify` checks it.
     ///
-    /// Both columns must use the same key type, `i64` or `Uuid`.
+    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. String columns also need
+    /// `Registry::verify_keys` to check how the DB compares them.
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <T::Entity as EntityTrait>::Column,
@@ -203,7 +204,8 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     /// Points the child foreign key at a non-primary-key column of the parent. `K2` is the value
     /// type of both columns; `Registry::verify` checks it.
     ///
-    /// Both columns must use the same key type, `i64` or `Uuid`.
+    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. String columns also need
+    /// `Registry::verify_keys` to check how the DB compares them.
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <S::Entity as EntityTrait>::Column,
@@ -345,7 +347,8 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
 {
     /// Points the join table at a non-primary-key column of this entity.
     ///
-    /// Both columns must use the same key type, `i64` or `Uuid`.
+    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. String columns also need
+    /// `Registry::verify_keys` to check how the DB compares them.
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <S::Entity as EntityTrait>::Column,
@@ -369,7 +372,7 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
 
     /// Points the join table at a non-primary-key column of the target.
     ///
-    /// Both columns must use the same key type, `i64` or `Uuid`.
+    /// Both columns must use the same key type, `i64`, `Uuid` or `String`.
     pub const fn target_binding_key<TK2: RowKey>(
         self,
         column: <T::Entity as EntityTrait>::Column,

@@ -53,6 +53,7 @@ pub(crate) fn row_id_of_value(value: Value) -> Option<RowId> {
     match value {
         Value::BigInt(Some(v)) => Some(RowId::Int(v)),
         Value::Uuid(Some(v)) => Some(RowId::Uuid(v)),
+        Value::String(Some(v)) => Some(RowId::Str(v)),
         _ => None,
     }
 }
@@ -67,6 +68,7 @@ pub(crate) async fn owner_value<S: GuardedRepo>(
     owner: Key<S>,
     column: ColumnOf<S>,
 ) -> Result<Option<RowId>, RepoError> {
+    ctx.check_usable()?;
     let Some(parent) = <S::Entity as EntityTrait>::find_by_id(owner)
         .one(&ctx.conn())
         .await?
