@@ -283,6 +283,12 @@ let ctx = Context::new(identity, db.clone(), AuthzMark::default(), registry.clon
 `AuthzMark` records that some operation passed authorization; a request handler can check
 `ctx.authz().is_marked()` and reject handlers that never checked anything.
 
+Look up associations by registered Repo name with `registry.associations("orders")`, or
+one by name with `registry.association("orders", "items")`. Use
+`registry.associations_between("orders", "order_items")` to iterate over all declarations
+in that direction. `registry.incoming_associations("orders")` yields pairs of source metadata
+and association. These are registration details. Check permissions before exposing them.
+
 ## 6. Reading
 
 ```rust
@@ -335,6 +341,11 @@ let order = orders
 and sets `created`, `modified` and the active flag. Errors are `RepoError`: `Validation(errors)`,
 `Forbidden`, `NotFound`, `Duplicate` and so on.
 
+Use `insert(am)` for a new row, including one with a caller-supplied key. Use
+`update(id, changes)` to edit an existing row. Leave the primary key in `changes` unset or
+supply the same key. A different key returns `ManagedColumn`. A missing or out-of-scope
+row returns `NotFound`.
+
 Children and links in one call:
 
 ```rust
@@ -364,14 +375,30 @@ tx.commit().await?;
 
 Dropping a `Transaction` without `commit` rolls back. Nested `begin` uses a savepoint.
 
-If you start several Repo saves or deletes on the same transaction, each waits for the
-previous savepoint to finish. A failed operation rolls back only its own changes. In a hook,
-use the `Context` passed to the hook for nested saves. If you open a savepoint yourself, use
-the innermost transaction until you commit or roll it back.
+On the same transaction, Repo reads, saves, deletes and `touch` wait for a save or delete to
+finish its savepoint. A failed operation rolls back only its own changes. Use the `Context`
+passed to a hook to read or save inside that savepoint. If you open a savepoint yourself, await
+other work first and use the innermost transaction until you commit or roll it back.
 
-Reads do not wait for a save on the same transaction. Await saves and reads one after the other:
-if a save and a read running together are cancelled, for example when the client disconnects, the
-connection can return to the pool with its transaction still open.
+Direct queries through `ctx.conn()` bypass this lock. Await them separately from other work on
+the same transaction, including in hooks and Policies. If a save is cancelled while a direct query
+holds the connection, SeaORM can panic and return an open transaction to the pool.
+
+For PostgreSQL, we recommend this additional check when creating the pool. It closes a connection
+if SQLx still tracks an open transaction when the connection returns to the pool.
+
+```rust
+use sea_orm::{ConnectOptions, Database, sqlx::Connection as _};
+
+let mut options = ConnectOptions::new(url);
+options.map_sqlx_postgres_pool_opts(|pool| {
+    pool.after_release(|conn, _| Box::pin(async move { Ok(!conn.is_in_transaction()) }))
+});
+let db = Database::connect(options).await?;
+```
+
+If you already use `after_release`, include the check in your existing callback. This check
+cannot prevent the panic or detect transactions that SQLx does not track, such as a raw `BEGIN`.
 
 A transaction can become unusable, such as after a deadlock on MySQL. Every later Repo operation
 on it and `commit` then return an error. Roll back and start the whole transaction again.

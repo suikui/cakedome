@@ -8,6 +8,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `RepoHandle::update(id, changes)` edits an existing row, with the same edit policy, validation
+  and hooks as `save`. The key in the changes can be omitted or match the supplied key.
+- `Registry::associations`, `association`, `associations_between` and `incoming_associations`
+  look up direct declarations by registered Repo name.
+
 - `Registry::verify_keys`: checks on a connection that every string key column (a string primary
   key, and the string columns of associations) compares and stores values exactly as Rust does,
   and returns a `context::Connection` for `Context::new`. It reports all unusable columns at once
@@ -20,6 +25,9 @@ All notable changes to this project are documented in this file. The format is b
   SQLite's native API. Other databases and registries without string keys do not need it.
 
 ### Changed
+
+- Changing the primary key in a Repo hook during an update now returns `ManagedColumn` before
+  writing to a row that did not pass the edit checks.
 
 - **Breaking**. A registry with a string key needs a verified connection: every read and write of
   a Repo fails with the new `RepoError::UnverifiedKeys` on any other one. Before, a collation that
@@ -46,8 +54,10 @@ All notable changes to this project are documented in this file. The format is b
 - A transaction that the database ended (such as a deadlock on MySQL), or whose savepoint was
   cancelled while it was being opened, refuses every later Repo operation and `commit`. Before,
   later writes could be committed on their own and survive a `rollback`.
-- `touch` waits for a save or delete in progress on the same transaction, so it is not undone when
-  that one fails.
+- Repo reads and `touch` wait for a save or delete in progress on the same transaction. This keeps
+  a failed save from undoing a `touch` and prevents a concurrent read from blocking rollback on
+  cancellation, which could return an open transaction to the pool. Await direct queries through
+  `ctx.conn()` separately.
 - Single saves and deletes now read and write in one transaction, so on SQLite they can fail with
   `database is locked` when another connection writes at the same time. Try them again.
 - `SaveStrategy::Replace` removes the missing children first, so it fails while a kept child still

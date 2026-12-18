@@ -72,7 +72,7 @@ pub(crate) async fn matching_by<R: GuardedRepo, K: RowKey>(
     let rows = R::Entity::find()
         .filter(column.is_in(ids))
         .filter(filter)
-        .all(&ctx.conn())
+        .all(ctx.repo_conn().await?.db())
         .await?;
     Ok(rows.iter().filter_map(|m| row_id_of(m, column)).collect())
 }
@@ -89,7 +89,7 @@ pub(crate) async fn binding_values<R: GuardedRepo>(
     }
     let rows = R::Entity::find()
         .filter(primary_column::<R>().is_in(ids))
-        .all(&ctx.conn())
+        .all(ctx.repo_conn().await?.db())
         .await?;
     Ok(rows
         .iter()
@@ -117,7 +117,7 @@ pub(crate) async fn ids_where<R: GuardedRepo>(
         select = select.filter(alive);
     }
     Ok(select
-        .all(&ctx.conn())
+        .all(ctx.repo_conn().await?.db())
         .await?
         .iter()
         .filter_map(row_key::<R>)
@@ -144,7 +144,7 @@ pub(crate) async fn links_where<R: GuardedRepo>(
         select = select.filter(alive);
     }
     Ok(select
-        .all(&ctx.conn())
+        .all(ctx.repo_conn().await?.db())
         .await?
         .iter()
         .filter_map(|m| Some((row_key::<R>(m)?.into_row_id(), row_id_of(m, other)?)))
@@ -191,7 +191,7 @@ pub(crate) async fn bulk_purge<R: GuardedRepo>(
     let values: Vec<Value> = ids.iter().map(Value::from).collect();
     R::Entity::delete_many()
         .filter(primary_column::<R>().is_in(values))
-        .exec(&ctx.conn())
+        .exec(ctx.repo_conn().await?.db())
         .await?;
     Ok(())
 }
@@ -219,12 +219,12 @@ pub(crate) async fn bulk_delete<R: GuardedRepo>(
             if let Some(modified) = spec.modified_column.and_then(column_named::<R::Entity>) {
                 update = update.col_expr(modified, Expr::value(crate::clock::now()));
             }
-            update.exec(&ctx.conn()).await?;
+            update.exec(ctx.repo_conn().await?.db()).await?;
         }
         _ => {
             R::Entity::delete_many()
                 .filter(pk.is_in(values))
-                .exec(&ctx.conn())
+                .exec(ctx.repo_conn().await?.db())
                 .await?;
         }
     }
@@ -249,7 +249,7 @@ pub(crate) async fn bulk_nullify<R: GuardedRepo>(
     if let Some(modified) = spec.modified_column.and_then(column_named::<R::Entity>) {
         update = update.col_expr(modified, Expr::value(crate::clock::now()));
     }
-    update.exec(&ctx.conn()).await?;
+    update.exec(ctx.repo_conn().await?.db()).await?;
     Ok(())
 }
 

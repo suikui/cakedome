@@ -223,7 +223,11 @@ where
             if let Some(before) = before {
                 select = select.filter(pk.ne(before.get(pk)));
             }
-            if select.one(&self.ctx.conn()).await?.is_some() {
+            if select
+                .one(self.ctx.repo_conn().await?.db())
+                .await?
+                .is_some()
+            {
                 errors.add(
                     key,
                     "unique",
@@ -278,7 +282,11 @@ where
             if let Some(active) = active {
                 select = select.filter(active.eq(true));
             }
-            if select.one(&self.ctx.conn()).await?.is_some() {
+            if select
+                .one(self.ctx.repo_conn().await?.db())
+                .await?
+                .is_some()
+            {
                 let label = self
                     .ctx
                     .registry()

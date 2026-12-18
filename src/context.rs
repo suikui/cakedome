@@ -101,10 +101,22 @@ enum Conn {
     /// A transaction; every operation uses the same connection until commit or rollback.
     Tx {
         tx: DatabaseTransaction,
-        writes: Arc<AsyncMutex<()>>,
+        operations: Arc<AsyncMutex<()>>,
         /// The database no longer holds the whole transaction. Shared by all its levels.
         lost: Arc<AtomicBool>,
     },
+}
+
+/// Keeps the transaction lock until the Repo finishes using the executor.
+pub(crate) struct RepoConnection<'a> {
+    db: DatabaseExecutor<'a>,
+    _guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl RepoConnection<'_> {
+    pub(crate) fn db(&self) -> &DatabaseExecutor<'_> {
+        &self.db
+    }
 }
 
 /// Sets `lost` when dropped before `done`, as a cancelled future is only seen by its drop.
@@ -213,6 +225,10 @@ impl Context {
 
     /// Returns the connection (pool or transaction) that Repo operations use.
     ///
+    /// Direct queries bypass the Repo lock. On a transaction, await them separately from other
+    /// work on that transaction. Cancelling a save while a direct query holds the connection
+    /// can panic and return the connection to the pool with its transaction still open.
+    ///
     /// On PostgreSQL a failed statement makes the whole transaction unusable. To ignore its error,
     /// run it inside a savepoint from `begin`.
     pub fn conn(&self) -> DatabaseExecutor<'_> {
@@ -227,13 +243,10 @@ impl Context {
     /// Identity, authz mark and registry are inherited. Dropping the `Transaction` without
     /// `commit` rolls back, including an early return through `?`.
     ///
-    /// Concurrent Repo saves, deletes and `touch` calls on the same transaction run one at a time.
-    /// Hooks can save through the Context they receive. When managing savepoints
-    /// explicitly, use the innermost transaction until it commits or rolls back.
-    ///
-    /// Reads do not wait for them. Await saves and reads one after another: dropping an unfinished
-    /// future that reads while another saves can panic, and can return the connection to the pool
-    /// with its transaction still open.
+    /// Repo queries on the same transaction wait for a save or delete to finish its savepoint.
+    /// Hooks can read and write through the Context they receive. Await direct queries through
+    /// [`Self::conn`] and manual savepoints separately. Use the innermost transaction until it
+    /// commits or rolls back.
     ///
     /// Once a save or delete finds that the database ended the transaction (such as a MySQL
     /// deadlock), or is cancelled while it opens its savepoint, the transaction is lost: later Repo
@@ -259,18 +272,30 @@ impl Context {
         Ok(self.transaction(savepoint, Arc::clone(lost)))
     }
 
-    // Savepoints share a stack on one connection. Keep siblings apart from BEGIN
-    // through finish, including the handoff of commit hooks. Each child has its
-    // own lock so that a hook can open another savepoint through its Context.
-    pub(crate) async fn lock_writes(&self) -> Option<OwnedMutexGuard<()>> {
+    // SeaORM needs exclusive access to the connection to roll back a dropped savepoint.
+    // A sibling read holding it at that point would cause a panic and skip the rollback.
+    async fn lock_operations(&self) -> Option<OwnedMutexGuard<()>> {
         match &self.conn {
             Conn::Pool(_) => None,
-            Conn::Tx { writes, .. } => Some(writes.clone().lock_owned().await),
+            Conn::Tx { operations, .. } => Some(operations.clone().lock_owned().await),
         }
     }
 
+    /// Acquire only for DB work. Policies and hooks may call another Repo on this Context.
+    pub(crate) async fn repo_conn(&self) -> Result<RepoConnection<'_>, RepoError> {
+        let guard = self.lock_operations().await;
+        // A sibling may have lost the transaction while this operation waited.
+        self.check_usable()?;
+        Ok(RepoConnection {
+            db: self.conn(),
+            _guard: guard,
+        })
+    }
+
+    // Hold the parent's lock through the savepoint and the handoff of commit hooks.
+    // Each child has its own lock so hooks can read or save through their Context.
     pub(crate) async fn begin_write(&self) -> Result<Transaction, DbErr> {
-        let guard = self.lock_writes().await;
+        let guard = self.lock_operations().await;
         let mut tx = self.begin().await?;
         tx.write_guard = guard;
         Ok(tx)
@@ -313,7 +338,7 @@ impl Context {
                 identity: Arc::clone(&self.identity),
                 conn: Conn::Tx {
                     tx,
-                    writes: Arc::default(),
+                    operations: Arc::default(),
                     lost,
                 },
                 pool: self.pool.clone(),

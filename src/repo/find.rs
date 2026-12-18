@@ -204,7 +204,7 @@ where
         if let Some(offset) = offset {
             select = select.offset(offset);
         }
-        Ok(select.all(&ctx.conn()).await?)
+        Ok(select.all(ctx.repo_conn().await?.db()).await?)
     }
 
     /// Reads with `association` contained. Set conditions, ordering and limits before this.
@@ -273,7 +273,7 @@ where
     pub async fn count(self) -> Result<u64, RepoError> {
         let ctx = self.ctx;
         let (select, _) = self.select().await?;
-        Ok(select.count(&ctx.conn()).await?)
+        Ok(select.count(ctx.repo_conn().await?.db()).await?)
     }
 
     /// Builds `SELECT column FROM E WHERE scope AND soft delete AND filter` without running it.

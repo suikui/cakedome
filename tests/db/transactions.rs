@@ -11,6 +11,7 @@ use cakedome::repo::{FindOptions, FindQuery, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryOrder};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::registry;
@@ -54,6 +55,9 @@ impl Repo for Customers {
         if am.name == Set("heedless".to_string()) {
             lose(ctx).await;
         }
+        if let Some(redirect) = ctx.extension::<RedirectEdit>() {
+            am.id = Set(redirect.0);
+        }
         Ok(())
     }
 
@@ -80,6 +84,12 @@ impl Repo for Customers {
             "lost" => {
                 ctx.conn().execute_unprepared("ROLLBACK").await?;
                 return Err(RepoError::Forbidden);
+            }
+            "paused" => {
+                // A read through the hook's own Context must see the insert without waiting.
+                assert_eq!(&ctx.repo::<Self>().get(model.id).await?, model);
+                ctx.extension::<Notify>().unwrap().notify_one();
+                std::future::pending::<()>().await;
             }
             _ => {}
         }
@@ -247,6 +257,91 @@ async fn a_touch_can_run_a_before_find_that_saves_on_the_same_transaction() {
     tx.commit().await.unwrap();
 
     assert_eq!(names(&db).await, ["touched", "found"]);
+}
+
+struct RedirectEdit(i64);
+
+#[tokio::test]
+async fn a_hook_cannot_redirect_an_edit_to_another_row() {
+    let db = db().await;
+    let first = insert_customer(&db, "first", true).await;
+    let second = insert_customer(&db, "second", true).await;
+    let (ctx, log) = customers_context(&db);
+    let ctx = ctx.with_extension(RedirectEdit(second.id));
+    let result = ctx
+        .repo::<Customers>()
+        .update(first.id, customer("changed"))
+        .await;
+    assert!(matches!(result, Err(RepoError::ManagedColumn(c)) if c == "id"));
+    assert_eq!(names(&db).await, ["first", "second"]);
+    assert!(log.take().is_empty());
+}
+
+/// Cancel a save while other Repo operations on the parent transaction are pending.
+/// Without serialization a read can hold SeaORM's connection lock during savepoint drop.
+async fn cancel_during_reads(tx: &Context, id: i64) {
+    let repo = tx.repo::<Customers>();
+    let mut save = Box::pin(repo.save(customer("paused")));
+    tokio::select! {
+        _ = tx.extension::<Notify>().unwrap().notified() => {}
+        result = &mut save => panic!("save finished before cancellation: {result:?}"),
+    }
+    let mut reads = pin!(async {
+        tokio::join!(
+            repo.get(id),
+            repo.find().all(),
+            repo.find().count(),
+            repo.touch(id)
+        )
+    });
+    // Poll once to start all four operations, then drop the save first.
+    std::future::poll_fn(|cx| {
+        assert!(reads.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(save);
+    let (row, rows, count, touched) = reads.await;
+    assert_eq!(row.unwrap().id, id);
+    assert_eq!(rows.unwrap().len(), 1);
+    assert_eq!(count.unwrap(), 1);
+    assert_eq!(touched.unwrap().id, id);
+}
+
+#[tokio::test]
+async fn reads_during_a_cancelled_save_leave_the_connection_reusable() {
+    let db = db().await;
+    let (ctx, log) = customers_context(&db);
+    let ctx = ctx.with_extension(Notify::new());
+    let tx = ctx.begin().await.unwrap();
+    let row = tx
+        .repo::<Customers>()
+        .save(customer("outer"))
+        .await
+        .unwrap();
+    // Hold a different connection to check that the next save really commits. The in-memory
+    // SQLite pool has just one connection.
+    let observer = match db.get_database_backend() {
+        DbBackend::Sqlite => None,
+        _ => Some(ctx.begin().await.unwrap()),
+    };
+    timeout(Duration::from_secs(5), cancel_during_reads(&tx, row.id))
+        .await
+        .expect("a read or hook waited for itself");
+    tx.rollback().await.unwrap();
+
+    assert!(names(&db).await.is_empty());
+    let next = ctx
+        .repo::<Customers>()
+        .save(customer("next"))
+        .await
+        .unwrap();
+    assert_eq!(names(&db).await, ["next"]);
+    assert_eq!(log.take(), ["next"]);
+    if let Some(other) = observer {
+        assert_eq!(other.repo::<Customers>().get(next.id).await.unwrap(), next);
+        other.rollback().await.unwrap();
+    }
 }
 
 /// Polls `future` up to `polls` times, then drops it. Returns whether it finished.

@@ -28,7 +28,10 @@ pub fn test_db_created_at_ms(name: &str) -> Option<u64> {
     u64::from_str_radix(&id[..12], 16).ok()
 }
 
-/// Whether a test DB is old enough (over ten minutes) to be left over from an earlier run.
+/// Longer than one test runs, and short enough that repeated runs do not fill the server's disk.
+const STALE_AFTER_MS: u64 = 120_000;
+
+/// Whether a test DB is old enough to be left over from an earlier test.
 pub fn is_stale_test_db(name: &str) -> bool {
     let Some(created) = test_db_created_at_ms(name) else {
         return false;
@@ -36,7 +39,7 @@ pub fn is_stale_test_db(name: &str) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    now.saturating_sub(created) >= 600_000
+    now.saturating_sub(created) >= STALE_AFTER_MS
 }
 
 #[test]
@@ -49,10 +52,9 @@ fn the_creation_time_is_read_from_a_test_db_name() {
         .as_millis() as u64;
     assert!(now.saturating_sub(read) < 60_000);
     assert!(!is_stale_test_db(&name));
-    assert!(is_stale_test_db(&format!(
-        "{TEST_DB_PREFIX}{:012x}70008000000000000000",
-        now - 7_200_000
-    )));
+    let aged = |ms: u64| format!("{TEST_DB_PREFIX}{:012x}70008000000000000000", now - ms);
+    assert!(!is_stale_test_db(&aged(STALE_AFTER_MS / 2)));
+    assert!(is_stale_test_db(&aged(STALE_AFTER_MS)));
     assert_eq!(test_db_created_at_ms("cakedome_test_abc"), None);
     assert_eq!(
         test_db_created_at_ms("other_0192f3b4c5d67890abcdef0123456789"),

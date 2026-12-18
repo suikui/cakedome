@@ -88,6 +88,45 @@ async fn edit_writes_set_columns_and_modified_only() {
 }
 
 #[tokio::test]
+async fn update_uses_the_supplied_key_and_never_inserts() {
+    let db = db().await;
+    let row = insert_customer(&db, "before", true).await;
+    let ctx = context(&db, identity(ALL), full_registry());
+    let repo = ctx.repo::<Customers>();
+    let saved = repo.update(row.id, new_customer("after")).await.unwrap();
+    assert_eq!(saved.id, row.id);
+    assert_eq!(saved.name, "after");
+    assert_eq!(saved.created, row.created);
+    assert_eq!(
+        repo.update(row.id, Default::default()).await.unwrap(),
+        saved
+    );
+    assert!(matches!(
+        repo.update(row.id + 1, new_customer("missing")).await,
+        Err(RepoError::NotFound)
+    ));
+    assert_eq!(customers::Entity::find().all(&db).await.unwrap(), [saved]);
+}
+
+#[tokio::test]
+async fn update_rejects_a_different_key_even_when_unchanged() {
+    let db = db().await;
+    let first = insert_customer(&db, "first", true).await;
+    let other = insert_customer(&db, "other", true).await;
+    let ctx = context(&db, identity(ALL), full_registry());
+    for id in [Set(other.id), Unchanged(other.id)] {
+        let changes = customers::ActiveModel {
+            id,
+            ..new_customer("changed")
+        };
+        let result = ctx.repo::<Customers>().update(first.id, changes).await;
+        assert!(matches!(result, Err(RepoError::ManagedColumn(c)) if c == "id"));
+    }
+    assert_eq!(raw_customer(&db, first.id).await, Some(first));
+    assert_eq!(raw_customer(&db, other.id).await, Some(other));
+}
+
+#[tokio::test]
 async fn managed_columns_cannot_be_set() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;

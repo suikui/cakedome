@@ -221,6 +221,45 @@ fn bound_registry(f: impl FnOnce(&mut Registry)) -> Registry {
 }
 
 #[test]
+fn association_lookup_preserves_names_direction_and_registration_order() {
+    const REVIEWER: BelongsToOf<Posts, Accounts> =
+        BelongsToOf::new("reviewer", posts::Column::ReviewerNo);
+    const PARENT: BelongsToOf<Posts, Posts> = BelongsToOf::new("parent", posts::Column::ReviewerNo);
+    let mut r = common::registry();
+    r.add(Posts::new())
+        .association(AUTHOR)
+        .association(PARENT)
+        .association(REVIEWER);
+    r.add(Accounts::new()).association(POSTS);
+    r.add(Products::new());
+    r.verify();
+
+    assert_eq!(r.associations("posts").unwrap().len(), 3);
+    assert!(r.associations("products").unwrap().is_empty());
+    assert!(r.associations("missing").is_none());
+    assert_eq!(
+        r.association("posts", "author").unwrap().target(),
+        "accounts"
+    );
+    assert!(r.association("accounts", "author").is_none());
+    assert!(r.association("missing", "author").is_none());
+    assert_eq!(
+        r.associations_between("posts", "accounts")
+            .map(|a| a.name())
+            .collect::<Vec<_>>(),
+        ["author", "reviewer"]
+    );
+    assert_eq!(
+        r.incoming_associations("posts")
+            .map(|(source, a)| (source.name.as_str(), a.name()))
+            .collect::<Vec<_>>(),
+        [("posts", "parent"), ("accounts", "posts")]
+    );
+    assert_eq!(r.associations_between("accounts", "products").count(), 0);
+    assert_eq!(r.incoming_associations("missing").count(), 0);
+}
+
+#[test]
 fn matching_binding_keys_are_accepted() {
     const BY_KEY: BelongsToOf<Posts, Accounts, uuid::Uuid> =
         BelongsToOf::new("by_key", posts::Column::AuthorKey)

@@ -5,7 +5,9 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ActiveModelTrait, Condition, DbErr, IntoActiveModel, QueryFilter, Value};
+use sea_orm::{
+    ActiveModelTrait, Condition, DbErr, IdenStatic, IntoActiveModel, QueryFilter, Value,
+};
 
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition, registered};
@@ -28,7 +30,7 @@ pub(crate) use save::SaveSource;
 /// Reads and writes the rows of Repo `R`'s Entity through its Policy. Created by `ctx.repo::<R>()`.
 ///
 /// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`.
-/// - Write: `save`, `insert`, `save_if_unmodified`, `save_with`, `touch`, `delete`, `link`,
+/// - Write: `save`, `insert`, `update`, `save_if_unmodified`, `save_with`, `touch`, `delete`, `link`,
 ///   `unlink`, `replace`, `replace_links`.
 /// - Authorization: `check`, `can`, `columns`.
 /// - Modes: `unchecked` skips the Policy; `option` passes a value to `before_find`.
@@ -173,7 +175,7 @@ where
         let model = E::find_by_id(id)
             .filter(condition)
             .filter(found)
-            .one(&self.ctx.conn())
+            .one(self.ctx.repo_conn().await?.db())
             .await?
             .ok_or(RepoError::NotFound)?;
         Ok(model)
@@ -287,6 +289,29 @@ where
         tx.finish(result).await
     }
 
+    /// Updates the existing row with this primary key, using the edit checks and hooks of
+    /// [`Self::save`]. Returns `NotFound` if the row is missing or outside the edit scope.
+    ///
+    /// Leave the primary key in `changes` unset or supply the same key. A different key,
+    /// even an `Unchanged` one, returns `ManagedColumn`. For optimistic locking use
+    /// [`Self::save_if_unmodified`].
+    pub async fn update(
+        &self,
+        id: Key<R>,
+        mut changes: E::ActiveModel,
+    ) -> Result<E::Model, RepoError> {
+        let pk = crate::association::primary_column::<R>();
+        let key: Value = id.into();
+        match changes.get(pk).into_value() {
+            Some(value) if value != key => {
+                return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
+            }
+            None => changes.try_set(pk, key)?,
+            Some(_) => {}
+        }
+        self.save(changes).await
+    }
+
     /// Updates a row only if its `modified` equals `expected_modified` (optimistic locking).
     ///
     /// Updates only: a `NotSet` primary key or an Entity without `modified` is a `Db(Custom)`
@@ -379,10 +404,12 @@ where
         let found = self
             .before_find_condition(self.ctx, &guard.repo, Action::Edit)
             .await?;
+        // Keep the read and update together, after the Policy and before_find can call other Repos.
+        let conn = self.ctx.repo_conn().await?;
         let before = E::find_by_id(id)
             .filter(condition)
             .filter(found)
-            .one(&self.ctx.conn())
+            .one(conn.db())
             .await?
             .ok_or(RepoError::NotFound)?;
         let Some(modified) = spec.modified_column.and_then(column_named::<E>) else {
@@ -390,11 +417,7 @@ where
         };
         let mut am = before.into_active_model();
         am.try_set(modified, Value::from(clock::now()))?;
-        // Otherwise a failing save running at the same time would roll this back with its savepoint.
-        // Locked after the Policy and `before_find`, which may save through the same Context.
-        let _guard = self.ctx.lock_writes().await;
-        self.ctx.check_usable()?;
-        Ok(am.update(&self.ctx.conn()).await?)
+        Ok(am.update(conn.db()).await?)
     }
 
     /// Deletes a row, depending on its lifecycle.

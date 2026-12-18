@@ -248,7 +248,7 @@ impl Registry {
         self.entries.get(&TypeId::of::<E>()).map(|e| &e.meta)
     }
 
-    /// Returns the static information of the entity with this table name, or `None`.
+    /// Returns the static information of the entity with this Repo name, or `None`.
     pub fn meta(&self, name: &str) -> Option<&EntityMeta> {
         self.entries
             .values()
@@ -276,6 +276,44 @@ impl Registry {
     /// Returns the associations of `E` in registration order, or `None` if unregistered.
     pub fn relations_of<E: EntityTrait>(&self) -> Option<&[Arc<dyn Association>]> {
         self.meta_of::<E>().map(|m| m.relations.as_slice())
+    }
+
+    /// Returns direct associations in registration order, or `None` for an unknown Repo name.
+    /// Registry lookups describe declarations. They do not check the caller's permissions.
+    pub fn associations(&self, source: &str) -> Option<&[Arc<dyn Association>]> {
+        self.meta(source).map(|m| m.relations.as_slice())
+    }
+
+    /// Looks up a declaration by the source Repo name and the association name.
+    pub fn association(&self, source: &str, name: &str) -> Option<&dyn Association> {
+        self.associations(source)?
+            .iter()
+            .find(|a| a.name() == name)
+            .map(Arc::as_ref)
+    }
+
+    /// Iterates over all direct declarations from one Repo name to another, in registration order.
+    pub fn associations_between(
+        &self,
+        source: &str,
+        target: &str,
+    ) -> impl Iterator<Item = &dyn Association> {
+        self.associations(source)
+            .unwrap_or_default()
+            .iter()
+            .filter(move |a| a.target() == target)
+            .map(Arc::as_ref)
+    }
+
+    /// Iterates over the sources and declarations targeting this Repo name, in Repo and
+    /// association registration order. Includes self-references and never infers inverse links.
+    pub fn incoming_associations(
+        &self,
+        target: &str,
+    ) -> impl Iterator<Item = (&EntityMeta, &dyn Association)> {
+        self.metas_in_order()
+            .flat_map(|source| source.relations.iter().map(move |a| (source, a.as_ref())))
+            .filter(move |(_, a)| a.target() == target)
     }
 
     /// Returns the `default_contain` of `E`, or `None` if unregistered.
