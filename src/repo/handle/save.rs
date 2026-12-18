@@ -277,9 +277,7 @@ where
         {
             self.check_new_primary_key(&am).await?;
         }
-        // A hook may have ignored that its own save lost the transaction.
-        self.ctx.check_usable()?;
-        let model = am.insert(&self.ctx.conn()).await?;
+        let model = am.insert(self.ctx.repo_conn().await?.db()).await?;
         Ok(Saved {
             model,
             written: true,
@@ -298,7 +296,6 @@ where
         options: UpdateOptions,
     ) -> Result<Saved<R>, RepoError> {
         let pk = setup.pk;
-        let db = &self.ctx.conn();
         let guard = authorize::<R>(self.ctx, Action::Edit, self.unchecked).await?;
         if Key::<R>::KIND == KeyKind::String {
             self.check_string_keys(&am, KeyCheck::Lookup)?;
@@ -312,7 +309,10 @@ where
         if expected_modified.is_some() {
             select = select.lock_exclusive();
         }
-        let before = select.one(db).await?.ok_or(RepoError::NotFound)?;
+        let before = select
+            .one(self.ctx.repo_conn().await?.db())
+            .await?
+            .ok_or(RepoError::NotFound)?;
         if let (Some(expected), Some(column)) = (expected_modified, setup.modified_column) {
             let current = <DateTime<Utc> as ValueType>::try_from(before.get(column))
                 .map_err(|e| DbErr::Custom(e.to_string()))?;
@@ -378,8 +378,11 @@ where
             am.try_set(column, Value::from(clock::now()))?;
         }
         self.check_string_keys(&am, KeyCheck::Write(WriteMode::Edit))?;
-        self.ctx.check_usable()?;
-        let model = am.update(db).await?;
+        // The edit scope and can_edit were evaluated for this row before the hooks ran.
+        if am.get(pk).into_value() != Some(before.get(pk)) {
+            return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
+        }
+        let model = am.update(self.ctx.repo_conn().await?.db()).await?;
         Ok(Saved {
             model,
             written: true,

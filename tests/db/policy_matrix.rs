@@ -168,6 +168,7 @@ enum Op {
     ToJsonOne,
     SaveAdd,
     SaveEdit,
+    Update,
     Insert,
     SaveIfUnmodified,
     Touch,
@@ -397,6 +398,7 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Ou
         Op::SaveAdd => done(repo.save(add_am()).await),
         Op::Insert => done(repo.insert(add_am()).await),
         Op::SaveEdit => done(repo.save(edit_am()).await),
+        Op::Update => done(repo.update(id, edit_am()).await),
         Op::SaveIfUnmodified => done(repo.save_if_unmodified(edit_am(), s.order.modified).await),
         Op::Touch => done(repo.touch(id).await),
         Op::Delete => done(repo.delete(id).await),
@@ -499,7 +501,7 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
         Outcome::Invalid("title:unknown".into()),
     );
 
-    for op in [SaveEdit, SaveIfUnmodified, PatchEdit] {
+    for op in [SaveEdit, Update, SaveIfUnmodified, PatchEdit] {
         row(op, Deny::None, Outcome::Ok);
         row(op, Can(Edit), Outcome::Forbidden);
         row(op, Can(Add), Outcome::Ok);
@@ -508,7 +510,7 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
         row(op, EntityEdit, Outcome::Forbidden);
         row(op, EntityAdd, Outcome::Ok);
     }
-    for op in [SaveEdit, SaveIfUnmodified] {
+    for op in [SaveEdit, Update, SaveIfUnmodified] {
         row(op, ColumnWrite, Outcome::Forbidden);
         row(op, ColumnRead, Outcome::Forbidden);
     }
@@ -572,7 +574,7 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
     t
 }
 
-const ALL_OPS: [Op; 24] = [
+const ALL_OPS: [Op; 25] = [
     Op::FindAll,
     Op::FindCount,
     Op::Get,
@@ -583,6 +585,7 @@ const ALL_OPS: [Op; 24] = [
     Op::ToJsonOne,
     Op::SaveAdd,
     Op::SaveEdit,
+    Op::Update,
     Op::Insert,
     Op::SaveIfUnmodified,
     Op::Touch,

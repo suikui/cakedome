@@ -46,7 +46,7 @@ where
         let model = E::find_by_id(id.clone())
             .filter(condition)
             .filter(found)
-            .one(&ctx.conn())
+            .one(ctx.repo_conn().await?.db())
             .await?
             .ok_or(RepoError::NotFound)?;
         if !guard.can_delete(ctx, &model).await? {
@@ -54,7 +54,6 @@ where
         }
         guard.repo.before_delete(ctx, &model).await?;
         self.delete_dependents(ctx, &id, &model, purge).await?;
-        ctx.check_usable()?;
         match (spec.lifecycle, active) {
             (Lifecycle::SoftDelete, Some(is_active)) => {
                 let mut am = model.clone().into_active_model();
@@ -62,10 +61,12 @@ where
                 if let Some(modified) = spec.modified_column.and_then(column_named::<E>) {
                     am.try_set(modified, Value::from(clock::now()))?;
                 }
-                am.update(&ctx.conn()).await?;
+                am.update(ctx.repo_conn().await?.db()).await?;
             }
             _ => {
-                E::delete_by_id(id.clone()).exec(&ctx.conn()).await?;
+                E::delete_by_id(id.clone())
+                    .exec(ctx.repo_conn().await?.db())
+                    .await?;
             }
         }
         guard.repo.after_delete(ctx, &model).await?;

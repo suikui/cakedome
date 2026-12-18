@@ -68,9 +68,8 @@ pub(crate) async fn owner_value<S: GuardedRepo>(
     owner: Key<S>,
     column: ColumnOf<S>,
 ) -> Result<Option<RowId>, RepoError> {
-    ctx.check_usable()?;
     let Some(parent) = <S::Entity as EntityTrait>::find_by_id(owner)
-        .one(&ctx.conn())
+        .one(ctx.repo_conn().await?.db())
         .await?
     else {
         return Ok(None);

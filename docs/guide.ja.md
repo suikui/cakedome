@@ -266,6 +266,8 @@ let ctx = Context::new(identity, db.clone(), AuthzMark::default(), registry.clon
 
 `AuthzMark` は、どれかの操作が認可を通ったことの印です。リクエストの処理の側で `ctx.authz().is_marked()` を見れば、何も確かめなかった処理を断れます。
 
+登録した Repo 名で関連を調べるには `registry.associations("orders")`、名前で一つ選ぶには `registry.association("orders", "items")` を使います。`registry.associations_between("orders", "order_items")` はこの向きの関連を列挙します。`registry.incoming_associations("orders")` は参照元のメタデータと関連の組を返します。これらは登録情報です。外部への公開時には別途権限を確認してください。
+
 ## 6. 読む
 
 ```rust
@@ -316,6 +318,8 @@ let order = orders
 
 `save` は追加か更新をします。Policy・`validate`・一意と参照先の確かめ・フックを通し、`created`・`modified`・有効フラグを入れます。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです。
 
+主キーを指定して追加する場合も含め、追加専用の操作は `insert(am)` です。更新専用の `update(id, changes)` では、変更データの主キーは省略するか、同じ値を指定します。違う値は `ManagedColumn`、該当行がない場合や編集範囲外は `NotFound` になります。
+
 子と中間テーブルの行も、まとめて保存できます。
 
 ```rust
@@ -345,9 +349,23 @@ tx.commit().await?;
 
 `commit` せずに `Transaction` を捨てると、取り消されます。入れ子の `begin` は savepoint になります。
 
-同じトランザクションで Repo の保存・削除を並行して呼ぶと、先の処理が savepoint を確定するか取り消すまで、次の処理は待ちます。失敗した処理の変更だけが取り消されます。フックの中でさらに保存するときは、フックに渡された `Context` を使ってください。自分で savepoint を開いたときは、確定または取り消しまで、いちばん内側のトランザクションを使ってください。
+同じトランザクションで Repo の保存・削除と並行して読み取り・保存・削除・`touch` を呼ぶと、先の処理が savepoint を確定するか取り消すまで、次の処理は SQL の実行を待ちます。失敗した処理の変更だけが取り消されます。フック内の読み書きには、フックに渡された `Context` を使ってください。自分で savepoint を開くときは、先にほかの処理の完了を待ち、確定または取り消しまで、いちばん内側のトランザクションを使ってください。
 
-読み取りは、同じトランザクションの保存を待ちません。保存と読み取りは、1つずつ順に await してください。並行に動かしている途中でクライアントの切断などにより打ち切られると、トランザクションが開いたままの接続がプールに戻ることがあります。
+`ctx.conn()` で直接 SQL を実行すると、このロックを通りません。フックや Policy の中でも、同じトランザクションのほかの処理と順に await してください。直接実行した SQL が接続を使用中に保存が打ち切られると、SeaORM が panic し、トランザクションが開いたままの接続がプールに戻ることがあります。
+
+PostgreSQL では、プール作成時に次の検査を追加することを推奨します。接続を返すときに、SQLx がトランザクションの継続を検出したら、その接続を閉じます。
+
+```rust
+use sea_orm::{ConnectOptions, Database, sqlx::Connection as _};
+
+let mut options = ConnectOptions::new(url);
+options.map_sqlx_postgres_pool_opts(|pool| {
+    pool.after_release(|conn, _| Box::pin(async move { Ok(!conn.is_in_transaction()) }))
+});
+let db = Database::connect(options).await?;
+```
+
+すでに `after_release` を使っている場合は、既存のコールバックに検査を加えてください。この検査で panic 自体は防げません。SQL で直接 `BEGIN` した場合など、SQLx が追跡していないトランザクションは検出できません。
 
 MySQL のデッドロックなどで、トランザクションが使えなくなることがあります。その後の Repo の操作と `commit` はエラーになるので、取り消して、トランザクションの最初からやり直してください。
 

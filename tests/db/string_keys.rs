@@ -541,6 +541,38 @@ fn record_writes(db: &mut DatabaseConnection) -> Log {
 // ---- rows ----
 
 #[tokio::test]
+async fn update_matches_the_exact_string_key_and_rolls_back_with_its_parent() {
+    let db = string_key_db().await;
+    let log = Log::default();
+    let ctx = verified(&db, string_registry(&log)).await;
+    let original = insert_region(&db, "JP").await;
+    let other = insert_region(&db, "jp").await;
+    let changes = || regions::ActiveModel {
+        id: NotSet,
+        name: Set("changed".into()),
+    };
+    let tx = ctx.begin().await.unwrap();
+    let row = tx
+        .repo::<Regions>()
+        .update("JP".into(), changes())
+        .await
+        .unwrap();
+    assert_eq!(row.name, "changed");
+    tx.rollback().await.unwrap();
+    assert!(log.take().is_empty());
+
+    let repo = ctx.repo::<Regions>();
+    assert_eq!(repo.get("JP".into()).await.unwrap(), original);
+    assert!(matches!(
+        repo.update("JP".into(), region("jp")).await,
+        Err(RepoError::ManagedColumn(c)) if c == "id"
+    ));
+    assert_eq!(repo.update("JP".into(), changes()).await.unwrap(), row);
+    assert_eq!(repo.get("jp".into()).await.unwrap(), other);
+    assert_eq!(log.take(), ["commit:true"]);
+}
+
+#[tokio::test]
 async fn keys_that_differ_only_in_case_spaces_or_normalization_are_separate_rows() {
     let (db, ctx) = setup().await;
     let repo = ctx.repo::<Regions>();
@@ -1146,6 +1178,7 @@ async fn an_unverified_connection_refuses_every_read_and_write() {
         ("count", repo.find().count().await.map(drop)),
         ("insert", repo.insert(region("KR")).await.map(drop)),
         ("save", repo.save(region("JP")).await.map(drop)),
+        ("update", repo.update(id(), region("JP")).await.map(drop)),
         ("touch", repo.touch(id()).await.map(drop)),
         ("delete", repo.delete(id()).await),
         ("purge", repo.purge(id()).await),

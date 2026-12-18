@@ -10,8 +10,7 @@ use crate::support::{connect, is_stale_test_db};
 static SWEPT: AtomicBool = AtomicBool::new(false);
 
 /// Tests do not drop the schemas they create, so the first test of a run drops those left by
-/// earlier runs. Ones under ten minutes old may belong to a run in progress and are kept. Errors are
-/// ignored.
+/// earlier runs. Recent ones may belong to a run in progress and are kept. Errors are ignored.
 async fn sweep(admin: &DatabaseConnection) {
     let rows = admin
         .query_all_raw(Statement::from_string(
