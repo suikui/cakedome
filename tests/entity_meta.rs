@@ -2,6 +2,7 @@
 
 mod common;
 
+use crate::common::Conventions;
 use cakedome::DefaultRepo;
 use cakedome::association::{BelongsToOf, HasManyOf, RelationKind};
 use cakedome::meta::Lifecycle;
@@ -71,6 +72,7 @@ type Items = DefaultRepo<items::Entity>;
 fn meta_collects_the_static_information_of_an_entity() {
     let mut r = common::registry();
     r.add(DefaultRepo::<master_colors::Entity>::new())
+        .conventions()
         .label("色")
         .display_field(master_colors::Column::Name)
         .association(HasManyOf::<Colors, Items>::new(
@@ -79,6 +81,7 @@ fn meta_collects_the_static_information_of_an_entity() {
         ))
         .default_contain(["items"]);
     r.add(DefaultRepo::<items::Entity>::new())
+        .conventions()
         .label("品目")
         .display_field(items::Column::Title)
         .association(BelongsToOf::<Items, Colors>::new(
@@ -90,7 +93,7 @@ fn meta_collects_the_static_information_of_an_entity() {
     let colors = r.meta_of::<master_colors::Entity>().unwrap();
     assert_eq!(colors.name, "master_colors");
     assert_eq!(colors.label, "色");
-    assert_eq!(colors.spec.lifecycle, Lifecycle::Activatable);
+    assert_eq!(colors.lifecycle, Lifecycle::Activatable("is_active"));
     assert_eq!(colors.display_field, "name");
     assert_eq!(colors.default_contain, ["items"]);
     assert_eq!(colors.relations.len(), 1);
@@ -99,8 +102,8 @@ fn meta_collects_the_static_information_of_an_entity() {
     assert_eq!(names, ["id", "code", "name", "is_active"]);
 
     let items = r.meta_of::<items::Entity>().unwrap();
-    assert_eq!(items.spec.lifecycle, Lifecycle::SoftDelete);
-    assert_eq!(items.spec.order_column, Some("seq"));
+    assert_eq!(items.lifecycle, Lifecycle::SoftDelete("is_active"));
+    assert_eq!(items.order_column, Some("seq"));
     assert_eq!(items.display_field, "title");
 }
 
@@ -108,6 +111,7 @@ fn meta_collects_the_static_information_of_an_entity() {
 fn meta_can_be_looked_up_by_table_name() {
     let mut r = common::registry();
     r.add(DefaultRepo::<master_colors::Entity>::new())
+        .conventions()
         .label("色");
 
     assert_eq!(r.meta("master_colors").unwrap().label, "色");
@@ -119,6 +123,7 @@ fn meta_can_be_looked_up_by_table_name() {
 fn accessors_read_the_same_meta() {
     let mut r = common::registry();
     r.add(DefaultRepo::<items::Entity>::new())
+        .conventions()
         .label("品目")
         .display_field(items::Column::Title);
 
@@ -132,7 +137,6 @@ fn accessors_read_the_same_meta() {
         r.display_field_of::<items::Entity>(),
         Some(meta.display_field)
     );
-    assert_eq!(r.spec_of::<items::Entity>(), meta.spec);
 }
 
 #[derive(Debug, PartialEq)]
@@ -149,7 +153,7 @@ impl cakedome::Repo for SystemColorsRepo {
     fn initialize(
         e: cakedome::registry::RepoConfig<'_, master_colors::Entity>,
     ) -> cakedome::registry::RepoConfig<'_, master_colors::Entity> {
-        e.extension(TableKind::System)
+        e.conventions().extension(TableKind::System)
     }
 }
 
@@ -160,7 +164,7 @@ impl cakedome::policy::EntityPolicy for SystemColorsRepo {}
 fn extension_put_in_initialize_is_read_by_name_and_from_the_meta() {
     let mut r = common::registry();
     r.add(SystemColorsRepo);
-    r.add(Items::new());
+    r.add(Items::new()).conventions();
 
     assert_eq!(
         r.extension::<TableKind>("master_colors"),
@@ -191,7 +195,9 @@ fn extension_put_in_initialize_is_read_by_name_and_from_the_meta() {
 fn extension_can_be_put_after_add_and_the_same_type_is_replaced() {
     let mut r = common::registry();
     r.add(SystemColorsRepo);
-    r.add(Items::new()).extension(TableKind::Business);
+    r.add(Items::new())
+        .conventions()
+        .extension(TableKind::Business);
     r.set_extension::<master_colors::Entity, _>(TableKind::Business);
 
     assert_eq!(
@@ -250,7 +256,7 @@ impl AppTable for PrefixedItemsRepo {
 #[test]
 fn registered_repo_is_taken_out_by_its_type() {
     let mut r = common::registry();
-    r.add(PrefixedItemsRepo { prefix: "tenant_" });
+    r.add(PrefixedItemsRepo { prefix: "tenant_" }).conventions();
 
     let repo = r.repo::<PrefixedItemsRepo>().unwrap();
     assert_eq!(
@@ -271,7 +277,7 @@ fn trait_object_in_the_extension_is_called_by_name() {
     let mut r = common::registry();
     r.add(SystemColorsRepo)
         .extension::<Arc<dyn AppTable>>(Arc::new(SystemColorsRepo));
-    r.add(PrefixedItemsRepo { prefix: "tenant_" });
+    r.add(PrefixedItemsRepo { prefix: "tenant_" }).conventions();
     // A Repo with fields is stored as the same instance that was registered.
     let items: Arc<dyn AppTable> = r.repo::<PrefixedItemsRepo>().unwrap();
     r.set_extension::<items::Entity, _>(items);

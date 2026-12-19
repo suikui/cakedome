@@ -1,6 +1,7 @@
 //! Hidden and unreadable columns stay out of the schema and of what associations reveal: a display
 //! field nobody may read, and a belongsTo whose foreign key is hidden.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::BelongsToOf;
 use cakedome::layer;
@@ -24,7 +25,8 @@ impl Repo for HiddenTitleOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.display_field(orders::Column::Title)
+        e.conventions()
+            .display_field(orders::Column::Title)
             .hidden(orders::Column::Title)
     }
 }
@@ -39,7 +41,7 @@ impl Repo for UnreadableTitleOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.display_field(orders::Column::Title)
+        e.conventions().display_field(orders::Column::Title)
     }
 }
 
@@ -63,7 +65,8 @@ impl Repo for HiddenTagItems {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.hidden(order_items::Column::TagId)
+        e.conventions()
+            .hidden(order_items::Column::TagId)
             .association(Self::TAG)
             .default_contain(["tag"])
     }
@@ -83,7 +86,9 @@ impl Repo for RowHiddenTagItems {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::TAG).default_contain(["tag"])
+        e.conventions()
+            .association(Self::TAG)
+            .default_contain(["tag"])
     }
 }
 
@@ -146,7 +151,7 @@ async fn an_unreadable_display_field_is_replaced_by_the_primary_key() {
 
 fn hidden_tag_context(db: &DatabaseConnection) -> Context {
     context_with(db, |r| {
-        r.add(Tags::new());
+        r.add(Tags::new()).conventions();
         r.add(HiddenTagItems);
     })
 }
@@ -228,7 +233,7 @@ async fn a_belongs_to_through_a_foreign_key_hidden_on_some_rows_is_not_used() {
     let db = db().await;
     item_with_tag(&db).await;
     let ctx = context_with(&db, |r| {
-        r.add(Tags::new());
+        r.add(Tags::new()).conventions();
         r.add(RowHiddenTagItems);
     });
     let repo = ctx.repo::<RowHiddenTagItems>();

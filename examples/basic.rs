@@ -9,22 +9,6 @@ use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-// Your table rules decide each table's lifecycle and managed columns.
-struct Rules;
-
-impl TableRules for Rules {
-    fn spec(&self, _table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        Ok(TableSpec {
-            lifecycle: Lifecycle::SoftDelete,
-            active_column: has("is_active"),
-            created_column: has("created"),
-            modified_column: has("modified"),
-            ..TableSpec::plain()
-        })
-    }
-}
-
 type CustomersRepo = DefaultRepo<customers::Entity>;
 
 struct OrdersRepo;
@@ -37,8 +21,12 @@ impl OrdersRepo {
 impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
+    // Each Repo names its lifecycle and managed columns.
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.soft_delete(orders::Column::IsActive)
+            .created_column(orders::Column::Created)
+            .modified_column(orders::Column::Modified)
+            .association(Self::CUSTOMER)
     }
 }
 
@@ -53,8 +41,12 @@ impl TablePolicy for OrdersRepo {
 impl EntityPolicy for OrdersRepo {}
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
-    let mut registry = Registry::new(Rules, &[], &[]);
-    registry.add(CustomersRepo::new());
+    let mut registry = Registry::new(&[], &[]);
+    registry
+        .add(CustomersRepo::new())
+        .soft_delete(customers::Column::IsActive)
+        .created_column(customers::Column::Created)
+        .modified_column(customers::Column::Modified);
     registry.add(OrdersRepo);
     registry.verify();
     let registry = Arc::new(registry);

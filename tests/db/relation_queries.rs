@@ -1,5 +1,6 @@
 //! Filtering parents by their associations: `has`, `has_where` and `doesnt_have`.
 
+use crate::common::Conventions;
 use std::any::Any;
 
 use cakedome::association::{
@@ -43,7 +44,7 @@ impl Repo for ItemsRepo {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::TAG)
+        e.conventions().association(Self::TAG)
     }
 
     async fn before_find(
@@ -145,7 +146,9 @@ impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES).association(Self::ACCOUNT_NOTES)
+        e.conventions()
+            .association(Self::NOTES)
+            .association(Self::ACCOUNT_NOTES)
     }
 }
 
@@ -188,7 +191,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions()
+            .association(Self::ITEMS)
             .association(Self::PENDING)
             .association(Self::FIRST_ITEM)
             .association(Self::CUSTOMER)
@@ -273,10 +277,10 @@ struct Setup {
 fn setup(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
     let log = Log::default();
     let mut r: Registry = registry();
-    r.add(TagsRepo);
-    r.add(LinksRepo { log: log.clone() });
+    r.add(TagsRepo).conventions();
+    r.add(LinksRepo { log: log.clone() }).conventions();
     r.add(ItemsRepo { log: log.clone() });
-    r.add(NotesRepo);
+    r.add(NotesRepo).conventions();
     r.add(CustomersRepo);
     r.add(OrdersRepo);
     r.verify();

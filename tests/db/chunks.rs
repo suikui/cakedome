@@ -1,5 +1,6 @@
 //! Reading rows page by page in primary key order: `chunk_by_id` and `Chunks::next_page`.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
 use cakedome::policy::{Action, EntityPolicy, TablePolicy};
@@ -52,7 +53,9 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS).association(Self::PENDING)
+        e.conventions()
+            .association(Self::ITEMS)
+            .association(Self::PENDING)
     }
 
     async fn before_find(
@@ -79,10 +82,10 @@ impl EntityPolicy for OrdersRepo {}
 
 fn setup(db: &DatabaseConnection) -> Context {
     let mut r: Registry = registry();
-    r.add(ItemsRepo);
+    r.add(ItemsRepo).conventions();
     r.add(OrdersRepo);
-    r.add(Documents::new());
-    r.add(Countries::new());
+    r.add(Documents::new()).conventions();
+    r.add(Countries::new()).conventions();
     r.verify();
     context(db, identity(ALL), r)
 }

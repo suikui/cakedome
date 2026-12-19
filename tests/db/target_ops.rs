@@ -1,6 +1,7 @@
 //! The operations on the target of an association (`layer::TargetOps`): taken from the
 //! declaration, they run with the target Repo type, without looking the target up by name.
 
+use crate::common::Conventions;
 use std::any::Any;
 use std::collections::HashMap;
 
@@ -47,7 +48,8 @@ impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.display_field(customers::Column::Name)
+        e.conventions()
+            .display_field(customers::Column::Name)
             .association(Self::BILLING)
     }
 }
@@ -84,7 +86,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
     }
@@ -159,10 +162,11 @@ fn build() -> Registry {
     let mut r = registry();
     r.add(CustomersRepo);
     r.add(Billings::new())
+        .conventions()
         .display_field(customer_billings::Column::BillingName);
-    r.add(Items::new());
-    r.add(OrderTags::new());
-    r.add(Tags::new());
+    r.add(Items::new()).conventions();
+    r.add(OrderTags::new()).conventions();
+    r.add(Tags::new()).conventions();
     r.add(OrdersRepo);
     r.verify();
     r

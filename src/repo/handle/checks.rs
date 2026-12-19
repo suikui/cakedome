@@ -14,7 +14,7 @@ use crate::association::{Association, primary_column, row_id_of_value};
 use crate::key::RowId;
 use crate::marshal::{FieldErrors, WriteMode, too_long};
 use crate::messages::params;
-use crate::meta::{Lifecycle, TableSpec, active_column, column_named};
+use crate::meta::column_named;
 use crate::repo::{GuardedRepo, RepoEntity, RepoError, typed_decl_of};
 use crate::validate::{ValidationInput, Warning};
 
@@ -262,7 +262,7 @@ where
     pub(super) async fn check_warnings(
         &self,
         repo: &R,
-        spec: &TableSpec,
+        soft_delete_column: Option<E::Column>,
         warn_duplicates: &[Vec<E::Column>],
         mode: WriteMode,
         before: Option<&E::Model>,
@@ -273,14 +273,13 @@ where
         };
         let pk = primary_column::<R>();
         let mut warnings = Vec::new();
-        let active = active_column::<E>(spec)?.filter(|_| spec.lifecycle == Lifecycle::SoftDelete);
         for (key, condition) in Self::set_checks(warn_duplicates, before, am, None) {
             let mut select = E::find().filter(condition);
             if let Some(before) = before {
                 select = select.filter(pk.ne(before.get(pk)));
             }
-            if let Some(active) = active {
-                select = select.filter(active.eq(true));
+            if let Some(flag) = soft_delete_column {
+                select = select.filter(flag.eq(true));
             }
             if select
                 .one(self.ctx.repo_conn().await?.db())

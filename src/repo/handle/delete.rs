@@ -10,7 +10,7 @@ use crate::association::{AssociationType, row_id_of_value};
 use crate::clock;
 
 use crate::key::{Key, RowKey};
-use crate::meta::{Lifecycle, active_column, column_named};
+use crate::meta::{Lifecycle, column_named, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::guard::{authorize, scoped_condition};
@@ -37,12 +37,12 @@ where
         purge: bool,
     ) -> Result<E::Model, RepoError> {
         let ctx = self.ctx;
-        let spec = ctx.registry().spec_of::<E>();
-        if !purge && spec.lifecycle == Lifecycle::Activatable {
+        let lifecycle = ctx.registry().registered_meta::<R>()?.lifecycle;
+        if !purge && matches!(lifecycle, Lifecycle::Activatable(_)) {
             return Err(RepoError::NotDeletable);
         }
         let guard = authorize::<R>(ctx, Action::Delete, self.unchecked).await?;
-        let condition = scoped_condition::<E>(ctx, &guard, Action::Delete, !purge).await?;
+        let condition = scoped_condition(ctx, &guard, Action::Delete, !purge).await?;
         let found = self
             .before_find_condition(ctx, &guard.repo, Action::Delete)
             .await?;
@@ -69,32 +69,29 @@ where
         purge: bool,
     ) -> Result<(), RepoError> {
         let ctx = self.ctx;
-        let spec = ctx.registry().spec_of::<E>();
+        let meta = ctx.registry().registered_meta::<R>()?;
+        let physical = purge || meta.lifecycle == Lifecycle::HardDelete;
+        // An explicit purge deletes physically and does not need the flag.
+        let soft = if purge {
+            None
+        } else {
+            soft_delete_column::<E>(meta)?
+        };
+        let modified = meta.modified_column.and_then(column_named::<E>);
         let repo = super::registered::<R>(ctx)?;
         let id = crate::association::row_key::<R>(&model)
             .ok_or_else(|| DbErr::Custom("the parent row has no id".into()))?;
-        self.check_references(
-            &id,
-            &model,
-            purge || spec.lifecycle == Lifecycle::HardDelete,
-        )
-        .await?;
-        // An explicit purge deletes physically and does not need the flag.
-        let active = if purge {
-            None
-        } else {
-            active_column::<E>(&spec)?
-        };
-        match (spec.lifecycle, active) {
-            (Lifecycle::SoftDelete, Some(is_active)) => {
+        self.check_references(&id, &model, physical).await?;
+        match soft {
+            Some(flag) => {
                 let mut am = model.clone().into_active_model();
-                am.try_set(is_active, Value::from(false))?;
-                if let Some(modified) = spec.modified_column.and_then(column_named::<E>) {
+                am.try_set(flag, Value::from(false))?;
+                if let Some(modified) = modified {
                     am.try_set(modified, Value::from(clock::now()))?;
                 }
                 am.update(ctx.repo_conn().await?.db()).await?;
             }
-            _ => {
+            None => {
                 E::delete_by_id(id.clone())
                     .exec(ctx.repo_conn().await?.db())
                     .await?;

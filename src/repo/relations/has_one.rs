@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
-use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, IdenStatic, Value};
+use sea_orm::sea_query::IntoCondition;
+use sea_orm::{ActiveModelTrait, Condition, DbErr, EntityTrait, IdenStatic, Value};
 
 use super::has_many::{Child, Children, ErrorPath};
 use super::{RelationEdit, validation};
@@ -21,7 +21,7 @@ where
 {
     /// Returns the hasOne operations of `association` on the row `parent_id`.
     ///
-    /// Each operation runs in its own edit: `edit_relations(parent_id, ..)`, the operation of
+    /// Each operation runs in its own edit: `edit_relations(parent_id)`, the operation of
     /// `HasOneEdit`, then `finish`, or a rollback and the operation's error. The handle can run any
     /// number of operations; `unchecked` and `option` carry over to the edits.
     pub fn has_one<C: GuardedRepo, K: RowKey>(
@@ -33,7 +33,7 @@ where
             handle: self.with_context(self.context()),
             association,
             parent_id,
-            expected: None,
+            condition: None,
         }
     }
 }
@@ -333,7 +333,7 @@ pub struct HasOneHandle<'c, R: GuardedRepo, C: GuardedRepo, K: RowKey> {
     handle: RepoHandle<'c, R>,
     association: HasOneOf<R, C, K>,
     parent_id: Key<R>,
-    expected: Option<DateTime<Utc>>,
+    condition: Option<Condition>,
 }
 
 impl<'c, R, E, C, K> HasOneHandle<'c, R, C, K>
@@ -343,10 +343,10 @@ where
     C: GuardedRepo,
     K: RowKey,
 {
-    /// Makes each operation fail with `Conflict` if the parent's `modified` differs from
-    /// `expected`, as `edit_relations` does.
-    pub fn if_unmodified(mut self, expected: DateTime<Utc>) -> Self {
-        self.expected = Some(expected);
+    /// Makes each operation open its edit with `edit_relations_if`, so it fails with `Conflict`
+    /// unless the parent meets `condition` when the operation starts.
+    pub fn only_if(mut self, condition: impl IntoCondition) -> Self {
+        self.condition = Some(condition.into_condition());
         self
     }
 
@@ -402,8 +402,13 @@ where
     }
 
     async fn open(&self) -> Result<RelationEdit<R>, RepoError> {
-        self.handle
-            .edit_relations(self.parent_id.clone(), self.expected)
-            .await
+        match &self.condition {
+            Some(condition) => {
+                self.handle
+                    .edit_relations_if(self.parent_id.clone(), condition.clone())
+                    .await
+            }
+            None => self.handle.edit_relations(self.parent_id.clone()).await,
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! What `unchecked` and `before_save` skip, and what they keep; and that deleting the children with
 //! their parent goes through the child Repo.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
 use cakedome::marshal::{FieldErrors, WriteMode};
@@ -124,7 +125,7 @@ impl EntityPolicy for Guarded {}
 fn guarded(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log) {
     let log = Log::default();
     let mut r: Registry = registry();
-    r.add(Guarded { log: log.clone() });
+    r.add(Guarded { log: log.clone() }).conventions();
     r.verify();
     (context(db, identity(patterns), r), log)
 }
@@ -296,7 +297,7 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions().association(Self::ITEMS)
     }
 }
 
@@ -337,7 +338,8 @@ fn setup<P: Repo + TablePolicy + EntityPolicy>(
     r.add(Items {
         log: hooks.clone(),
         refuse_can,
-    });
+    })
+    .conventions();
     r.add(parent);
     r.observe(Tables {
         log: changes.clone(),

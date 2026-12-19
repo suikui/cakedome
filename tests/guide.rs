@@ -25,31 +25,21 @@ use serde_json::json;
 
 use entities::{customer_notes, customers, master_tags, order_items, orders, setting_order_tags};
 
-struct AppRules;
-
-impl TableRules for AppRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        let active_column = has("is_active");
-        let lifecycle = match active_column {
-            None => Lifecycle::HardDelete,
-            Some(_) if table.starts_with("master_") => Lifecycle::Activatable,
-            Some(_) => Lifecycle::SoftDelete,
-        };
-        Ok(TableSpec {
-            lifecycle,
-            active_column,
-            created_column: has("created"),
-            modified_column: has("modified"),
-            order_column: has("seq"),
-            ..TableSpec::plain()
-        })
-    }
-}
-
 type CustomersRepo = DefaultRepo<customers::Entity>;
 type OrderItemsRepo = DefaultRepo<order_items::Entity>;
 type TagsRepo = DefaultRepo<master_tags::Entity>;
+
+/// The settings of the tables with a soft-delete flag and both timestamps.
+fn tracked<E: EntityTrait>(
+    e: RepoConfig<'_, E>,
+    flag: E::Column,
+    created: E::Column,
+    modified: E::Column,
+) -> RepoConfig<'_, E> {
+    e.soft_delete(flag)
+        .created_column(created)
+        .modified_column(modified)
+}
 
 pub struct OrdersRepo;
 
@@ -70,7 +60,9 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.label("Order")
+        use orders::Column::{Created, IsActive, Modified};
+        tracked(e, IsActive, Created, Modified)
+            .label("Order")
             .field(orders::Column::Title, |f| f.label("Title"))
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -161,9 +153,10 @@ impl Repo for NotesRepo {
     fn initialize(
         e: RepoConfig<'_, customer_notes::Entity>,
     ) -> RepoConfig<'_, customer_notes::Entity> {
-        e.default(customer_notes::Column::Body, json!("(empty)"))
+        e.created_column(customer_notes::Column::Created)
+            .modified_column(customer_notes::Column::Modified)
+            .default(customer_notes::Column::Body, json!("(empty)"))
             .default_from(customer_notes::Column::CustomerId, CurrentUserId)
-            .optimistic_lock(false)
     }
 }
 
@@ -189,11 +182,26 @@ struct RequestInfo {
 }
 
 fn build_registry() -> Arc<Registry> {
-    let mut registry = Registry::new(AppRules, &[("orders", "Order")], &[("title", "Title")]);
-    registry.add(CustomersRepo::new());
-    registry.add(OrderItemsRepo::new());
-    registry.add(OrderTagsRepo);
-    registry.add(TagsRepo::new());
+    let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
+    tracked(
+        registry.add(CustomersRepo::new()),
+        customers::Column::IsActive,
+        customers::Column::Created,
+        customers::Column::Modified,
+    );
+    tracked(
+        registry.add(OrderItemsRepo::new()),
+        order_items::Column::IsActive,
+        order_items::Column::Created,
+        order_items::Column::Modified,
+    )
+    .order_column(order_items::Column::Seq);
+    registry
+        .add(OrderTagsRepo)
+        .order_column(setting_order_tags::Column::Seq);
+    registry
+        .add(TagsRepo::new())
+        .activatable(master_tags::Column::IsActive);
     registry.add(OrdersRepo);
     registry.add(NotesRepo);
     registry.observe(AuditLog);
@@ -238,7 +246,7 @@ async fn guide_examples_run() {
         ..Default::default()
     };
     let mut edit = orders
-        .edit_relations(order.id, Some(order.modified))
+        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
         .await
         .unwrap();
     let ids = edit
@@ -261,7 +269,7 @@ async fn guide_examples_run() {
     let mut am = current.clone().into_active_model();
     am.title = Set("Second".into());
     tx.repo::<OrdersRepo>()
-        .save_if_unmodified(am, current.modified)
+        .save_if(am, orders::Column::Modified.eq(current.modified))
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -298,13 +306,18 @@ async fn guide_examples_run() {
     let can_delete = orders.can(Action::Delete).await.unwrap();
     assert!(can_delete);
 
-    let body = json!({
-        "data": {"title": "Third"},
-        "modified": orders.get(order.id).await.unwrap().modified.to_rfc3339(),
-    });
+    let body = json!({"data": {"title": "Third"}});
     let patch = orders.patch(Some(order.id), &body).await.unwrap();
     let saved = orders.save_patch(patch).await.unwrap();
     assert_eq!(saved.title, "Third");
+    let read_at = orders.get(order.id).await.unwrap().modified;
+    let body = json!({"data": {"title": "Fourth"}});
+    let patch = orders.patch(Some(order.id), &body).await.unwrap();
+    let saved = orders
+        .save_patch_if(patch, orders::Column::Modified.eq(read_at))
+        .await
+        .unwrap();
+    assert_eq!(saved.title, "Fourth");
     match orders.patch(None, &json!({"data": {"title": ""}})).await {
         Err(PatchError::Invalid(errors)) => {
             let _ = serde_json::to_value(&errors).unwrap();

@@ -1,5 +1,6 @@
 //! Reading relations (contain, load).
 
+use crate::common::Conventions;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +39,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
     }
@@ -49,10 +51,10 @@ impl cakedome::policy::EntityPolicy for OrdersRepo {}
 
 fn orders_registry() -> Registry {
     let mut r = registry();
-    r.add(Customers::new());
-    r.add(Items::new());
-    r.add(OrderTags::new());
-    r.add(Tags::new());
+    r.add(Customers::new()).conventions();
+    r.add(Items::new()).conventions();
+    r.add(OrderTags::new()).conventions();
+    r.add(Tags::new()).conventions();
     r.add(OrdersRepo);
     r.verify();
     r

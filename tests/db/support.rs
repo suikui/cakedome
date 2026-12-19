@@ -152,6 +152,10 @@ pub async fn connect(options: ConnectOptions) -> DatabaseConnection {
     db
 }
 
+pub async fn create_table<E: EntityTrait>(db: &DatabaseConnection, entity: E) {
+    create(db, &Schema::new(db.get_database_backend()), entity).await;
+}
+
 async fn create<E: EntityTrait>(db: &DatabaseConnection, schema: &Schema, entity: E) {
     let backend = db.get_database_backend();
     let sql = backend.build(&schema.create_table_from_entity(entity)).sql;

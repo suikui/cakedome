@@ -1,5 +1,6 @@
 //! What a transaction commits when a statement in it fails, it is lost, or a save is cancelled.
 
+use crate::common::Conventions;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
@@ -126,7 +127,7 @@ async fn lose(ctx: &Context) {
 fn customers_context(db: &DatabaseConnection) -> (Context, Log) {
     let log = Log::default();
     let mut r = registry();
-    r.add(Customers { log: log.clone() });
+    r.add(Customers { log: log.clone() }).conventions();
     (context(db, identity(&["*"]), r), log)
 }
 

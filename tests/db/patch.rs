@@ -1,5 +1,6 @@
 //! Body conversion and save (`cakedome::patch`) called directly, without an HTTP layer.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
 use cakedome::key::Key;
@@ -7,7 +8,7 @@ use cakedome::patch::{PatchError, Patching};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, GuardedRepo, Repo};
 use sea_orm::prelude::Decimal;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{Value, json};
 
 use crate::common::registry;
@@ -29,7 +30,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .default_contain(["items"])
     }
@@ -40,8 +42,8 @@ impl cakedome::policy::EntityPolicy for OrdersRepo {}
 
 fn orders_registry() -> Registry {
     let mut r = registry();
-    r.add(Customers::new());
-    r.add(Items::new());
+    r.add(Customers::new()).conventions();
+    r.add(Items::new()).conventions();
     r.add(OrdersRepo);
     r.verify();
     r
@@ -85,7 +87,7 @@ async fn patch_rejects_a_body_whose_data_is_not_an_object() {
 }
 
 #[tokio::test]
-async fn save_patch_returns_the_current_row_with_default_contain_on_conflict() {
+async fn save_patch_if_returns_the_current_row_with_default_contain_on_conflict() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let o = insert_order(&db, c.id, "now").await;
@@ -106,13 +108,12 @@ async fn save_patch_returns_the_current_row_with_default_contain_on_conflict() {
 
     let stale = past() - chrono::Duration::seconds(1);
     let p = repo
-        .patch(
-            Some(o.id),
-            &json!({"data": {"title": "x"}, "modified": stale.to_rfc3339()}),
-        )
+        .patch(Some(o.id), &json!({"data": {"title": "x"}}))
         .await
         .unwrap();
-    let res = repo.save_patch(p).await;
+    let res = repo
+        .save_patch_if(p, orders::Column::Modified.eq(stale))
+        .await;
 
     match res {
         Err(PatchError::Conflict { current }) => {
@@ -131,7 +132,7 @@ async fn decimal_is_saved_and_read_back() {
     type Prices = DefaultRepo<prices::Entity>;
     let db = db().await;
     let mut r = registry();
-    r.add(Prices::new());
+    r.add(Prices::new()).conventions();
     let ctx = context(&db, identity(&["entity.prices.*"]), r);
     let repo = ctx.repo::<Prices>();
 
@@ -163,7 +164,7 @@ async fn double_is_saved_and_read_back() {
     type Measures = DefaultRepo<measures::Entity>;
     let db = db().await;
     let mut r = registry();
-    r.add(Measures::new());
+    r.add(Measures::new()).conventions();
     let ctx = context(&db, identity(&["entity.measures.*"]), r);
     let repo = ctx.repo::<Measures>();
 
@@ -188,7 +189,7 @@ async fn json_is_saved_and_read_back() {
     type Configs = DefaultRepo<configs::Entity>;
     let db = db().await;
     let mut r = registry();
-    r.add(Configs::new());
+    r.add(Configs::new()).conventions();
     let ctx = context(&db, identity(&["entity.configs.*"]), r);
     let repo = ctx.repo::<Configs>();
     let data = json!({"tags": ["a", "b"], "limit": 3, "nested": {"on": true}});
@@ -216,6 +217,7 @@ async fn messages_on_the_registry_replace_validation_and_warning_texts() {
     let db = db().await;
     let mut r = registry();
     r.add(Customers::new())
+        .conventions()
         .warn_duplicate([customers::Column::Name]);
     r.set_messages(&[
         ("required", "必須です"),
@@ -263,20 +265,6 @@ async fn messages_on_the_registry_replace_validation_and_warning_texts() {
     }
 }
 
-/// Customers whose saves from request data skip the optimistic lock.
-struct UnlockedCustomers;
-
-impl Repo for UnlockedCustomers {
-    type Entity = customers::Entity;
-
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.optimistic_lock(false)
-    }
-}
-
-impl cakedome::policy::TablePolicy for UnlockedCustomers {}
-impl cakedome::policy::EntityPolicy for UnlockedCustomers {}
-
 type Logs = DefaultRepo<logs::Entity>;
 
 async fn patch_and_save<R: GuardedRepo>(
@@ -290,47 +278,6 @@ async fn patch_and_save<R: GuardedRepo>(
 }
 
 #[tokio::test]
-async fn an_update_without_modified_is_a_bad_request_while_the_lock_is_on() {
-    let db = db().await;
-    let c = insert_customer(&db, "a", true).await;
-    let mut r = registry();
-    r.add(Customers::new());
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
-
-    let saved = patch_and_save::<Customers>(&ctx, c.id, json!({"data": {"name": "b"}})).await;
-
-    assert!(
-        matches!(saved, Err(PatchError::BadRequest(_))),
-        "{:?}",
-        saved.err()
-    );
-}
-
-#[tokio::test]
-async fn optimistic_lock_false_updates_without_modified_and_ignores_a_stale_one() {
-    let db = db().await;
-    let c = insert_customer(&db, "a", true).await;
-    let mut r = registry();
-    r.add(UnlockedCustomers);
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
-
-    let first = patch_and_save::<UnlockedCustomers>(&ctx, c.id, json!({"data": {"name": "b"}}))
-        .await
-        .unwrap();
-    let stale = (past() - chrono::Duration::days(1)).to_rfc3339();
-    let second = patch_and_save::<UnlockedCustomers>(
-        &ctx,
-        c.id,
-        json!({"data": {"name": "c"}, "modified": stale}),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(first.name, "b");
-    assert_eq!(second.name, "c");
-}
-
-#[tokio::test]
 async fn a_table_without_a_modified_column_is_updated_without_the_lock() {
     let db = db().await;
     let log = logs::ActiveModel {
@@ -341,7 +288,7 @@ async fn a_table_without_a_modified_column_is_updated_without_the_lock() {
     .await
     .unwrap();
     let mut r = registry();
-    r.add(Logs::new());
+    r.add(Logs::new()).conventions();
     let ctx = context(&db, identity(&["entity.logs.*"]), r);
 
     let saved = patch_and_save::<Logs>(&ctx, log.id, json!({"data": {"message": "b"}}))
@@ -362,7 +309,7 @@ async fn a_table_without_a_modified_column_ignores_modified_in_the_body() {
     .await
     .unwrap();
     let mut r = registry();
-    r.add(Logs::new());
+    r.add(Logs::new()).conventions();
     let ctx = context(&db, identity(&["entity.logs.*"]), r);
     let stale = (past() - chrono::Duration::days(1)).to_rfc3339();
 
@@ -375,15 +322,4 @@ async fn a_table_without_a_modified_column_ignores_modified_in_the_body() {
     .unwrap();
 
     assert_eq!(saved.message, "b");
-}
-
-#[test]
-fn the_lock_setting_is_on_the_entity_meta() {
-    let mut locked = registry();
-    locked.add(Customers::new());
-    let mut unlocked = registry();
-    unlocked.add(UnlockedCustomers);
-
-    assert!(locked.meta("customers").unwrap().optimistic_lock);
-    assert!(!unlocked.meta("customers").unwrap().optimistic_lock);
 }

@@ -1,6 +1,7 @@
 //! Observers (`Registry::observe`): the rows passed, call order, errors, `skip_observer` and the
 //! saves and deletes that come through associations.
 
+use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
@@ -151,7 +152,9 @@ async fn add_edit_delete_pass_the_rows_before_and_after() {
     let recorder = Recorder::new("a", &log);
     let seen = recorder.seen.clone();
     let mut r = registry();
-    r.add(Customers::new()).hidden(customers::Column::Email);
+    r.add(Customers::new())
+        .conventions()
+        .hidden(customers::Column::Email);
     r.observe(recorder);
     r.verify();
     let ctx = context(&db, identity(CUSTOMERS), r);
@@ -213,7 +216,7 @@ async fn observers_run_after_the_repo_hook_in_registration_order() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();
-    r.add(Hooked { log: log.clone() });
+    r.add(Hooked { log: log.clone() }).conventions();
     r.observe(Recorder::new("a", &log));
     r.observe(Recorder::new("b", &log));
     r.verify();
@@ -247,7 +250,7 @@ async fn observer_error_rolls_back_the_save_and_skips_later_observers() {
     let mut failing = Recorder::new("a", &log);
     failing.fail_on = Some("ob_fail");
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r.observe(failing);
     r.observe(Recorder::new("b", &log));
     r.verify();
@@ -280,7 +283,7 @@ async fn an_observer_error_outside_a_transaction_leaves_no_change() {
     let mut failing = Recorder::new("a", &log);
     failing.fail_on = Some("ob_fail");
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r.observe(failing);
     r.verify();
     let ctx = context(&db, identity(CUSTOMERS), r);
@@ -305,7 +308,7 @@ async fn unchanged_update_is_not_observed() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r.observe(Recorder::new("a", &log));
     r.verify();
     let ctx = context(&db, identity(CUSTOMERS), r);
@@ -332,7 +335,7 @@ async fn unchecked_save_is_observed() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r.observe(Recorder::new("a", &log));
     r.verify();
     let ctx = context(&db, identity(&[]), r);
@@ -352,7 +355,7 @@ async fn skip_observer_excludes_only_that_observer() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();
-    r.add(Customers::new()).skip_observer("a");
+    r.add(Customers::new()).conventions().skip_observer("a");
     r.observe(Recorder::new("a", &log));
     r.observe(Recorder::new("b", &log));
     r.verify();
@@ -373,6 +376,7 @@ async fn skipping_the_same_observer_twice_is_the_same_as_once() {
     let log = Log::default();
     let mut r = registry();
     r.add(Customers::new())
+        .conventions()
         .skip_observer("a")
         .skip_observer("a");
     r.observe(Recorder::new("a", &log));
@@ -393,7 +397,7 @@ async fn skipping_the_same_observer_twice_is_the_same_as_once() {
 #[should_panic(expected = "customers: skip_observer nope is not registered")]
 fn skipping_an_unknown_observer_panics_on_verify() {
     let mut r = registry();
-    r.add(Customers::new()).skip_observer("nope");
+    r.add(Customers::new()).conventions().skip_observer("nope");
     r.verify();
 }
 
@@ -440,9 +444,9 @@ async fn order_with_items(db: &DatabaseConnection) -> (orders::Model, Vec<i64>) 
 
 fn orders_context(db: &DatabaseConnection, log: &Log) -> Context {
     let mut r = registry();
-    r.add(Customers::new());
-    r.add(Items::new());
-    r.add(Orders::new()).association(ITEMS);
+    r.add(Customers::new()).conventions();
+    r.add(Items::new()).conventions();
+    r.add(Orders::new()).conventions().association(ITEMS);
     r.observe(Recorder::new("t", log));
     r.verify();
     context(db, identity(ORDERS_ALL), r)
@@ -455,11 +459,7 @@ async fn children_changed_in_an_edit_are_observed() {
     let ctx = orders_context(&db, &log);
     let (o, items) = order_with_items(&db).await;
 
-    let mut edit = ctx
-        .repo::<Orders>()
-        .edit_relations(o.id, None)
-        .await
-        .unwrap();
+    let mut edit = ctx.repo::<Orders>().edit_relations(o.id).await.unwrap();
     let mut rows = edit.has_many(ITEMS);
     rows.delete(items[1]).await.unwrap();
     rows.append(vec![

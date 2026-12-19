@@ -1,9 +1,9 @@
 //! Branches and public functions that no other test reaches, without a DB: `Debug` output,
-//! defaults of the `Association` trait, a decimal that does not parse and a rules error at
-//! `Registry::add`.
+//! defaults of the `Association` trait and a decimal that does not parse.
 
 mod common;
 
+use crate::common::Conventions;
 use std::any::Any;
 
 use cakedome::DefaultRepo;
@@ -13,7 +13,6 @@ use cakedome::association::{
 };
 use cakedome::key::RowId;
 use cakedome::messages::Messages;
-use cakedome::meta::{TableRules, TableSpec};
 use cakedome::policy::{BasicIdentity, ColumnAccess, PermissionSet};
 use cakedome::registry::{EntityMeta, Registry};
 use cakedome::repo::RepoError;
@@ -107,7 +106,7 @@ fn column_access_and_entity_meta_can_be_printed_and_cloned() {
     assert!(format!("{access:?}").starts_with("ColumnAccess"));
 
     let mut r = common::registry();
-    r.add(Wides::new());
+    r.add(Wides::new()).conventions();
     let meta: &EntityMeta = r.meta("wides").unwrap();
     assert!(format!("{meta:?}").contains("wides"));
 }
@@ -208,19 +207,4 @@ fn a_decimal_that_the_type_cannot_hold_is_a_type_error() {
     let (code, _, _) = layer::json_to_value(amount, &json!("1".repeat(35)), &messages).unwrap_err();
     assert_eq!(code, "type");
     assert!(layer::json_to_value(amount, &json!("12345"), &messages).is_ok());
-}
-
-struct Broken;
-
-impl TableRules for Broken {
-    fn spec(&self, _table: &str, _columns: &[&'static str]) -> Result<TableSpec, String> {
-        Err("no rules for this table".to_string())
-    }
-}
-
-#[test]
-#[should_panic(expected = "owners: no rules for this table")]
-fn adding_an_entity_whose_rules_fail_panics_with_the_table_name() {
-    let mut r = Registry::new(Broken, &[], &[]);
-    r.add(Owners::new());
 }

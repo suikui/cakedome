@@ -1,5 +1,6 @@
 //! MySQL DB (a fresh DB per test).
 
+use crate::common::Conventions;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -138,7 +139,7 @@ async fn edit(
     body: serde_json::Value,
 ) -> Result<master_tags::Model, PatchError> {
     let mut r = registry();
-    let config = r.add(Tags::new());
+    let config = r.add(Tags::new()).conventions();
     if warn_duplicate {
         config.warn_duplicate([master_tags::Column::Name]);
     }

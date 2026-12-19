@@ -1,5 +1,6 @@
 //! Conditions always applied on read (permission, soft delete, scope), and `Find` order/count.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::policy::{Action, EntityPolicy, TablePolicy};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
@@ -15,7 +16,7 @@ type Tags = DefaultRepo<master_tags::Entity>;
 
 fn customers_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r
 }
 
@@ -96,7 +97,7 @@ async fn scope_applies_to_find_count_and_get() {
     let apple = insert_customer(&db, "apple", true).await;
     let banana = insert_customer(&db, "banana", true).await;
     let mut r = registry();
-    r.add(ScopedCustomers);
+    r.add(ScopedCustomers).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
     let repo = ctx.repo::<ScopedCustomers>();
 
@@ -113,7 +114,7 @@ async fn caller_or_condition_cannot_escape_the_scope() {
     insert_customer(&db, "apple", true).await;
     insert_customer(&db, "banana", true).await;
     let mut r = registry();
-    r.add(ScopedCustomers);
+    r.add(ScopedCustomers).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
 
     let rows = ctx
@@ -139,7 +140,7 @@ async fn all_count_and_subquery_select_the_same_rows() {
     insert_customer(&db, "apricot", false).await;
     insert_customer(&db, "banana", true).await;
     let mut r = registry();
-    r.add(ScopedCustomers);
+    r.add(ScopedCustomers).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
     let find = || {
         ctx.repo::<ScopedCustomers>()
@@ -171,7 +172,7 @@ async fn inactive_rows_of_activatable_table_are_read() {
     insert_tag(&db, "on", true).await;
     let off = insert_tag(&db, "off", false).await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(&["entity.master_tags.view"]), r);
     let repo = ctx.repo::<Tags>();
 

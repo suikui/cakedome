@@ -15,7 +15,7 @@
 Entity は、ふつうの SeaORM の Entity（`DeriveEntityModel`。`Relation` は空）です。関連は、Entity ではなく Repo に宣言します。
 
 1. [準備](#1-準備)
-2. [テーブルの規則](#2-テーブルの規則)
+2. [テーブルの設定](#2-テーブルの設定)
 3. [Repo](#3-repo)
 4. [Policy](#4-policy)
 5. [Registry と Context](#5-registry-と-context)
@@ -42,45 +42,34 @@ use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 ```
 
-## 2. テーブルの規則
+## 2. テーブルの設定
 
-cakedome は命名の規則を知りません。`TableRules` の実装を1つ書き、表の名前と列から `TableSpec` を作ります。
+cakedome は、表や列の名前から何も推測しません。各 Repo が、管理する列を `Repo::initialize` か、`Registry::add` が返す `RepoConfig` で指定します。何も指定しない表には管理する列が無く、`delete` は行を消します。
 
-| `TableSpec` の field | 意味 |
+| 設定 | 意味 |
 |---|---|
-| `lifecycle` | `SoftDelete`（削除で有効フラグを false にする）、`Activatable`（無効にするだけで、消さない）、`HardDelete` |
-| `active_column` | 有効フラグ。`HardDelete` のほかは必須 |
-| `created_column`・`modified_column` | cakedome が入れる日時。`modified` は楽観ロックにも使う |
-| `order_column` | 子や中間テーブルの行の並び順を持つ `i32` の列。`reorder` が書きます |
-| `defaults` | 追加のときに省いた列の既定値 |
-| `uniques` | 保存の前に一意を確かめる列の組 |
-| `warn_duplicates` | 重なったら Warning を出す列の組 |
+| `soft_delete(列)` | `delete` は Boolean のフラグを false にする。読むのはフラグが true の行だけ |
+| `activatable(列)` | 行はフラグで無効にし、削除しない。無効な行も読む |
+| `hard_delete()` | `delete` は行を消す（既定） |
+| `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が入れる DateTime の列 |
+| `order_column(列)` | 子と中間テーブルの行の並び順を持つ `i32` の列。`reorder` が書く |
+
+`soft_delete`・`activatable`・`hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime、並び順の列は `Integer` です。
+
+共通の決まりは関数にして、各 Repo の最初で呼びます。Repo 自身の設定がその後に来るようにするためです。
 
 ```rust
-struct AppRules;
-
-impl TableRules for AppRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        let active_column = has("is_active");
-        let lifecycle = match active_column {
-            None => Lifecycle::HardDelete,
-            Some(_) if table.starts_with("master_") => Lifecycle::Activatable,
-            Some(_) => Lifecycle::SoftDelete,
-        };
-        Ok(TableSpec {
-            lifecycle,
-            active_column,
-            created_column: has("created"),
-            modified_column: has("modified"),
-            order_column: has("seq"),
-            ..TableSpec::plain()
-        })
-    }
+fn tracked<E: EntityTrait>(
+    e: RepoConfig<'_, E>,
+    flag: E::Column,
+    created: E::Column,
+    modified: E::Column,
+) -> RepoConfig<'_, E> {
+    e.soft_delete(flag)
+        .created_column(created)
+        .modified_column(modified)
 }
 ```
-
-表が規則に合わないときは `Err` を返すと、起動のときに止まります。1つの表だけ変えたいときは、`RepoConfig::table_spec` で上書きできます。
 
 並び順の列の名前は自由です（`seq` はこの例の決まりです）。並び順の列の無い中間テーブルは並び順を持たず、組は主キーの順に読みます。
 
@@ -112,7 +101,9 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.label("Order")
+        use orders::Column::{Created, IsActive, Modified};
+        tracked(e, IsActive, Created, Modified)
+            .label("Order")
             .field(orders::Column::Title, |f| f.label("Title"))
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -188,8 +179,6 @@ impl EntityPolicy for OrderTagsRepo {}
 | `unique([列])`・`warn_duplicate([列])` | 一意の確かめと、重なりの Warning |
 | `default_contain([名前])` | `get_detail` と `contain_default` で読む関連 |
 | `display_field(列)` | 行のラベルに使う列 |
-| `optimistic_lock(false)` | リクエストの値からの保存で `modified` を確かめない |
-| `table_spec(\|spec\| ..)` | この Entity だけテーブルの規則を上書きする |
 | `skip_observer(名前)` | この Entity では observer を呼ばない |
 | `extension(値)` | アプリの値を付ける（`Registry::extension` で読む） |
 
@@ -202,9 +191,10 @@ impl Repo for NotesRepo {
     fn initialize(
         e: RepoConfig<'_, customer_notes::Entity>,
     ) -> RepoConfig<'_, customer_notes::Entity> {
-        e.default(customer_notes::Column::Body, json!("(empty)"))
+        e.created_column(customer_notes::Column::Created)
+            .modified_column(customer_notes::Column::Modified)
+            .default(customer_notes::Column::Body, json!("(empty)"))
             .default_from(customer_notes::Column::CustomerId, CurrentUserId)
-            .optimistic_lock(false)
     }
 }
 
@@ -262,11 +252,26 @@ Identity: アプリのユーザーの型に `Identity`（`user_id`・`has_permis
 Registry は、起動のときに1回作ります。
 
 ```rust
-let mut registry = Registry::new(AppRules, &[("orders", "Order")], &[("title", "Title")]);
-registry.add(CustomersRepo::new());
-registry.add(OrderItemsRepo::new());
-registry.add(OrderTagsRepo);
-registry.add(TagsRepo::new());
+let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
+tracked(
+    registry.add(CustomersRepo::new()),
+    customers::Column::IsActive,
+    customers::Column::Created,
+    customers::Column::Modified,
+);
+tracked(
+    registry.add(OrderItemsRepo::new()),
+    order_items::Column::IsActive,
+    order_items::Column::Created,
+    order_items::Column::Modified,
+)
+.order_column(order_items::Column::Seq);
+registry
+    .add(OrderTagsRepo)
+    .order_column(setting_order_tags::Column::Seq);
+registry
+    .add(TagsRepo::new())
+    .activatable(master_tags::Column::IsActive);
 registry.add(OrdersRepo);
 registry.add(NotesRepo);
 registry.observe(AuditLog);
@@ -350,7 +355,9 @@ let item = order_items::ActiveModel {
     seq: Set(1),
     ..Default::default()
 };
-let mut edit = orders.edit_relations(order.id, Some(order.modified)).await?;
+let mut edit = orders
+    .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
+    .await?;
 let ids = edit
     .has_many(OrdersRepo::ITEMS)
     .append(vec![Child::Insert(item)])
@@ -376,11 +383,11 @@ tags.attach(vec![tag.id]).await?;
 - 子と中間テーブルの行は、それぞれの Repo を通して書きます。その Policy・列の権限・検証・フック・observer が働きます。親の関連を編集するには、親の Edit の権限が要ります。
 - `nullify` は子を残し、外部キーを NULL にします。NULL を許さない列なら `required` のエラーで、代わりに子を削除することはしません。
 - `delete_all`・`sync`・`reorder` は、親のすべての行が利用者に見えるときだけ動きます（見えなければ `Forbidden`）。`reorder` には、すべての ID をちょうど1回ずつ渡します（`duplicate`・`not_found`・`incomplete`）。並び順の列に1から番号を振ります。
-- `orders.has_many(..)` などのハンドルは、操作ごとに別のトランザクションで動きます。`.if_unmodified(modified)` で楽観ロックを足せます。
-- `edit_relations(id, Some(modified))` は、親をロックし、`modified` を1回だけ確かめます（`Conflict`）。親の列は `edit.update(changes)` で変えます。`finish` は、子や組だけが変わったときに親の `modified` を1回進めて確定します。どれかの操作が失敗していれば、`finish` は編集全体を取り消します。`finish` せずに捨てても取り消されます。
+- `orders.has_many(..)` などのハンドルは、操作ごとに別のトランザクションで動きます。`.only_if(条件)` を付けると、`edit_relations_if` と同じく先に親の条件を確かめます。
+- `edit_relations(id)` は親をロックします。`edit_relations_if(id, 条件)` は、権限を確かめた後に親の条件を1回だけ確かめます（偽なら `Conflict`）。親の列は `edit.update(changes)` で変えます。`finish` は、子や組だけが変わったときに親の `modified` を1回進めて確定します。どれかの操作が失敗していれば、`finish` は編集全体を取り消します。`finish` せずに捨てても取り消されます。
 - `insert_relations(am)` は新しい親を追加し、最初の子と組を、新しい行の Edit の権限なしで足せる編集を返します。
 
-トランザクションと楽観ロック:
+トランザクションと条件付きの保存:
 
 ```rust
 let tx = ctx.begin().await?;
@@ -388,10 +395,14 @@ let current = tx.repo::<OrdersRepo>().get(order.id).await?;
 let mut am = current.clone().into_active_model();
 am.title = Set("Second".into());
 tx.repo::<OrdersRepo>()
-    .save_if_unmodified(am, current.modified)
+    .save_if(am, orders::Column::Modified.eq(current.modified))
     .await?; // Conflict if someone saved in between
 tx.commit().await?;
 ```
+
+`save_if(am, 条件)` は、行が条件を満たすときだけ更新します。行をロックし、ふだんの権限と範囲を確かめた後、同じトランザクションで条件を確かめます。条件が偽なら `Conflict` で、何も変えず、フックも observer も呼びません。条件には、バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）、DB から読んだ `modified`、`Column::Status.eq("draft")` のような業務の条件、またそれらを `Condition::all()` でまとめたものを使えます。`save` と `update` は条件を確かめません。
+
+自分で確かめたいことがあるときは、`find().lock_exclusive()` で行を `SELECT … FOR UPDATE` で読み、トランザクションの終わりまでロックできます（SQLite には行のロックがありません）。
 
 `commit` せずに `Transaction` を捨てると、取り消されます。入れ子の `begin` は savepoint になります。
 
@@ -442,10 +453,7 @@ deletion.finish().await?;
 `patch` は JSON の本文を、1段目の検証をしながら ActiveModel にします。`save_patch` は、それを1つのトランザクションで保存します。
 
 ```rust
-let body = json!({
-    "data": {"title": "Third"},
-    "modified": current_modified.to_rfc3339(),
-});
+let body = json!({"data": {"title": "Third"}});
 let patch = orders.patch(Some(order.id), &body).await?;
 let saved = orders.save_patch(patch).await?;
 ```
@@ -453,18 +461,28 @@ let saved = orders.save_patch(patch).await?;
 | キー | 意味 |
 |---|---|
 | `data` | 1行の列の値 |
-| `modified` | 編集の前に読んだ `modified`。楽観ロックが有効な表の更新では必須 |
 | `acceptWarnings` | ユーザーが受け入れた Warning のキー |
+
+行が変わっていないときだけ保存するには、`save_patch_if` に条件を渡します。条件は `save_if` と同じく確かめ、偽なら今の行を持つ `Conflict { current }` を返します。
+
+```rust
+let patch = orders.patch(Some(order.id), &body).await?;
+let saved = orders
+    .save_patch_if(patch, orders::Column::Modified.eq(read_at))
+    .await?;
+```
+
+`patch` は、本文の最上位の `modified` を読みません。あれば `BadRequest` にします。まだ送ってくるクライアントが、確かめが無くなったことに気づかないまま保存しないようにするためです。値は本文から取り出して、条件として渡します。
 
 `patch` が変換するのは1行だけです。`data` に関連の名前があれば `unknown` の項目エラーに、本文に `associated` があれば `BadRequest` になります。関連は、行の保存の後か同じ `edit_relations` の中で、[7章](#7-書く)の操作で保存します。
 
 何が起きたかは `PatchError` で分かります。`Invalid(FieldErrors)`・`Conflict { current }`・`Warnings(..)`・`BadRequest(..)`・`Repo(RepoError)` です。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
 
-更新時の `save_patch` は、楽観ロックと権限を確かめてから、今の行と同じ値を入力から外します。同じ値だけを送った場合もルールの段は実行しますが、UPDATE は行わず、`modified` も変わらず、observer も呼びません。コードから `save` で列を明示的に `Set` した場合は、今と同じ値でも書き込みます。
+更新時の `save_patch` は、権限（`save_patch_if` なら条件も）を確かめてから、今の行と同じ値を入力から外します。同じ値だけを送った場合もルールの段は実行しますが、UPDATE は行わず、`modified` も変わらず、observer も呼びません。コードから `save` で列を明示的に `Set` した場合は、今と同じ値でも書き込みます。
 
 **保存後に親を再取得するとき**　`save_patch`・`edit.update`・`finish` が返す行は、すべてのフックが終わった時点で読み直したものではありません。
 例えば、`edit.update` の後に明細の `after_save` が注文の合計金額を別途更新すると、`finish` が返す注文の合計金額や `modified` が古いままのことがあります。
-その日時を次の編集に使うと、ほかの人が編集していなくても競合することがあります。
+その日時を次の編集の条件に使うと、ほかの人が編集していなくても競合することがあります。
 
 最新の値が必要な場合は、保存後にアプリ側で `let current = orders.get(saved.id).await?;` として読み直します。
 通常の閲覧権限と `before_find` の絞り込みが適用されます。次の編集には、読み直した内容とその `modified` を一緒に使います。

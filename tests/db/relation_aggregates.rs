@@ -1,5 +1,6 @@
 //! Counting children per parent: `with_count`, `with_exists`, and reading them in a transaction.
 
+use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
@@ -101,7 +102,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions()
+            .association(Self::ITEMS)
             .association(Self::PENDING)
             .association(Self::FIRST_ITEM)
             .association(Self::CUSTOMER_ITEMS)
@@ -135,7 +137,9 @@ impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES).association(Self::ACCOUNT_NOTES)
+        e.conventions()
+            .association(Self::NOTES)
+            .association(Self::ACCOUNT_NOTES)
     }
 }
 
@@ -155,7 +159,7 @@ impl Repo for CountriesRepo {
     type Entity = countries::Entity;
 
     fn initialize(e: RepoConfig<'_, countries::Entity>) -> RepoConfig<'_, countries::Entity> {
-        e.association(Self::SAME_REGION)
+        e.conventions().association(Self::SAME_REGION)
     }
 }
 
@@ -175,7 +179,7 @@ impl Repo for DocumentsRepo {
     type Entity = documents::Entity;
 
     fn initialize(e: RepoConfig<'_, documents::Entity>) -> RepoConfig<'_, documents::Entity> {
-        e.association(Self::SAME_FOLDER)
+        e.conventions().association(Self::SAME_FOLDER)
     }
 }
 
@@ -199,9 +203,10 @@ fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
     r.add(ItemsRepo {
         log: log.clone(),
         reassign: reassign.clone(),
-    });
+    })
+    .conventions();
     r.add(OrdersRepo);
-    r.add(NotesRepo);
+    r.add(NotesRepo).conventions();
     r.add(CustomersRepo);
     r.add(CountriesRepo);
     r.add(DocumentsRepo);

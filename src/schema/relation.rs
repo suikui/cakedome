@@ -131,20 +131,19 @@ async fn nested_schema(
         return Ok(None);
     };
     let access = ops.columns(ctx).await?;
-    let spec = &meta.spec;
-    let drops_order = drops_order && spec.order_column.is_some();
+    let drops_order = drops_order && meta.order_column.is_some();
     let mut fields = field_schemas(
         &meta.fields,
         |f| {
             !hidden.contains(&f.name)
-                && !(drops_order && spec.order_column == Some(f.name))
+                && !(drops_order && meta.order_column == Some(f.name))
                 && access.table_readable(f)
         },
         |f| access.table_writable(f),
     );
     mark_references(ctx, meta, &mut fields).await?;
     // The first column of `meta::default_order`.
-    let order_by = spec
+    let order_by = meta
         .order_column
         .filter(|order| meta.fields.iter().any(|f| f.name == *order))
         .or_else(|| meta.fields.iter().find(|f| f.primary_key).map(|f| f.name))
@@ -156,7 +155,7 @@ async fn nested_schema(
             label: meta.label.clone(),
         },
         fields,
-        permissions: permissions_of(ctx, ops, spec).await?,
+        permissions: permissions_of(ctx, ops, meta.lifecycle).await?,
     };
     Ok(Some(NestedSchemaParts { schema, order_by }))
 }

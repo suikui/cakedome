@@ -1,6 +1,7 @@
 //! Uniqueness checks before a write (`unique`, with column groups) and duplicate / Repo warnings,
 //! on integer and UUID primary keys.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
@@ -85,7 +86,7 @@ fn item_edit(id: i64) -> order_items::ActiveModel {
 async fn add_with_a_duplicate_code_is_a_unique_error() {
     let db = db().await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(ALL), r);
     insert_tag(&db, "un_add", true).await;
 
@@ -98,7 +99,7 @@ async fn add_with_a_duplicate_code_is_a_unique_error() {
 async fn inactive_rows_count_and_unchecked_also_checks() {
     let db = db().await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(ALL), r);
     insert_tag(&db, "un_inactive", false).await;
 
@@ -117,7 +118,7 @@ async fn inactive_rows_count_and_unchecked_also_checks() {
 async fn edit_checks_only_when_the_code_changes_to_another_rows_value() {
     let db = db().await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(ALL), r);
     let a = insert_tag(&db, "un_edit_a", true).await;
     insert_tag(&db, "un_edit_b", true).await;
@@ -144,6 +145,7 @@ async fn a_column_group_compares_the_unchanged_column_with_the_current_row() {
     let db = db().await;
     let mut r = registry();
     r.add(Items::new())
+        .conventions()
         .unique([order_items::Column::OrderId, order_items::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     let repo = ctx.repo::<Items>();
@@ -200,8 +202,12 @@ async fn a_column_group_compares_the_unchanged_column_with_the_current_row() {
 async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others() {
     let db = db().await;
     let mut r = registry();
-    r.add(Documents::new()).unique([documents::Column::Title]);
-    r.add(Countries::new()).unique([countries::Column::Name]);
+    r.add(Documents::new())
+        .conventions()
+        .unique([documents::Column::Title]);
+    r.add(Countries::new())
+        .conventions()
+        .unique([countries::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     let docs = ctx.repo::<Documents>();
     let new_doc = |title: &str| documents::ActiveModel {
@@ -276,6 +282,7 @@ async fn tags_named(db: &DatabaseConnection, name: &str) -> u64 {
 fn tag_registry() -> Registry {
     let mut r = registry();
     r.add(Tags::new())
+        .conventions()
         .warn_duplicate([master_tags::Column::Name]);
     r
 }
@@ -375,9 +382,10 @@ async fn duplicate_warnings_ignore_soft_deleted_rows_but_not_inactive_masters() 
     let db = db().await;
     let mut r = registry();
     r.add(Customers::new())
-        .optimistic_lock(false)
+        .conventions()
         .warn_duplicate([customers::Column::Name]);
     r.add(Tags::new())
+        .conventions()
         .warn_duplicate([master_tags::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     insert_customer(&db, "wn_soft", false).await;
@@ -448,7 +456,7 @@ impl EntityPolicy for WarnCustomers {}
 async fn repo_warnings_stop_until_accepted() {
     let db = db().await;
     let mut r = registry();
-    r.add(WarnCustomers);
+    r.add(WarnCustomers).conventions();
     let ctx = context(&db, identity(ALL), r);
     let body = |accept: Value| json!({"data": {"name": "wn_hook?"}, "acceptWarnings": accept});
 
@@ -465,7 +473,7 @@ async fn a_warning_group_compares_the_unchanged_column_with_the_current_row() {
     let db = db().await;
     let mut r = registry();
     r.add(Items::new())
-        .optimistic_lock(false)
+        .conventions()
         .warn_duplicate([order_items::Column::OrderId, order_items::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     let a = insert_item(&db, 1, "a", true).await;
@@ -499,8 +507,10 @@ async fn warnings_on_uuid_and_integer_keys_ignore_the_row_itself_and_find_others
     let db = db().await;
     let mut r = registry();
     r.add(Documents::new())
+        .conventions()
         .warn_duplicate([documents::Column::Title]);
     r.add(Countries::new())
+        .conventions()
         .warn_duplicate([countries::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     let add_doc = |title: &str| {

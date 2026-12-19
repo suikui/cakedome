@@ -1,8 +1,9 @@
-//! Save and delete: managed columns, soft vs hard delete, uniqueness, optimistic locking.
+//! Save and delete: managed columns, soft vs hard delete, uniqueness, conditional saves.
 
+use crate::common::Conventions;
 use cakedome::repo::{DefaultRepo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
-use sea_orm::{ActiveModelTrait, EntityTrait};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait};
 
 use crate::common::registry;
 use crate::entities::{customers, logs, master_tags};
@@ -16,9 +17,9 @@ type Logs = DefaultRepo<logs::Entity>;
 
 fn full_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Customers::new());
-    r.add(Tags::new());
-    r.add(Logs::new());
+    r.add(Customers::new()).conventions();
+    r.add(Tags::new()).conventions();
+    r.add(Logs::new()).conventions();
     r
 }
 
@@ -251,7 +252,7 @@ async fn db_unique_violation_is_duplicate() {
 }
 
 #[tokio::test]
-async fn save_if_unmodified_rejects_a_stale_modified() {
+async fn save_if_rejects_a_stale_modified() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = context(&db, identity(ALL), full_registry());
@@ -260,12 +261,18 @@ async fn save_if_unmodified_rejects_a_stale_modified() {
     let stale = past() - chrono::Duration::seconds(1);
     let res = tx
         .repo::<Customers>()
-        .save_if_unmodified(rename(row.id, "stale"), stale)
+        .save_if(
+            rename(row.id, "stale"),
+            customers::Column::Modified.eq(stale),
+        )
         .await;
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     let saved = tx
         .repo::<Customers>()
-        .save_if_unmodified(rename(row.id, "fresh"), row.modified)
+        .save_if(
+            rename(row.id, "fresh"),
+            customers::Column::Modified.eq(row.modified),
+        )
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -309,33 +316,6 @@ async fn a_table_without_modified_is_added_and_updated() {
     assert_eq!(
         logs::Entity::find_by_id(added.id).one(&*db).await.unwrap(),
         Some(updated)
-    );
-}
-
-#[tokio::test]
-async fn save_if_unmodified_needs_a_modified_column() {
-    let db = db().await;
-    let row = insert_log(&db, "a").await;
-    let ctx = context(&db, identity(ALL), full_registry());
-
-    let res = ctx
-        .repo::<Logs>()
-        .save_if_unmodified(
-            logs::ActiveModel {
-                id: Unchanged(row.id),
-                message: Set("b".to_string()),
-            },
-            past(),
-        )
-        .await;
-
-    assert!(
-        matches!(&res, Err(RepoError::Db(e)) if e.to_string().contains("the modified column does not exist")),
-        "{res:?}"
-    );
-    assert_eq!(
-        logs::Entity::find_by_id(row.id).one(&*db).await.unwrap(),
-        Some(row)
     );
 }
 

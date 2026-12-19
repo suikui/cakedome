@@ -11,7 +11,7 @@ use super::{EntityMeta, Entry, Registry};
 use crate::association::{Association, Declaration};
 use crate::defaults::DynamicDefault;
 use crate::json::LABEL_KEY;
-use crate::meta::{FieldMeta, Lifecycle, TableSpec, column_named};
+use crate::meta::{FieldMeta, Lifecycle, column_named};
 use crate::repo::{GuardedRepo, MAX_CONTAIN_DEPTH};
 
 /// Settings of a registered entity, returned by `Registry::add` and received by `Repo::initialize`.
@@ -63,50 +63,20 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
         self
     }
 
-    /// Sets whether saves from request data (`patch`) check the optimistic lock.
-    /// Explicit `save_if_unmodified` calls are not affected.
-    pub fn optimistic_lock(mut self, on: bool) -> Self {
-        self.meta().optimistic_lock = on;
-        self
-    }
-
     /// Configures a field: `f` receives a `FieldConfig` and returns it.
     pub fn field(mut self, column: E::Column, f: impl FnOnce(FieldConfig) -> FieldConfig) -> Self {
         let name = column.as_str();
         let meta = self.meta();
-        let config = f(FieldConfig(meta.field_mut(name).clone(), false));
-        meta.replace_field(name, config.0, config.1);
-        self
-    }
-
-    /// Overrides the rules' `TableSpec` for this entity; `f` receives it and returns the new one.
-    ///
-    /// The spec is checked (panics if `lifecycle` is not `HardDelete` and `active_column` is
-    /// `None`) and `managed` / `internal` and rule defaults are rebuilt; labels and defaults set
-    /// explicitly are kept. `Registry::verify` checks that the columns it names exist.
-    pub fn table_spec(mut self, f: impl FnOnce(TableSpec) -> TableSpec) -> Self {
-        let mut spec = f(self.meta().spec.clone());
-        for set in self.entry().own_uniques.clone() {
-            if !spec.uniques.contains(&set) {
-                spec.uniques.push(set);
-            }
-        }
-        for set in self.entry().own_warn_duplicates.clone() {
-            if !spec.warn_duplicates.contains(&set) {
-                spec.warn_duplicates.push(set);
-            }
-        }
-        self.meta().set_spec::<E>(spec);
+        let config = f(FieldConfig(meta.field_mut(name).clone()));
+        meta.replace_field(name, config.0);
         self
     }
 
     /// Makes `column` the active flag of an activatable table (`Lifecycle::Activatable`).
     ///
-    /// This and the other managed column settings (`soft_delete`, `hard_delete`,
-    /// `created_column`, `modified_column`, `order_column`) go through `table_spec`, so the same
-    /// checks run (panics if the column type does not fit the role) and the later call among them
-    /// and `table_spec` wins. Clear a column with `table_spec`. A column of another entity fails to
-    /// compile.
+    /// This, `soft_delete` and `hard_delete` set the lifecycle, and the last call wins; the flag of
+    /// an earlier call is no longer managed. Panics if the column is not Boolean. A column of
+    /// another entity fails to compile.
     ///
     /// ```rust
     /// # mod customers {
@@ -123,21 +93,15 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     /// #     impl ActiveModelBehavior for ActiveModel {}
     /// # }
     /// # use cakedome::DefaultRepo;
-    /// # use cakedome::meta::{TableRules, TableSpec};
+    /// # use cakedome::meta::Lifecycle;
     /// # use cakedome::registry::Registry;
-    /// # struct Rules;
-    /// # impl TableRules for Rules {
-    /// #     fn spec(&self, _: &str, _: &[&'static str]) -> Result<TableSpec, String> {
-    /// #         Ok(TableSpec::plain())
-    /// #     }
-    /// # }
-    /// let mut registry = Registry::new(Rules, &[], &[]);
+    /// let mut registry = Registry::new(&[], &[]);
     /// registry
     ///     .add(DefaultRepo::<customers::Entity>::new())
     ///     .activatable(customers::Column::IsActive);
     /// assert_eq!(
-    ///     registry.spec_of::<customers::Entity>().active_column,
-    ///     Some("is_active")
+    ///     registry.meta_of::<customers::Entity>().unwrap().lifecycle,
+    ///     Lifecycle::Activatable("is_active")
     /// );
     /// ```
     ///
@@ -169,78 +133,54 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     /// #     impl ActiveModelBehavior for ActiveModel {}
     /// # }
     /// # use cakedome::DefaultRepo;
-    /// # use cakedome::meta::{TableRules, TableSpec};
     /// # use cakedome::registry::Registry;
-    /// # struct Rules;
-    /// # impl TableRules for Rules {
-    /// #     fn spec(&self, _: &str, _: &[&'static str]) -> Result<TableSpec, String> {
-    /// #         Ok(TableSpec::plain())
-    /// #     }
-    /// # }
-    /// let mut registry = Registry::new(Rules, &[], &[]);
+    /// let mut registry = Registry::new(&[], &[]);
     /// registry
     ///     .add(DefaultRepo::<customers::Entity>::new())
     ///     .activatable(orders::Column::IsActive);
     /// ```
-    pub fn activatable(self, column: E::Column) -> Self {
-        self.table_spec(|s| TableSpec {
-            lifecycle: Lifecycle::Activatable,
-            active_column: Some(column.as_str()),
-            ..s
-        })
+    pub fn activatable(mut self, column: E::Column) -> Self {
+        self.meta()
+            .set_lifecycle(Lifecycle::Activatable(column.as_str()));
+        self
     }
 
     /// Makes `column` the soft-delete flag managed by the Repo (`Lifecycle::SoftDelete`).
     ///
-    /// Goes through `table_spec` like `activatable`.
-    pub fn soft_delete(self, column: E::Column) -> Self {
-        self.table_spec(|s| TableSpec {
-            lifecycle: Lifecycle::SoftDelete,
-            active_column: Some(column.as_str()),
-            ..s
-        })
+    /// Sets the lifecycle like `activatable`.
+    pub fn soft_delete(mut self, column: E::Column) -> Self {
+        self.meta()
+            .set_lifecycle(Lifecycle::SoftDelete(column.as_str()));
+        self
     }
 
-    /// Makes deletes physical (`Lifecycle::HardDelete`) and clears the active flag column.
+    /// Makes deletes physical (`Lifecycle::HardDelete`, the default), so no flag is managed.
     ///
-    /// Goes through `table_spec` like `activatable`.
-    pub fn hard_delete(self) -> Self {
-        self.table_spec(|s| TableSpec {
-            lifecycle: Lifecycle::HardDelete,
-            active_column: None,
-            ..s
-        })
+    /// Sets the lifecycle like `activatable`.
+    pub fn hard_delete(mut self) -> Self {
+        self.meta().set_lifecycle(Lifecycle::HardDelete);
+        self
     }
 
-    /// Sets the creation time column, filled by the Repo.
-    ///
-    /// Goes through `table_spec` like `activatable`.
-    pub fn created_column(self, column: E::Column) -> Self {
-        self.table_spec(|s| TableSpec {
-            created_column: Some(column.as_str()),
-            ..s
-        })
+    /// Sets the creation time column, filled by the Repo. Panics if it is not DateTime; the last
+    /// call wins.
+    pub fn created_column(mut self, column: E::Column) -> Self {
+        self.meta().set_created_column(column.as_str());
+        self
     }
 
-    /// Sets the update time column, filled by the Repo. The optimistic lock (`patch`,
-    /// `save_if_unmodified`) uses the same column.
-    ///
-    /// Goes through `table_spec` like `activatable`.
-    pub fn modified_column(self, column: E::Column) -> Self {
-        self.table_spec(|s| TableSpec {
-            modified_column: Some(column.as_str()),
-            ..s
-        })
+    /// Sets the update time column, filled by the Repo. Panics if it is not DateTime; the last
+    /// call wins.
+    pub fn modified_column(mut self, column: E::Column) -> Self {
+        self.meta().set_modified_column(column.as_str());
+        self
     }
 
-    /// Sets the order column, first in the default order (ascending).
-    ///
-    /// Goes through `table_spec` like `activatable`.
-    pub fn order_column(self, column: E::Column) -> Self {
-        self.table_spec(|s| TableSpec {
-            order_column: Some(column.as_str()),
-            ..s
-        })
+    /// Sets the order column, first in the default order (ascending). Panics if it is not an
+    /// `Integer` column; the last call wins.
+    pub fn order_column(mut self, column: E::Column) -> Self {
+        self.meta().set_order_column(column.as_str());
+        self
     }
 
     /// Sets field labels, `[(column, "label"), ..]`; other fields keep the column name.
@@ -253,20 +193,11 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
 
     /// Adds a group of columns that must be unique (like a DB UNIQUE index), checked before saving.
     ///
-    /// A duplicate becomes a `unique` validation error on the first column. The group survives
-    /// `table_spec` overrides.
+    /// A duplicate becomes a `unique` validation error on the first column. Groups add up; an
+    /// empty group or one already added is ignored.
     pub fn unique(mut self, columns: impl IntoIterator<Item = E::Column>) -> Self {
-        let set: Vec<&'static str> = columns.into_iter().map(|c| c.as_str()).collect();
-        if set.is_empty() {
-            return self;
-        }
-        if !self.meta().spec.uniques.contains(&set) {
-            self.meta().spec.uniques.push(set.clone());
-        }
-        let own = &mut self.entry().own_uniques;
-        if !own.contains(&set) {
-            own.push(set);
-        }
+        let group = columns.into_iter().map(|c| c.as_str()).collect();
+        self.meta().add_unique(group);
         self
     }
 
@@ -274,19 +205,10 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     /// of `unique`).
     ///
     /// Only layers that check warnings enforce it; an unaccepted warning is returned as an error.
-    /// The group survives `table_spec` overrides.
+    /// Groups add up like `unique`.
     pub fn warn_duplicate(mut self, columns: impl IntoIterator<Item = E::Column>) -> Self {
-        let set: Vec<&'static str> = columns.into_iter().map(|c| c.as_str()).collect();
-        if set.is_empty() {
-            return self;
-        }
-        if !self.meta().spec.warn_duplicates.contains(&set) {
-            self.meta().spec.warn_duplicates.push(set.clone());
-        }
-        let own = &mut self.entry().own_warn_duplicates;
-        if !own.contains(&set) {
-            own.push(set);
-        }
+        let group = columns.into_iter().map(|c| c.as_str()).collect();
+        self.meta().add_warn_duplicate(group);
         self
     }
 
@@ -409,9 +331,7 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
 }
 
 /// Settings of one field, received by the closure of `RepoConfig::field`.
-///
-/// The second value records whether a default was set explicitly.
-pub struct FieldConfig(FieldMeta, bool);
+pub struct FieldConfig(FieldMeta);
 
 impl FieldConfig {
     /// Sets the field label.
@@ -423,7 +343,6 @@ impl FieldConfig {
     /// Sets the default (JSON) used when the field is omitted on an add.
     pub fn default(mut self, default: Value) -> Self {
         self.0.default = Some(default);
-        self.1 = true;
         self
     }
 }

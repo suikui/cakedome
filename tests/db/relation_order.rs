@@ -1,6 +1,7 @@
 //! `reorder`: numbering the rows of an association from 1 in the given order, in the order column
 //! of the child or join Repo.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
 use cakedome::marshal::WriteMode;
@@ -49,7 +50,8 @@ impl Repo for Orders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions()
+            .association(Self::ITEMS)
             .association(Self::TAGS)
             .association(Self::LINKS)
     }
@@ -144,7 +146,7 @@ impl Repo for Customers {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES)
+        e.conventions().association(Self::NOTES)
     }
 }
 
@@ -196,12 +198,12 @@ fn order_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) 
     let changes = Log::default();
     let mut r = registry();
     r.add(Orders);
-    r.add(Items { log: hooks.clone() });
-    r.add(OrderTags);
-    r.add(Links::new());
-    r.add(Tags::new());
+    r.add(Items { log: hooks.clone() }).conventions();
+    r.add(OrderTags).conventions();
+    r.add(Links::new()).conventions();
+    r.add(Tags::new()).conventions();
     r.add(Customers);
-    r.add(Notes::new());
+    r.add(Notes::new()).conventions();
     r.observe(Seqs(changes.clone()));
     r.verify();
     (context(db, identity(patterns), r), Logs { hooks, changes })

@@ -52,21 +52,6 @@ mod orders {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-struct Rules;
-
-impl TableRules for Rules {
-    fn spec(&self, _table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        Ok(TableSpec {
-            lifecycle: Lifecycle::SoftDelete,
-            active_column: has("is_active"),
-            created_column: has("created"),
-            modified_column: has("modified"),
-            ..TableSpec::plain()
-        })
-    }
-}
-
 type Customers = DefaultRepo<customers::Entity>;
 
 struct OrdersRepo;
@@ -81,7 +66,10 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.soft_delete(orders::Column::IsActive)
+            .created_column(orders::Column::Created)
+            .modified_column(orders::Column::Modified)
+            .association(Self::CUSTOMER)
     }
 
     fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
@@ -141,10 +129,15 @@ async fn prelude_is_enough_to_write_register_and_use_repos() {
     )
     .await
     .unwrap();
-    let mut registry = Registry::new(Rules, &[], &[]);
-    registry.add(Customers::new());
+    let mut registry = Registry::new(&[], &[]);
+    registry
+        .add(Customers::new())
+        .soft_delete(customers::Column::IsActive)
+        .created_column(customers::Column::Created)
+        .modified_column(customers::Column::Modified);
     registry.add(OrdersRepo);
     registry.verify();
+    let _: Lifecycle = registry.meta_of::<orders::Entity>().unwrap().lifecycle;
     let identity = BasicIdentity::user(
         1,
         None,

@@ -24,9 +24,9 @@ use crate::association::Association;
 use crate::context::Connection;
 use crate::defaults::DynamicDefault;
 use crate::key::{Key, KeyKind, RowKey};
-use crate::meta::{FieldKind, FieldMeta, TableRules, TableSpec, spec_for};
+use crate::meta::{FieldKind, FieldMeta};
 use crate::observer::ChangeObserver;
-use crate::repo::{Repo, TypedDecl, typed_decl_of};
+use crate::repo::{Repo, RepoError, TypedDecl, typed_decl_of};
 
 /// The Repo type used by a typed declaration, compared by `verify` with the registered Repo type.
 #[derive(Clone, Copy)]
@@ -52,10 +52,6 @@ struct Entry {
     /// An `Arc<R>` boxed as `dyn Any`.
     repo: Box<dyn Any + Send + Sync>,
     dynamic_defaults: Vec<(&'static str, Arc<dyn DynamicDefault>)>,
-    /// Groups added by `RepoConfig::unique`, kept when `table_spec` overrides the spec.
-    own_uniques: Vec<Vec<&'static str>>,
-    /// Groups added by `RepoConfig::warn_duplicate`, kept when `table_spec` overrides the spec.
-    own_warn_duplicates: Vec<Vec<&'static str>>,
     /// The registered Repo type, compared by `verify` with the types of typed declarations.
     repo_type: RepoType,
     skipped_observers: Vec<&'static str>,
@@ -67,7 +63,6 @@ struct Entry {
 /// The registry: entity type to registration. Built at startup, then read-only (shared by `Arc`
 /// through `Context`).
 pub struct Registry {
-    rules: Arc<dyn TableRules>,
     entries: HashMap<TypeId, Entry>,
     order: Vec<TypeId>,
     base_labels: HashMap<String, String>,
@@ -79,7 +74,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Creates a registry from the table rules and two label dictionaries; pass `&[]` for none.
+    /// Creates a registry from two label dictionaries; pass `&[]` for none.
     ///
     /// `entity_labels` maps Repo names to entity labels (precedence: `Repo::initialize`'s `label`,
     /// this dictionary, the Repo name). `labels` maps column names to field labels (precedence:
@@ -87,15 +82,11 @@ impl Registry {
     /// columns.
     ///
     /// ```text
-    /// let mut registry = Registry::new(AppTableRules, ENTITY_LABELS, BASE_LABELS);
+    /// let mut registry = Registry::new(ENTITY_LABELS, BASE_LABELS);
     /// registry.add(customers::CustomersRepo);
     /// registry.verify();
     /// ```
-    pub fn new(
-        rules: impl TableRules + 'static,
-        entity_labels: &[(&str, &str)],
-        labels: &[(&str, &str)],
-    ) -> Self {
+    pub fn new(entity_labels: &[(&str, &str)], labels: &[(&str, &str)]) -> Self {
         let to_map = |pairs: &[(&str, &str)]| {
             pairs
                 .iter()
@@ -103,7 +94,6 @@ impl Registry {
                 .collect::<HashMap<String, String>>()
         };
         Registry {
-            rules: Arc::new(rules),
             entries: HashMap::new(),
             order: Vec::new(),
             base_labels: to_map(labels),
@@ -125,22 +115,15 @@ impl Registry {
         &self.messages
     }
 
-    /// Returns the `TableSpec` of `E`: the registered one (with `table_spec` overrides), else built
-    /// from the rules. Panics if the rules return `Err` (`table: reason`).
-    pub fn spec_of<E: EntityTrait>(&self) -> TableSpec {
-        if let Some(e) = self.entries.get(&TypeId::of::<E>()) {
-            return e.meta.spec.clone();
-        }
-        spec_for::<E>(&*self.rules)
-            .unwrap_or_else(|reason| panic!("{}: {reason}", E::default().table_name()))
-    }
-
     /// Registers a Repo and returns its `RepoConfig` after applying `R::initialize` once.
     ///
+    /// The entity starts with no managed column: hard delete, no time or order columns, no
+    /// defaults and no `unique` or `warn_duplicate` group except the string primary key's.
+    /// `initialize` and the returned config set them.
+    ///
     /// The returned config can be chained further (for example in tests that need a different
-    /// setup). Panics if the entity or the Repo name is registered twice, the rules return `Err`,
-    /// the spec is invalid, a column type is unsupported or `auto_increment` is set on a
-    /// non-integer key.
+    /// setup). Panics if the entity or the Repo name is registered twice, a column type is
+    /// unsupported or `auto_increment` is set on a non-integer key.
     ///
     /// ```text
     /// registry.add(OrdersRepo);
@@ -166,13 +149,8 @@ impl Registry {
                 key.as_str()
             );
         }
-        let mut meta = EntityMeta::new::<R::Entity>(
-            &name,
-            key,
-            &*self.rules,
-            &self.base_entity_labels,
-            &self.base_labels,
-        );
+        let mut meta =
+            EntityMeta::new::<R::Entity>(&name, key, &self.base_entity_labels, &self.base_labels);
         if key == KeyKind::String
             && let Some(primary) = meta.fields.iter().find(|f| f.primary_key)
             && !matches!(primary.kind, FieldKind::String { .. })
@@ -184,22 +162,17 @@ impl Registry {
             );
         }
         // A string key is sent by the client, so a duplicate key becomes a 422 `unique` on the key
-        // column before the DB's primary key conflict (409). Kept in `own_uniques` across
-        // `table_spec`.
-        let mut own_uniques = Vec::new();
+        // column before the DB's primary key conflict (409).
         if key == KeyKind::String
             && let Some(primary) = meta.fields.iter().find(|f| f.primary_key).map(|f| f.name)
         {
-            meta.spec.uniques.push(vec![primary]);
-            own_uniques.push(vec![primary]);
+            meta.add_unique(vec![primary]);
         }
         let table = <R::Entity as Default>::default();
         let entry = Entry {
             meta,
             repo: Box::new(repo.clone()),
             dynamic_defaults: Vec::new(),
-            own_uniques,
-            own_warn_duplicates: Vec::new(),
             repo_type: RepoType::of::<R>(),
             skipped_observers: Vec::new(),
             schema_name: table.schema_name().map(str::to_string),
@@ -245,6 +218,12 @@ impl Registry {
     /// Returns the static information of `E`, or `None` if unregistered.
     pub fn meta_of<E: EntityTrait>(&self) -> Option<&EntityMeta> {
         self.entries.get(&TypeId::of::<E>()).map(|e| &e.meta)
+    }
+
+    /// Returns the static information of `R`'s entity, or `NotRegistered` naming the Repo.
+    pub(crate) fn registered_meta<R: GuardedRepo>(&self) -> Result<&EntityMeta, RepoError> {
+        self.meta_of::<R::Entity>()
+            .ok_or_else(|| RepoError::NotRegistered(<R as Repo>::repo_name().to_string()))
     }
 
     /// Returns the static information of the entity with this Repo name, or `None`.
@@ -339,19 +318,16 @@ impl Registry {
     /// Checks the whole registration, to be called once after every entity is added; panics on a
     /// mistake.
     ///
-    /// It checks that the columns of each final `TableSpec` (managed columns, defaults, `uniques`
-    /// and `warn_duplicates`) exist and that no constraint group is empty, that association targets
-    /// are registered (with the table name in the message), that hasMany children have the foreign
-    /// key column, the second and later levels of `default_contain`, dynamic defaults
-    /// (`DynamicDefault::verify`), `skip_observer` names, and that the
-    /// Repo types of typed declarations (including those added with `RepoConfig::add_association`)
-    /// match the registered Repo types.
+    /// It checks that association targets are registered (with the table name in the message),
+    /// that hasMany children have the foreign key column, the second and later levels of
+    /// `default_contain`, dynamic defaults (`DynamicDefault::verify`), `skip_observer` names, and
+    /// that the Repo types of typed declarations (including those added with
+    /// `RepoConfig::add_association`) match the registered Repo types.
     ///
     /// It does not use the DB. With string keys, call `verify_keys` on the connection as well.
     pub fn verify(&self) {
         for full in self.entries.values() {
             let entry = &full.meta;
-            entry.verify_spec();
             for name in &full.skipped_observers {
                 if !self.observers.iter().any(|o| o.name() == *name) {
                     panic!("{}: skip_observer {name} is not registered", entry.name);

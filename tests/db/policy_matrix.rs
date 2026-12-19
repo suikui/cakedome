@@ -3,6 +3,7 @@
 //! Each row names an operation, what is denied and the expected outcome. One test runs all rows
 //! (checked, and `unchecked()` with everything denied) and reports every row that differs.
 
+use crate::common::Conventions;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cakedome::Context;
@@ -72,7 +73,8 @@ impl Repo for OrdersRepo {
     fn initialize(
         e: cakedome::registry::RepoConfig<'_, orders::Entity>,
     ) -> cakedome::registry::RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions()
+            .association(Self::ITEMS)
             .association(Self::TAGS)
             .default_contain(["items"])
     }
@@ -170,7 +172,7 @@ enum Op {
     SaveEdit,
     Update,
     Insert,
-    SaveIfUnmodified,
+    SaveIf,
     Touch,
     Delete,
     Purge,
@@ -310,9 +312,9 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Ou
         deny,
         title: s.title.clone(),
     });
-    r.add(ItemsRepo(deny));
-    r.add(LinksRepo(deny));
-    r.add(Tags::new());
+    r.add(ItemsRepo(deny)).conventions();
+    r.add(LinksRepo(deny)).conventions();
+    r.add(Tags::new()).conventions();
     r.verify();
     let ctx = context(
         db,
@@ -402,13 +404,16 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Ou
         Op::Insert => done(repo.insert(add_am()).await),
         Op::SaveEdit => done(repo.save(edit_am()).await),
         Op::Update => done(repo.update(id, edit_am()).await),
-        Op::SaveIfUnmodified => done(repo.save_if_unmodified(edit_am(), s.order.modified).await),
+        Op::SaveIf => done(
+            repo.save_if(edit_am(), orders::Column::Modified.eq(s.order.modified))
+                .await,
+        ),
         Op::Touch => done(repo.touch(id).await),
         Op::Delete => done(repo.delete(id).await),
         Op::Purge => done(repo.purge(id).await),
         Op::EditWithChildren => {
             let edited = async {
-                let mut edit = repo.edit_relations(id, None).await?;
+                let mut edit = repo.edit_relations(id).await?;
                 edit.update(orders::ActiveModel {
                     title: Set("edited".to_string()),
                     ..Default::default()
@@ -461,11 +466,7 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Ou
             }
         }
         Op::PatchEdit => {
-            let modified = s
-                .order
-                .modified
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-            let body = json!({"data": {"title": "patched"}, "modified": modified});
+            let body = json!({"data": {"title": "patched"}});
             match repo.patch(Some(id), &body).await {
                 Ok(patch) => patched(repo.save_patch(patch).await),
                 Err(e) => patch_failure(e),
@@ -527,7 +528,7 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
         Outcome::Invalid("title:unknown".into()),
     );
 
-    for op in [SaveEdit, Update, SaveIfUnmodified, PatchEdit] {
+    for op in [SaveEdit, Update, SaveIf, PatchEdit] {
         row(op, Deny::None, Outcome::Ok);
         row(op, Can(Edit), Outcome::Forbidden);
         row(op, Can(Add), Outcome::Ok);
@@ -536,7 +537,7 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
         row(op, EntityEdit, Outcome::Forbidden);
         row(op, EntityAdd, Outcome::Ok);
     }
-    for op in [SaveEdit, Update, SaveIfUnmodified] {
+    for op in [SaveEdit, Update, SaveIf] {
         row(op, ColumnWrite, Outcome::Forbidden);
         row(op, ColumnRead, Outcome::Forbidden);
     }
@@ -623,7 +624,7 @@ const ALL_OPS: [Op; 26] = [
     Op::SaveEdit,
     Op::Update,
     Op::Insert,
-    Op::SaveIfUnmodified,
+    Op::SaveIf,
     Op::Touch,
     Op::Delete,
     Op::Purge,

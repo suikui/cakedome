@@ -1,10 +1,9 @@
-//! Table rules: cakedome acts only on the `TableRules` result (`TableSpec`), not on column names.
-//! Verified with rules using other column names (`inserted_at`, `alive`, `position`...). No DB.
+//! Table settings: cakedome acts only on what the Repo sets, not on column names. Verified with
+//! other column names (`inserted_at`, `alive`, `position`...). No DB.
 
 use cakedome::DefaultRepo;
-use cakedome::meta::{FieldMeta, default_order, fields_of};
-use cakedome::meta::{Lifecycle, TableRules, TableSpec, spec_for};
-use cakedome::registry::Registry;
+use cakedome::meta::{FieldMeta, Lifecycle, default_order, fields_of};
+use cakedome::registry::{EntityMeta, Registry, RepoConfig};
 use sea_orm::{IdenStatic, Order};
 use serde_json::json;
 
@@ -30,54 +29,33 @@ mod widgets {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-/// Table violating the rules (`broken_` prefix without a `title` column).
-mod broken_things {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "broken_things")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i64,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
+/// The app's shared settings with other column names: `alive` is the soft-delete flag, `position`
+/// the sort order.
+fn odd(t: RepoConfig<'_, widgets::Entity>) -> RepoConfig<'_, widgets::Entity> {
+    t.soft_delete(widgets::Column::Alive)
+        .created_column(widgets::Column::InsertedAt)
+        .modified_column(widgets::Column::UpdatedAt)
+        .order_column(widgets::Column::Position)
+        .default(widgets::Column::Position, json!(1))
 }
 
-/// Rules with other column names: `alive` is the soft-delete flag, `position` the sort order.
-struct OddRules;
-
-impl TableRules for OddRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        if table.starts_with("broken_") && has("title").is_none() {
-            return Err("title column required".to_string());
-        }
-        let active_column = has("alive");
-        Ok(TableSpec {
-            lifecycle: if active_column.is_some() {
-                Lifecycle::SoftDelete
-            } else {
-                Lifecycle::HardDelete
-            },
-            active_column,
-            created_column: has("inserted_at"),
-            modified_column: has("updated_at"),
-            order_column: has("position"),
-            defaults: has("position")
-                .map(|c| vec![(c, json!(1))])
-                .unwrap_or_default(),
-            uniques: vec![],
-            warn_duplicates: vec![],
-        })
-    }
+/// `odd` with `title` as the display field.
+fn titled(t: RepoConfig<'_, widgets::Entity>) -> RepoConfig<'_, widgets::Entity> {
+    odd(t).display_field(widgets::Column::Title)
 }
 
-fn spec() -> TableSpec {
-    spec_for::<widgets::Entity>(&OddRules).unwrap()
+fn registry() -> Registry {
+    Registry::new(&[], &[])
+}
+
+/// The meta of `widgets` registered with `f` applied after `add`.
+fn meta_with(
+    f: impl FnOnce(RepoConfig<'_, widgets::Entity>) -> RepoConfig<'_, widgets::Entity>,
+) -> EntityMeta {
+    let mut r = registry();
+    f(r.add(DefaultRepo::<widgets::Entity>::new()));
+    r.verify();
+    r.meta_of::<widgets::Entity>().unwrap().clone()
 }
 
 fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
@@ -85,61 +63,55 @@ fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
 }
 
 #[test]
-fn spec_for_passes_table_name_and_columns() {
-    assert_eq!(
-        spec(),
-        TableSpec {
-            lifecycle: Lifecycle::SoftDelete,
-            active_column: Some("alive"),
-            created_column: Some("inserted_at"),
-            modified_column: Some("updated_at"),
-            order_column: Some("position"),
-            defaults: vec![("position", json!(1))],
-            uniques: vec![],
-            warn_duplicates: vec![],
-        }
-    );
-    assert_eq!(
-        spec_for::<broken_things::Entity>(&OddRules),
-        Err("title column required".to_string())
-    );
+fn the_settings_are_kept_in_the_meta() {
+    let meta = meta_with(odd);
+    assert_eq!(meta.lifecycle, Lifecycle::SoftDelete("alive"));
+    assert_eq!(meta.created_column, Some("inserted_at"));
+    assert_eq!(meta.modified_column, Some("updated_at"));
+    assert_eq!(meta.order_column, Some("position"));
+    assert_eq!(field(&meta.fields, "position").default, Some(json!(1)));
+    assert!(meta.uniques.is_empty());
+    assert!(meta.warn_duplicates.is_empty());
 }
 
 #[test]
-fn fields_follow_the_spec() {
-    let fs = fields_of::<widgets::Entity>(&spec());
+fn fields_follow_the_settings() {
+    let meta = meta_with(odd);
+    let fs = &meta.fields;
 
     for name in ["inserted_at", "updated_at"] {
-        let f = field(&fs, name);
+        let f = field(fs, name);
         assert!(f.managed && !f.internal, "{name}");
     }
-    let alive = field(&fs, "alive");
+    let alive = field(fs, "alive");
     assert!(alive.managed && alive.internal);
-    assert_eq!(field(&fs, "position").default, Some(json!(1)));
-    let title = field(&fs, "title");
+    assert_eq!(field(fs, "position").default, Some(json!(1)));
+    let title = field(fs, "title");
     assert!(!title.managed && !title.internal && title.default.is_none());
 }
 
 #[test]
-fn plain_spec_has_no_managed_fields() {
-    let fs = fields_of::<widgets::Entity>(&TableSpec::plain());
+fn a_repo_without_settings_has_no_managed_fields() {
+    let fs = fields_of::<widgets::Entity>();
 
     assert!(
         fs.iter()
             .all(|f| !f.managed && !f.internal && f.default.is_none())
     );
-    assert_eq!(TableSpec::plain().lifecycle, Lifecycle::HardDelete);
+    let meta = meta_with(|t| t);
+    assert_eq!(meta.fields, fs);
+    assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
 }
 
 #[test]
 fn default_order_uses_the_order_column() {
-    let order: Vec<(&str, bool)> = default_order::<widgets::Entity>(&spec())
+    let order: Vec<(&str, bool)> = default_order::<widgets::Entity>(&meta_with(odd))
         .into_iter()
         .map(|(c, o)| (c.as_str(), matches!(o, Order::Asc)))
         .collect();
     assert_eq!(order, [("position", true), ("id", true)]);
 
-    let plain: Vec<&str> = default_order::<widgets::Entity>(&TableSpec::plain())
+    let plain: Vec<&str> = default_order::<widgets::Entity>(&meta_with(|t| t))
         .into_iter()
         .map(|(c, _)| c.as_str())
         .collect();
@@ -147,364 +119,149 @@ fn default_order_uses_the_order_column() {
 }
 
 #[test]
-fn registry_keeps_the_spec_and_computes_it_for_unregistered_entities() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    assert_eq!(
-        r.spec_of::<widgets::Entity>(),
-        spec(),
-        "built from rules even if unregistered"
-    );
+fn the_registry_keeps_the_settings_of_registered_entities_only() {
+    let mut r = registry();
+    assert!(r.meta_of::<widgets::Entity>().is_none());
 
-    r.add(DefaultRepo::<widgets::Entity>::new());
-    assert_eq!(r.spec_of::<widgets::Entity>(), spec());
+    odd(r.add(DefaultRepo::<widgets::Entity>::new()));
+    assert_eq!(
+        r.meta_of::<widgets::Entity>().unwrap().lifecycle,
+        Lifecycle::SoftDelete("alive")
+    );
     let fs = r.fields_of::<widgets::Entity>().unwrap();
     assert!(field(fs, "alive").internal);
 }
 
 #[test]
-fn define_can_override_the_spec() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .table_spec(|s| TableSpec {
-            lifecycle: Lifecycle::HardDelete,
-            active_column: None,
-            ..s
-        });
+fn hard_delete_turns_the_flag_into_a_normal_field() {
+    let meta = meta_with(|t| odd(t).hard_delete());
 
-    assert_eq!(
-        r.spec_of::<widgets::Entity>().lifecycle,
-        Lifecycle::HardDelete
-    );
-    let fs = r.fields_of::<widgets::Entity>().unwrap();
-    let alive = field(fs, "alive");
+    assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
+    let alive = field(&meta.fields, "alive");
     assert!(!alive.managed && !alive.internal, "becomes a normal field");
-    assert!(field(fs, "inserted_at").managed, "other rules remain");
-}
-
-#[test]
-fn override_keeps_explicit_settings() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .labels([(widgets::Column::Title, "題")])
-        .default(widgets::Column::Position, json!(5))
-        .table_spec(|s| s);
-
-    let fs = r.fields_of::<widgets::Entity>().unwrap();
-    assert_eq!(field(fs, "title").label, "題");
-    assert_eq!(
-        field(fs, "position").default,
-        Some(json!(5)),
-        "explicit default is not overridden by rules"
+    assert!(
+        field(&meta.fields, "inserted_at").managed,
+        "other settings remain"
     );
 }
 
 #[test]
-#[should_panic(expected = "widgets")]
-fn soft_delete_without_active_column_panics() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .table_spec(|s| TableSpec {
-            active_column: None,
-            ..s
-        });
-}
+fn setting_a_role_again_keeps_explicit_settings() {
+    let meta = meta_with(|t| {
+        odd(t)
+            .labels([(widgets::Column::Title, "題")])
+            .default(widgets::Column::Position, json!(5))
+            .soft_delete(widgets::Column::Alive)
+            .order_column(widgets::Column::Position)
+    });
 
-#[test]
-#[should_panic(expected = "broken_things: title column required")]
-fn rules_error_panics_on_registration() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<broken_things::Entity>::new());
-}
-
-/// Same spec as `OddRules`; display field is `title` when present.
-struct TitleRules;
-
-impl TableRules for TitleRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        OddRules.spec(table, columns)
-    }
-
-    fn display_field(&self, _table: &str, columns: &[&'static str]) -> Option<&'static str> {
-        columns.iter().find(|c| **c == "title").copied()
-    }
-}
-
-/// Rules whose display field is a missing column (registration panics).
-struct MissingColumnRules;
-
-impl TableRules for MissingColumnRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        OddRules.spec(table, columns)
-    }
-
-    fn display_field(&self, _table: &str, _columns: &[&'static str]) -> Option<&'static str> {
-        Some("nope")
-    }
+    assert_eq!(field(&meta.fields, "title").label, "題");
+    assert_eq!(
+        field(&meta.fields, "position").default,
+        Some(json!(5)),
+        "the explicit default is not replaced"
+    );
 }
 
 #[test]
 fn display_field_defaults_to_the_primary_key() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new());
+    let meta = meta_with(odd);
 
     assert_eq!(
-        r.display_field_of::<widgets::Entity>(),
-        Some("id"),
-        "primary key when the rules decide nothing (default None), even with a title column"
+        meta.display_field, "id",
+        "primary key unless the Repo sets one, even with a title column"
     );
 }
 
 #[test]
-fn overriding_the_spec_does_not_change_the_display_field() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .display_field(widgets::Column::Title)
-        .table_spec(|s| TableSpec {
-            lifecycle: Lifecycle::HardDelete,
-            active_column: None,
-            ..s
-        });
-    assert_eq!(r.display_field_of::<widgets::Entity>(), Some("title"));
+fn setting_the_lifecycle_does_not_change_the_display_field() {
+    let meta = meta_with(|t| odd(t).display_field(widgets::Column::Title).hard_delete());
+    assert_eq!(meta.display_field, "title");
 
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .table_spec(|s| s);
-    assert_eq!(r.display_field_of::<widgets::Entity>(), Some("id"));
+    assert_eq!(meta_with(|t| odd(t).hard_delete()).display_field, "id");
 }
 
 #[test]
-fn rules_choose_the_display_field() {
-    let mut r = Registry::new(TitleRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new());
-    assert_eq!(r.display_field_of::<widgets::Entity>(), Some("title"));
+fn shared_settings_choose_the_display_field() {
+    assert_eq!(meta_with(titled).display_field, "title");
 }
 
 #[test]
-fn initialize_overrides_the_display_field_of_the_rules() {
-    let mut r = Registry::new(TitleRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .display_field(widgets::Column::Id);
-    assert_eq!(r.display_field_of::<widgets::Entity>(), Some("id"));
+fn a_later_display_field_overrides_the_shared_one() {
+    let meta = meta_with(|t| titled(t).display_field(widgets::Column::Id));
+    assert_eq!(meta.display_field, "id");
 }
 
 #[test]
-fn overriding_the_spec_keeps_the_display_field_of_the_rules() {
-    let mut r = Registry::new(TitleRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .table_spec(|s| TableSpec {
-            lifecycle: Lifecycle::HardDelete,
-            active_column: None,
-            ..s
-        });
-    assert_eq!(r.display_field_of::<widgets::Entity>(), Some("title"));
+fn setting_the_lifecycle_keeps_the_shared_display_field() {
+    assert_eq!(
+        meta_with(|t| titled(t).hard_delete()).display_field,
+        "title"
+    );
 }
 
 #[test]
-#[should_panic(expected = "widgets: display field column nope does not exist")]
-fn display_field_of_the_rules_must_be_a_column() {
-    let mut r = Registry::new(MissingColumnRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new());
-}
+fn typed_settings_set_the_managed_columns() {
+    let meta = meta_with(|t| {
+        t.hard_delete()
+            .activatable(widgets::Column::Alive)
+            .created_column(widgets::Column::UpdatedAt)
+            .modified_column(widgets::Column::InsertedAt)
+            .order_column(widgets::Column::Position)
+    });
 
-/// Rules naming a creation column that `widgets` does not have; `initialize` can still fix it.
-struct MisnamedRules;
-
-impl TableRules for MisnamedRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        Ok(TableSpec {
-            created_column: Some("created"),
-            ..OddRules.spec(table, columns)?
-        })
+    assert_eq!(meta.lifecycle, Lifecycle::Activatable("alive"));
+    assert_eq!(meta.created_column, Some("updated_at"));
+    assert_eq!(meta.modified_column, Some("inserted_at"));
+    assert_eq!(meta.order_column, Some("position"));
+    let alive = field(&meta.fields, "alive");
+    assert!(!alive.managed && !alive.internal);
+    for name in ["inserted_at", "updated_at"] {
+        assert!(field(&meta.fields, name).managed, "{name}");
     }
-}
-
-/// Registers `widgets` with `OddRules` and `f` applied to its spec, then verifies.
-fn verify_with(f: impl FnOnce(TableSpec) -> TableSpec) {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new()).table_spec(f);
-    r.verify();
-}
-
-#[test]
-fn a_rule_column_fixed_in_initialize_passes_verify() {
-    let mut r = Registry::new(MisnamedRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .table_spec(|s| TableSpec {
-            created_column: Some("inserted_at"),
-            ..s
-        });
-    r.verify();
-}
-
-#[test]
-#[should_panic(expected = "widgets: created column created does not exist")]
-fn verify_rejects_a_rule_column_left_missing() {
-    let mut r = Registry::new(MisnamedRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new());
-    r.verify();
-}
-
-#[test]
-#[should_panic(expected = "widgets: active column missing does not exist")]
-fn verify_rejects_a_missing_active_column() {
-    verify_with(|s| TableSpec {
-        active_column: Some("missing"),
-        ..s
-    });
-}
-
-#[test]
-#[should_panic(expected = "widgets: modified column missing does not exist")]
-fn verify_rejects_a_missing_modified_column() {
-    verify_with(|s| TableSpec {
-        modified_column: Some("missing"),
-        ..s
-    });
-}
-
-#[test]
-#[should_panic(expected = "widgets: order column missing does not exist")]
-fn verify_rejects_a_missing_order_column() {
-    verify_with(|s| TableSpec {
-        order_column: Some("missing"),
-        ..s
-    });
-}
-
-#[test]
-#[should_panic(expected = "widgets: default column missing does not exist")]
-fn verify_rejects_a_default_for_a_missing_column() {
-    verify_with(|s| TableSpec {
-        defaults: vec![("missing", json!(1))],
-        ..s
-    });
-}
-
-#[test]
-#[should_panic(expected = "widgets: unique column missing does not exist")]
-fn verify_rejects_a_unique_group_with_a_missing_column() {
-    verify_with(|s| TableSpec {
-        uniques: vec![vec!["title", "missing"]],
-        ..s
-    });
-}
-
-#[test]
-#[should_panic(expected = "widgets: warn_duplicates column missing does not exist")]
-fn verify_rejects_a_warning_group_with_a_missing_column() {
-    verify_with(|s| TableSpec {
-        warn_duplicates: vec![vec!["missing"]],
-        ..s
-    });
-}
-
-#[test]
-#[should_panic(expected = "widgets: empty unique group")]
-fn verify_rejects_an_empty_unique_group() {
-    verify_with(|s| TableSpec {
-        uniques: vec![vec![]],
-        ..s
-    });
-}
-
-#[test]
-#[should_panic(expected = "widgets: empty warn_duplicates group")]
-fn verify_rejects_an_empty_warning_group() {
-    verify_with(|s| TableSpec {
-        warn_duplicates: vec![vec![]],
-        ..s
-    });
-}
-
-#[test]
-fn typed_settings_give_the_same_spec_as_table_spec() {
-    let mut typed = Registry::new(OddRules, &[], &[]);
-    typed
-        .add(DefaultRepo::<widgets::Entity>::new())
-        .hard_delete()
-        .activatable(widgets::Column::Alive)
-        .created_column(widgets::Column::UpdatedAt)
-        .modified_column(widgets::Column::InsertedAt)
-        .order_column(widgets::Column::Position);
-    let mut by_spec = Registry::new(OddRules, &[], &[]);
-    by_spec
-        .add(DefaultRepo::<widgets::Entity>::new())
-        .table_spec(|s| TableSpec {
-            lifecycle: Lifecycle::Activatable,
-            active_column: Some("alive"),
-            created_column: Some("updated_at"),
-            modified_column: Some("inserted_at"),
-            order_column: Some("position"),
-            ..s
-        });
-
-    assert_eq!(
-        typed.spec_of::<widgets::Entity>(),
-        by_spec.spec_of::<widgets::Entity>()
-    );
-    assert_eq!(
-        typed.fields_of::<widgets::Entity>(),
-        by_spec.fields_of::<widgets::Entity>()
-    );
 }
 
 #[test]
 fn overriding_one_column_keeps_the_rest_and_explicit_settings() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .labels([(widgets::Column::Title, "題")])
-        .default(widgets::Column::Position, json!(5))
-        .unique([widgets::Column::Title])
-        .modified_column(widgets::Column::InsertedAt);
+    let meta = meta_with(|t| {
+        odd(t)
+            .labels([(widgets::Column::Title, "題")])
+            .default(widgets::Column::Position, json!(5))
+            .unique([widgets::Column::Title])
+            .modified_column(widgets::Column::InsertedAt)
+    });
 
-    assert_eq!(
-        r.spec_of::<widgets::Entity>(),
-        TableSpec {
-            modified_column: Some("inserted_at"),
-            uniques: vec![vec!["title"]],
-            ..spec()
-        }
-    );
-    let fs = r.fields_of::<widgets::Entity>().unwrap();
-    assert_eq!(field(fs, "title").label, "題");
-    assert_eq!(field(fs, "position").default, Some(json!(5)));
+    assert_eq!(meta.lifecycle, Lifecycle::SoftDelete("alive"));
+    assert_eq!(meta.created_column, Some("inserted_at"));
+    assert_eq!(meta.modified_column, Some("inserted_at"));
+    assert_eq!(meta.order_column, Some("position"));
+    assert_eq!(meta.uniques, vec![vec!["title"]]);
+    assert_eq!(field(&meta.fields, "title").label, "題");
+    assert_eq!(field(&meta.fields, "position").default, Some(json!(5)));
 }
 
 #[test]
-fn hard_delete_after_soft_delete_clears_the_active_column() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .soft_delete(widgets::Column::Alive)
-        .hard_delete();
+fn hard_delete_after_soft_delete_clears_the_flag() {
+    let meta = meta_with(|t| t.soft_delete(widgets::Column::Alive).hard_delete());
 
-    let spec = r.spec_of::<widgets::Entity>();
-    assert_eq!(spec.lifecycle, Lifecycle::HardDelete);
-    assert_eq!(spec.active_column, None);
-    let alive = field(r.fields_of::<widgets::Entity>().unwrap(), "alive");
+    assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
+    let alive = field(&meta.fields, "alive");
     assert!(!alive.managed && !alive.internal);
 }
 
 #[test]
-fn the_later_setting_wins_between_typed_settings_and_table_spec() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .modified_column(widgets::Column::InsertedAt)
-        .table_spec(|s| TableSpec {
-            modified_column: Some("updated_at"),
-            ..s
-        })
-        .order_column(widgets::Column::Position);
+fn the_later_setting_of_a_column_wins() {
+    let meta = meta_with(|t| {
+        t.modified_column(widgets::Column::InsertedAt)
+            .modified_column(widgets::Column::UpdatedAt)
+            .order_column(widgets::Column::Position)
+    });
 
-    assert_eq!(
-        r.spec_of::<widgets::Entity>().modified_column,
-        Some("updated_at")
-    );
+    assert_eq!(meta.modified_column, Some("updated_at"));
 }
 
 #[test]
-#[should_panic(expected = "widgets.title: the rule column type must be Boolean")]
+#[should_panic(expected = "widgets: the flag column title must be Boolean")]
 fn a_flag_column_of_another_type_panics() {
-    let mut r = Registry::new(OddRules, &[], &[]);
-    r.add(DefaultRepo::<widgets::Entity>::new())
-        .activatable(widgets::Column::Title);
+    meta_with(|t| t.activatable(widgets::Column::Title));
 }

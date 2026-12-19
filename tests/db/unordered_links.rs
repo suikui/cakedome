@@ -1,5 +1,6 @@
 //! Many-to-many through a join table without an order column.
 
+use crate::common::Conventions;
 use cakedome::association::ManyToManyOf;
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
@@ -30,7 +31,7 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::TAGS)
+        e.conventions().association(Self::TAGS)
     }
 }
 
@@ -39,9 +40,9 @@ impl EntityPolicy for OrdersRepo {}
 
 fn links_registry() -> Registry {
     let mut r = registry();
-    r.add(Customers::new());
-    r.add(Links::new());
-    r.add(Tags::new());
+    r.add(Customers::new()).conventions();
+    r.add(Links::new()).conventions();
+    r.add(Tags::new()).conventions();
     r.add(OrdersRepo);
     r.verify();
     r

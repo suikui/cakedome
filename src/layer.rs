@@ -11,9 +11,9 @@ use crate::association::Association;
 use crate::context::Context;
 use crate::defaults::DynamicDefault;
 use crate::messages::Messages;
-use crate::meta::{FieldMeta, TableSpec};
+use crate::meta::FieldMeta;
 use crate::policy::Action;
-use crate::registry::{Registry, RepoConfig};
+use crate::registry::{EntityMeta, Registry, RepoConfig};
 use crate::repo::{GuardedRepo, Repo, RepoError};
 use crate::schema::{Schema, build_schema};
 
@@ -40,8 +40,8 @@ pub fn json_to_value(
 /// Returns the condition that the active flag is TRUE for an Activatable table, else `None`.
 ///
 /// Used to leave inactive rows out of choices and reference targets.
-pub fn active_filter<E: EntityTrait>(spec: &TableSpec) -> Option<SimpleExpr> {
-    crate::meta::active_filter::<E>(spec)
+pub fn active_filter<E: EntityTrait>(meta: &EntityMeta) -> Option<SimpleExpr> {
+    crate::meta::active_filter::<E>(meta)
 }
 
 /// Returns the dynamic defaults (`default_from`) in registration order; empty if unregistered.
