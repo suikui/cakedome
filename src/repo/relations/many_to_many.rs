@@ -8,18 +8,18 @@ use std::marker::PhantomData;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IdenStatic,
-    ModelTrait, QueryFilter, QuerySelect, Select, Value,
+    ModelTrait, QueryFilter, QuerySelect, Value,
 };
 
-use super::{Positions, RelationEdit, in_given_order, not_writable, validation};
-use crate::association::reference::{binding_values, matching_by, selectable};
+use super::{
+    Positions, RelationEdit, in_given_order, rows_of_parent, set_changed, validation, writable,
+};
+use crate::association::reference::{binding_values, selectable};
 use crate::association::util::{
     ColumnOf, ModelOf, handle_of, left_the_association, require_parent, row_id_of,
     strip_same_values,
 };
-use crate::association::{
-    Association, ManyToManyOf, RelationCondition, primary_column, resolve, row_key,
-};
+use crate::association::{ManyToManyOf, primary_column, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
@@ -179,8 +179,7 @@ where
         let Some(parent) = links.parent.as_ref() else {
             return Ok(());
         };
-        let all = links
-            .every_join_row(parent)?
+        let all = rows_of_parent::<J::Entity>(links.ctx, links.parent_column, parent)?
             .all(links.ctx.repo_conn().await?.db())
             .await?;
         let mut ids: Vec<_> = all.iter().filter_map(row_key::<J>).collect();
@@ -199,8 +198,7 @@ where
         ids.sort();
         for id in ids {
             let value: Value = id.clone().into();
-            if links
-                .every_join_row(parent)?
+            if rows_of_parent::<J::Entity>(links.ctx, links.parent_column, parent)?
                 .filter(primary_column::<J>().eq(value))
                 .one(links.ctx.repo_conn().await?.db())
                 .await?
@@ -324,7 +322,11 @@ where
             .filter_map(|pair| links.target_of(pair))
             .collect();
         if now != wanted {
-            return Err(links.set_changed("the pairs changed while being synced"));
+            return Err(set_changed(
+                links.repo,
+                links.name,
+                "the pairs changed while being synced",
+            ));
         }
         Ok(())
     }
@@ -429,7 +431,6 @@ struct Links<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> {
     target_column: ColumnOf<J>,
     target_binding: ColumnOf<T>,
     binds_target: bool,
-    filter: RelationCondition,
     parent: Option<RowId>,
     _key: PhantomData<fn() -> TK>,
 }
@@ -442,14 +443,8 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
         parent: &ModelOf<R>,
     ) -> Result<Self, RepoError> {
         let name = association.name();
-        let registered = resolve::<R, ManyToManyOf<R, J, T, K, TK>>(ctx, name)?;
-        let info = Association::info(registered);
-        if info.filtered || info.finder {
-            return Err(not_writable::<R>(name));
-        }
-        if !unchecked && !Association::usable(registered, ctx).await? {
-            return Err(RepoError::Forbidden);
-        }
+        let (registered, info) =
+            writable::<R, ManyToManyOf<R, J, T, K, TK>>(ctx, unchecked, name).await?;
         Ok(Self {
             ctx,
             unchecked,
@@ -460,7 +455,6 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
             target_column: registered.target_foreign_key(),
             target_binding: registered.target_binding_column(),
             binds_target: info.target_binding_key.is_some(),
-            filter: registered.relation_condition(),
             parent: row_id_of(parent, registered.binding_column()),
             _key: PhantomData,
         })
@@ -494,13 +488,6 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
             has_input,
             errors,
         )
-    }
-
-    fn set_changed(&self, what: &str) -> RepoError {
-        RepoError::Db(DbErr::Custom(format!(
-            "{}: association {}: {what}",
-            self.repo, self.name
-        )))
     }
 
     fn check_changes(&self, am: &<J::Entity as EntityTrait>::ActiveModel) -> Result<(), RepoError> {
@@ -557,9 +544,8 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
         find.all().await
     }
 
-    // The pairs whose target is within the target Repo's View scope and `before_find` and matches
-    // the association's condition. The targets are read with a shared lock, so that MySQL does not
-    // take them from an older snapshot.
+    // The pairs whose target is within the target Repo's View scope and `before_find`. The targets
+    // are read with a shared lock, so that MySQL does not take them from an older snapshot.
     async fn current(
         &self,
         parent: &RowId,
@@ -575,15 +561,11 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
         }
         targets.sort();
         targets.dedup();
-        let mut find = handle_of::<T>(self.ctx, self.unchecked)
+        let visible: HashSet<RowId> = handle_of::<T>(self.ctx, self.unchecked)
             .find()
             .for_association()
             .filter(self.target_binding.is_in(targets))
-            .lock_shared();
-        if let Some(condition) = self.filter.condition(self.ctx).await? {
-            find = find.filter(condition);
-        }
-        let visible: HashSet<RowId> = find
+            .lock_shared()
             .all()
             .await?
             .iter()
@@ -596,11 +578,10 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
     }
 
     // Every pair of the parent, read from the join table itself so that neither Repo's scope nor
-    // `before_find` leaves one out, with a target that exists, is not soft-deleted and matches the
-    // association's condition. Locked like `pairs`.
+    // `before_find` leaves one out, with a target that exists and is not soft-deleted. Locked like
+    // `pairs`.
     async fn all(&self, parent: &RowId) -> Result<Vec<ModelOf<J>>, RepoError> {
-        let pairs = self
-            .every_join_row(parent)?
+        let pairs = rows_of_parent::<J::Entity>(self.ctx, self.parent_column, parent)?
             .all(self.ctx.repo_conn().await?.db())
             .await?;
         let targets: Vec<RowId> = pairs
@@ -614,18 +595,6 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
             .collect())
     }
 
-    fn every_join_row(&self, parent: &RowId) -> Result<Select<J::Entity>, RepoError> {
-        let spec = self.ctx.registry().spec_of::<J::Entity>();
-        let mut select =
-            <J::Entity as EntityTrait>::find().filter(self.parent_column.eq(Value::from(parent)));
-        if spec.lifecycle == Lifecycle::SoftDelete
-            && let Some(active) = active_column::<J::Entity>(&spec)?
-        {
-            select = select.filter(active.eq(true));
-        }
-        Ok(select.lock_exclusive())
-    }
-
     // Join rows are deleted one by one from a list read first, and a hook of an earlier row may
     // have moved the join row `id` away from the parent or the target `value`.
     async fn check_still_linked(
@@ -635,8 +604,7 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
         value: &RowId,
     ) -> Result<(), RepoError> {
         let key: Value = id.clone().into();
-        let found = self
-            .every_join_row(parent)?
+        let found = rows_of_parent::<J::Entity>(self.ctx, self.parent_column, parent)?
             .filter(primary_column::<J>().eq(key))
             .filter(self.target_column.eq(Value::from(value)))
             .one(self.ctx.repo_conn().await?.db())
@@ -647,9 +615,8 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
         Ok(())
     }
 
-    // The `values` whose target exists, is not soft-deleted and matches the association's
-    // condition, read from the target table itself without its Repo's scope or `before_find`, with
-    // a shared lock like `current`.
+    // The `values` whose target exists and is not soft-deleted, read from the target table itself
+    // without its Repo's scope or `before_find`, with a shared lock like `current`.
     async fn alive_targets(&self, values: &[RowId]) -> Result<HashSet<RowId>, RepoError> {
         let mut keys: Vec<TK> = values.iter().filter_map(TK::from_row_id).collect();
         if keys.is_empty() {
@@ -663,9 +630,6 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
             && let Some(active) = active_column::<T::Entity>(&spec)?
         {
             select = select.filter(active.eq(true));
-        }
-        if let Some(condition) = self.filter.condition(self.ctx).await? {
-            select = select.filter(condition);
         }
         let conn = self.ctx.repo_conn().await?;
         if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
@@ -697,8 +661,8 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
     }
 
     // Checks the targets of `ids` that have no pair in `linked` and returns them with their
-    // index: one that is not `selectable` or does not match the association's condition is
-    // `invalid_ref` under `name.index`. Repeated ids are skipped.
+    // index: one that is not `selectable` is `invalid_ref` under `name.index`. Repeated ids are
+    // skipped.
     async fn new_targets(
         &self,
         ids: &[RowId],
@@ -708,22 +672,6 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
         errors: &mut FieldErrors,
     ) -> Result<Vec<(usize, RowId)>, RepoError> {
         let messages = self.ctx.registry().messages();
-        // The condition applies also when `unchecked`, because it defines the association.
-        let matched = match self.filter.condition(self.ctx).await? {
-            Some(condition) => {
-                let candidates: Vec<RowId> = values
-                    .iter()
-                    .flatten()
-                    .filter(|value| !linked.contains(*value))
-                    .cloned()
-                    .collect();
-                Some(
-                    matching_by::<T, TK>(self.ctx, self.target_binding, &candidates, condition)
-                        .await?,
-                )
-            }
-            None => None,
-        };
         let mut adding = Vec::new();
         for (index, (id, value)) in ids.iter().zip(values).enumerate() {
             if repeated[index] {
@@ -736,7 +684,6 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
             }
             let usable = match &value {
                 None => false,
-                Some(value) if !matched.as_ref().is_none_or(|m| m.contains(value)) => false,
                 Some(_) => self.unchecked || selectable::<T>(self.ctx, id).await?,
             };
             match value {
