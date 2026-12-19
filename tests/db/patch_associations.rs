@@ -1,15 +1,13 @@
 //! `patch` and `save_patch` of one row on an Entity with associations: association keys are
 //! refused, the foreign key is checked, and conflicts report the current row.
 
-use std::sync::{Arc, Mutex};
-
 use cakedome::Context;
 use cakedome::association::{
     BelongsToOf, FinderFuture, HasManyOf, HasOneOf, LoadQuery, ManyToManyOf,
 };
 use cakedome::defaults::DynamicDefault;
 use cakedome::key::Key;
-use cakedome::marshal::{FieldErrors, MarshalOptions, WriteMode};
+use cakedome::marshal::FieldErrors;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
@@ -64,43 +62,11 @@ impl Repo for ItemsRepo {
 impl TablePolicy for ItemsRepo {}
 impl EntityPolicy for ItemsRepo {}
 
-type Calls = Arc<Mutex<Vec<(&'static str, WriteMode, Option<&'static str>)>>>;
-
-struct BillingsRepo {
-    calls: Calls,
-}
+struct BillingsRepo;
 
 #[async_trait]
 impl Repo for BillingsRepo {
     type Entity = customer_billings::Entity;
-
-    async fn before_marshal(
-        &self,
-        _ctx: &Context,
-        _data: &mut serde_json::Map<String, Value>,
-        options: &MarshalOptions,
-    ) -> Result<(), RepoError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(("before", options.mode(), options.association()));
-        Ok(())
-    }
-
-    async fn after_marshal(
-        &self,
-        _ctx: &Context,
-        _am: &mut customer_billings::ActiveModel,
-        _data: &serde_json::Map<String, Value>,
-        _errors: &mut FieldErrors,
-        options: &MarshalOptions,
-    ) -> Result<(), RepoError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(("after", options.mode(), options.association()));
-        Ok(())
-    }
 
     fn validate(
         &self,
@@ -196,24 +162,21 @@ impl DynamicDefault for Untitled {
     }
 }
 
-fn context_for(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Calls) {
-    let calls = Calls::default();
+fn context_for(db: &DatabaseConnection, patterns: &[&str]) -> Context {
     let mut r: Registry = registry();
     r.add(Tags::new());
     r.add(OrderTags::new());
     r.add(ItemsRepo);
-    r.add(BillingsRepo {
-        calls: calls.clone(),
-    });
+    r.add(BillingsRepo);
     r.add(CustomersRepo);
     r.add(OrdersRepo)
         .default_from(orders::Column::Title, Untitled);
     r.verify();
-    (context(db, identity(patterns), r), calls)
+    context(db, identity(patterns), r)
 }
 
 fn all_context(db: &DatabaseConnection) -> Context {
-    context_for(db, ALL).0
+    context_for(db, ALL)
 }
 
 fn ts(t: DateTime<Utc>) -> String {
@@ -388,7 +351,7 @@ async fn the_foreign_key_must_point_at_a_row_the_caller_can_choose() {
     let fine = insert_customer(&db, "顧客", true).await;
     let blocked = insert_customer(&db, "blocked", true).await;
     let ctx = all_context(&db);
-    let (no_view, _) = context_for(&db, &["entity.orders.*"]);
+    let no_view = context_for(&db, &["entity.orders.*"]);
     let body = |customer_id: i64| json!({"data": {"title": "注文", "customer_id": customer_id}});
 
     let by_finder = run::<OrdersRepo>(&ctx, None, &body(blocked.id)).await;
@@ -457,9 +420,7 @@ fn a_target_key_is_read_from_json_for_a_typed_association() {
     r.add(Tags::new());
     r.add(OrderTags::new());
     r.add(ItemsRepo);
-    r.add(BillingsRepo {
-        calls: Calls::default(),
-    });
+    r.add(BillingsRepo);
     r.add(CustomersRepo);
     r.add(OrdersRepo);
     r.verify();
@@ -544,9 +505,8 @@ async fn stale_save(
 ) -> Result<customers::Model, PatchError> {
     let c = insert_customer(db, name, true).await;
     insert_billing(db, c.id, "請求先").await;
-    let calls = Calls::default();
     let mut r: Registry = registry();
-    r.add(BillingsRepo { calls });
+    r.add(BillingsRepo);
     r.add(ProbeCustomers { probe });
     r.verify();
     let ctx = context(db, identity(ALL), r);

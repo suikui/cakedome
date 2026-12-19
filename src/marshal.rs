@@ -30,20 +30,11 @@ pub enum WriteMode {
 pub struct MarshalOptions {
     mode: WriteMode,
     id: Option<RowId>,
-    association: Option<&'static str>,
 }
 
 impl MarshalOptions {
-    pub(crate) fn new(
-        mode: WriteMode,
-        id: Option<RowId>,
-        association: Option<&'static str>,
-    ) -> Self {
-        Self {
-            mode,
-            id,
-            association,
-        }
+    pub(crate) fn new(mode: WriteMode, id: Option<RowId>) -> Self {
+        Self { mode, id }
     }
 
     /// Returns whether this is an add or an edit.
@@ -54,12 +45,6 @@ impl MarshalOptions {
     /// Returns the id of the row being edited (the URL id), or `None` on an add.
     pub fn id(&self) -> Option<&RowId> {
         self.id.as_ref()
-    }
-
-    /// Returns the association name (`"items"`) when the row is converted as a row of that
-    /// association. `patch` converts only the row itself, so there it is `None`.
-    pub fn association(&self) -> Option<&'static str> {
-        self.association
     }
 }
 

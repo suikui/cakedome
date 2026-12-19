@@ -61,7 +61,7 @@ where
             })
             .await?;
         let mut data = original.clone();
-        let options = MarshalOptions::new(mode, id.map(|k| k.clone().into_row_id()), None);
+        let options = MarshalOptions::new(mode, id.map(|k| k.clone().into_row_id()));
         self.repo.before_marshal(ctx, &mut data, &options).await?;
 
         let accepted = match body.get("acceptWarnings") {
@@ -129,7 +129,7 @@ where
         )?;
         let mut am = parsed.map_err(PatchError::Invalid)?;
         let mut errors = FieldErrors::default();
-        let options = MarshalOptions::new(mode, id.cloned().map(RowKey::into_row_id), None);
+        let options = MarshalOptions::new(mode, id.cloned().map(RowKey::into_row_id));
         self.repo
             .after_marshal(ctx, &mut am, &data, &mut errors, &options)
             .await?;

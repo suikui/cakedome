@@ -151,6 +151,8 @@ releasing the rows that refer to it. The nested saves of 0.2.0 are removed; see 
   `prepare_fn` and `prepare_parent_fn`.
 - `Patching::patch_with` and `patch::PatchOptions`, with the nested rows of `patch` and the
   body's `associated`.
+- `MarshalOptions::association`: `patch` converts only the row itself, so a marshal hook never
+  sees a row converted for an association.
 
 Migrating from 0.2.0:
 
