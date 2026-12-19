@@ -4,10 +4,13 @@
 //! Supported Entities have a single-column primary key of type `i64`, `Uuid` or `String`. With
 //! string keys, the connection must be one that `Registry::verify_keys` returned.
 
+mod aggregate;
 mod before_find;
 mod chunks;
-pub(crate) mod contain;
+mod contain;
+pub(crate) mod contain_by_name;
 mod find;
+mod find_with;
 mod guard;
 mod handle;
 mod loaded;
@@ -15,13 +18,13 @@ mod relations;
 
 pub use before_find::{FindOptions, FindQuery};
 pub use chunks::Chunks;
-pub use contain::{
-    Containable, FindWith, MAX_CONTAIN_DEPTH, MAX_CONTAIN_PATHS, With, typed_contain,
-};
-pub(crate) use contain::{NameTree, load_related};
-pub(crate) use contain::{TypedDecl, typed_decl_of};
+pub use contain::{Containable, MAX_CONTAIN_DEPTH, MAX_CONTAIN_PATHS, With};
+pub use contain_by_name::typed_contain;
+pub(crate) use contain_by_name::{NameTree, load_related};
+pub(crate) use contain_by_name::{TypedDecl, typed_decl_of};
 pub use find::Find;
 pub(crate) use find::shared_lock;
+pub use find_with::FindWith;
 pub use handle::RepoHandle;
 pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};

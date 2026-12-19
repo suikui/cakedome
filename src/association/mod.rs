@@ -75,6 +75,7 @@
 mod belongs_to;
 mod filter;
 mod has;
+mod load;
 mod many_to_many;
 pub(crate) mod reference;
 mod typed;
@@ -82,11 +83,11 @@ pub(crate) mod util;
 
 pub use filter::{RelationCondition, SortOrder};
 pub use has::{Arity, Many, One};
+pub use load::{LoadQuery, Loadable};
+pub(crate) use load::{registered, resolve};
 pub use typed::{
-    BelongsToOf, Declaration, Finder, FinderFuture, HasManyOf, HasOf, HasOneOf, LoadQuery,
-    Loadable, ManyToManyOf,
+    BelongsToOf, Declaration, Finder, FinderFuture, HasManyOf, HasOf, HasOneOf, ManyToManyOf,
 };
-pub(crate) use typed::{registered, resolve};
 pub(crate) use util::{ModelOf, handle_of, key_value, row_id_of_value};
 pub(crate) use util::{primary_column, row_key};
 pub use util::{target_subquery, target_subquery_unchecked};

@@ -24,7 +24,7 @@ pub use crate::json::{
     Readability, TargetOps, default_contain_tree, ops_of, target_ops, trace,
 };
 pub use crate::policy::columns::{table_readable, table_writable};
-pub use crate::repo::contain::{NameTree, load_related};
+pub use crate::repo::contain_by_name::{NameTree, load_related};
 
 /// Converts a JSON value to a value of the column's type.
 ///

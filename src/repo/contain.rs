@@ -1,29 +1,20 @@
-//! `Find::contain` and `FindWith`: read rows, then load and attach their associations.
+//! `Containable` and the nested contain `With`: load the associations of rows and attach them.
 
 use crate::repo::GuardedRepo;
-use std::any::{Any, TypeId};
-use std::collections::{HashMap, HashSet};
+use std::any::Any;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::sea_query::{
-    Alias, Expr, ExprTrait, IntoCondition, JoinType, Query, SelectStatement, ValueType,
-};
-use sea_orm::{ConnectionTrait, DbErr, EntityName, EntityTrait, ModelTrait, Value as DbValue};
-use serde_json::Value as Json;
+use sea_orm::{DbErr, EntityTrait};
 
-use std::marker::PhantomData;
-
-use super::{Find, Loaded, Related, Repo, RepoEntity, RepoError, RepoHandle};
-use crate::association::Association;
+use super::{Loaded, Related, RepoError, RepoHandle};
 use crate::association::{
-    Arity, BelongsToOf, HasManyOf, HasOf, LoadQuery, Loadable, ManyToManyOf, ModelOf, handle_of,
-    key_value, primary_column, registered, resolve, row_key,
+    Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, ModelOf, handle_of, key_value,
+    resolve,
 };
-use crate::context::Context;
-use crate::json::{JsonFor, JsonTarget, TargetOps, default_tree, json_join_of, ops_of};
-use crate::key::{Key, KeyKind, RowId, RowKey};
-use crate::registry::Registry;
+use crate::json::json_join_of;
+use crate::key::RowKey;
 
 /// Maximum depth of a contain path (`items.product` is 2).
 pub const MAX_CONTAIN_DEPTH: usize = 3;
@@ -216,7 +207,7 @@ pub(crate) trait ErasedContain<R: GuardedRepo>: Send + Sync {
     ) -> Result<Vec<Value>, RepoError>;
 }
 
-pub(crate) struct Slot<A>(A);
+pub(crate) struct Slot<A>(pub(super) A);
 
 #[async_trait]
 impl<R: GuardedRepo, A: Containable<R>> ErasedContain<R> for Slot<A> {
@@ -237,7 +228,9 @@ impl<R: GuardedRepo, A: Containable<R>> ErasedContain<R> for Slot<A> {
     }
 }
 
-fn validate_all<R: GuardedRepo>(contains: &[Arc<dyn ErasedContain<R>>]) -> Result<(), RepoError> {
+pub(super) fn validate_all<R: GuardedRepo>(
+    contains: &[Arc<dyn ErasedContain<R>>],
+) -> Result<(), RepoError> {
     let mut seen = HashSet::new();
     for c in contains {
         if !seen.insert(c.name()) {
@@ -252,7 +245,7 @@ fn validate_all<R: GuardedRepo>(contains: &[Arc<dyn ErasedContain<R>>]) -> Resul
 }
 
 // Keeps the join rows already on `rows`.
-async fn load_all<R: GuardedRepo>(
+pub(super) async fn load_all<R: GuardedRepo>(
     handle: &RepoHandle<'_, R>,
     contains: &[Arc<dyn ErasedContain<R>>],
     rows: Vec<Loaded<ModelOf<R>>>,
@@ -280,9 +273,9 @@ async fn load_all<R: GuardedRepo>(
 /// Read it with the parent's declaration (`related(OrdersRepo::ITEMS)`); read children with
 /// `related` on the target `Loaded`.
 pub struct With<A, T: GuardedRepo> {
-    inner: A,
-    children: Vec<Arc<dyn ErasedContain<T>>>,
-    query: LoadQuery<T>,
+    pub(super) inner: A,
+    pub(super) children: Vec<Arc<dyn ErasedContain<T>>>,
+    pub(super) query: LoadQuery<T>,
 }
 
 impl<A: Clone, T: GuardedRepo> Clone for With<A, T> {
@@ -464,444 +457,4 @@ where
             .collect();
         Ok(A::assemble(grouped))
     }
-}
-
-/// Counts the rows of a hasMany or hasOne association per parent row, for `with_count` and
-/// `with_exists`.
-#[async_trait]
-trait ErasedAggregate<R: GuardedRepo>: Send + Sync {
-    /// Returns the number of visible children per row, in the order of `rows`.
-    async fn counts(
-        &self,
-        ctx: &Context,
-        unchecked: bool,
-        rows: &[Loaded<ModelOf<R>>],
-    ) -> Result<Vec<u64>, RepoError>;
-}
-
-#[async_trait]
-impl<R: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> ErasedAggregate<R> for HasOf<R, T, K, C> {
-    async fn counts(
-        &self,
-        ctx: &Context,
-        unchecked: bool,
-        rows: &[Loaded<ModelOf<R>>],
-    ) -> Result<Vec<u64>, RepoError> {
-        let registered = resolve::<R, Self>(ctx, self.name())?;
-        let binding = registered.binding_column();
-        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r.model(), binding)).collect();
-        if keys.iter().all(Option::is_none) {
-            return Ok(vec![0; rows.len()]);
-        }
-        let foreign_key = registered.foreign_key();
-        let (condition, _) = registered.association_query(ctx).await?;
-        let mut find = handle_of::<T>(ctx, unchecked).find().for_association();
-        if let Some(condition) = condition {
-            find = find.filter(condition);
-        }
-        let children = find.subquery(foreign_key).await?;
-        let primary = primary_column::<R>();
-        let ids: Vec<DbValue> = rows
-            .iter()
-            .zip(&keys)
-            .filter(|(_, key)| key.is_some())
-            .map(|(row, _)| row.model().get(primary))
-            .collect();
-
-        // The DB matches the children to the rows on the parent's column, which is on the left as
-        // in `has`. The children are not
-        // narrowed by the keys read: those may have changed, and binding them again doubles the
-        // values. The parent table is aliased in case it is also the child table.
-        let parent = Alias::new("cakedome_parent");
-        let child = Alias::new("cakedome_children");
-        let mut statement = Query::select();
-        statement
-            .column((parent.clone(), primary))
-            .expr(Expr::cust("COUNT(*)"))
-            .from_as(R::Entity::default().table_ref(), parent.clone())
-            .join_subquery(
-                JoinType::InnerJoin,
-                children,
-                child.clone(),
-                Expr::col((parent.clone(), binding)).equals((child, foreign_key)),
-            )
-            .and_where(Expr::col((parent.clone(), primary)).is_in(ids))
-            .group_by_col((parent, primary));
-        let counts = counts_by_id::<Key<R>>(ctx, &statement).await?;
-        Ok(rows
-            .iter()
-            .map(|row| {
-                row_key::<R>(row.model())
-                    .and_then(|id| counts.get(&id))
-                    .copied()
-                    .unwrap_or(0)
-            })
-            .collect())
-    }
-}
-
-/// Reads `(primary key, count)` rows into a map.
-async fn counts_by_id<K: RowKey>(
-    ctx: &Context,
-    statement: &SelectStatement,
-) -> Result<HashMap<K, u64>, RepoError> {
-    let rows = ctx.repo_conn().await?.db().query_all(statement).await?;
-    rows.iter()
-        .map(|row| {
-            let id: DbValue = match K::KIND {
-                KeyKind::BigInteger => row.try_get_by_index::<i64>(0)?.into(),
-                KeyKind::Uuid => row.try_get_by_index::<uuid::Uuid>(0)?.into(),
-                KeyKind::String => row.try_get_by_index::<String>(0)?.into(),
-            };
-            let id = <K as ValueType>::try_from(id)
-                .map_err(|e| DbErr::Type(format!("aggregate key: {e}")))?;
-            let count: i64 = row.try_get_by_index(1)?;
-            Ok((
-                id,
-                <u64 as TryFrom<i64>>::try_from(count).unwrap_or_default(),
-            ))
-        })
-        .collect()
-}
-
-/// One aggregate statement, shared by `with_count` and `with_exists` on the same declaration.
-struct Aggregate<R: GuardedRepo> {
-    name: &'static str,
-    declaration: TypeId,
-    aggregate: Arc<dyn ErasedAggregate<R>>,
-    count: bool,
-    exists: bool,
-}
-
-impl<R: GuardedRepo> Clone for Aggregate<R> {
-    fn clone(&self) -> Self {
-        Self {
-            name: self.name,
-            declaration: self.declaration,
-            aggregate: Arc::clone(&self.aggregate),
-            count: self.count,
-            exists: self.exists,
-        }
-    }
-}
-
-/// A `Find` with associations contained; `all` reads the rows and the associations.
-pub struct FindWith<'c, R: GuardedRepo> {
-    pub(super) find: Find<'c, R>,
-    contains: Vec<Arc<dyn ErasedContain<R>>>,
-    defaults: bool,
-    aggregates: Vec<Aggregate<R>>,
-}
-
-impl<'c, R, E> FindWith<'c, R>
-where
-    R: GuardedRepo<Entity = E>,
-    E: RepoEntity,
-{
-    pub(super) fn new(find: Find<'c, R>) -> Self {
-        Self {
-            find,
-            contains: Vec::new(),
-            defaults: false,
-            aggregates: Vec::new(),
-        }
-    }
-
-    /// Adds the associations of `default_contain`, silently dropping levels the caller cannot view
-    /// (not dropped when `unchecked`). `all` fails with `RepoError::Db` if a name is also contained
-    /// explicitly.
-    pub fn contain_default(mut self) -> Self {
-        self.defaults = true;
-        self
-    }
-
-    /// Adds an association to contain.
-    pub fn contain<A: Containable<R>>(mut self, association: A) -> Self {
-        self.contains.push(Arc::new(Slot(association)));
-        self
-    }
-
-    /// Same as `Find::has`.
-    pub fn has<A: Loadable<R> + Association>(mut self, association: A) -> Self {
-        self.find = self.find.has(association);
-        self
-    }
-
-    /// Same as `Find::has_where`.
-    pub fn has_where<A: Loadable<R> + Association>(
-        mut self,
-        association: A,
-        condition: impl IntoCondition,
-    ) -> Self {
-        self.find = self.find.has_where(association, condition);
-        self
-    }
-
-    /// Same as `Find::doesnt_have`.
-    pub fn doesnt_have<A: Loadable<R> + Association>(mut self, association: A) -> Self {
-        self.find = self.find.doesnt_have(association);
-        self
-    }
-
-    /// Same as `Find::with_count`.
-    pub fn with_count<T: GuardedRepo, K: RowKey>(self, association: HasManyOf<R, T, K>) -> Self {
-        self.aggregate(association, true)
-    }
-
-    /// Same as `Find::with_exists`.
-    pub fn with_exists<T: GuardedRepo, K: RowKey, C: Arity>(
-        self,
-        association: HasOf<R, T, K, C>,
-    ) -> Self {
-        self.aggregate(association, false)
-    }
-
-    fn aggregate<T: GuardedRepo, K: RowKey, C: Arity>(
-        mut self,
-        association: HasOf<R, T, K, C>,
-        count: bool,
-    ) -> Self {
-        let name = association.name();
-        let declaration = TypeId::of::<HasOf<R, T, K, C>>();
-        let index = match self
-            .aggregates
-            .iter()
-            .position(|a| a.name == name && a.declaration == declaration)
-        {
-            Some(index) => index,
-            None => {
-                match registered::<R, HasOf<R, T, K, C>>(self.find.ctx, name) {
-                    Ok(association) => self.find.aggregated.push(association),
-                    Err(error) => {
-                        self.find.relation_error.get_or_insert(error);
-                    }
-                }
-                self.aggregates.push(Aggregate {
-                    name,
-                    declaration,
-                    aggregate: Arc::new(association),
-                    count: false,
-                    exists: false,
-                });
-                self.aggregates.len() - 1
-            }
-        };
-        let aggregate = &mut self.aggregates[index];
-        if count {
-            aggregate.count = true;
-        } else {
-            aggregate.exists = true;
-        }
-        self
-    }
-
-    /// Reads the rows `size` at a time in ascending primary key order, through `Chunks::next_page`.
-    ///
-    /// Each page is read like `all` (checks, `contain` and aggregates included) with
-    /// `primary key > the last key read`, the primary key order and `LIMIT size` added: keyset
-    /// paging, so deleting rows already read does not shift the next page. The order `before_find`
-    /// adds is not used; its conditions are.
-    ///
-    /// Returns `RepoError::Db` if `size` is 0 or `order_by`, `limit` or `offset` is set, and the
-    /// error of a wrong declaration given to `has`, `with_count` and the like.
-    ///
-    /// ```text
-    /// let mut chunks = ctx.repo::<OrdersRepo>()
-    ///     .find()
-    ///     .contain(OrdersRepo::ITEMS)
-    ///     .chunk_by_id(100)?;
-    /// while let Some(page) = chunks.next_page().await? {
-    ///     for order in &page {
-    ///         // ...
-    ///     }
-    /// }
-    /// ```
-    pub fn chunk_by_id(self, size: u64) -> Result<super::Chunks<'c, R>, RepoError> {
-        super::Chunks::new(self, size)
-    }
-
-    /// Copies the query for a page of `Chunks`.
-    pub(super) fn duplicate(&self) -> Self {
-        Self {
-            find: self.find.duplicate(),
-            contains: self.contains.clone(),
-            defaults: self.defaults,
-            aggregates: self.aggregates.clone(),
-        }
-    }
-
-    /// Reads the rows (with the checks of `Find::all`) and attaches each contained association and
-    /// the aggregates of `with_count` and `with_exists`.
-    pub async fn all(self) -> Result<Vec<Loaded<E::Model>>, RepoError> {
-        let ctx = self.find.ctx;
-        let unchecked = self.find.unchecked;
-        let mut contains = self.contains;
-        if self.defaults {
-            contains.extend(default_contains::<R>(ctx, unchecked).await?);
-        }
-        validate_all(&contains)?;
-        let rows = self.find.all().await?;
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let handle = handle_of::<R>(ctx, unchecked);
-        let mut rows = load_all(
-            &handle,
-            &contains,
-            rows.into_iter().map(Loaded::new).collect(),
-        )
-        .await?;
-        for aggregate in &self.aggregates {
-            let counts = aggregate.aggregate.counts(ctx, unchecked, &rows).await?;
-            for (row, count) in rows.iter_mut().zip(counts) {
-                let key = (aggregate.name, aggregate.declaration);
-                if aggregate.count {
-                    row.set_count(key, count);
-                }
-                if aggregate.exists {
-                    row.set_exists(key, count > 0);
-                }
-            }
-        }
-        Ok(rows)
-    }
-}
-
-pub(crate) trait TypedDecl<S: GuardedRepo>: Send + Sync {
-    fn build(
-        &self,
-        registry: &Registry,
-        tree: &NameTree,
-    ) -> Result<Arc<dyn ErasedContain<S>>, RepoError>;
-
-    fn target_json(&self, ctx: &Context) -> Result<Box<dyn JsonTarget>, RepoError>;
-
-    fn target_id_from_json(&self, value: &Json) -> Option<RowId>;
-
-    fn target_ops(&self) -> Arc<dyn TargetOps>;
-}
-
-pub(crate) fn typed_decl_of<S: GuardedRepo>(
-    relation: &dyn Association,
-) -> Option<Arc<dyn TypedDecl<S>>> {
-    relation
-        .typed_contain()
-        .downcast_ref::<Arc<dyn TypedDecl<S>>>()
-        .cloned()
-}
-
-struct Decl<A, T>(A, PhantomData<fn() -> T>);
-
-/// Boxes a typed declaration for `Association::typed_contain`.
-pub fn typed_contain<S: GuardedRepo, A>(declaration: A) -> Box<dyn Any + Send + Sync>
-where
-    A: Containable<S> + Loadable<S>,
-{
-    Box::new(typed_decl::<S, <A as Loadable<S>>::Target, A>(declaration))
-}
-
-pub(crate) fn typed_decl<S: GuardedRepo, T: GuardedRepo, A>(declaration: A) -> Arc<dyn TypedDecl<S>>
-where
-    A: Containable<S> + Loadable<S, Target = T>,
-{
-    Arc::new(Decl(declaration, PhantomData::<fn() -> T>))
-}
-
-impl<S: GuardedRepo, T: GuardedRepo, A> TypedDecl<S> for Decl<A, T>
-where
-    A: Containable<S> + Loadable<S, Target = T>,
-{
-    fn build(
-        &self,
-        registry: &Registry,
-        tree: &NameTree,
-    ) -> Result<Arc<dyn ErasedContain<S>>, RepoError> {
-        if tree.nodes.is_empty() {
-            return Ok(Arc::new(Slot(self.0.clone())));
-        }
-        let mut with = With {
-            inner: self.0.clone(),
-            children: Vec::new(),
-            query: LoadQuery::new(),
-        };
-        for (name, sub) in &tree.nodes {
-            let child = registry.typed_decl::<T>(name).ok_or_else(|| {
-                RepoError::Db(DbErr::Custom(format!(
-                    "cannot look up the typed declaration of association {name} (the registered Repo type differs from the declaration)"
-                )))
-            })?;
-            with.children.push(child.build(registry, sub)?);
-        }
-        Ok(Arc::new(Slot(with)))
-    }
-
-    fn target_json(&self, ctx: &Context) -> Result<Box<dyn JsonTarget>, RepoError> {
-        Ok(Box::new(JsonFor::<T>::of(ctx)?))
-    }
-
-    fn target_id_from_json(&self, value: &Json) -> Option<RowId> {
-        Key::<T>::from_json(value).map(RowKey::into_row_id)
-    }
-
-    fn target_ops(&self) -> Arc<dyn TargetOps> {
-        ops_of::<T>()
-    }
-}
-
-/// A tree of association names; a name at one level appears once, so `items` and `items.product`
-/// share `items`. For layers built on top of the ORM (such as a JSON API).
-#[derive(Default)]
-pub struct NameTree {
-    pub(crate) nodes: Vec<(String, NameTree)>,
-}
-
-async fn default_contains<R: GuardedRepo>(
-    ctx: &Context,
-    unchecked: bool,
-) -> Result<Vec<Arc<dyn ErasedContain<R>>>, RepoError> {
-    let registry = ctx.registry();
-    let Some(meta) = registry.meta_of::<R::Entity>() else {
-        return Err(RepoError::NotRegistered(
-            <R as Repo>::repo_name().to_string(),
-        ));
-    };
-    let tree = default_tree(ctx, meta, unchecked).await?;
-    build_contains::<R>(registry, &tree.names())
-}
-
-fn build_contains<R: GuardedRepo>(
-    registry: &Registry,
-    tree: &NameTree,
-) -> Result<Vec<Arc<dyn ErasedContain<R>>>, RepoError> {
-    tree.nodes
-        .iter()
-        .map(|(name, sub)| {
-            let decl = registry.typed_decl::<R>(name).ok_or_else(|| {
-                RepoError::Db(DbErr::Custom(format!(
-                    "cannot look up the typed declaration of association {name} (the registered Repo type differs from the declaration)"
-                )))
-            })?;
-            decl.build(registry, sub)
-        })
-        .collect()
-}
-
-/// Loads the associations in `tree` for `rows` and attaches them. For layers built on top of the
-/// ORM (such as a JSON API).
-///
-/// Never skips checks; the caller must pass a tree already limited to usable levels.
-pub async fn load_related<R: GuardedRepo>(
-    ctx: &Context,
-    tree: &NameTree,
-    rows: Vec<ModelOf<R>>,
-) -> Result<Vec<Loaded<ModelOf<R>>>, RepoError> {
-    let contains = build_contains::<R>(ctx.registry(), tree)?;
-    validate_all(&contains)?;
-    let handle = handle_of::<R>(ctx, false);
-    load_all(
-        &handle,
-        &contains,
-        rows.into_iter().map(Loaded::new).collect(),
-    )
-    .await
 }
