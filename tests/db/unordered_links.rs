@@ -2,9 +2,8 @@
 
 use crate::common::Conventions;
 use cakedome::association::ManyToManyOf;
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, Repo};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
 };
@@ -34,9 +33,6 @@ impl Repo for OrdersRepo {
         e.conventions().association(Self::TAGS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 fn links_registry() -> Registry {
     let mut r = registry();
@@ -140,22 +136,4 @@ async fn targets_are_read_in_the_join_table_key_order() {
 
     let codes: Vec<&str> = tags[&order.id].iter().map(|t| t.code.as_str()).collect();
     assert_eq!(codes, ["b", "a"]);
-}
-
-#[tokio::test]
-async fn reorder_needs_an_order_column() {
-    let db = db().await;
-    let order = insert_order(&db).await;
-    let a = insert_tag(&db, "a", true).await;
-    let b = insert_tag(&db, "b", true).await;
-    let ctx = context(&db, identity(ALL), links_registry());
-    let tags = ctx
-        .repo::<OrdersRepo>()
-        .belongs_to_many(OrdersRepo::TAGS, order.id);
-    tags.attach(vec![a.id, b.id]).await.unwrap();
-
-    let res = tags.reorder(vec![b.id, a.id]).await;
-
-    assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
-    assert_eq!(linked_tags(&db, order.id).await, [a.id, b.id]);
 }

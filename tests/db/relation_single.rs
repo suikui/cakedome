@@ -5,7 +5,7 @@ use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, FinderFuture, HasOneOf, LoadQuery};
 use cakedome::marshal::FieldErrors;
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::policy::Action;
 use cakedome::registry::RepoConfig;
 use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
 use cakedome::validate::ValidationInput;
@@ -21,7 +21,7 @@ use crate::entities::{customer_billings, customer_notes, customers, orders};
 use crate::relation_edit::{Changes, codes, insert_order, raw_order, record_sql, writes};
 use crate::support::{Log, context, db, identity, insert_customer, past, raw_customer};
 
-/// Billing addresses (hard delete, NOT NULL foreign key): `scope(View)` hides "secret",
+/// Billing addresses (hard delete, NOT NULL foreign key): `row_access(View)` hides "secret",
 /// `before_find` hides "other_tenant" and `validate` refuses "ng".
 struct Billings;
 
@@ -51,11 +51,8 @@ impl Repo for Billings {
         );
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for Billings {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::View => {
                 Condition::all().add(customer_billings::Column::BillingName.ne("secret"))
@@ -64,8 +61,6 @@ impl TablePolicy for Billings {
         })
     }
 }
-
-impl EntityPolicy for Billings {}
 
 type Notes = DefaultRepo<customer_notes::Entity>;
 
@@ -88,9 +83,6 @@ impl Repo for Customers {
             .association(Self::NOTE)
     }
 }
-
-impl TablePolicy for Customers {}
-impl EntityPolicy for Customers {}
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -125,13 +117,6 @@ fn without<'a>(patterns: &[&'a str], entity: &str, granted: &[&'a str]) -> Vec<&
 fn billing(name: &str) -> customer_billings::ActiveModel {
     customer_billings::ActiveModel {
         billing_name: Set(name.to_string()),
-        ..Default::default()
-    }
-}
-
-fn new_customer(name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        name: Set(name.to_string()),
         ..Default::default()
     }
 }
@@ -231,16 +216,13 @@ async fn delete_follows_the_row_lifecycle_and_nullify_keeps_the_row() {
 async fn the_row_must_be_the_only_one_of_the_parent() {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
-    let first = insert_note(&db, customer.id, "1").await;
+    insert_note(&db, customer.id, "1").await;
+    insert_note(&db, customer.id, "2").await;
     let (ctx, _) = single_context(&db, ALL);
     let note_of = ctx
         .repo::<Customers>()
         .has_one(Customers::NOTE, customer.id);
-    assert_eq!(note_of.current().await.unwrap(), Some(first));
 
-    insert_note(&db, customer.id, "2").await;
-    let res = note_of.current().await;
-    assert!(is_db_error(&res, "more than one row"), "{res:?}");
     let res = note_of
         .update(customer_notes::ActiveModel {
             body: Set("3".to_string()),
@@ -248,10 +230,12 @@ async fn the_row_must_be_the_only_one_of_the_parent() {
         })
         .await;
     assert!(is_db_error(&res, "more than one row"), "{res:?}");
+    let res = note_of.delete().await;
+    assert!(is_db_error(&res, "more than one row"), "{res:?}");
 }
 
 #[tokio::test]
-async fn insert_adds_the_row_with_the_parent_key_and_touches_the_parent() {
+async fn insert_adds_the_row_with_the_parent_key() {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
     let (ctx, changes) = single_context(&db, ALL);
@@ -259,19 +243,17 @@ async fn insert_adds_the_row_with_the_parent_key_and_touches_the_parent() {
         .repo::<Customers>()
         .has_one(Customers::BILLING, customer.id);
 
-    assert_eq!(billing_of.current().await.unwrap(), None);
     let added = billing_of.insert(billing("請求先")).await.unwrap();
     assert_eq!(added.customer_id, customer.id);
     assert_eq!(
         billings_of(&db, customer.id).await,
         std::slice::from_ref(&added)
     );
-    assert_eq!(billing_of.current().await.unwrap(), Some(added.clone()));
     assert_eq!(changes.take(), ["customer_billings:add"]);
-    assert_ne!(
+    assert_eq!(
         raw_customer(&db, customer.id).await.unwrap().modified,
         past(),
-        "the parent is touched"
+        "the parent is not written"
     );
 
     let mut keyed = billing("外部キーあり");
@@ -300,10 +282,6 @@ async fn a_row_error_is_keyed_by_the_association_name() {
 
     assert_eq!(
         codes(billing_of.insert(billing("ng")).await),
-        [("billing.billing_name".to_string(), "ng")]
-    );
-    assert_eq!(
-        codes(billing_of.set(billing("ng")).await),
         [("billing.billing_name".to_string(), "ng")]
     );
     assert!(billings_of(&db, customer.id).await.is_empty());
@@ -345,53 +323,12 @@ async fn update_changes_the_current_row() {
         (current.id, "新しい請求先")
     );
     assert_eq!(changes.take(), ["customer_billings:edit"]);
-    assert_ne!(
+    assert_eq!(
         raw_customer(&db, customer.id).await.unwrap().modified,
-        past()
+        past(),
+        "the parent is not written"
     );
     assert_eq!(billings_of(&db, someone.id).await, [other]);
-}
-
-#[tokio::test]
-async fn set_updates_the_current_row_or_adds_one() {
-    let db = db().await;
-    let customer = insert_customer(&db, "顧客", true).await;
-    let someone = insert_customer(&db, "別の顧客", true).await;
-    let other = insert_billing(&db, someone.id, "別の請求先").await;
-    let (ctx, changes) = single_context(&db, ALL);
-    let billing_of = ctx
-        .repo::<Customers>()
-        .has_one(Customers::BILLING, customer.id);
-
-    let added = billing_of.set(billing("請求先")).await.unwrap();
-    assert_eq!(added.customer_id, customer.id);
-    let merged = billing_of.set(billing("重ねる")).await.unwrap();
-    assert_eq!(
-        (merged.id, merged.billing_name.as_str()),
-        (added.id, "重ねる")
-    );
-    let mut own = billing("主キーあり");
-    own.id = Set(added.id);
-    let keyed = billing_of.set(own).await.unwrap();
-    assert_eq!(
-        (keyed.id, keyed.billing_name.as_str()),
-        (added.id, "主キーあり")
-    );
-    let mut elsewhere = billing("付け替え");
-    elsewhere.id = Set(other.id);
-    let res = billing_of.set(elsewhere).await;
-    assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
-
-    assert_eq!(billings_of(&db, customer.id).await, [keyed]);
-    assert_eq!(billings_of(&db, someone.id).await, [other]);
-    assert_eq!(
-        changes.take(),
-        [
-            "customer_billings:add",
-            "customer_billings:edit",
-            "customer_billings:edit"
-        ]
-    );
 }
 
 #[tokio::test]
@@ -405,13 +342,9 @@ async fn a_hidden_row_refuses_every_operation() {
             .repo::<Customers>()
             .has_one(Customers::BILLING, customer.id);
 
-        let res = billing_of.current().await;
-        assert!(is_forbidden(&res), "{hidden}: {res:?}");
         let res = billing_of.insert(billing("請求先")).await;
         assert!(is_forbidden(&res), "{hidden}: {res:?}");
         let res = billing_of.update(billing("変更")).await;
-        assert!(is_forbidden(&res), "{hidden}: {res:?}");
-        let res = billing_of.set(billing("重ねる")).await;
         assert!(is_forbidden(&res), "{hidden}: {res:?}");
         let res = billing_of.delete().await;
         assert!(is_forbidden(&res), "{hidden}: {res:?}");
@@ -423,49 +356,7 @@ async fn a_hidden_row_refuses_every_operation() {
 }
 
 #[tokio::test]
-async fn a_new_parent_can_only_add_its_row() {
-    let db = db().await;
-    let (ctx, _) = single_context(&db, ALL);
-    let customers_repo = ctx.repo::<Customers>();
-
-    let mut edit = customers_repo
-        .insert_relations(new_customer("新しい顧客"))
-        .await
-        .unwrap();
-    let mut billing_of = edit.has_one(Customers::BILLING);
-    billing_of.insert(billing("請求先")).await.unwrap();
-    let res = billing_of.update(billing("変更")).await;
-    assert!(is_forbidden(&res), "{res:?}");
-    let res = billing_of.set(billing("重ねる")).await;
-    assert!(is_forbidden(&res), "{res:?}");
-    let res = billing_of.delete().await;
-    assert!(is_forbidden(&res), "{res:?}");
-    let res = billing_of.nullify().await;
-    assert!(is_forbidden(&res), "{res:?}");
-    assert!(edit.finish().await.is_err());
-    assert!(
-        customer_billings::Entity::find()
-            .all(&*db)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    let mut edit = customers_repo
-        .insert_relations(new_customer("次の顧客"))
-        .await
-        .unwrap();
-    let added = edit
-        .has_one(Customers::BILLING)
-        .set(billing("請求先"))
-        .await
-        .unwrap();
-    let saved = edit.finish().await.unwrap();
-    assert_eq!(billings_of(&db, saved.id).await, [added]);
-}
-
-#[tokio::test]
-async fn the_row_needs_its_own_permissions_and_the_parent_edit() {
+async fn the_row_needs_its_own_permissions_and_the_parents_view() {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
 
@@ -486,8 +377,8 @@ async fn the_row_needs_its_own_permissions_and_the_parent_edit() {
         .await;
     assert!(is_forbidden(&res), "{res:?}");
 
-    let no_parent_edit = without(ALL, "customers", &["entity.customers.view"]);
-    let (ctx, _) = single_context(&db, &no_parent_edit);
+    let no_parent_view = without(ALL, "customers", &["entity.customers.edit"]);
+    let (ctx, _) = single_context(&db, &no_parent_view);
     let res = ctx
         .repo::<Customers>()
         .has_one(Customers::BILLING, customer.id)
@@ -495,28 +386,33 @@ async fn the_row_needs_its_own_permissions_and_the_parent_edit() {
         .await;
     assert!(is_forbidden(&res), "{res:?}");
     assert!(billings_of(&db, customer.id).await.is_empty());
+
+    let parent_view = without(ALL, "customers", &["entity.customers.view"]);
+    let (ctx, _) = single_context(&db, &parent_view);
+    ctx.repo::<Customers>()
+        .has_one(Customers::BILLING, customer.id)
+        .insert(billing("請求先"))
+        .await
+        .unwrap();
+    assert_eq!(billings_of(&db, customer.id).await.len(), 1);
 }
 
 // ---- belongsTo ----
 
-/// Customers as a belongsTo target: `scope(View)` hides "secret".
+/// Customers as a belongsTo target: `row_access(View)` hides "secret".
 struct People;
 
+#[async_trait]
 impl Repo for People {
     type Entity = customers::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for People {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::View => Condition::all().add(customers::Column::Name.ne("secret")),
             _ => Condition::all(),
         })
     }
 }
-
-impl EntityPolicy for People {}
 
 fn open_people(_ctx: &Context, q: LoadQuery<People>) -> FinderFuture<'_, People> {
     Box::pin(async move { Ok(q.filter(customers::Column::Name.ne("closed"))) })
@@ -538,9 +434,6 @@ impl Repo for Orders {
     }
 }
 
-impl TablePolicy for Orders {}
-impl EntityPolicy for Orders {}
-
 /// Notes point at their customer through a nullable foreign key.
 struct OwnedNotes;
 
@@ -558,9 +451,6 @@ impl Repo for OwnedNotes {
         e.conventions().association(Self::OWNER)
     }
 }
-
-impl TablePolicy for OwnedNotes {}
-impl EntityPolicy for OwnedNotes {}
 
 fn belongs_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log) {
     let changes = Log::default();
@@ -582,32 +472,15 @@ async fn select_points_the_parent_at_a_chosen_row() {
     let (ctx, changes) = belongs_context(&db, ALL);
     let orders_repo = ctx.repo::<Orders>();
 
-    let mut edit = orders_repo
-        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
-        .await
-        .unwrap();
-    let chosen = edit
-        .belongs_to(Orders::CUSTOMER)
-        .select(next.id)
-        .await
-        .unwrap();
-    assert_eq!(chosen.customer_id, next.id);
-    assert_ne!(chosen.modified, past());
-    let saved = edit.finish().await.unwrap();
-    assert_eq!(saved, chosen);
+    let customer_of = orders_repo.belongs_to(Orders::CUSTOMER, order.id);
+    let saved = customer_of.select(next.id).await.unwrap();
+    assert_eq!(saved.customer_id, next.id);
+    assert_ne!(saved.modified, past());
     assert_eq!(raw_order(&db, order.id).await, saved);
-    assert_eq!(
-        writes(&sql.take()).len(),
-        1,
-        "the parent is written once, without a touch"
-    );
+    assert_eq!(writes(&sql.take()).len(), 1, "the row is written once");
     assert_eq!(changes.take(), ["orders:edit"]);
 
-    let again = orders_repo
-        .belongs_to(Orders::CUSTOMER, order.id)
-        .select(next.id)
-        .await
-        .unwrap();
+    let again = customer_of.select(next.id).await.unwrap();
     assert_eq!(again, saved, "the same row writes nothing");
     assert!(writes(&sql.take()).is_empty());
     assert!(changes.take().is_empty());

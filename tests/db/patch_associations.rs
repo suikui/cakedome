@@ -10,9 +10,9 @@ use cakedome::defaults::DynamicDefault;
 use cakedome::key::Key;
 use cakedome::marshal::FieldErrors;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
+use cakedome::policy::{Action, ColumnAccess};
 use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, GuardedRepo, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
@@ -61,9 +61,6 @@ impl Repo for ItemsRepo {
     }
 }
 
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
-
 struct BillingsRepo;
 
 #[async_trait]
@@ -80,9 +77,6 @@ impl Repo for BillingsRepo {
         }
     }
 }
-
-impl TablePolicy for BillingsRepo {}
-impl EntityPolicy for BillingsRepo {}
 
 struct CustomersRepo;
 
@@ -108,9 +102,6 @@ impl Repo for CustomersRepo {
         }
     }
 }
-
-impl TablePolicy for CustomersRepo {}
-impl EntityPolicy for CustomersRepo {}
 
 fn not_blocked<'a>(
     _ctx: &'a Context,
@@ -145,9 +136,6 @@ impl Repo for OrdersRepo {
             .association(Self::TAGS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -188,7 +176,7 @@ fn edit(data: Value) -> Value {
     json!({"data": data})
 }
 
-async fn run<R: GuardedRepo>(
+async fn run<R: Repo>(
     ctx: &Context,
     id: Option<Key<R>>,
     body: &Value,
@@ -376,9 +364,6 @@ async fn patch_exposes_the_id_and_needs_a_registered_repo() {
         type Entity = crate::entities::logs::Entity;
     }
 
-    impl TablePolicy for Stray {}
-    impl EntityPolicy for Stray {}
-
     let db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
     let o = insert_order(&db, c.id, "注文").await;
@@ -443,7 +428,6 @@ fn a_target_key_is_read_from_json_for_a_typed_association() {
 enum Probe {
     Normal,
     HiddenOnView,
-    ContainFails,
     UnreadableScope,
 }
 
@@ -456,6 +440,7 @@ impl ProbeCustomers {
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
+#[async_trait]
 impl Repo for ProbeCustomers {
     type Entity = customers::Entity;
 
@@ -464,11 +449,8 @@ impl Repo for ProbeCustomers {
             .association(Self::BILLING)
             .default_contain(["billing"])
     }
-}
 
-#[async_trait]
-impl TablePolicy for ProbeCustomers {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match (self.probe, action) {
             (Probe::HiddenOnView, Action::View) => {
                 Condition::all().add(customers::Column::Name.ne("hidden"))
@@ -477,7 +459,10 @@ impl TablePolicy for ProbeCustomers {
         })
     }
 
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
         Ok(match self.probe {
             Probe::UnreadableScope => ColumnAccess::all().read_where(
                 customers::Column::Email,
@@ -486,16 +471,7 @@ impl TablePolicy for ProbeCustomers {
             _ => ColumnAccess::all(),
         })
     }
-
-    async fn can_contain(&self, _ctx: &Context, _name: &str) -> Result<bool, RepoError> {
-        match self.probe {
-            Probe::ContainFails => Err(RepoError::Forbidden),
-            _ => Ok(true),
-        }
-    }
 }
-
-impl EntityPolicy for ProbeCustomers {}
 
 async fn stale_save(
     db: &DatabaseConnection,
@@ -543,7 +519,6 @@ async fn a_conflict_returns_the_current_row_with_its_default_contain() {
 #[tokio::test]
 async fn a_conflict_reports_why_the_current_row_cannot_be_read() {
     let hidden = stale_save(&*db().await, Probe::HiddenOnView, "hidden", false).await;
-    let contain = stale_save(&*db().await, Probe::ContainFails, "顧客", false).await;
     let scope = stale_save(&*db().await, Probe::UnreadableScope, "顧客", false).await;
     let dropped = stale_save(&*db().await, Probe::Normal, "顧客", true).await;
 
@@ -551,11 +526,6 @@ async fn a_conflict_reports_why_the_current_row_cannot_be_read() {
         matches!(hidden, Err(PatchError::Repo(RepoError::NotFound))),
         "{:?}",
         hidden.err()
-    );
-    assert!(
-        matches!(contain, Err(PatchError::Repo(RepoError::Forbidden))),
-        "{:?}",
-        contain.err()
     );
     assert!(
         matches!(scope, Err(PatchError::Repo(RepoError::Db(_)))),

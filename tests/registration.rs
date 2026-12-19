@@ -940,8 +940,6 @@ macro_rules! other_repo {
         impl cakedome::repo::Repo for $name {
             type Entity = $entity;
         }
-        impl cakedome::policy::TablePolicy for $name {}
-        impl cakedome::policy::EntityPolicy for $name {}
     };
 }
 

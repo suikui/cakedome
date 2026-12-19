@@ -13,12 +13,10 @@ mod support;
 use std::sync::Arc;
 
 use cakedome::defaults::CurrentUserId;
-use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::PatchError;
 use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
-use cakedome::repo::Child;
 use sea_orm::entity::prelude::*;
 use sea_orm::{Condition, IntoActiveModel, Set};
 use serde_json::json;
@@ -93,18 +91,18 @@ impl Repo for OrdersRepo {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
-    async fn scope(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         if action == Action::View || ctx.identity().can("entity.orders.all") {
             return Ok(Condition::all());
         }
         Ok(Condition::all().add(orders::Column::Title.not_like("locked%")))
     }
 
-    async fn columns(&self, ctx: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        ctx: &Context,
+    ) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         let access = ColumnAccess::all();
         Ok(if ctx.identity().can("entity.orders.rename") {
             access
@@ -112,12 +110,12 @@ impl TablePolicy for OrdersRepo {
             access.read_only(orders::Column::Title)
         })
     }
-}
 
-#[async_trait]
-impl EntityPolicy for OrdersRepo {
-    async fn can_delete(&self, _ctx: &Context, model: &orders::Model) -> Result<bool, RepoError> {
-        Ok(model.customer_id != 0)
+    async fn before_delete(&self, _ctx: &Context, model: &orders::Model) -> Result<(), RepoError> {
+        if model.customer_id == 0 {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(())
     }
 }
 
@@ -127,7 +125,7 @@ pub struct OrderTagsRepo;
 impl Repo for OrderTagsRepo {
     type Entity = setting_order_tags::Entity;
 
-    // `attach` and `sync` set only the two foreign keys; a new pair goes last until `reorder`.
+    // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
         &self,
         _ctx: &Context,
@@ -141,9 +139,6 @@ impl Repo for OrderTagsRepo {
         Ok(())
     }
 }
-
-impl TablePolicy for OrderTagsRepo {}
-impl EntityPolicy for OrderTagsRepo {}
 
 struct NotesRepo;
 
@@ -159,9 +154,6 @@ impl Repo for NotesRepo {
             .default_from(customer_notes::Column::CustomerId, CurrentUserId)
     }
 }
-
-impl TablePolicy for NotesRepo {}
-impl EntityPolicy for NotesRepo {}
 
 struct AuditLog;
 
@@ -245,21 +237,19 @@ async fn guide_examples_run() {
         seq: Set(1),
         ..Default::default()
     };
-    let mut edit = orders
-        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
+    let tx = ctx.begin().await.unwrap();
+    let in_tx = tx.repo::<OrdersRepo>();
+    in_tx
+        .has_many(OrdersRepo::ITEMS, order.id)
+        .insert(item)
         .await
         .unwrap();
-    let ids = edit
-        .has_many(OrdersRepo::ITEMS)
-        .append(vec![Child::Insert(item)])
-        .await
-        .unwrap();
-    edit.belongs_to_many(OrdersRepo::TAGS)
+    in_tx
+        .belongs_to_many(OrdersRepo::TAGS, order.id)
         .sync(vec![tag.id])
         .await
         .unwrap();
-    edit.has_many(OrdersRepo::ITEMS).reorder(ids).await.unwrap();
-    let order = edit.finish().await.unwrap();
+    tx.commit().await.unwrap();
     let tags = orders.belongs_to_many(OrdersRepo::TAGS, order.id);
     tags.detach(vec![tag.id]).await.unwrap();
     tags.attach(vec![tag.id]).await.unwrap();
@@ -333,18 +323,20 @@ async fn guide_examples_run() {
 
     let refused = orders.delete(order.id).await;
     assert!(matches!(refused, Err(RepoError::Restricted(_))));
-    let mut deletion = orders.begin_delete(order.id).await.unwrap();
-    deletion
-        .has_many(OrdersRepo::ITEMS)
+    let tx = ctx.begin().await.unwrap();
+    let in_tx = tx.repo::<OrdersRepo>();
+    in_tx
+        .has_many(OrdersRepo::ITEMS, order.id)
         .delete_all()
         .await
         .unwrap();
-    deletion
-        .belongs_to_many(OrdersRepo::TAGS)
+    in_tx
+        .belongs_to_many(OrdersRepo::TAGS, order.id)
         .detach_all()
         .await
         .unwrap();
-    deletion.finish().await.unwrap();
+    in_tx.delete(order.id).await.unwrap();
+    tx.commit().await.unwrap();
     let draft = orders
         .save(orders::ActiveModel {
             customer_id: Set(customer.id),

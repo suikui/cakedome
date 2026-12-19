@@ -15,7 +15,7 @@ use crate::key::RowId;
 use crate::marshal::{FieldErrors, WriteMode, too_long};
 use crate::messages::params;
 use crate::meta::column_named;
-use crate::repo::{GuardedRepo, RepoEntity, RepoError, typed_decl_of};
+use crate::repo::{Repo, RepoEntity, RepoError, typed_decl_of};
 use crate::validate::{ValidationInput, Warning};
 
 pub(super) enum KeyCheck {
@@ -27,7 +27,7 @@ type BelongsToRef = (Arc<dyn Association>, RowId);
 
 impl<'c, R, E> RepoHandle<'c, R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     // Check the lookup key before reading an update target. On writes, check only the
@@ -65,7 +65,7 @@ where
         validation_result(self.string_key_errors(am, check))
     }
 
-    // A key supplied by before_save or new_key was not part of the rules stage.
+    // A key supplied by new_key was not part of the validation.
     pub(super) async fn check_new_primary_key(&self, am: &E::ActiveModel) -> Result<(), RepoError> {
         let mut errors = FieldErrors::default();
         let checks = Self::set_checks(&[vec![primary_column::<R>()]], None, am, None);
@@ -145,8 +145,6 @@ where
         errors: &mut FieldErrors,
         refs: Vec<BelongsToRef>,
     ) -> Result<(), RepoError> {
-        // Unchecked (seeds, batches) leaves reference checks to the DB foreign keys.
-        let refs = if self.unchecked { Vec::new() } else { refs };
         for (a, id) in refs {
             if !a.check_exists(self.ctx, &id).await?
                 && let Some(column) = a.owner_foreign_key()
@@ -209,8 +207,8 @@ where
         checks
     }
 
-    // Reads without Policy, scope or soft delete, because DB unique constraints cover every row.
-    // Runs also when `unchecked`.
+    // Reads without the permission methods or soft delete, because DB unique constraints cover
+    // every row.
     async fn run_unique(
         &self,
         before: Option<&E::Model>,
@@ -244,17 +242,14 @@ where
         uniques: &[Vec<E::Column>],
         mode: WriteMode,
         before: Option<&E::Model>,
-        am: &mut E::ActiveModel,
+        am: &E::ActiveModel,
     ) -> Result<(), RepoError> {
-        repo.before_rules(self.ctx, am, mode, before).await?;
         let invalid_keys = self.string_key_errors(am, KeyCheck::Write(mode));
         let (mut errors, refs) = self.pre_validate(repo, mode, before, am, &invalid_keys);
         self.finish_validate(&mut errors, refs).await?;
         let checks = Self::set_checks(uniques, before, am, Some(&invalid_keys));
         errors.merge(invalid_keys);
         self.run_unique(before, checks, &mut errors).await?;
-        repo.after_rules(self.ctx, am, mode, before, &mut errors)
-            .await?;
         validation_result(errors)
     }
 

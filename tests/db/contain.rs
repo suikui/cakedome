@@ -9,7 +9,7 @@ use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, ManyToManyOf,
     RelationInfo, RelationKind,
 };
-use cakedome::policy::{ColumnAccess, EntityPolicy, TablePolicy};
+use cakedome::policy::ColumnAccess;
 use cakedome::registry::{EntityMeta, Registry, RepoConfig};
 use cakedome::repo::{Containable, Loaded, NotLoaded, Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
@@ -20,7 +20,7 @@ use crate::common::registry;
 use crate::entities::{
     customer_billings, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, identity, insert_customer, insert_tag, past, system_context};
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
 
@@ -56,17 +56,15 @@ struct Setup {
 
 struct TagsRepo(Setup);
 
+#[async_trait]
 impl Repo for TagsRepo {
     type Entity = master_tags::Entity;
 
     fn initialize(e: RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity> {
         e.conventions().display_field(master_tags::Column::Name)
     }
-}
 
-#[async_trait]
-impl TablePolicy for TagsRepo {
-    async fn columns(
+    async fn column_access(
         &self,
         _ctx: &Context,
     ) -> Result<ColumnAccess<master_tags::Entity>, RepoError> {
@@ -81,17 +79,13 @@ impl TablePolicy for TagsRepo {
     }
 }
 
-impl EntityPolicy for TagsRepo {}
-
 struct JunctionRepo(Setup);
 
+#[async_trait]
 impl Repo for JunctionRepo {
     type Entity = setting_order_tags::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for JunctionRepo {
-    async fn columns(
+    async fn column_access(
         &self,
         _ctx: &Context,
     ) -> Result<ColumnAccess<setting_order_tags::Entity>, RepoError> {
@@ -102,8 +96,6 @@ impl TablePolicy for JunctionRepo {
         Ok(access)
     }
 }
-
-impl EntityPolicy for JunctionRepo {}
 
 struct ItemsRepo;
 
@@ -121,9 +113,6 @@ impl Repo for ItemsRepo {
     }
 }
 
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
-
 struct BillingsRepo;
 
 impl Repo for BillingsRepo {
@@ -137,9 +126,6 @@ impl Repo for BillingsRepo {
     }
 }
 
-impl TablePolicy for BillingsRepo {}
-impl EntityPolicy for BillingsRepo {}
-
 struct CustomersRepo(Setup);
 
 impl CustomersRepo {
@@ -149,6 +135,7 @@ impl CustomersRepo {
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
+#[async_trait]
 impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
@@ -159,11 +146,11 @@ impl Repo for CustomersRepo {
             .display_field(customers::Column::Name)
             .default_contain(["orders", "orders.tags"])
     }
-}
 
-#[async_trait]
-impl TablePolicy for CustomersRepo {
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
         let mut access = ColumnAccess::all();
         if self.0.hide_email {
             access = access.hide(customers::Column::Email);
@@ -177,8 +164,6 @@ impl TablePolicy for CustomersRepo {
         Ok(access)
     }
 }
-
-impl EntityPolicy for CustomersRepo {}
 
 /// An association written by hand: it has no typed declaration to look up.
 #[derive(Debug)]
@@ -267,9 +252,6 @@ impl Repo for OrdersRepo {
             .default_contain(["customer", "items", "items.tag", "tags"])
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 type Customers = CustomersRepo;
 type Items = ItemsRepo;
@@ -574,7 +556,7 @@ async fn a_level_without_with_is_not_loaded() {
 }
 
 #[tokio::test]
-async fn nested_target_needs_view_permission_unless_unchecked() {
+async fn nested_target_needs_view_permission_which_the_system_has() {
     let db = db().await;
     let o = full_order(&db, "perm").await;
 
@@ -592,10 +574,9 @@ async fn nested_target_needs_view_permission_unless_unchecked() {
         .await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
 
-    let ctx = ctx_with(&db, &[], Setup::default());
-    let rows = ctx
+    let system = system_context(&db, build_registry(Setup::default()));
+    let rows = system
         .repo::<Orders>()
-        .unchecked()
         .find()
         .filter(orders::Column::Id.eq(o.id))
         .contain(OrdersRepo::ITEMS.with(ItemsRepo::TAG))
@@ -733,21 +714,16 @@ async fn levels_the_viewer_cannot_use_are_dropped_silently() {
 }
 
 #[tokio::test]
-async fn unchecked_keeps_every_level() {
+async fn the_system_keeps_every_level() {
     let db = db().await;
-    let o = full_order(&db, "uc").await;
-    let ctx = ctx_with(&db, &[], Setup::default());
+    let o = full_order(&db, "sys").await;
+    let system = system_context(&db, build_registry(Setup::default()));
 
-    let d = ctx
-        .repo::<Orders>()
-        .unchecked()
-        .get_detail(o.id)
-        .await
-        .unwrap();
+    let d = system.repo::<Orders>().get_detail(o.id).await.unwrap();
 
     assert_eq!(
         tag_codes(d.related(OrdersRepo::ITEMS).unwrap()),
-        ["uc_a", "-"]
+        ["sys_a", "-"]
     );
     assert_eq!(d.related(OrdersRepo::TAGS).unwrap().len(), 1);
     assert!(d.related(OrdersRepo::CUSTOMER).unwrap().is_some());
@@ -874,23 +850,17 @@ async fn explicit_contain_adds_to_the_default_but_not_twice() {
 async fn default_naming_a_hand_written_association_fails_to_look_it_up() {
     let db = db().await;
     let o = full_order(&db, "bk").await;
-    let ctx = ctx_with(
-        &db,
-        ALL,
-        Setup {
-            custom_default: true,
-            ..Setup::default()
-        },
-    );
+    let setup = Setup {
+        custom_default: true,
+        ..Setup::default()
+    };
+    let user = ctx_with(&db, ALL, setup);
+    let system = system_context(&db, build_registry(setup));
 
-    for unchecked in [false, true] {
-        let customers = ctx.repo::<Customers>();
-        let find = if unchecked {
-            customers.unchecked().find()
-        } else {
-            customers.find()
-        };
-        let res = find
+    for (who, ctx) in [("user", &user), ("system", &system)] {
+        let res = ctx
+            .repo::<Customers>()
+            .find()
             .filter(customers::Column::Id.eq(o.customer_id))
             .contain_default()
             .all()
@@ -901,7 +871,7 @@ async fn default_naming_a_hand_written_association_fails_to_look_it_up() {
                 message.contains("cannot look up the typed declaration of association custom"),
                 "{message}"
             ),
-            other => panic!("unchecked={unchecked}: {other:?}"),
+            other => panic!("{who}: {other:?}"),
         }
     }
 }
@@ -1020,7 +990,7 @@ async fn query_twice_ands_the_conditions_and_appends_the_order() {
 }
 
 #[tokio::test]
-async fn a_query_cannot_widen_the_target_policy() {
+async fn a_query_cannot_widen_the_target_row_access() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
@@ -1255,7 +1225,7 @@ async fn json_of_get_detail_and_of_many_rows() {
 }
 
 #[tokio::test]
-async fn unreadable_columns_are_left_out_even_when_unchecked() {
+async fn unreadable_columns_are_left_out_also_for_the_system() {
     let db = db().await;
     let c = customer_with_email(&db, "顧客", "a@example.com").await;
 
@@ -1281,9 +1251,9 @@ async fn unreadable_columns_are_left_out_even_when_unchecked() {
     assert_eq!(json["name"], "顧客");
     assert!(json.get("email").is_none(), "{json}");
 
-    let json = ctx
+    let system = system_context(&db, build_registry(setup));
+    let json = system
         .repo::<Customers>()
-        .unchecked()
         .to_json_one(&Loaded::from(model))
         .await
         .unwrap();
@@ -1339,9 +1309,9 @@ async fn hidden_columns_are_never_output() {
     assert_eq!(json["customer"]["name"], "顧客");
     assert!(json["customer"].get("email").is_none(), "{json}");
 
-    let json = ctx
+    let system = system_context(&db, build_registry(setup));
+    let json = system
         .repo::<Customers>()
-        .unchecked()
         .to_json_one(&Loaded::from(c))
         .await
         .unwrap();
@@ -1423,7 +1393,7 @@ async fn many_to_many_json_carries_the_join_row_of_each_parent() {
 }
 
 #[tokio::test]
-async fn join_data_follows_the_columns_policy_of_the_join_table() {
+async fn join_data_follows_the_column_access_of_the_join_table() {
     let db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
     let o = order(&db, c.id, "注文").await;

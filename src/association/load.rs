@@ -1,7 +1,6 @@
 //! Loading of typed associations: `LoadQuery`, the `Loadable` trait and the lookup of the registered
 //! declaration that a load runs with.
 
-use crate::repo::GuardedRepo;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,20 +15,19 @@ use super::{Arity, Association, SortOrder, unique};
 use crate::context::Context;
 use crate::key::RowKey;
 use crate::meta::{column_named, default_order};
-use crate::policy::resolve;
 use crate::repo::{Repo, RepoError, RepoHandle};
 
 /// Builds the conditions and order for the target `T` of a `load_where` closure.
 ///
-/// The target's Policy and the `IN` condition are always applied and cannot be removed. There is no
-/// `limit`, since in a contain it would apply to the whole result rather than per parent. Orders
-/// are applied in the order added, followed by the target's default order.
-pub struct LoadQuery<T: GuardedRepo> {
+/// The target's permissions and the `IN` condition are always applied and cannot be removed.
+/// There is no `limit`, since in a contain it would apply to the whole result rather than per
+/// parent. Orders are applied in the order added, followed by the target's default order.
+pub struct LoadQuery<T: Repo> {
     condition: Condition,
     orders: Vec<(ColumnOf<T>, Order)>,
 }
 
-impl<T: GuardedRepo> LoadQuery<T> {
+impl<T: Repo> LoadQuery<T> {
     pub(crate) fn new() -> Self {
         Self {
             condition: Condition::all(),
@@ -61,7 +59,7 @@ impl<T: GuardedRepo> LoadQuery<T> {
     }
 }
 
-impl<T: GuardedRepo> LoadQuery<T> {
+impl<T: Repo> LoadQuery<T> {
     pub(crate) fn merge(mut self, other: Self) -> Self {
         self.condition = Condition::all().add(self.condition).add(other.condition);
         self.orders.extend(other.orders);
@@ -69,7 +67,7 @@ impl<T: GuardedRepo> LoadQuery<T> {
     }
 }
 
-impl<T: GuardedRepo> Clone for LoadQuery<T> {
+impl<T: Repo> Clone for LoadQuery<T> {
     fn clone(&self) -> Self {
         Self {
             condition: self.condition.clone(),
@@ -78,7 +76,7 @@ impl<T: GuardedRepo> Clone for LoadQuery<T> {
     }
 }
 
-impl<T: GuardedRepo> Default for LoadQuery<T> {
+impl<T: Repo> Default for LoadQuery<T> {
     fn default() -> Self {
         Self::new()
     }
@@ -86,12 +84,12 @@ impl<T: GuardedRepo> Default for LoadQuery<T> {
 
 /// Loads one typed association for `RepoHandle::load` and `load_where`.
 #[async_trait]
-pub trait Loadable<S: GuardedRepo>: Send + Sync {
+pub trait Loadable<S: Repo>: Send + Sync {
     /// Result type, decided by the kind of declaration.
     type Output: Send;
 
     /// The target Repo (the type of `LoadQuery`).
-    type Target: GuardedRepo;
+    type Target: Repo;
 
     /// Loads the association for `rows`. `query` adds conditions and order on the target.
     async fn load(
@@ -103,7 +101,7 @@ pub trait Loadable<S: GuardedRepo>: Send + Sync {
 }
 
 #[async_trait]
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> Loadable<S> for BelongsToOf<S, T, K>
+impl<S: Repo, T: Repo, K: RowKey> Loadable<S> for BelongsToOf<S, T, K>
 where
     <S::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -117,15 +115,13 @@ where
         query: LoadQuery<T>,
     ) -> Result<Self::Output, RepoError> {
         let ctx = handle.context();
-        let unchecked = handle.is_unchecked();
         let registered = resolve::<S, BelongsToOf<S, T, K>>(ctx, self.name)?;
         let foreign_key = registered.foreign_key().as_str();
         let target_column = registered.binding_column();
         if rows.is_empty() {
             return Ok(HashMap::new());
         }
-        authorize_contain::<S>(ctx, self.name, unchecked).await?;
-        if !unchecked && !foreign_key_readable::<S>(ctx, foreign_key).await? {
+        if !foreign_key_readable::<S>(ctx, foreign_key).await? {
             return Err(RepoError::Forbidden);
         }
 
@@ -133,8 +129,7 @@ where
         let (condition, orders) = registered.association_query(ctx).await?;
         let query = with_association::<T>(condition, orders, query);
         let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
-        let found =
-            read_target::<T, _>(ctx, unchecked, target_column, &unique(&keys), query).await?;
+        let found = read_target::<T, _>(ctx, target_column, &unique(&keys), query).await?;
         // With several targets for one value, the first in read order is used.
         let mut out: HashMap<K, ModelOf<T>> = HashMap::new();
         for m in found {
@@ -147,7 +142,7 @@ where
 }
 
 #[async_trait]
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> Loadable<S> for HasOf<S, T, K, C>
+impl<S: Repo, T: Repo, K: RowKey, C: Arity> Loadable<S> for HasOf<S, T, K, C>
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -161,7 +156,6 @@ where
         query: LoadQuery<T>,
     ) -> Result<Self::Output, RepoError> {
         let ctx = handle.context();
-        let unchecked = handle.is_unchecked();
         let registered = resolve::<S, HasOf<S, T, K, C>>(ctx, self.name)?;
         let (foreign_key, parent_column) = (
             registered.foreign_key().as_str(),
@@ -170,7 +164,6 @@ where
         if rows.is_empty() {
             return Ok(C::group(&[], Vec::new(), |_: &ModelOf<T>| None));
         }
-        authorize_contain::<S>(ctx, self.name, unchecked).await?;
 
         let column = fk_column::<T>(self.name, foreign_key)?;
         let (condition, orders) = registered.read_query(ctx).await?;
@@ -179,8 +172,7 @@ where
             .iter()
             .filter_map(|r| key_value::<K, _>(r, parent_column))
             .collect();
-        let children =
-            read_target::<T, _>(ctx, unchecked, column, &unique_ids(&parents), query).await?;
+        let children = read_target::<T, _>(ctx, column, &unique_ids(&parents), query).await?;
         Ok(C::group(&parents, children, |m| {
             key_value::<K, _>(m, column)
         }))
@@ -188,8 +180,7 @@ where
 }
 
 #[async_trait]
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey> Loadable<S>
-    for ManyToManyOf<S, J, T, K, TK>
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Loadable<S> for ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -213,8 +204,7 @@ where
 
 pub(crate) type Linked<T, J> = (ModelOf<T>, ModelOf<J>);
 
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
-    ManyToManyOf<S, J, T, K, TK>
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -227,7 +217,6 @@ where
         query: LoadQuery<T>,
     ) -> Result<HashMap<K, Vec<Linked<T, J>>>, RepoError> {
         let ctx = handle.context();
-        let unchecked = handle.is_unchecked();
         let registered = resolve::<S, ManyToManyOf<S, J, T, K, TK>>(ctx, self.name)?;
         let (foreign_key, target_foreign_key) = (
             registered.foreign_key().as_str(),
@@ -240,7 +229,6 @@ where
         if rows.is_empty() {
             return Ok(HashMap::new());
         }
-        authorize_contain::<S>(ctx, self.name, unchecked).await?;
 
         let parent_column = fk_column::<J>(self.name, foreign_key)?;
         let target_column = fk_column::<J>(self.name, target_foreign_key)?;
@@ -252,7 +240,6 @@ where
             .collect();
         let links = read_in::<J, _>(
             ctx,
-            unchecked,
             parent_column,
             &unique_ids(&parents),
             None,
@@ -289,7 +276,7 @@ where
             }
         }
         let ordered = !query.orders.is_empty();
-        let read = read_target::<T, _>(ctx, unchecked, pk, &target_ids, query).await?;
+        let read = read_target::<T, _>(ctx, pk, &target_ids, query).await?;
         let position: HashMap<TK, usize> = read
             .iter()
             .enumerate()
@@ -330,8 +317,8 @@ where
 pub(crate) type QueryParts<T> = (Option<Condition>, Vec<(ColumnOf<T>, Order)>);
 
 /// Builds the association condition and order from `filter` and `finder` (run with an empty
-/// `LoadQuery`, also when `unchecked`). A `finder` error is returned.
-pub(crate) async fn query_of<T: GuardedRepo>(
+/// `LoadQuery`). A `finder` error is returned.
+pub(crate) async fn query_of<T: Repo>(
     ctx: &Context,
     filter: Option<fn() -> Condition>,
     finder: Option<Finder<T>>,
@@ -351,7 +338,7 @@ pub(crate) async fn query_of<T: GuardedRepo>(
 
 /// `query_of` with `sort` after the `finder` order: the order targets are read in, ahead of the
 /// target's default order. Loading and `Association::read_order` both take it from here.
-pub(super) async fn read_query_of<T: GuardedRepo>(
+pub(super) async fn read_query_of<T: Repo>(
     ctx: &Context,
     filter: Option<fn() -> Condition>,
     finder: Option<Finder<T>>,
@@ -366,7 +353,7 @@ pub(super) async fn read_query_of<T: GuardedRepo>(
 /// Condition: association AND `query`. Order: `query`, then the association order (`finder`, then
 /// `sort`; the target's default order follows). Uses the registered association rather than the
 /// const.
-fn with_association<T: GuardedRepo>(
+fn with_association<T: Repo>(
     condition: Option<Condition>,
     orders: Vec<(ColumnOf<T>, Order)>,
     mut query: LoadQuery<T>,
@@ -378,7 +365,7 @@ fn with_association<T: GuardedRepo>(
     query
 }
 
-pub(crate) fn resolve<'c, S: GuardedRepo, D: Association>(
+pub(crate) fn resolve<'c, S: Repo, D: Association>(
     ctx: &'c Context,
     name: &str,
 ) -> Result<&'c D, RepoError> {
@@ -389,7 +376,7 @@ pub(crate) fn resolve<'c, S: GuardedRepo, D: Association>(
 }
 
 /// Same checks as `resolve`, returning the registered association itself.
-pub(crate) fn registered<S: GuardedRepo, D: Association>(
+pub(crate) fn registered<S: Repo, D: Association>(
     ctx: &Context,
     name: &str,
 ) -> Result<Arc<dyn Association>, RepoError> {
@@ -401,14 +388,14 @@ pub(crate) fn registered<S: GuardedRepo, D: Association>(
     }
 }
 
-fn mismatch<S: GuardedRepo>(name: &str, reason: &str) -> RepoError {
+fn mismatch<S: Repo>(name: &str, reason: &str) -> RepoError {
     RepoError::Db(DbErr::Custom(format!(
         "{}: the declaration of association {name} does not match the registration ({reason})",
         <S as Repo>::repo_name()
     )))
 }
 
-fn declared<'c, S: GuardedRepo>(
+fn declared<'c, S: Repo>(
     ctx: &'c Context,
     name: &str,
 ) -> Result<&'c Arc<dyn Association>, RepoError> {
@@ -422,29 +409,7 @@ fn declared<'c, S: GuardedRepo>(
         .ok_or_else(|| mismatch::<S>(name, "no association with that name is registered"))
 }
 
-async fn authorize_contain<S: GuardedRepo>(
-    ctx: &Context,
-    name: &str,
-    unchecked: bool,
-) -> Result<(), RepoError> {
-    if unchecked {
-        return Ok(());
-    }
-    let repo = ctx
-        .registry()
-        .repo::<S>()
-        .ok_or_else(|| RepoError::NotRegistered(<S as Repo>::repo_name().to_string()))?;
-    if resolve::can_contain(ctx, &*repo, name).await? {
-        Ok(())
-    } else {
-        Err(RepoError::Forbidden)
-    }
-}
-
-pub(crate) fn fk_column<R: GuardedRepo>(
-    name: &str,
-    column: &str,
-) -> Result<ColumnOf<R>, RepoError> {
+pub(crate) fn fk_column<R: Repo>(name: &str, column: &str) -> Result<ColumnOf<R>, RepoError> {
     column_named::<R::Entity>(column).ok_or_else(|| {
         RepoError::Db(DbErr::Custom(format!(
             "{}: association {name}: column {column} does not exist",
@@ -457,9 +422,8 @@ fn unique_ids<K: RowKey>(ids: &[K]) -> Vec<K> {
     unique(&ids.iter().map(|id| Some(id.clone())).collect::<Vec<_>>())
 }
 
-async fn read_target<T: GuardedRepo, K: RowKey>(
+async fn read_target<T: Repo, K: RowKey>(
     ctx: &Context,
-    unchecked: bool,
     column: ColumnOf<T>,
     ids: &[K],
     query: LoadQuery<T>,
@@ -471,5 +435,5 @@ async fn read_target<T: GuardedRepo, K: RowKey>(
     orders.extend(default_order::<T::Entity>(
         ctx.registry().registered_meta::<T>()?,
     ));
-    read_in::<T, _>(ctx, unchecked, column, ids, Some(condition), orders).await
+    read_in::<T, _>(ctx, column, ids, Some(condition), orders).await
 }

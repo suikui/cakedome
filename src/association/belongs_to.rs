@@ -1,5 +1,4 @@
 use super::primary_column;
-use crate::repo::GuardedRepo;
 use std::any::Any;
 
 use sea_orm::prelude::async_trait::async_trait;
@@ -7,7 +6,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
 
 use super::reference::{selectable, selectable_by};
 use super::typed::{order_names, require_id_key};
-use super::util::{can_contain, can_view, own_column, target_subquery_of};
+use super::util::{can_view, own_column, target_subquery};
 use super::{
     Association, AssociationType, BelongsToOf, Cardinality, RelationInfo, RelationKind,
     check_binding_key_type, check_key_type, require_target,
@@ -20,19 +19,19 @@ use crate::registry::{EntityMeta, Registry};
 use crate::repo::{Repo, RepoError, typed_contain};
 
 /// Whether the viewer may read the foreign key column of `S` in every row: it exists, is not
-/// `hidden`, the column Policy lets it be read and sets no `read_where` on it.
+/// `hidden`, `column_access` lets it be read and sets no `read_where` on it.
 ///
 /// The target's primary key (or binding key) is the foreign key value, so reading the target in a
 /// row where the foreign key is hidden would reveal it. A foreign key readable only in some rows therefore makes
 /// the association unusable, as one hidden at table level does.
-pub(crate) async fn foreign_key_readable<S: GuardedRepo>(
+pub(crate) async fn foreign_key_readable<S: Repo>(
     ctx: &Context,
     foreign_key: &str,
 ) -> Result<bool, RepoError> {
     let Some(source) = ctx.registry().repo::<S>() else {
         return Ok(false);
     };
-    let access = resolve::columns(ctx, &*source).await?;
+    let access = resolve::column_access(ctx, &*source).await?;
     let hidden = ctx
         .registry()
         .meta_of::<S::Entity>()
@@ -45,7 +44,7 @@ pub(crate) async fn foreign_key_readable<S: GuardedRepo>(
 }
 
 #[async_trait]
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> Association for BelongsToOf<S, T, K>
+impl<S: Repo, T: Repo, K: RowKey> Association for BelongsToOf<S, T, K>
 where
     <S::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -89,7 +88,6 @@ where
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
         Ok(
             foreign_key_readable::<S>(ctx, self.foreign_key.as_str()).await?
-                && can_contain::<S>(ctx, self.name).await?
                 && can_view::<T>(ctx).await?,
         )
     }
@@ -145,23 +143,14 @@ where
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError> {
-        matching::<S, T, K>(self, ctx, target, false).await
-    }
-
-    async fn matching_condition_unchecked(
-        &self,
-        ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        matching::<S, T, K>(self, ctx, target, true).await
+        matching::<S, T, K>(self, ctx, target).await
     }
 }
 
-async fn matching<S: GuardedRepo, T: GuardedRepo, K: RowKey>(
+async fn matching<S: Repo, T: Repo, K: RowKey>(
     association: &BelongsToOf<S, T, K>,
     ctx: &Context,
     target: Condition,
-    unchecked: bool,
 ) -> Result<Condition, RepoError> {
     let column = association.binding_column().as_str();
     let (extra, _) = association.association_query(ctx).await?;
@@ -169,7 +158,7 @@ async fn matching<S: GuardedRepo, T: GuardedRepo, K: RowKey>(
     if let Some(extra) = extra {
         condition = condition.add(extra);
     }
-    let sub = target_subquery_of::<T>(ctx, unchecked, column, condition).await?;
+    let sub = target_subquery::<T>(ctx, column, condition).await?;
     let foreign_key = own_column::<S>(association.foreign_key.as_str())?;
     Ok(Condition::all().add(foreign_key.in_subquery(sub)))
 }

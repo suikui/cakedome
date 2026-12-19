@@ -9,7 +9,7 @@ use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::defaults::{DynamicDefault, RefBy};
 use cakedome::layer::{self, ContainTree, JsonFor};
 use cakedome::patch::Patching;
-use cakedome::policy::{Action, BasicIdentity, EntityPolicy, TablePolicy};
+use cakedome::policy::{Action, BasicIdentity};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::Set;
@@ -106,21 +106,17 @@ async fn ref_by_takes_the_first_active_row_in_the_default_order() {
 /// Keeps only the tag `lk_visible` in view.
 struct ScopedTags;
 
+#[async_trait]
 impl Repo for ScopedTags {
     type Entity = master_tags::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for ScopedTags {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::View => Condition::all().add(master_tags::Column::Code.eq("lk_visible")),
             _ => Condition::all(),
         })
     }
 }
-
-impl EntityPolicy for ScopedTags {}
 
 #[tokio::test]
 async fn ref_by_is_null_without_a_visible_active_match() {
@@ -237,18 +233,12 @@ impl Repo for ItemsRepo {
     }
 }
 
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
-
-/// Orders whose association `hidden` is not usable.
 struct OrdersRepo;
 
 impl OrdersRepo {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
     const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
-    const HIDDEN: HasManyOf<Self, ItemsRepo> =
-        HasManyOf::new("hidden", order_items::Column::OrderId);
     const TAGS: ManyToManyOf<Self, OrderTags, Tags> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
@@ -263,20 +253,10 @@ impl Repo for OrdersRepo {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
-            .association(Self::HIDDEN)
             .association(Self::TAGS)
             .default_contain(["items", "items.tag", "customer"])
     }
 }
-
-#[async_trait]
-impl TablePolicy for OrdersRepo {
-    async fn can_contain(&self, _ctx: &Context, name: &str) -> Result<bool, RepoError> {
-        Ok(name != "hidden")
-    }
-}
-
-impl EntityPolicy for OrdersRepo {}
 
 fn orders_registry() -> Registry {
     let mut r = registry();
@@ -344,9 +324,6 @@ async fn trace_returns_the_associations_found_and_whether_all_levels_were_usable
     assert_eq!((names(&found), ok), (vec!["items"], false));
 
     let (found, ok) = layer::trace(&ctx, meta, "nope").await.unwrap();
-    assert_eq!((names(&found), ok), (Vec::<&str>::new(), false));
-
-    let (found, ok) = layer::trace(&ctx, meta, "hidden").await.unwrap();
     assert_eq!((names(&found), ok), (Vec::<&str>::new(), false));
 
     let ctx = context(
@@ -551,29 +528,7 @@ async fn many_to_many_load_of_no_rows_is_empty() {
 }
 
 #[tokio::test]
-async fn load_of_an_association_the_policy_refuses_is_forbidden_unless_unchecked() {
-    let db = db().await;
-    let (order, _) = order_with_tagged_item(&db).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let rows = std::slice::from_ref(&order);
-
-    let res = ctx
-        .repo::<OrdersRepo>()
-        .load(rows, OrdersRepo::HIDDEN)
-        .await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{:?}", res.err());
-
-    let loaded = ctx
-        .repo::<OrdersRepo>()
-        .unchecked()
-        .load(rows, OrdersRepo::HIDDEN)
-        .await
-        .unwrap();
-    assert_eq!(loaded[&order.id].len(), 1);
-}
-
-#[tokio::test]
-async fn an_operation_the_policy_refuses_is_unauthenticated_only_for_an_anonymous_identity() {
+async fn an_operation_can_refuses_is_unauthenticated_only_for_an_anonymous_identity() {
     let db = db().await;
     let anonymous = context(&db, BasicIdentity::anonymous(), orders_registry());
     let res = anonymous.repo::<Customers>().find().all().await;

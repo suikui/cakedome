@@ -9,7 +9,7 @@ use sea_orm::{EntityTrait, PaginatorTrait};
 use serde_json::json;
 
 use crate::entities::{customers, master_tags};
-use crate::support::{context, db, identity, insert_customer, insert_tag};
+use crate::support::{context, db, identity, insert_customer, insert_tag, system_context};
 
 type Tags = DefaultRepo<master_tags::Entity>;
 
@@ -185,12 +185,16 @@ fn an_order_column_that_is_not_an_integer_is_refused() {
 }
 
 #[tokio::test]
-async fn an_unregistered_repo_cannot_read_or_write_even_unchecked() {
+async fn an_unregistered_repo_cannot_read_or_write_even_for_the_system() {
     let db = db().await;
-    let mut r = bare();
-    r.add(DefaultRepo::<customers::Entity>::new());
-    r.verify();
-    let ctx = context(&db, identity(&["*"]), r);
+    let customers_only = || {
+        let mut r = bare();
+        r.add(DefaultRepo::<customers::Entity>::new());
+        r.verify();
+        r
+    };
+    let ctx = context(&db, identity(&["*"]), customers_only());
+    let system = system_context(&db, customers_only());
     let tag = insert_tag(&db, "t", true).await;
     let tags = ctx.repo::<Tags>();
 
@@ -199,19 +203,19 @@ async fn an_unregistered_repo_cannot_read_or_write_even_unchecked() {
         Err(RepoError::NotRegistered(_))
     ));
     assert!(matches!(
-        ctx.repo::<Tags>().unchecked().find().all().await,
+        system.repo::<Tags>().find().all().await,
         Err(RepoError::NotRegistered(_))
     ));
     assert!(matches!(
-        ctx.repo::<Tags>().unchecked().save(new_tag("n")).await,
+        system.repo::<Tags>().save(new_tag("n")).await,
         Err(RepoError::NotRegistered(_))
     ));
     assert!(matches!(
-        ctx.repo::<Tags>().unchecked().delete(tag.id).await,
+        system.repo::<Tags>().delete(tag.id).await,
         Err(RepoError::NotRegistered(_))
     ));
     assert!(matches!(
-        ctx.repo::<Tags>().unchecked().purge(tag.id).await,
+        system.repo::<Tags>().purge(tag.id).await,
         Err(RepoError::NotRegistered(_))
     ));
     assert_eq!(master_tags::Entity::find().count(&*db).await.unwrap(), 1);

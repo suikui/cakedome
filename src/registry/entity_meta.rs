@@ -151,7 +151,7 @@ impl EntityMeta {
         self.mark_managed();
     }
 
-    /// Sets the order column; panics if it is not an `Integer`, the type cakedome numbers it with.
+    /// Sets the order column; panics if it is not an `Integer`.
     pub(crate) fn set_order_column(&mut self, column: &'static str) {
         self.check_kind(column, "order", "an integer", |k| k == FieldKind::Integer);
         self.order_column = Some(column);

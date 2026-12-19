@@ -116,10 +116,6 @@ impl cakedome::repo::Repo for ColorsRepo {
     type Entity = colors::Entity;
 }
 
-impl cakedome::policy::TablePolicy for ColorsRepo {}
-
-impl cakedome::policy::EntityPolicy for ColorsRepo {}
-
 #[test]
 #[should_panic(
     expected = "items: color_id default RefBy target colors is registered with a Repo of a different type"

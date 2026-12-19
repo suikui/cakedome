@@ -7,7 +7,7 @@ use std::time::Duration;
 use cakedome::Context;
 use cakedome::association::ManyToManyOf;
 use cakedome::marshal::{FieldErrors, WriteMode};
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::policy::{Action, BasicIdentity};
 use cakedome::registry::RepoConfig;
 use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
 use cakedome::validate::ValidationInput;
@@ -51,9 +51,6 @@ impl Repo for Orders {
     }
 }
 
-impl TablePolicy for Orders {}
-impl EntityPolicy for Orders {}
-
 /// Side effects of the join row hooks, set by a test.
 #[derive(Clone, Default)]
 struct Hooks {
@@ -64,7 +61,7 @@ struct Hooks {
 }
 
 /// Join rows: a new pair gets the position 0 unless one is sent, `validate` refuses the note
-/// "ng", `scope(View)` hides the note "secret" and `before_find` hides the note "other_tenant".
+/// "ng", `row_access(View)` hides the note "secret" and `before_find` hides the note "other_tenant".
 struct OrderTags {
     hooks: Hooks,
 }
@@ -83,7 +80,7 @@ impl Repo for OrderTags {
         }
     }
 
-    async fn before_rules(
+    async fn before_save(
         &self,
         _ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
@@ -140,11 +137,8 @@ impl Repo for OrderTags {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrderTags {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::View => Condition::any()
                 .add(setting_order_tags::Column::Note.is_null())
@@ -154,28 +148,22 @@ impl TablePolicy for OrderTags {
     }
 }
 
-impl EntityPolicy for OrderTags {}
-
 type Links = DefaultRepo<order_tag_links::Entity>;
 
-/// Tags: `scope(View)` hides the code "hidden".
+/// Tags: `row_access(View)` hides the code "hidden".
 struct Tags;
 
+#[async_trait]
 impl Repo for Tags {
     type Entity = master_tags::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for Tags {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::View => Condition::all().add(master_tags::Column::Code.ne("hidden")),
             _ => Condition::all(),
         })
     }
 }
-
-impl EntityPolicy for Tags {}
 
 const ALL: &[&str] = &[
     "entity.orders.*",
@@ -190,6 +178,10 @@ struct Logs {
 }
 
 fn links_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) {
+    links_context_as(db, identity(patterns))
+}
+
+fn links_context_as(db: &DatabaseConnection, identity: BasicIdentity) -> (Context, Logs) {
     let changes = Log::default();
     let hooks = Hooks::default();
     let mut r = registry();
@@ -202,7 +194,7 @@ fn links_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) 
     r.add(Tags).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
-    (context(db, identity(patterns), r), Logs { changes, hooks })
+    (context(db, identity, r), Logs { changes, hooks })
 }
 
 fn without<'a>(patterns: &[&'a str], entity: &str, granted: &[&'a str]) -> Vec<&'a str> {
@@ -218,14 +210,6 @@ fn without<'a>(patterns: &[&'a str], entity: &str, granted: &[&'a str]) -> Vec<&
 fn note(text: &str) -> setting_order_tags::ActiveModel {
     setting_order_tags::ActiveModel {
         note: Set(Some(text.to_string())),
-        ..Default::default()
-    }
-}
-
-fn new_order(customer_id: i64) -> orders::ActiveModel {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set("新しい注文".to_string()),
         ..Default::default()
     }
 }
@@ -268,16 +252,14 @@ async fn detach_deletes_only_the_given_pairs() {
     );
     assert_eq!(tag_count(&db).await, 4, "the targets are kept");
     assert_eq!(logs.changes.take(), ["setting_order_tags:delete"]);
-    let touched = raw_order(&db, order.id).await;
-    assert!(touched.modified > order.modified);
+    assert_eq!(
+        raw_order(&db, order.id).await,
+        order,
+        "the parent is not written"
+    );
 
     tags.detach(vec![free.id]).await.unwrap();
     tags.detach(Vec::new()).await.unwrap();
-    assert_eq!(
-        raw_order(&db, order.id).await,
-        touched,
-        "no change, no touch"
-    );
     assert!(logs.changes.take().is_empty());
 }
 
@@ -330,7 +312,11 @@ async fn sync_makes_the_pairs_match_and_leaves_the_kept_pairs_as_they_are() {
         ["setting_order_tags:delete", "setting_order_tags:add"],
         "pairs are deleted first"
     );
-    assert!(raw_order(&db, order.id).await.modified > order.modified);
+    assert_eq!(
+        raw_order(&db, order.id).await,
+        order,
+        "the parent is not written"
+    );
 }
 
 #[tokio::test]
@@ -455,8 +441,6 @@ async fn update_join_changes_the_pair_of_one_target() {
         (updated.id, updated.seq, updated.note.as_deref()),
         (pair.id, 7, Some("new"))
     );
-    let touched = raw_order(&db, order.id).await;
-    assert!(touched.modified > order.modified);
 
     let res = tags.update_join(t2.id, note("x")).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
@@ -497,8 +481,8 @@ async fn update_join_changes_the_pair_of_one_target() {
 
     assert_eq!(
         raw_order(&db, order.id).await,
-        touched,
-        "no change, no touch"
+        order,
+        "the parent is not written"
     );
     assert_eq!(
         pairs_of(&db, order.id).await,
@@ -508,43 +492,6 @@ async fn update_join_changes_the_pair_of_one_target() {
 }
 
 // ---- permissions ----
-
-#[tokio::test]
-async fn a_new_parent_can_only_add_pairs() {
-    let db = db().await;
-    let customer = insert_customer(&db, "顧客", true).await;
-    let t1 = insert_tag(&db, "t1", true).await;
-    let t2 = insert_tag(&db, "t2", true).await;
-    let (ctx, _) = links_context(&db, ALL);
-    let orders = ctx.repo::<Orders>();
-
-    let mut edit = orders
-        .insert_relations(new_order(customer.id))
-        .await
-        .unwrap();
-    let mut tags = edit.belongs_to_many(Orders::TAGS);
-    tags.attach(vec![t1.id]).await.unwrap();
-    let res = tags.detach(vec![t1.id]).await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = tags.sync(vec![t2.id]).await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = tags.update_join(t1.id, note("x")).await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    assert!(edit.finish().await.is_err());
-    assert!(orders::Entity::find().all(&*db).await.unwrap().is_empty());
-
-    let mut edit = orders
-        .insert_relations(new_order(customer.id))
-        .await
-        .unwrap();
-    edit.belongs_to_many(Orders::TAGS)
-        .sync(vec![t2.id, t1.id])
-        .await
-        .unwrap();
-    let saved = edit.finish().await.unwrap();
-    let targets: Vec<i64> = pairs_of(&db, saved.id).await.iter().map(|p| p.0).collect();
-    assert_eq!(targets, [t2.id, t1.id]);
-}
 
 #[tokio::test]
 async fn changing_pairs_needs_the_join_table_permissions() {
@@ -615,9 +562,6 @@ impl Repo for BuyerOrders {
         e.conventions().association(Self::BUYERS)
     }
 }
-
-impl TablePolicy for BuyerOrders {}
-impl EntityPolicy for BuyerOrders {}
 
 async fn insert_link(db: &DatabaseConnection, order_id: i64, target: i64) {
     order_tag_links::ActiveModel {
@@ -707,26 +651,22 @@ async fn a_hook_that_moves_a_pair_away_fails_detach_and_sync() {
 }
 
 #[tokio::test]
-async fn an_unchecked_handle_attaches_a_tag_the_caller_could_not_choose() {
+async fn the_system_cannot_attach_a_tag_the_caller_could_not_choose() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let off = insert_tag(&db, "off", false).await;
     let (ctx, _) = links_context(&db, ALL);
+    let (system, _) = links_context_as(&db, BasicIdentity::system());
 
-    let checked = ctx
-        .repo::<Orders>()
-        .belongs_to_many(Orders::TAGS, order.id)
-        .attach(vec![off.id])
-        .await;
-    ctx.repo::<Orders>()
-        .unchecked()
-        .belongs_to_many(Orders::TAGS, order.id)
-        .attach(vec![off.id])
-        .await
-        .unwrap();
-
-    assert_eq!(codes(checked), [("tags.0".to_string(), "invalid_ref")]);
-    assert_eq!(pairs_of(&db, order.id).await, [(off.id, 0, None)]);
+    for ctx in [&ctx, &system] {
+        let res = ctx
+            .repo::<Orders>()
+            .belongs_to_many(Orders::TAGS, order.id)
+            .attach(vec![off.id])
+            .await;
+        assert_eq!(codes(res), [("tags.0".to_string(), "invalid_ref")]);
+    }
+    assert!(pairs_of(&db, order.id).await.is_empty());
 }
 
 #[tokio::test]

@@ -4,13 +4,13 @@ use std::any::Any;
 use std::collections::HashMap;
 
 use super::typed::{order_names, require_id_key};
-use super::util::{can_contain, can_view, target_subquery_of};
+use super::util::{can_view, target_subquery};
 use super::{Association, AssociationType, Cardinality, HasOf, RelationInfo, RelationKind};
 use super::{check_binding_key_type, check_key_type, require_target};
 use crate::context::Context;
 use crate::key::{RowId, RowKey};
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{GuardedRepo, Repo, RepoError, typed_contain};
+use crate::repo::{Repo, RepoError, typed_contain};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
 
@@ -139,7 +139,7 @@ impl Arity for One {
 }
 
 #[async_trait]
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> Association for HasOf<S, T, K, C>
+impl<S: Repo, T: Repo, K: RowKey, C: Arity> Association for HasOf<S, T, K, C>
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -213,7 +213,7 @@ where
     }
 
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
-        Ok(can_view::<T>(ctx).await? && can_contain::<S>(ctx, self.name).await?)
+        can_view::<T>(ctx).await
     }
 
     fn association_type(&self) -> AssociationType {
@@ -229,15 +229,7 @@ where
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError> {
-        matching(self, ctx, target, false).await
-    }
-
-    async fn matching_condition_unchecked(
-        &self,
-        ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        matching(self, ctx, target, true).await
+        matching(self, ctx, target).await
     }
 
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
@@ -258,11 +250,10 @@ where
     }
 }
 
-async fn matching<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity>(
+async fn matching<S: Repo, T: Repo, K: RowKey, C: Arity>(
     association: &HasOf<S, T, K, C>,
     ctx: &Context,
     target: Condition,
-    unchecked: bool,
 ) -> Result<Condition, RepoError> {
     let (filter, _) = association.association_query(ctx).await?;
     let mut condition = Condition::all().add(target);
@@ -270,6 +261,6 @@ async fn matching<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity>(
         condition = condition.add(filter);
     }
     let column = association.foreign_key.as_str();
-    let sub = target_subquery_of::<T>(ctx, unchecked, column, condition).await?;
+    let sub = target_subquery::<T>(ctx, column, condition).await?;
     Ok(Condition::all().add(association.binding_column().in_subquery(sub)))
 }

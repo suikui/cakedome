@@ -1,12 +1,11 @@
 //! Single-row insert and update through the registered Repo.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use sea_orm::sea_query::ValueType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic,
-    Iterable, ModelTrait, PrimaryKeyTrait, QueryFilter, QuerySelect, Value,
+    ActiveModelTrait, ActiveValue, Condition, DbErr, EntityTrait, IdenStatic, Iterable, ModelTrait,
+    PrimaryKeyTrait, QueryFilter, QuerySelect, Value,
 };
 
 use super::RepoHandle;
@@ -21,11 +20,11 @@ use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
 use crate::repo::guard::{Guard, authorize, base_condition};
-use crate::repo::{GuardedRepo, RepoEntity, RepoError};
+use crate::repo::{Repo, RepoEntity, RepoError};
 
 impl<'c, R, E> RepoHandle<'c, R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     pub(crate) async fn save_patch_row(
@@ -34,7 +33,7 @@ where
         condition: Option<Condition>,
         adding: bool,
     ) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, condition, adding, true).await?;
+        let saved = self.save_inner(am, condition, adding, true, &[]).await?;
         self.finish_save(saved).await
     }
 
@@ -47,59 +46,27 @@ where
         self.save_row(am, None, adding).await
     }
 
-    pub(super) async fn save_row(
+    pub(crate) async fn save_row(
         &self,
         am: E::ActiveModel,
         condition: Option<Condition>,
         adding: bool,
     ) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, condition, adding, false).await?;
+        let saved = self.save_inner(am, condition, adding, false, &[]).await?;
         self.finish_save(saved).await
     }
 
-    // `save_row` without a condition, also returning whether the row was written.
-    pub(crate) async fn save_row_written(
+    // `save_row` for an association operation: `fixed` are the key columns it set on a child or
+    // join row, with their values, which `before_save` must keep. An insert must still write each
+    // with its value; an update compares only the `Set` ones, as the others are not written.
+    pub(crate) async fn save_fixed_row(
         &self,
         am: E::ActiveModel,
         adding: bool,
-    ) -> Result<(E::Model, bool), RepoError> {
-        let saved = self.save_inner(am, None, adding, false).await?;
-        let written = saved.written;
-        Ok((self.finish_save(saved).await?, written))
-    }
-
-    // `save_row_written` for an update of a row the caller has already changed in this transaction
-    // without the Repo: the Policy, the rules, the hooks and the observers see `before`, as the row
-    // was before that change. The row is still read to check the Edit scope and `before_find`.
-    pub(crate) async fn update_row_written_from(
-        &self,
-        am: E::ActiveModel,
-        before: E::Model,
-    ) -> Result<(E::Model, bool), RepoError> {
-        let setup = self.save_setup(&am, false)?;
-        let saved = self
-            .update_row(am, &setup, None, false, Some(before))
-            .await?;
-        let written = saved.written;
-        Ok((self.finish_save(saved).await?, written))
-    }
-
-    // Locks the rows `ids` as an update reads its row, for a caller that changes them without the
-    // Repo before updating them through it: that change could take a row out of the Edit scope's
-    // reach first. Any row that cannot be read so is `Forbidden`.
-    pub(crate) async fn lock_editable(&self, ids: Vec<Key<R>>) -> Result<(), RepoError> {
-        let guard = authorize::<R>(self.ctx, Action::Edit, self.unchecked).await?;
-        let wanted: HashSet<Key<R>> = ids.into_iter().collect();
-        let rows = E::find()
-            .filter(primary_column::<R>().is_in(wanted.iter().cloned()))
-            .filter(self.edit_condition(&guard).await?)
-            .lock_exclusive()
-            .all(self.ctx.repo_conn().await?.db())
-            .await?;
-        if rows.len() != wanted.len() {
-            return Err(RepoError::Forbidden);
-        }
-        Ok(())
+        fixed: &[(E::Column, Value)],
+    ) -> Result<E::Model, RepoError> {
+        let saved = self.save_inner(am, None, adding, false, fixed).await?;
+        self.finish_save(saved).await
     }
 
     async fn edit_condition(&self, guard: &Guard<R>) -> Result<Condition, RepoError> {
@@ -112,11 +79,7 @@ where
 
     // A locking read, so that MySQL sees the latest committed row rather than the transaction's
     // snapshot.
-    pub(crate) async fn check_condition(
-        &self,
-        id: Key<R>,
-        condition: Condition,
-    ) -> Result<(), RepoError> {
+    async fn check_condition(&self, id: Key<R>, condition: Condition) -> Result<(), RepoError> {
         let held = E::find_by_id(id)
             .filter(condition)
             .lock_exclusive()
@@ -128,19 +91,20 @@ where
         }
     }
 
-    // Runs up to the write; `finish_save` runs `after_save`, the observers and the commit hook.
+    // Runs up to the write; `finish_save` runs `after_save` and the observers.
     async fn save_inner(
         &self,
         am: E::ActiveModel,
         condition: Option<Condition>,
         adding: bool,
         skip_unchanged: bool,
+        fixed: &[(E::Column, Value)],
     ) -> Result<Saved<R>, RepoError> {
         let setup = self.save_setup(&am, adding)?;
         if adding {
-            self.add_row(am, &setup).await
+            self.add_row(am, &setup, fixed).await
         } else {
-            self.update_row(am, &setup, condition, skip_unchanged, None)
+            self.update_row(am, &setup, condition, skip_unchanged, fixed)
                 .await
         }
     }
@@ -153,13 +117,11 @@ where
         let warn_duplicates = resolve_groups::<E>(&meta.warn_duplicates, "warn_duplicates")?;
         let created_column = meta.created_column.and_then(column_named::<E>);
         let modified_column = meta.modified_column.and_then(column_named::<E>);
-        for name in managed_columns(meta) {
-            if let Some(column) = column_named::<E>(name)
-                && is_written(&am.get(column), adding)
-            {
-                return Err(RepoError::ManagedColumn(name.to_string()));
-            }
-        }
+        let managed: Vec<E::Column> = managed_columns(meta)
+            .into_iter()
+            .filter_map(column_named::<E>)
+            .collect();
+        check_managed::<E>(&managed, am, adding)?;
         Ok(SaveSetup {
             pk: primary_column::<R>(),
             lifecycle: meta.lifecycle,
@@ -168,6 +130,7 @@ where
             warn_duplicates,
             created_column,
             modified_column,
+            managed,
         })
     }
 
@@ -175,15 +138,18 @@ where
         &self,
         mut am: E::ActiveModel,
         setup: &SaveSetup<E>,
+        fixed: &[(E::Column, Value)],
     ) -> Result<Saved<R>, RepoError> {
         let pk = setup.pk;
-        let guard = authorize::<R>(self.ctx, Action::Add, self.unchecked).await?;
-        let access = guard.columns(self.ctx).await?;
+        let guard = authorize::<R>(self.ctx, Action::Add).await?;
+        let access = guard.column_access(self.ctx).await?;
         check_writable::<E>(&access, &am, pk, true)?;
-        if !guard.can_add(self.ctx, &am).await? {
-            return Err(RepoError::Forbidden);
-        }
-        self.run_rules(&guard.repo, &setup.uniques, WriteMode::Add, None, &mut am)
+        guard
+            .repo
+            .before_save(self.ctx, &mut am, WriteMode::Add, None)
+            .await?;
+        check_hook_changes::<E>(setup, fixed, &am, true)?;
+        self.run_rules(&guard.repo, &setup.uniques, WriteMode::Add, None, &am)
             .await?;
         self.check_warnings(
             &guard.repo,
@@ -195,10 +161,6 @@ where
         )
         .await?;
         let checked_key = (Key::<R>::KIND == KeyKind::String).then(|| am.get(pk).into_value());
-        guard
-            .repo
-            .before_save(self.ctx, &mut am, WriteMode::Add, None)
-            .await?;
         let now = Value::from(clock::now());
         for column in [setup.created_column, setup.modified_column]
             .into_iter()
@@ -250,10 +212,10 @@ where
         setup: &SaveSetup<E>,
         condition: Option<Condition>,
         skip_unchanged: bool,
-        known_before: Option<E::Model>,
+        fixed: &[(E::Column, Value)],
     ) -> Result<Saved<R>, RepoError> {
         let pk = setup.pk;
-        let guard = authorize::<R>(self.ctx, Action::Edit, self.unchecked).await?;
+        let guard = authorize::<R>(self.ctx, Action::Edit).await?;
         if Key::<R>::KIND == KeyKind::String {
             self.check_string_keys(&am, KeyCheck::Lookup)?;
         }
@@ -262,34 +224,21 @@ where
         if condition.is_some() {
             select = select.lock_exclusive();
         }
-        let read = select
+        let before = select
             .one(self.ctx.repo_conn().await?.db())
             .await?
             .ok_or(RepoError::NotFound)?;
-        let before = known_before.unwrap_or(read);
-        let access = guard.columns(self.ctx).await?;
+        let access = guard.column_access(self.ctx).await?;
         let changed = check_writable::<E>(&access, &am, pk, false)?;
-        if !guard.can_edit(self.ctx, &before, &am).await? {
-            return Err(RepoError::Forbidden);
-        }
         if let Some(condition) = condition {
             self.check_condition(id, condition).await?;
         }
-        // Check permissions on the full input, then compare with the row already
-        // read for this update. Rules see only the patch columns that changed.
+        // The columns were checked on the full input; validation sees only those that change.
         let changed = if skip_unchanged && changed {
             strip_same_values::<R>(&mut am, &before)
         } else {
             changed
         };
-        self.run_rules(
-            &guard.repo,
-            &setup.uniques,
-            WriteMode::Edit,
-            Some(&before),
-            &mut am,
-        )
-        .await?;
         if !changed {
             return Ok(Saved {
                 model: before.clone(),
@@ -299,6 +248,23 @@ where
                 before: Some(before),
             });
         }
+        guard
+            .repo
+            .before_save(self.ctx, &mut am, WriteMode::Edit, Some(&before))
+            .await?;
+        // `row_access(Edit)` was evaluated for this row before the hook ran.
+        if am.get(pk).into_value() != Some(before.get(pk)) {
+            return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
+        }
+        check_hook_changes::<E>(setup, fixed, &am, false)?;
+        self.run_rules(
+            &guard.repo,
+            &setup.uniques,
+            WriteMode::Edit,
+            Some(&before),
+            &am,
+        )
+        .await?;
         self.check_warnings(
             &guard.repo,
             setup.soft_delete_column(),
@@ -308,17 +274,8 @@ where
             &am,
         )
         .await?;
-        guard
-            .repo
-            .before_save(self.ctx, &mut am, WriteMode::Edit, Some(&before))
-            .await?;
         if let Some(column) = setup.modified_column {
             am.try_set(column, Value::from(clock::now()))?;
-        }
-        self.check_string_keys(&am, KeyCheck::Write(WriteMode::Edit))?;
-        // The edit scope and can_edit were evaluated for this row before the hooks ran.
-        if am.get(pk).into_value() != Some(before.get(pk)) {
-            return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
         }
         let model = am.update(self.ctx.repo_conn().await?.db()).await?;
         Ok(Saved {
@@ -349,14 +306,13 @@ where
             };
             self.notify(self.ctx, kind, id, before.as_ref(), Some(&model))
                 .await?;
-            self.ctx.after_save_commit(repo, &model, mode).await;
         }
         Ok(model)
     }
 }
 
 /// What `save_inner` leaves for `finish_save`.
-pub(super) struct Saved<R: GuardedRepo> {
+pub(super) struct Saved<R: Repo> {
     model: <R::Entity as EntityTrait>::Model,
     written: bool,
     repo: Arc<R>,
@@ -375,6 +331,8 @@ struct SaveSetup<E: EntityTrait> {
     warn_duplicates: Vec<Vec<E::Column>>,
     created_column: Option<E::Column>,
     modified_column: Option<E::Column>,
+    /// The columns only the Repo writes: `created`, `modified` and the soft delete flag.
+    managed: Vec<E::Column>,
 }
 
 impl<E: EntityTrait> SaveSetup<E> {
@@ -395,7 +353,40 @@ fn managed_columns(meta: &EntityMeta) -> Vec<&'static str> {
     columns
 }
 
-fn primary_key_value<R: GuardedRepo>(
+fn check_managed<E: EntityTrait>(
+    managed: &[E::Column],
+    am: &E::ActiveModel,
+    adding: bool,
+) -> Result<(), RepoError> {
+    match managed.iter().find(|&&c| is_written(&am.get(c), adding)) {
+        Some(column) => Err(RepoError::ManagedColumn(column.as_str().to_string())),
+        None => Ok(()),
+    }
+}
+
+// Run right after `before_save`. The caller's managed columns were refused before it, so one
+// written here comes from the hook.
+fn check_hook_changes<E: EntityTrait>(
+    setup: &SaveSetup<E>,
+    fixed: &[(E::Column, Value)],
+    am: &E::ActiveModel,
+    adding: bool,
+) -> Result<(), RepoError> {
+    check_managed::<E>(&setup.managed, am, adding)?;
+    for (column, value) in fixed {
+        let kept = match am.get(*column) {
+            ActiveValue::NotSet => !adding,
+            ActiveValue::Set(v) => v == *value,
+            ActiveValue::Unchanged(v) => !adding || v == *value,
+        };
+        if !kept {
+            return Err(RepoError::ManagedColumn(column.as_str().to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn primary_key_value<R: Repo>(
     am: &<R::Entity as EntityTrait>::ActiveModel,
     pk: <R::Entity as EntityTrait>::Column,
 ) -> Result<Key<R>, RepoError> {

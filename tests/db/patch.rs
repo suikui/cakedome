@@ -6,7 +6,7 @@ use cakedome::association::{BelongsToOf, HasManyOf};
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, GuardedRepo, Repo};
+use cakedome::repo::{DefaultRepo, Repo};
 use sea_orm::prelude::Decimal;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{Value, json};
@@ -36,9 +36,6 @@ impl Repo for OrdersRepo {
             .default_contain(["items"])
     }
 }
-
-impl cakedome::policy::TablePolicy for OrdersRepo {}
-impl cakedome::policy::EntityPolicy for OrdersRepo {}
 
 fn orders_registry() -> Registry {
     let mut r = registry();
@@ -267,7 +264,7 @@ async fn messages_on_the_registry_replace_validation_and_warning_texts() {
 
 type Logs = DefaultRepo<logs::Entity>;
 
-async fn patch_and_save<R: GuardedRepo>(
+async fn patch_and_save<R: Repo>(
     ctx: &Context,
     id: Key<R>,
     body: Value,

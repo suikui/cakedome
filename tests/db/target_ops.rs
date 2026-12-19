@@ -12,7 +12,7 @@ use cakedome::association::{
 };
 use cakedome::key::RowId;
 use cakedome::layer::{ContainTree, NamedColumns, ops_of, target_ops, trace};
-use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
+use cakedome::policy::{Action, ColumnAccess};
 use cakedome::registry::{EntityMeta, Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Repo, RepoError, typed_contain};
 use sea_orm::prelude::async_trait::async_trait;
@@ -36,7 +36,7 @@ type Items = DefaultRepo<order_items::Entity>;
 type OrderTags = DefaultRepo<setting_order_tags::Entity>;
 type Tags = DefaultRepo<master_tags::Entity>;
 
-/// Hides `email`, makes `name` read-only, and leaves rows named `hidden…` out of scope.
+/// Hides `email`, makes `name` read-only, and leaves rows named `hidden…` outside `row_access`.
 struct CustomersRepo;
 
 impl CustomersRepo {
@@ -44,6 +44,7 @@ impl CustomersRepo {
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
+#[async_trait]
 impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
@@ -52,22 +53,20 @@ impl Repo for CustomersRepo {
             .display_field(customers::Column::Name)
             .association(Self::BILLING)
     }
-}
 
-#[async_trait]
-impl TablePolicy for CustomersRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customers::Column::Name.not_like("hidden%")))
     }
 
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
         Ok(ColumnAccess::all()
             .hide(customers::Column::Email)
             .read_only(customers::Column::Name))
     }
 }
-
-impl EntityPolicy for CustomersRepo {}
 
 struct OrdersRepo;
 
@@ -92,9 +91,6 @@ impl Repo for OrdersRepo {
             .association(Self::TAGS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 /// An association kind of the app's own, wrapping the customer of an order. With `typed`, its
 /// typed contain is built with `repo::typed_contain`; without, it has none.
@@ -291,7 +287,7 @@ fn ops_of_a_repo_type_is_named_after_its_table() {
 }
 
 #[tokio::test]
-async fn can_follows_the_policy_of_the_target() {
+async fn can_follows_the_permissions_of_the_target() {
     let db = db().await;
     let ctx = ctx_with(&db, &["entity.customers.view"]);
     let customers = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
@@ -306,14 +302,14 @@ async fn can_follows_the_policy_of_the_target() {
 }
 
 #[tokio::test]
-async fn columns_follow_the_columns_policy_of_the_target() {
+async fn column_access_follows_the_target() {
     let db = db().await;
     let ctx = ctx_with(&db, ALL);
     let meta = ctx.registry().meta("customers").unwrap();
     let field = |name: &str| meta.fields.iter().find(|f| f.name == name).unwrap();
 
     let ops = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
-    let columns = ops.columns(&ctx).await.unwrap();
+    let columns = ops.column_access(&ctx).await.unwrap();
     assert!(!columns.table_readable(field("email")));
     assert!(!columns.table_writable(field("email")));
     assert!(columns.table_readable(field("name")));
@@ -323,7 +319,7 @@ async fn columns_follow_the_columns_policy_of_the_target() {
     let items_meta = ctx.registry().meta("order_items").unwrap();
     let name = items_meta.fields.iter().find(|f| f.name == "name").unwrap();
     let items = target_ops::<OrdersRepo>(&OrdersRepo::ITEMS).unwrap();
-    let columns = items.columns(&ctx).await.unwrap();
+    let columns = items.column_access(&ctx).await.unwrap();
     assert!(columns.table_readable(name));
     assert!(columns.table_writable(name));
 }
@@ -377,7 +373,7 @@ async fn rows_json_without_a_tree_has_no_associations() {
 }
 
 #[tokio::test]
-async fn rows_json_leaves_out_rows_outside_the_scope_soft_deleted_or_missing() {
+async fn rows_json_leaves_out_rows_outside_row_access_soft_deleted_or_missing() {
     let db = db().await;
     let ctx = ctx_with(&db, ALL);
     let shown = insert_customer(&db, "顧客A", true).await;

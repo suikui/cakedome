@@ -5,9 +5,8 @@ use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::Registry;
-use cakedome::repo::{DefaultRepo, GuardedRepo, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use cakedome::validate::{ValidationInput, Warning};
 use sea_orm::ActiveValue::{self, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -18,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::{countries, customers, documents, master_tags, order_items};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, identity, insert_customer, insert_tag, past, system_context};
 
 type Tags = DefaultRepo<master_tags::Entity>;
 type Customers = DefaultRepo<customers::Entity>;
@@ -96,19 +95,21 @@ async fn add_with_a_duplicate_code_is_a_unique_error() {
 }
 
 #[tokio::test]
-async fn inactive_rows_count_and_unchecked_also_checks() {
+async fn inactive_rows_count_and_the_system_also_checks() {
     let db = db().await;
-    let mut r = registry();
-    r.add(Tags::new()).conventions();
-    let ctx = context(&db, identity(ALL), r);
+    let tags = || {
+        let mut r = registry();
+        r.add(Tags::new()).conventions();
+        r
+    };
+    let ctx = context(&db, identity(ALL), tags());
     insert_tag(&db, "un_inactive", false).await;
 
     let res = ctx.repo::<Tags>().save(new_tag("un_inactive")).await;
     assert_eq!(unique_keys(res), ["code"]);
 
-    let res = ctx
+    let res = system_context(&db, tags())
         .repo::<Tags>()
-        .unchecked()
         .save(new_tag("un_inactive"))
         .await;
     assert_eq!(unique_keys(res), ["code"]);
@@ -254,7 +255,7 @@ async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others
 
 // ---- warnings ----
 
-async fn patch_save<R: GuardedRepo>(
+async fn patch_save<R: Repo>(
     ctx: &Context,
     id: Option<Key<R>>,
     body: Value,
@@ -448,9 +449,6 @@ impl Repo for WarnCustomers {
         Ok(warnings)
     }
 }
-
-impl TablePolicy for WarnCustomers {}
-impl EntityPolicy for WarnCustomers {}
 
 #[tokio::test]
 async fn repo_warnings_stop_until_accepted() {

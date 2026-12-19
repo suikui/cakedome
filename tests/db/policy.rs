@@ -1,10 +1,12 @@
-//! Per-row Policy (`EntityPolicy`) and `unchecked()`, which skips it.
+//! The permission methods of `Repo` (`can`, `row_access`, `column_access`) and the save and
+//! delete hooks that refuse a single row.
 
 use crate::common::Conventions;
 use cakedome::Context;
+use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
-use cakedome::repo::{Repo, RepoError};
+use cakedome::policy::{Action, ColumnAccess, entity_permission};
+use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition};
@@ -12,31 +14,85 @@ use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{context, db, identity, insert_customer, raw_customer};
+use crate::support::{Log, context, db, identity, insert_customer, raw_customer};
 
-/// Rows named `locked` cannot be updated; only rows whose name starts with `a` are visible.
-struct Guarded;
+/// Nothing but the Entity: every operation needs `entity.customers.<action>`.
+struct Plain;
 
-impl Repo for Guarded {
+impl Repo for Plain {
     type Entity = customers::Entity;
 }
 
-#[async_trait]
-impl TablePolicy for Guarded {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
-        Ok(Condition::all().add(customers::Column::Name.starts_with("a")))
-    }
+/// Rows whose name starts with `a` are in reach; `a_locked` rows refuse saves and deletes.
+#[derive(Default)]
+struct Guarded {
+    log: Log,
 }
 
 #[async_trait]
-impl EntityPolicy for Guarded {
-    async fn can_edit(
+impl Repo for Guarded {
+    type Entity = customers::Entity;
+
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+        Ok(Condition::all().add(customers::Column::Name.starts_with("a")))
+    }
+
+    async fn before_save(
         &self,
         _ctx: &Context,
-        before: &customers::Model,
-        _after: &customers::ActiveModel,
-    ) -> Result<bool, RepoError> {
-        Ok(before.name != "a_locked")
+        _am: &mut customers::ActiveModel,
+        _mode: WriteMode,
+        before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        self.log.push("before_save");
+        if before.is_some_and(|row| row.name == "a_locked") {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(())
+    }
+
+    async fn before_delete(
+        &self,
+        _ctx: &Context,
+        model: &customers::Model,
+    ) -> Result<(), RepoError> {
+        if model.name == "a_locked" {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(())
+    }
+}
+
+/// Views without a permission, never deletes, and keeps the default for the rest.
+struct Overridden;
+
+#[async_trait]
+impl Repo for Overridden {
+    type Entity = customers::Entity;
+
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        Ok(match action {
+            Action::View => true,
+            Action::Delete => false,
+            _ => ctx.identity().can(&entity_permission::<Self>(action)),
+        })
+    }
+}
+
+/// Hides `email` and makes `name` read-only.
+struct Columned;
+
+#[async_trait]
+impl Repo for Columned {
+    type Entity = customers::Entity;
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+        Ok(ColumnAccess::all()
+            .hide(customers::Column::Email)
+            .read_only(customers::Column::Name))
     }
 }
 
@@ -49,12 +105,84 @@ fn rename(id: i64, name: &str) -> customers::ActiveModel {
 }
 
 #[tokio::test]
-async fn can_edit_decides_per_row() {
+async fn a_repo_with_only_an_entity_checks_the_default_permissions() {
+    let db = db().await;
+    let c = insert_customer(&db, "a", true).await;
+    let mut r = registry();
+    r.add(Plain).conventions();
+    let denied = context(&db, identity(&[]), r);
+    let mut r = registry();
+    r.add(Plain).conventions();
+    let viewer = context(&db, identity(&["entity.customers.view"]), r);
+
+    let res = denied.repo::<Plain>().get(c.id).await;
+    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    assert_eq!(viewer.repo::<Plain>().get(c.id).await.unwrap(), c);
+    let res = viewer.repo::<Plain>().save(rename(c.id, "b")).await;
+    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    assert_eq!(raw_customer(&db, c.id).await, Some(c));
+}
+
+#[tokio::test]
+async fn default_repo_checks_the_default_permissions() {
+    let db = db().await;
+    let c = insert_customer(&db, "a", true).await;
+    let mut r = registry();
+    r.add(DefaultRepo::<customers::Entity>::new()).conventions();
+    let ctx = context(&db, identity(&["entity.customers.view"]), r);
+    let repo = ctx.repo::<DefaultRepo<customers::Entity>>();
+
+    assert_eq!(repo.find().count().await.unwrap(), 1);
+    let res = repo.delete(c.id).await;
+    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    assert_eq!(raw_customer(&db, c.id).await, Some(c));
+}
+
+#[tokio::test]
+async fn an_overridden_can_replaces_the_default() {
+    let db = db().await;
+    let c = insert_customer(&db, "a", true).await;
+    let mut r = registry();
+    r.add(Overridden).conventions();
+    let ctx = context(&db, identity(&["entity.customers.delete"]), r);
+    let repo = ctx.repo::<Overridden>();
+
+    assert_eq!(repo.get(c.id).await.unwrap(), c);
+    let res = repo.delete(c.id).await;
+    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    let res = repo.save(rename(c.id, "b")).await;
+    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    assert_eq!(raw_customer(&db, c.id).await, Some(c));
+}
+
+#[tokio::test]
+async fn row_access_limits_reads_updates_and_deletes() {
+    let db = db().await;
+    let inside = insert_customer(&db, "a_open", true).await;
+    let outside = insert_customer(&db, "b_outside", true).await;
+    let mut r = registry();
+    r.add(Guarded::default()).conventions();
+    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let repo = ctx.repo::<Guarded>();
+
+    assert_eq!(repo.find().count().await.unwrap(), 1);
+    assert_eq!(repo.find().all().await.unwrap(), vec![inside]);
+    let res = repo.get(outside.id).await;
+    assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
+    let res = repo.save(rename(outside.id, "a_moved")).await;
+    assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
+    let res = repo.delete(outside.id).await;
+    assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
+    assert_eq!(raw_customer(&db, outside.id).await, Some(outside));
+}
+
+#[tokio::test]
+async fn before_save_refuses_a_row() {
     let db = db().await;
     let locked = insert_customer(&db, "a_locked", true).await;
     let open = insert_customer(&db, "a_open", true).await;
     let mut r = registry();
-    r.add(Guarded).conventions();
+    r.add(Guarded::default()).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
 
@@ -67,46 +195,69 @@ async fn can_edit_decides_per_row() {
 }
 
 #[tokio::test]
-async fn can_edit_is_checked_even_if_nothing_changes() {
+async fn before_delete_refuses_a_row() {
     let db = db().await;
     let locked = insert_customer(&db, "a_locked", true).await;
+    let open = insert_customer(&db, "a_open", true).await;
     let mut r = registry();
-    r.add(Guarded).conventions();
+    r.add(Guarded::default()).conventions();
+    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let repo = ctx.repo::<Guarded>();
+
+    let denied = repo.delete(locked.id).await;
+    repo.delete(open.id).await.unwrap();
+
+    assert!(matches!(denied, Err(RepoError::Forbidden)), "{denied:?}");
+    assert_eq!(raw_customer(&db, locked.id).await, Some(locked));
+}
+
+#[tokio::test]
+async fn an_update_that_writes_nothing_skips_before_save() {
+    let db = db().await;
+    let locked = insert_customer(&db, "a_locked", true).await;
+    let log = Log::default();
+    let mut r = registry();
+    r.add(Guarded { log: log.clone() }).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
 
-    let res = ctx
+    let saved = ctx
         .repo::<Guarded>()
         .save(customers::ActiveModel {
             id: Unchanged(locked.id),
             ..Default::default()
         })
-        .await;
+        .await
+        .unwrap();
 
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    assert_eq!(saved, locked);
+    assert!(log.take().is_empty());
 }
 
 #[tokio::test]
-async fn unchanged_patch_still_checks_row_and_column_permissions() {
+async fn an_unchanged_patch_still_checks_row_access_and_columns() {
     let db = db().await;
-    let c = insert_customer(&db, "a_locked", true).await;
+    let outside = insert_customer(&db, "b_outside", true).await;
     let mut r = registry();
-    r.add(Guarded).conventions();
+    r.add(Guarded::default()).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
-    let body = json!({"data": {"name": c.name}});
-    let patch = repo.patch(Some(c.id), &body).await.unwrap();
+    let mut patch = repo
+        .patch(Some(outside.id), &json!({"data": {}}))
+        .await
+        .unwrap();
+    patch.am.name = Set(outside.name.clone());
     let result = repo.save_patch(patch).await;
     assert!(
-        matches!(result, Err(PatchError::Repo(RepoError::Forbidden))),
+        matches!(result, Err(PatchError::Repo(RepoError::NotFound))),
         "{result:?}"
     );
 
+    let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
     r.add(Columned).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Columned>();
-    let body = json!({"data": {}});
-    let mut patch = repo.patch(Some(c.id), &body).await.unwrap();
+    let mut patch = repo.patch(Some(c.id), &json!({"data": {}})).await.unwrap();
     patch.am.name = Set(c.name.clone());
     let result = repo.save_patch(patch).await;
     assert!(
@@ -116,48 +267,12 @@ async fn unchanged_patch_still_checks_row_and_column_permissions() {
 }
 
 #[tokio::test]
-async fn unchecked_skips_permission_scope_and_entity_policy() {
-    let db = db().await;
-    let outside = insert_customer(&db, "b_outside", true).await;
-    let locked = insert_customer(&db, "a_locked", true).await;
-    let mut r = registry();
-    r.add(Guarded).conventions();
-    let ctx = context(&db, identity(&[]), r);
-    let repo = ctx.repo::<Guarded>().unchecked();
-
-    assert_eq!(repo.find().count().await.unwrap(), 2);
-    assert_eq!(repo.get(outside.id).await.unwrap(), outside);
-    let saved = repo.save(rename(locked.id, "a_changed")).await.unwrap();
-    assert_eq!(saved.name, "a_changed");
-    assert!(ctx.authz().is_marked());
-}
-
-/// Hides `email` and makes `name` read-only.
-struct Columned;
-
-impl Repo for Columned {
-    type Entity = customers::Entity;
-}
-
-#[async_trait]
-impl TablePolicy for Columned {
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<customers::Entity>, RepoError> {
-        Ok(ColumnAccess::all()
-            .hide(customers::Column::Email)
-            .read_only(customers::Column::Name))
-    }
-}
-
-#[async_trait]
-impl EntityPolicy for Columned {}
-
-#[tokio::test]
-async fn can_answers_the_table_policy_without_marking() {
+async fn can_answers_without_marking() {
     let db = db().await;
     let mut r = registry();
-    r.add(Guarded).conventions();
+    r.add(Plain).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
-    let repo = ctx.repo::<Guarded>();
+    let repo = ctx.repo::<Plain>();
 
     assert!(repo.can(Action::View).await.unwrap());
     assert!(!repo.can(Action::Edit).await.unwrap());
@@ -165,13 +280,13 @@ async fn can_answers_the_table_policy_without_marking() {
 }
 
 #[tokio::test]
-async fn columns_return_the_table_policy_columns() {
+async fn column_access_returns_the_repo_columns_without_marking() {
     let db = db().await;
     let mut r = registry();
     r.add(Columned).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
 
-    let access = ctx.repo::<Columned>().columns().await.unwrap();
+    let access = ctx.repo::<Columned>().column_access().await.unwrap();
 
     assert!(!access.can_read(customers::Column::Email));
     assert!(access.can_read(customers::Column::Name));
@@ -181,27 +296,12 @@ async fn columns_return_the_table_policy_columns() {
 }
 
 #[tokio::test]
-async fn can_and_columns_skip_the_policy_when_unchecked() {
-    let db = db().await;
-    let mut r = registry();
-    r.add(Columned).conventions();
-    let ctx = context(&db, identity(&[]), r);
-    let repo = ctx.repo::<Columned>().unchecked();
-
-    assert!(repo.can(Action::Delete).await.unwrap());
-    let access = repo.columns().await.unwrap();
-    assert!(access.can_read(customers::Column::Email));
-    assert!(access.can_write(customers::Column::Name));
-    assert!(!ctx.authz().is_marked());
-}
-
-#[tokio::test]
-async fn can_and_columns_need_a_registered_repo() {
+async fn can_and_column_access_need_a_registered_repo() {
     let db = db().await;
     let ctx = context(&db, identity(&["entity.customers.*"]), registry());
 
-    let can = ctx.repo::<Guarded>().unchecked().can(Action::View).await;
-    let columns = ctx.repo::<Columned>().unchecked().columns().await;
+    let can = ctx.repo::<Plain>().can(Action::View).await;
+    let columns = ctx.repo::<Columned>().column_access().await;
 
     assert!(matches!(can, Err(RepoError::NotRegistered(_))), "{can:?}");
     assert!(

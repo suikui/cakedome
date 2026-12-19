@@ -1,6 +1,6 @@
 //! The save stages: read the body, convert the input, persist.
 
-use crate::repo::GuardedRepo;
+use crate::repo::Repo;
 use sea_orm::{ActiveModelTrait, Condition};
 use serde_json::{Map, Value as Json};
 
@@ -8,8 +8,8 @@ use super::{Marshaller, Patch, PatchError};
 use crate::association::primary_column;
 use crate::context::Context;
 use crate::json::{JsonFor, default_contain_tree};
-use crate::key::{Key, RowKey};
-use crate::marshal::{FieldErrors, MarshalOptions, WriteMode, try_from_json};
+use crate::key::Key;
+use crate::marshal::{WriteMode, try_from_json};
 use crate::policy::{self, Action, resolve};
 use crate::registry::EntityMeta;
 use crate::repo::FindOptions;
@@ -22,7 +22,7 @@ pub(super) struct SaveBody {
 
 impl<R, E> Marshaller<R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     pub(super) async fn read_body(
@@ -55,17 +55,13 @@ where
         } else {
             WriteMode::Add
         };
-        // Hooks must not run for a caller without permission.
         ctx.repo::<R>()
             .check(match mode {
                 WriteMode::Edit => Action::Edit,
                 WriteMode::Add => Action::Add,
             })
             .await?;
-        let mut data = original.clone();
-        let options = MarshalOptions::new(mode, id.map(|k| k.clone().into_row_id()));
-        self.repo.before_marshal(ctx, &mut data, &options).await?;
-
+        let data = original.clone();
         let accepted = match body.get("acceptWarnings") {
             None => Vec::new(),
             Some(value) => value
@@ -96,7 +92,7 @@ where
         } else {
             WriteMode::Add
         };
-        let access = resolve::columns(ctx, &*self.repo).await?;
+        let access = resolve::column_access(ctx, &*self.repo).await?;
         let mut input_fields = meta.fields.clone();
         for f in &mut input_fields {
             if !policy::table_readable::<E>(&access, f) {
@@ -122,16 +118,8 @@ where
             ctx.registry().messages(),
         )?;
         let mut am = parsed.map_err(PatchError::Invalid)?;
-        let mut errors = FieldErrors::default();
-        let options = MarshalOptions::new(mode, id.cloned().map(RowKey::into_row_id));
-        self.repo
-            .after_marshal(ctx, &mut am, &data, &mut errors, &options)
-            .await?;
         if let Some(id) = id {
             am.try_set(primary_column::<R>(), id.clone().into())?;
-        }
-        if !errors.is_empty() {
-            return Err(PatchError::Invalid(errors));
         }
         Ok(Patch {
             am,

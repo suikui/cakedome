@@ -2,7 +2,6 @@
 //! each as a const on its Repo and list it with `RepoConfig::association`; foreign keys are typed
 //! `Column`s, so mixing them up does not compile.
 
-use crate::repo::GuardedRepo;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -34,7 +33,7 @@ pub(super) type Marker<X> = PhantomData<fn() -> X>;
 /// const CUSTOMER: BelongsToOf<OrdersRepo, CustomersRepo> =
 ///     BelongsToOf::new("customer", orders::Column::CustomerId);
 /// ```
-pub struct BelongsToOf<S: GuardedRepo, T: GuardedRepo, K: RowKey = Key<T>> {
+pub struct BelongsToOf<S: Repo, T: Repo, K: RowKey = Key<T>> {
     pub(super) name: &'static str,
     pub(super) foreign_key: <S::Entity as EntityTrait>::Column,
     pub(super) binding_key: Option<<T::Entity as EntityTrait>::Column>,
@@ -47,7 +46,7 @@ pub struct BelongsToOf<S: GuardedRepo, T: GuardedRepo, K: RowKey = Key<T>> {
 ///
 /// `S` is the parent Repo, `T` the child Repo, `K` the value type of the parent column the foreign
 /// key points at (default: the primary key type) and `C` is `Many` or `One`.
-pub struct HasOf<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> {
+pub struct HasOf<S: Repo, T: Repo, K: RowKey, C: Arity> {
     pub(super) name: &'static str,
     pub(super) foreign_key: <T::Entity as EntityTrait>::Column,
     pub(super) binding_key: Option<<S::Entity as EntityTrait>::Column>,
@@ -79,13 +78,7 @@ pub type HasOneOf<S, T, K = Key<S>> = HasOf<S, T, K, One>;
 /// const TAGS: ManyToManyOf<OrdersRepo, SettingOrderTagsRepo, MasterTagsRepo> = ManyToManyOf::new(
 ///     "tags", setting_order_tags::Column::OrderId, setting_order_tags::Column::TagId);
 /// ```
-pub struct ManyToManyOf<
-    S: GuardedRepo,
-    J: GuardedRepo,
-    T: GuardedRepo,
-    K: RowKey = Key<S>,
-    TK: RowKey = Key<T>,
-> {
+pub struct ManyToManyOf<S: Repo, J: Repo, T: Repo, K: RowKey = Key<S>, TK: RowKey = Key<T>> {
     pub(super) name: &'static str,
     pub(super) foreign_key: <J::Entity as EntityTrait>::Column,
     pub(super) target_foreign_key: <J::Entity as EntityTrait>::Column,
@@ -98,7 +91,7 @@ pub struct ManyToManyOf<
     _types: Marker<(S, T, K, TK)>,
 }
 
-impl<S: GuardedRepo, T: GuardedRepo> BelongsToOf<S, T> {
+impl<S: Repo, T: Repo> BelongsToOf<S, T> {
     /// Creates the declaration from the name (used in `contain`) and the own foreign key.
     pub const fn new(name: &'static str, foreign_key: <S::Entity as EntityTrait>::Column) -> Self {
         Self {
@@ -111,7 +104,7 @@ impl<S: GuardedRepo, T: GuardedRepo> BelongsToOf<S, T> {
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> BelongsToOf<S, T, K> {
+impl<S: Repo, T: Repo, K: RowKey> BelongsToOf<S, T, K> {
     /// Points the foreign key at a non-primary-key column of the target. `K2` is the value type of
     /// both columns; `Registry::verify` checks it.
     ///
@@ -161,7 +154,7 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> BelongsToOf<S, T, K> {
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, C: Arity> HasOf<S, T, Key<S>, C> {
+impl<S: Repo, T: Repo, C: Arity> HasOf<S, T, Key<S>, C> {
     /// Creates the declaration from the name and the child's foreign key column.
     pub const fn new(name: &'static str, foreign_key: <T::Entity as EntityTrait>::Column) -> Self {
         Self {
@@ -177,7 +170,7 @@ impl<S: GuardedRepo, T: GuardedRepo, C: Arity> HasOf<S, T, Key<S>, C> {
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
+impl<S: Repo, T: Repo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     /// Points the child foreign key at a non-primary-key column of the parent. `K2` is the value
     /// type of both columns; `Registry::verify` checks it.
     ///
@@ -251,11 +244,10 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> HasManyOf<S, T, K> {
+impl<S: Repo, T: Repo, K: RowKey> HasManyOf<S, T, K> {
     /// Sets the order of the children, placed before the child's default order when reading.
     ///
-    /// It only orders reads: the order column is written by `reorder` alone, and the declaration
-    /// stays writable.
+    /// It only orders reads, and the declaration stays writable.
     pub const fn sort(
         mut self,
         sort: &'static [(<T::Entity as EntityTrait>::Column, SortOrder)],
@@ -265,7 +257,7 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> HasManyOf<S, T, K> {
     }
 }
 
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo> ManyToManyOf<S, J, T> {
+impl<S: Repo, J: Repo, T: Repo> ManyToManyOf<S, J, T> {
     /// Creates the declaration from the name and the join table columns to `S` and to the target.
     pub const fn new(
         name: &'static str,
@@ -287,9 +279,7 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo> ManyToManyOf<S, J, T> {
     }
 }
 
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
-    ManyToManyOf<S, J, T, K, TK>
-{
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK> {
     /// Points the join table at a non-primary-key column of this entity.
     ///
     /// Both columns must use the same key type, `i64`, `Uuid` or `String`. String columns also need
@@ -364,8 +354,7 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
     /// Sets the order of the targets, placed before the target's default order when reading.
     /// Without it targets follow the join table's default order (its order column, else its key).
     ///
-    /// It only orders reads: the join table's order column is written by `reorder` alone, and the
-    /// declaration stays writable.
+    /// It only orders reads, and the declaration stays writable.
     pub const fn sort(
         mut self,
         sort: &'static [(<T::Entity as EntityTrait>::Column, SortOrder)],
@@ -415,23 +404,23 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
 }
 
 // `derive` would require `Clone`/`Copy` of the type parameters; columns are always `Copy`.
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> Clone for BelongsToOf<S, T, K> {
+impl<S: Repo, T: Repo, K: RowKey> Clone for BelongsToOf<S, T, K> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> Copy for BelongsToOf<S, T, K> {}
+impl<S: Repo, T: Repo, K: RowKey> Copy for BelongsToOf<S, T, K> {}
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> Clone for HasOf<S, T, K, C> {
+impl<S: Repo, T: Repo, K: RowKey, C: Arity> Clone for HasOf<S, T, K, C> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> Copy for HasOf<S, T, K, C> {}
+impl<S: Repo, T: Repo, K: RowKey, C: Arity> Copy for HasOf<S, T, K, C> {}
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> fmt::Debug for HasOf<S, T, K, C> {
+impl<S: Repo, T: Repo, K: RowKey, C: Arity> fmt::Debug for HasOf<S, T, K, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(C::NAME)
             .field("name", &self.name)
@@ -442,20 +431,15 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> fmt::Debug for HasOf<S
     }
 }
 
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey> Clone
-    for ManyToManyOf<S, J, T, K, TK>
-{
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Clone for ManyToManyOf<S, J, T, K, TK> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey> Copy
-    for ManyToManyOf<S, J, T, K, TK>
-{
-}
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Copy for ManyToManyOf<S, J, T, K, TK> {}
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> fmt::Debug for BelongsToOf<S, T, K> {
+impl<S: Repo, T: Repo, K: RowKey> fmt::Debug for BelongsToOf<S, T, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BelongsToOf")
             .field("name", &self.name)
@@ -466,9 +450,7 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> fmt::Debug for BelongsToOf<S, T,
     }
 }
 
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey> fmt::Debug
-    for ManyToManyOf<S, J, T, K, TK>
-{
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> fmt::Debug for ManyToManyOf<S, J, T, K, TK> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ManyToManyOf")
             .field("name", &self.name)
@@ -487,14 +469,14 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey> fmt:
 
 /// A declaration that `RepoConfig::association` accepts for the Entity `E`.
 ///
-/// Implemented for the declaration types with `S: GuardedRepo<Entity = E>`, so a declaration of
+/// Implemented for the declaration types with `S: Repo<Entity = E>`, so a declaration of
 /// another Entity does not compile.
 pub trait Declaration<E: EntityTrait> {
     /// Registers the association in `config`.
     fn register(self, config: RepoConfig<'_, E>) -> RepoConfig<'_, E>;
 }
 
-impl<E: EntityTrait, S: GuardedRepo<Entity = E>, T: GuardedRepo, K: RowKey> Declaration<E>
+impl<E: EntityTrait, S: Repo<Entity = E>, T: Repo, K: RowKey> Declaration<E>
     for BelongsToOf<S, T, K>
 where
     <S::Entity as EntityTrait>::Column: Send + Sync,
@@ -506,7 +488,7 @@ where
     }
 }
 
-impl<E: EntityTrait, S: GuardedRepo<Entity = E>, T: GuardedRepo, K: RowKey, C: Arity> Declaration<E>
+impl<E: EntityTrait, S: Repo<Entity = E>, T: Repo, K: RowKey, C: Arity> Declaration<E>
     for HasOf<S, T, K, C>
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
@@ -518,14 +500,8 @@ where
     }
 }
 
-impl<
-    E: EntityTrait,
-    S: GuardedRepo<Entity = E>,
-    J: GuardedRepo,
-    T: GuardedRepo,
-    K: RowKey,
-    TK: RowKey,
-> Declaration<E> for ManyToManyOf<S, J, T, K, TK>
+impl<E: EntityTrait, S: Repo<Entity = E>, J: Repo, T: Repo, K: RowKey, TK: RowKey> Declaration<E>
+    for ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -550,7 +526,7 @@ pub(super) fn order_names<C: ColumnTrait>(orders: Vec<(C, Order)>) -> Vec<(&'sta
         .collect()
 }
 
-pub(super) fn require_id_key<R: GuardedRepo>(table: &str, name: &str, what: &str) {
+pub(super) fn require_id_key<R: Repo>(table: &str, name: &str, what: &str) {
     let mut keys = <<R::Entity as EntityTrait>::PrimaryKey as Iterable>::iter();
     let is_id = match (keys.next(), keys.next()) {
         (Some(key), None) => key.into_column().as_str() == "id",

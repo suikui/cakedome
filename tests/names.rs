@@ -8,7 +8,7 @@ use cakedome::DefaultRepo;
 use cakedome::association::{BelongsToOf, RelationInfo, RelationKind};
 use cakedome::defaults::RefBy;
 use cakedome::meta::Lifecycle;
-use cakedome::policy::{Action, BasicIdentity, PermissionSet, TablePolicy, entity_permission};
+use cakedome::policy::{Action, BasicIdentity, PermissionSet, entity_permission};
 use cakedome::registry::Registry;
 use cakedome::repo::Repo;
 use sea_orm::{DbBackend, EntityTrait, QueryTrait};
@@ -84,10 +84,6 @@ impl Repo for CommonProducts {
         "common_master_products"
     }
 }
-
-impl cakedome::policy::TablePolicy for CommonProducts {}
-
-impl cakedome::policy::EntityPolicy for CommonProducts {}
 
 type TenantProducts = DefaultRepo<tenant_products::Entity>;
 type Items = DefaultRepo<items::Entity>;

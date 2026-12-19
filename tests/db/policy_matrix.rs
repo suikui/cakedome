@@ -1,15 +1,16 @@
-//! Every public read and write operation against every way a Policy can refuse it, in one table.
+//! Every public read and write operation against every way a Repo can refuse it, in one table.
 //!
 //! Each row names an operation, what is denied and the expected outcome. One test runs all rows
-//! (checked, and `unchecked()` with everything denied) and reports every row that differs.
+//! and reports every row that differs.
 
 use crate::common::Conventions;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
+use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::{DefaultRepo, Loaded, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -22,7 +23,7 @@ use crate::support::{context, db, identity, insert_tag, past};
 
 type Tags = DefaultRepo<master_tags::Entity>;
 
-/// What a case refuses. `All` refuses everything, for the `unchecked()` rows.
+/// What a case refuses.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Deny {
     None,
@@ -35,12 +36,11 @@ enum Deny {
     EntityDelete,
     ChildCan(Action),
     JoinCan(Action),
-    All,
 }
 
 impl Deny {
     fn can(self, own: Deny, action: Action) -> bool {
-        !(self == Deny::All || self == own_with(own, action))
+        self != own_with(own, action)
     }
 }
 
@@ -67,6 +67,7 @@ impl OrdersRepo {
     );
 }
 
+#[async_trait]
 impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
@@ -78,85 +79,76 @@ impl Repo for OrdersRepo {
             .association(Self::TAGS)
             .default_contain(["items"])
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
     async fn can(&self, _ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(self.deny.can(Deny::Can(action), action))
     }
 
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
-        let hidden = self.deny == Deny::All || self.deny == Deny::Scope(action);
-        Ok(if hidden {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+        Ok(if self.deny == Deny::Scope(action) {
             Condition::all().add(orders::Column::Title.ne(self.title.as_str()))
         } else {
             Condition::all()
         })
     }
 
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         Ok(match self.deny {
             Deny::ColumnWrite => ColumnAccess::all().read_only(orders::Column::Title),
-            Deny::ColumnRead | Deny::All => ColumnAccess::all().hide(orders::Column::Title),
+            Deny::ColumnRead => ColumnAccess::all().hide(orders::Column::Title),
             _ => ColumnAccess::all(),
         })
     }
-}
 
-#[async_trait]
-impl EntityPolicy for OrdersRepo {
-    async fn can_add(
+    async fn before_save(
         &self,
         _ctx: &Context,
-        _after: &orders::ActiveModel,
-    ) -> Result<bool, RepoError> {
-        Ok(!matches!(self.deny, Deny::EntityAdd | Deny::All))
+        _am: &mut orders::ActiveModel,
+        _mode: WriteMode,
+        before: Option<&orders::Model>,
+    ) -> Result<(), RepoError> {
+        let refused = match before {
+            None => self.deny == Deny::EntityAdd,
+            Some(_) => self.deny == Deny::EntityEdit,
+        };
+        if refused {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(())
     }
 
-    async fn can_edit(
-        &self,
-        _ctx: &Context,
-        _before: &orders::Model,
-        _after: &orders::ActiveModel,
-    ) -> Result<bool, RepoError> {
-        Ok(!matches!(self.deny, Deny::EntityEdit | Deny::All))
-    }
-
-    async fn can_delete(&self, _ctx: &Context, _model: &orders::Model) -> Result<bool, RepoError> {
-        Ok(!matches!(self.deny, Deny::EntityDelete | Deny::All))
+    async fn before_delete(&self, _ctx: &Context, _model: &orders::Model) -> Result<(), RepoError> {
+        if self.deny == Deny::EntityDelete {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(())
     }
 }
 
 struct ItemsRepo(Deny);
 
+#[async_trait]
 impl Repo for ItemsRepo {
     type Entity = order_items::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for ItemsRepo {
     async fn can(&self, _ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(self.0.can(Deny::ChildCan(action), action))
     }
 }
 
-impl EntityPolicy for ItemsRepo {}
-
 struct LinksRepo(Deny);
 
+#[async_trait]
 impl Repo for LinksRepo {
     type Entity = order_tag_links::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for LinksRepo {
     async fn can(&self, _ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(self.0.can(Deny::JoinCan(action), action))
     }
 }
-
-impl EntityPolicy for LinksRepo {}
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -305,7 +297,7 @@ fn new_item() -> order_items::ActiveModel {
     }
 }
 
-async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Outcome {
+async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
     let s = seed(db).await;
     let mut r = registry();
     r.add(OrdersRepo {
@@ -326,12 +318,7 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Ou
         ]),
         r,
     );
-    let handle = ctx.repo::<OrdersRepo>();
-    let repo = if unchecked {
-        handle.unchecked()
-    } else {
-        handle
-    };
+    let repo = ctx.repo::<OrdersRepo>();
     let id = s.order.id;
     let title = orders::Column::Title.eq(s.title.as_str());
     let add_am = || orders::ActiveModel {
@@ -413,14 +400,23 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Ou
         Op::Purge => done(repo.purge(id).await),
         Op::EditWithChildren => {
             let edited = async {
-                let mut edit = repo.edit_relations(id).await?;
-                edit.update(orders::ActiveModel {
-                    title: Set("edited".to_string()),
-                    ..Default::default()
-                })
-                .await?;
-                edit.has_many(OrdersRepo::ITEMS).insert(new_item()).await?;
-                edit.finish().await
+                let tx = ctx.begin().await?;
+                let in_tx = tx.repo::<OrdersRepo>();
+                in_tx
+                    .update(
+                        id,
+                        orders::ActiveModel {
+                            title: Set("edited".to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                in_tx
+                    .has_many(OrdersRepo::ITEMS, id)
+                    .insert(new_item())
+                    .await?;
+                tx.commit().await?;
+                Ok::<(), RepoError>(())
             };
             done(edited.await)
         }
@@ -448,13 +444,16 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Ou
         ),
         Op::DeleteWithChildren => {
             let deleted = async {
-                let mut deletion = repo.begin_delete(id).await?;
-                deletion.has_many(OrdersRepo::ITEMS).delete_all().await?;
-                deletion
-                    .belongs_to_many(OrdersRepo::TAGS)
+                let tx = ctx.begin().await?;
+                let in_tx = tx.repo::<OrdersRepo>();
+                in_tx.has_many(OrdersRepo::ITEMS, id).delete_all().await?;
+                in_tx
+                    .belongs_to_many(OrdersRepo::TAGS, id)
                     .detach_all()
                     .await?;
-                deletion.finish().await
+                in_tx.delete(id).await?;
+                tx.commit().await?;
+                Ok::<(), RepoError>(())
             };
             done(deleted.await)
         }
@@ -574,6 +573,9 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
         row(op, EntityDelete, Outcome::Forbidden);
         row(op, EntityEdit, allowed);
     }
+    // Releasing the children needs only the parent's View.
+    row(DeleteWithChildren, Can(View), Outcome::Forbidden);
+    row(DeleteWithChildren, Scope(View), Outcome::NotFound);
     row(
         DeleteWithChildren,
         ChildCan(Action::Delete),
@@ -585,8 +587,8 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
         Outcome::Forbidden,
     );
 
+    // The children and join rows need the parent's View, but not its Edit or its `before_save`.
     for op in [
-        EditWithChildren,
         InsertItem,
         DeleteItem,
         DeleteAllItems,
@@ -595,11 +597,20 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
         SyncTags,
     ] {
         row(op, Deny::None, Outcome::Ok);
-        row(op, Can(Edit), Outcome::Forbidden);
+        row(op, Can(View), Outcome::Forbidden);
+        row(op, Scope(View), Outcome::NotFound);
+        row(op, Can(Edit), Outcome::Ok);
         row(op, Can(Action::Delete), Outcome::Ok);
-        row(op, Scope(Edit), Outcome::NotFound);
-        row(op, EntityEdit, Outcome::Forbidden);
+        row(op, Scope(Edit), Outcome::Ok);
+        row(op, EntityEdit, Outcome::Ok);
     }
+    // The parent's own update needs its Edit; the item that follows needs its View.
+    row(EditWithChildren, Deny::None, Outcome::Ok);
+    row(EditWithChildren, Can(View), Outcome::Forbidden);
+    row(EditWithChildren, Can(Edit), Outcome::Forbidden);
+    row(EditWithChildren, Can(Action::Delete), Outcome::Ok);
+    row(EditWithChildren, Scope(Edit), Outcome::NotFound);
+    row(EditWithChildren, EntityEdit, Outcome::Forbidden);
     row(EditWithChildren, ChildCan(Add), Outcome::Forbidden);
     row(InsertItem, ChildCan(Add), Outcome::Forbidden);
     row(DeleteItem, ChildCan(Action::Delete), Outcome::Forbidden);
@@ -611,63 +622,16 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
     t
 }
 
-const ALL_OPS: [Op; 26] = [
-    Op::FindAll,
-    Op::FindCount,
-    Op::Get,
-    Op::GetDetail,
-    Op::Contain,
-    Op::ContainDefault,
-    Op::Load,
-    Op::ToJsonOne,
-    Op::SaveAdd,
-    Op::SaveEdit,
-    Op::Update,
-    Op::Insert,
-    Op::SaveIf,
-    Op::Touch,
-    Op::Delete,
-    Op::Purge,
-    Op::EditWithChildren,
-    Op::InsertItem,
-    Op::DeleteItem,
-    Op::DeleteAllItems,
-    Op::AttachTags,
-    Op::DetachTags,
-    Op::SyncTags,
-    Op::DeleteWithChildren,
-    Op::PatchAdd,
-    Op::PatchEdit,
-];
-
 #[tokio::test]
-async fn each_policy_part_refuses_the_operations_it_covers() {
+async fn each_permission_method_and_hook_refuses_the_operations_it_covers() {
     let db = db().await;
     let mut wrong = Vec::new();
 
     for (op, deny, expected) in rows() {
-        let actual = run(&db, op, deny, false).await;
+        let actual = run(&db, op, deny).await;
         if actual != expected {
             wrong.push(format!(
                 "{op:?} / {deny:?}: expected {expected:?}, got {actual:?}"
-            ));
-        }
-    }
-
-    // Everything is refused, yet an unchecked handle goes through; only the JSON columns still
-    // follow the viewer's permission.
-    for op in ALL_OPS {
-        let expected = match op {
-            Op::ToJsonOne => Outcome::JsonWithoutTitle,
-            // `patch` and `save_patch` do not inherit `unchecked()`.
-            Op::PatchAdd | Op::PatchEdit => Outcome::Forbidden,
-            Op::Delete | Op::Purge => Outcome::Restricted,
-            _ => Outcome::Ok,
-        };
-        let actual = run(&db, op, Deny::All, true).await;
-        if actual != expected {
-            wrong.push(format!(
-                "{op:?} / unchecked: expected {expected:?}, got {actual:?}"
             ));
         }
     }

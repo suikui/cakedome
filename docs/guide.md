@@ -18,7 +18,7 @@ Associations are declared on the Repos instead.
 1. [Setup](#1-setup)
 2. [Table settings](#2-table-settings)
 3. [Repos](#3-repos)
-4. [Policies](#4-policies)
+4. [Permissions](#4-permissions)
 5. [Registry and Context](#5-registry-and-context)
 6. [Reading](#6-reading)
 7. [Writing](#7-writing)
@@ -57,7 +57,7 @@ has no managed column, and `delete` removes its rows.
 | `activatable(column)` | Rows are deactivated with the flag, never deleted; inactive rows are still read |
 | `hard_delete()` | `delete` removes the row (the default) |
 | `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update |
-| `order_column(column)` | An `i32` column that keeps the order of children and join rows, written by `reorder` |
+| `order_column(column)` | An `i32` column that orders children and join rows when they are read; the application writes it |
 
 The last of `soft_delete`, `activatable` and `hard_delete` wins, and so does the last setting of
 each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
@@ -85,8 +85,9 @@ one keeps no order, and its links are read in key order.
 
 ## 3. Repos
 
-Each entity has a Repo: configuration, validation and hooks (`impl Repo`) and access rules
-(`impl TablePolicy`, `impl EntityPolicy`). `DefaultRepo<E>` is a Repo with every default.
+Each entity has a Repo (`impl Repo`): configuration, permissions, validation and hooks. Every
+method has a default, so a Repo that needs nothing names only its entity. `DefaultRepo<E>` is a
+Repo with every default.
 
 ```rust
 type CustomersRepo = DefaultRepo<customers::Entity>;
@@ -148,7 +149,7 @@ pub struct OrderTagsRepo;
 impl Repo for OrderTagsRepo {
     type Entity = setting_order_tags::Entity;
 
-    // `attach` and `sync` set only the two foreign keys; a new pair goes last until `reorder`.
+    // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
         &self,
         _ctx: &Context,
@@ -162,9 +163,6 @@ impl Repo for OrderTagsRepo {
         Ok(())
     }
 }
-
-impl TablePolicy for OrderTagsRepo {}
-impl EntityPolicy for OrderTagsRepo {}
 ```
 
 Associations are constants on the Repo, so foreign keys are typed columns:
@@ -213,32 +211,33 @@ impl Repo for NotesRepo {
             .default_from(customer_notes::Column::CustomerId, CurrentUserId)
     }
 }
-
-impl TablePolicy for NotesRepo {}
-impl EntityPolicy for NotesRepo {}
 ```
 
-## 4. Policies
+## 4. Permissions
+
+Three methods of `Repo` decide what an identity may do. Each takes `&Context` and is async, so it
+may read the DB.
 
 | Method | Default | Decides |
 |---|---|---|
-| `TablePolicy::can(ctx, action)` | the permission string `entity.<name>.<action>` | whether the action is allowed at all |
-| `TablePolicy::scope(ctx, action)` | all rows | which rows can be seen or changed (a SQL condition) |
-| `TablePolicy::columns(ctx)` | all columns | readable and writable columns, and columns hidden per row |
-| `TablePolicy::can_contain(ctx, name)` | true | whether an association can be loaded |
-| `EntityPolicy::can_add`, `can_edit`, `can_delete` | true | per-row decisions with the row's values |
+| `can(ctx, action)` | the permission string `entity.<name>.<action>` | whether the action is allowed at all |
+| `row_access(ctx, action)` | all rows | which existing rows can be seen, edited or deleted (a SQL condition) |
+| `column_access(ctx)` | all columns | readable and writable columns, and columns hidden per row |
+
+These methods go in the same `impl Repo for OrdersRepo` as section 3:
 
 ```rust
-#[async_trait]
-impl TablePolicy for OrdersRepo {
-    async fn scope(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         if action == Action::View || ctx.identity().can("entity.orders.all") {
             return Ok(Condition::all());
         }
         Ok(Condition::all().add(orders::Column::Title.not_like("locked%")))
     }
 
-    async fn columns(&self, ctx: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        ctx: &Context,
+    ) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         let access = ColumnAccess::all();
         Ok(if ctx.identity().can("entity.orders.rename") {
             access
@@ -246,26 +245,40 @@ impl TablePolicy for OrdersRepo {
             access.read_only(orders::Column::Title)
         })
     }
-}
 
-#[async_trait]
-impl EntityPolicy for OrdersRepo {
-    async fn can_delete(&self, _ctx: &Context, model: &orders::Model) -> Result<bool, RepoError> {
-        Ok(model.customer_id != 0)
+    async fn before_delete(&self, _ctx: &Context, model: &orders::Model) -> Result<(), RepoError> {
+        if model.customer_id == 0 {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(())
     }
-}
 ```
 
 - A denied `can` returns `Forbidden` for a logged-in identity and `Unauthenticated` otherwise; rows
-  outside the `scope` are `NotFound`.
-- `TablePolicy` answers are reused within one `Context`; `EntityPolicy` runs per row.
-- `ctx.repo::<R>().unchecked()` skips every Policy decision (for seeds, batches and login).
-- `ctx.repo::<R>().can(action)` and `.columns()` read the answers without acting, for example to
-  show or hide buttons.
+  outside `row_access` are `NotFound`. Overriding `can` replaces the default; combine it with
+  `ctx.identity().can(&entity_permission::<Self>(action))` to keep the permission string.
+- Lists, counts, gets, associations and aggregates share the View condition, so a row cannot be
+  seen one way and hidden another. `Add` has no existing row, so `row_access` is not used for it.
+- A decision on one row goes in `before_save` or `before_delete`: return `Err(RepoError::Forbidden)`
+  ([section 9](#9-hooks-and-observers)).
+- Associations follow the target's Repo: an association is usable when the target (and the join
+  table) may be viewed and, for belongsTo, the foreign key column is readable.
+- The answers of `can`, `row_access` and `column_access` are reused within one `Context` and the
+  transactions begun from it. `with_extension` starts over. Hooks run for every row.
+- `ctx.repo::<R>().can(action)` and `.column_access()` read the answers without acting, for
+  example to show or hide buttons. They do not mark the request as authorized, and `can(Edit)`
+  does not say whether one particular row may be edited.
 
 Identities: implement `Identity` on your user type (`user_id`, `has_permission`), or use
 `BasicIdentity::user(id, role, PermissionSet::new(["entity.orders.*"]))`, `anonymous()` or
 `system()`. `identity.can(..)` is always true for the system and false for anonymous.
+
+Seeds, batches and lookups before login use a `Context` of their own with
+`BasicIdentity::system()`. Nothing skips the permission methods: the system passes the default
+`can`, but the Repo's own `can`, `row_access`, `column_access`, hooks and checks still apply. Its
+`user_id()` is `None`, so a rule on the user id must handle the system with `is_system()`. Do not
+switch to the system because of a value sent by a user, and do not pass what the system read
+straight to a user.
 
 ## 5. Registry and Context
 
@@ -351,8 +364,9 @@ let json = orders.to_json(&rows).await?;
 let items = orders.load(&recent, OrdersRepo::ITEMS).await?; // order id -> Vec<order_items::Model>
 ```
 
-- Soft-deleted rows are never read. Targets of associations go through their own Repo's Policy.
-- `to_json` returns only the columns the Policy lets this identity read.
+- Soft-deleted rows are never read. Targets of associations go through their own Repo's
+  permissions.
+- `to_json` returns only the columns `column_access` lets this identity read.
 - `get_detail(id)` reads one row with the `default_contain` associations.
 
 ## 7. Writing
@@ -367,8 +381,9 @@ let order = orders
     .await?;
 ```
 
-`save` inserts or updates, runs the Policy, `validate`, unique and reference checks and the hooks,
-and sets `created`, `modified` and the active flag. Errors are `RepoError`: `Validation(errors)`,
+`save` inserts or updates, checks the permissions, runs `before_save`, then `validate`, unique
+and reference checks on the values it will write, and `after_save`, and sets `created`,
+`modified` and the active flag. Errors are `RepoError`: `Validation(errors)`,
 `Forbidden`, `NotFound`, `Duplicate` and so on.
 
 Use `insert(am)` for a new row, including one with a caller-supplied key. Use
@@ -376,63 +391,62 @@ Use `insert(am)` for a new row, including one with a caller-supplied key. Use
 supply the same key. A different key returns `ManagedColumn`. A missing or out-of-scope
 row returns `NotFound`.
 
-Associations: `save` writes only the row itself. Children, join rows and the parent's belongsTo
-foreign key are written by operations the application calls, one at a time or several in one
-edit:
+Associations: `save` writes only the row itself. Children, join rows and a belongsTo foreign key
+are written by operations the application calls. Each operation runs in its own transaction; to
+run several as one, call them on the Repo of a transaction:
 
 ```rust
-use cakedome::repo::Child;
-
 let item = order_items::ActiveModel {
     name: Set("Pen".into()),
     seq: Set(1),
     ..Default::default()
 };
-let mut edit = orders
-    .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
+let tx = ctx.begin().await?;
+let in_tx = tx.repo::<OrdersRepo>();
+in_tx.has_many(OrdersRepo::ITEMS, order.id).insert(item).await?;
+in_tx
+    .belongs_to_many(OrdersRepo::TAGS, order.id)
+    .sync(vec![tag.id])
     .await?;
-let ids = edit
-    .has_many(OrdersRepo::ITEMS)
-    .append(vec![Child::Insert(item)])
-    .await?;
-edit.belongs_to_many(OrdersRepo::TAGS).sync(vec![tag.id]).await?;
-edit.has_many(OrdersRepo::ITEMS).reorder(ids).await?;
-let order = edit.finish().await?;
+tx.commit().await?;
 
 let tags = orders.belongs_to_many(OrdersRepo::TAGS, order.id);
 tags.detach(vec![tag.id]).await?;
 tags.attach(vec![tag.id]).await?;
 ```
 
+If a `?` returns early, the transaction is dropped and every operation in it is rolled back. If
+you catch an error and go on, decide yourself whether to commit what came before.
+
 | Kind | Handle | Operations |
 |---|---|---|
 | belongsTo | `belongs_to(A, id)` | `select(target)`, `clear()` |
-| hasOne | `has_one(A, id)` | `current()`, `insert(am)`, `update(changes)`, `set(am)`, `delete()`, `nullify()` |
-| hasMany | `has_many(A, id)` | `insert(am)`, `update(id, changes)`, `append(rows)` (`Child::Insert`, `Child::Update`), `delete(id)`, `delete_all()`, `nullify(id)`, `reorder(ids)` |
-| many-to-many | `belongs_to_many(A, id)` | `attach(ids)`, `detach(ids)`, `sync(ids)`, `update_join(target, changes)`, `reorder(targets)` |
+| hasOne | `has_one(A, id)` | `insert(am)`, `update(changes)`, `delete()`, `nullify()` |
+| hasMany | `has_many(A, id)` | `insert(am)`, `update(id, changes)`, `delete(id)`, `delete_all()`, `nullify(id)` |
+| many-to-many | `belongs_to_many(A, id)` | `attach(ids)`, `detach(ids)`, `detach_all()`, `sync(ids)`, `update_join(target, changes)` |
 
-- Rows an operation does not name are kept. `append(vec![])` changes nothing, and a child is
-  deleted only by `delete` or `delete_all`. `sync` deletes join rows only; the tags themselves are
-  kept.
+- Rows an operation does not name are kept. A child is deleted only by `delete` or `delete_all`.
+  `sync` deletes join rows only; the tags themselves are kept.
+- An operation on children or join rows needs only the parent's View: `can(View)` and the parent
+  within `row_access(View)`, otherwise `Forbidden` or `NotFound`. The parent is locked during the
+  operation but never written: its Edit, its save hooks and its `modified` are not involved. To
+  change the parent as well, call `update`, `save_if` or `touch` on it in the same transaction.
+- A rule such as "no items on a confirmed order" belongs to the application: check the order in
+  the item Repo's `before_save`, or in your service, since the order's hooks do not run.
 - cakedome sets the child's foreign key and the join row's two keys from the parent; setting them
   yourself is `ManagedColumn`. A child of another parent is `NotFound`, and a target that cannot be
   selected is `invalid_ref`.
-- Each child and join row is written through its own Repo, with its Policy, column permissions,
-  validation, hooks and observers. Editing the parent's associations needs Edit on the parent.
+- Each child and join row is written through its own Repo, with its permissions, column access,
+  validation, hooks and observers.
+- belongsTo `select` and `clear` update the row holding the foreign key, with its Edit permission
+  and column access, like `update`. The target row is not changed.
 - `nullify` keeps the child and sets its foreign key to NULL. If the column is not nullable, it is
   a `required` error; the child is not deleted instead.
-- `delete_all`, `sync` and `reorder` need every row of the parent to be visible to the user
-  (`Forbidden` otherwise). `reorder` takes every id exactly once (`duplicate`, `not_found`,
-  `incomplete`) and numbers the order column from 1.
-- A handle such as `orders.has_many(..)` runs each operation in its own transaction;
-  `.only_if(condition)` checks the parent first, like `edit_relations_if`.
-- `edit_relations(id)` locks the parent. `edit_relations_if(id, condition)` also checks a
-  condition on it once, after the permission checks (`Conflict` if it is false).
-  `edit.update(changes)` changes the parent's own columns. `finish` advances the parent's
-  `modified` once when only children or links changed, and commits. If an operation failed,
-  `finish` rolls the whole edit back, and so does dropping the edit without `finish`.
-- `insert_relations(am)` inserts a new parent and returns an edit that adds its first children and
-  links without Edit on the new row.
+- `delete_all`, `detach_all` and `sync` need every row of the parent to be visible to the user
+  (`Forbidden` otherwise, before anything is changed). `detach_all` also detaches join rows whose
+  target is soft-deleted or missing.
+- To change the order of children, update their order column yourself; the declared
+  `order_column` is still used as the default order when reading.
 
 Transactions and conditional saves:
 
@@ -448,14 +462,16 @@ tx.commit().await?;
 ```
 
 `save_if(am, condition)` updates a row only while the condition holds on it. It locks the row,
-runs the usual permission and scope checks, then checks the condition in the same transaction. A
-false condition is `Conflict`: nothing changes and no hook or observer runs. The condition can be
+runs the usual permission, `row_access` and column checks, then checks the condition in the same
+transaction, before `before_save`. A false condition is `Conflict`: nothing changes and no hook or
+observer runs. The condition can be
 a version column (`Column::Version.eq(read)`, with the next version set in `am`), the `modified`
 value read from the database, a business rule such as `Column::Status.eq("draft")`, or several of
 them with `Condition::all()`. `save` and `update` check no condition.
 
 For checks of your own, `find().lock_exclusive()` reads rows with `SELECT … FOR UPDATE` until the
-transaction ends (SQLite has no row lock).
+transaction ends (SQLite has no row lock). Use it, for example, to check a condition on the parent
+before changing its children without updating it.
 
 Dropping a `Transaction` without `commit` rolls back. Nested `begin` uses a savepoint.
 
@@ -465,7 +481,7 @@ passed to a hook to read or save inside that savepoint. If you open a savepoint 
 other work first and use the innermost transaction until you commit or roll it back.
 
 Direct queries through `ctx.conn()` bypass this lock. Await them separately from other work on
-the same transaction, including in hooks and Policies. If a save is cancelled while a direct query
+the same transaction, including in hooks and permission methods. If a save is cancelled while a direct query
 holds the connection, SeaORM can panic and return an open transaction to the pool.
 
 For PostgreSQL, we recommend this additional check when creating the pool. It closes a connection
@@ -497,28 +513,31 @@ Deleting:
 | `delete(id)` | sets the active flag to false | `NotDeletable` | deletes the row |
 | `purge(id)` | deletes the row (also when already deactivated) | deletes the row | deletes the row |
 
-Both check `can(Delete)`, the `scope`, `before_find` and `can_delete`, and run the delete hooks.
-They never change children or join rows: while a row of a registered hasMany, hasOne or
+Both check `can(Delete)`, `row_access(Delete)` and `before_find`, run `before_delete`, then check
+the references, delete and run `after_delete`. They never change children or join rows: while a row of a registered hasMany, hasOne or
 many-to-many still refers to the parent, they fail with `RepoError::Restricted(name)`. A soft
 delete counts the rows that are not soft-deleted, deactivated `Activatable` rows included; a hard
 delete and `purge` count soft-deleted rows too. Rows the user cannot see and rows outside a
 `filter` or `finder` count as well.
 
-To delete a parent with its children, release them first:
+To delete a parent with its children, release them first in the same transaction:
 
 ```rust
-let mut deletion = orders.begin_delete(order.id).await?;
-deletion.has_many(OrdersRepo::ITEMS).delete_all().await?;
-deletion.belongs_to_many(OrdersRepo::TAGS).detach_all().await?;
-deletion.finish().await?;
+let tx = ctx.begin().await?;
+let in_tx = tx.repo::<OrdersRepo>();
+in_tx.has_many(OrdersRepo::ITEMS, order.id).delete_all().await?;
+in_tx
+    .belongs_to_many(OrdersRepo::TAGS, order.id)
+    .detach_all()
+    .await?;
+in_tx.delete(order.id).await?;
+tx.commit().await?;
 ```
 
-`begin_delete` checks the parent's Delete permission (Edit is not needed), locks it and runs its
-`before_delete` once. A deletion can only delete children, set their foreign key to NULL
-(`nullify`) and detach every join row (`detach_all`, also those whose target is soft-deleted or
-missing), each with the permissions of the child or join Repo. `finish` checks the references
-again and deletes the parent. If anything fails, or the deletion is dropped without `finish`, the
-changes to the children are rolled back too. The tags themselves are kept.
+Each child and join row is deleted with the permissions and hooks of its own Repo. The parent's
+Delete permission and `before_delete` are checked at `in_tx.delete`, after the children are gone;
+if it is refused, dropping the transaction rolls the children back too. The tags themselves are
+kept.
 
 ## 8. Saving request data
 
@@ -552,21 +571,25 @@ of the body and pass it as the condition.
 
 `patch` converts one row. An association name in `data` is an `unknown` field error, and a body
 with `associated` is a `BadRequest`. Save the associations with the operations of
-[section 7](#7-writing), after the row or in the same `edit_relations`.
+[section 7](#7-writing), after the row and in the same transaction if they belong together. A
+JSON-specific change to the body is up to the application before `patch`; cakedome keeps the type
+conversion and the checks of the input.
 
-On updates, `save_patch` checks permissions (and `save_patch_if` its condition), then drops input
-values equal to the current row before running the rules. If the form sends only unchanged
-values, the rules still run, but there is no UPDATE, change to `modified`, or observer
-notification. In code, `save` honors an explicit `Set` even when the value is unchanged.
+A column the identity may not write is refused even when the hook would overwrite it:
+`read_only` for a read-only column and `unknown` for a hidden one. On updates, `save_patch` checks
+permissions (and `save_patch_if` its condition), then drops input values equal to the current
+row. If the form sends only unchanged values, nothing more runs: no `before_save`, validation,
+UPDATE, change to `modified`, or observer notification. In code, `save` honors an explicit `Set`
+even when the value is unchanged.
 
 `PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict { current }`,
 `Warnings(..)`, `BadRequest(..)` or `Repo(RepoError)`. `FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
-**When to reload the parent.** The row returned by `save_patch`, `edit.update` or `finish` is not
-read again after every hook has run. For example, if an item's `after_save` updates the order
-total in a separate write after `edit.update`, the order returned by `finish` can still carry the
+**When to reload a row.** The row returned by `save_patch` or `update` is not read again after
+every hook has run. For example, if an item's `after_save` updates the order total in a separate
+write after the order's `update` in the same transaction, the order it returned still carries the
 old total and `modified`. Using that timestamp as the condition of the next edit can cause a
 conflict even without another user editing the order.
 
@@ -579,23 +602,40 @@ If the application needs the latest values, reload the order after saving with
 | Hook | When |
 |---|---|
 | `before_find` | Before rows are read: add conditions and ordering |
-| `before_marshal`, `after_marshal` | Around the conversion of request data |
-| `validate` | Second-stage validation of every save (part of the rules stage) |
-| `warnings` | Warnings for saves from request data |
-| `before_rules`, `after_rules` | Around the rules stage (`validate`, reference and unique checks); `after_rules` may change the errors |
-| `before_save`, `after_save` | Around the write, inside the transaction |
-| `after_save_commit`, `after_delete_commit` | After the outermost transaction commits |
-| `before_delete`, `after_delete` | Around a delete or purge |
+| `before_save` | After the permission, row, column and condition checks, before validation: change the values to write, or refuse with `Err(RepoError::Forbidden)` |
+| `after_save` | After the write, inside the transaction, before the observers |
+| `before_delete` | After the row is found within `row_access(Delete)`, before the reference check: refuse with `Err(RepoError::Forbidden)` |
+| `after_delete` | After a delete or purge, inside the transaction, before the observers |
+
+`validate` (business rules on every save) and `warnings` (things a person should confirm, for
+saves from request data) are not hooks but run in the same order. A save runs:
+
+1. `can(Add)` or `can(Edit)`.
+2. For an update, the current row within `row_access(Edit)`, soft delete and `before_find`
+   (`NotFound` otherwise).
+3. `column_access` on the columns the caller writes, even if the value is unchanged.
+4. The condition of `save_if` and `save_patch_if` (`Conflict`).
+5. `before_save`.
+6. `validate`, reference and unique checks, on the values from `before_save` too.
+7. Warnings, on the values that passed validation.
+8. The write, with `created`, `modified` and the key set by cakedome.
+9. `after_save` and the observers.
+
+Values `before_save` sets are not checked against `column_access`, so it can fill a read-only
+column such as the user who made the change. Take such values from the authenticated identity,
+never from another input column. Changing the primary key of an update, a managed column, or the
+child's foreign key and the join row's keys an association operation set is a `ManagedColumn`.
+An update without a column to write runs none of steps 5 to 9. When a save is tried again after
+a validation error or with accepted Warnings, `before_save` runs again, so keep it free of side
+effects outside the database.
 
 **Hooks and association operations.** Saving a row runs only its own hooks. An association
-operation runs the hooks and observers of each child or join row it writes, not the parent's
-`before_save` and `after_save`. When only children or links changed, `finish` advances the
-parent's `modified` like `touch`, without the parent's save hooks and observers. `edit.update`
-and the belongsTo operations write the parent itself and run its hooks. `begin_delete` runs the
-parent's `before_delete` at the start and its `after_delete` at `finish`.
+operation runs the hooks and observers of each child or join row it writes, never the parent's.
 
-An update without a column to write (only the primary key) is not written, even if
-`before_rules` sets a value.
+**After the commit.** cakedome runs no hook after a commit. Send mail and other notifications
+from the application after the outermost transaction commits. A failed notification cannot undo
+a committed save. Record changes that must roll back with the save, such as an audit trail, in an
+observer.
 
 Observers run for every entity's saves and deletes, inside the transaction:
 
@@ -644,7 +684,7 @@ default.
 
 ## 11. Values on the Context
 
-Give Policies and hooks values that are not about who is asking:
+Give permission methods and hooks values that are not about who is asking:
 
 ```rust
 struct RequestInfo {
@@ -656,8 +696,7 @@ let ctx = Context::new(identity, db, AuthzMark::default(), registry)
 let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 ```
 
-Values are inherited by transactions and after-commit hooks. Set them when you create the
-Context.
+Values are inherited by transactions. Set them when you create the Context.
 
 ## 12. Building layers
 

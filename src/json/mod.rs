@@ -5,7 +5,6 @@
 mod contain;
 mod target;
 
-use crate::repo::GuardedRepo;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -30,7 +29,6 @@ pub const LABEL_KEY: &str = "_label";
 /// The key of the join table row on target rows of a many-to-many.
 pub const JOIN_DATA_KEY: &str = "_joinData";
 
-pub(crate) use contain::default_tree;
 pub(crate) use contain::loaded_to_json;
 pub use contain::{ContainNode, ContainTree};
 pub use contain::{default_contain_tree, trace};
@@ -64,12 +62,12 @@ pub(crate) trait JsonTarget: Send + Sync {
 /// Columns without `read_where` are absent and readable in every row. The conditions are SQL, so
 /// one query per such column runs for all displayed ids (no N+1), and none for entities without
 /// `read_where`. Columns not readable at table level are not queried.
-pub struct Readability<R: GuardedRepo> {
+pub struct Readability<R: Repo> {
     access: Arc<ColumnAccess<R::Entity>>,
     scoped: HashMap<&'static str, HashSet<Key<R>>>,
 }
 
-impl<R: GuardedRepo> Readability<R> {
+impl<R: Repo> Readability<R> {
     /// Whether the column is readable in row `id`, by the row-level condition only.
     fn row_readable(&self, column: &str, id: &Key<R>) -> bool {
         self.scoped.get(column).is_none_or(|ids| ids.contains(id))
@@ -81,7 +79,7 @@ impl<R: GuardedRepo> Readability<R> {
 }
 
 /// The JSON conversion for Repo `R`, used from outside only as `dyn JsonTarget`.
-pub struct JsonFor<R: GuardedRepo> {
+pub struct JsonFor<R: Repo> {
     pub(crate) repo: Arc<R>,
 }
 
@@ -95,7 +93,7 @@ fn label_string(value: &Json) -> String {
 
 impl<R, E> JsonFor<R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     /// Creates one from the Repo `R` held by the registry.
@@ -117,11 +115,11 @@ where
             .ok_or_else(|| RepoError::NotRegistered(<R as Repo>::repo_name().to_string()))
     }
 
-    /// Resolves column access (`TablePolicy::columns`) for `models` and reads, per column with
+    /// Resolves column access (`Repo::column_access`) for `models` and reads, per column with
     /// `read_where`, the ids of the rows that can read it.
     ///
-    /// One query `primary key IN (ids) AND read_where` runs per column, without Policy as the rows
-    /// are already readable. No DB read when no column has `read_where`.
+    /// One query `primary key IN (ids) AND read_where` runs per column, without permissions as the
+    /// rows are already readable. No DB read when no column has `read_where`.
     pub async fn row_readability(
         &self,
         ctx: &Context,
@@ -138,7 +136,7 @@ where
         meta: &EntityMeta,
         ids: Vec<Key<R>>,
     ) -> Result<Readability<R>, RepoError> {
-        let access = resolve::columns(ctx, &*self.repo).await?;
+        let access = resolve::column_access(ctx, &*self.repo).await?;
         let mut scoped: Vec<(&'static str, Condition)> = Vec::new();
         for f in &meta.fields {
             if !access.can_read_named(f.name) {
@@ -269,7 +267,7 @@ where
     }
 
     /// Attaches the join table row of each many-to-many target as `_joinData`, in the join Repo's
-    /// `data_json` shape (its `columns` Policy applies). Rows read without a join are skipped.
+    /// `data_json` shape (its `column_access` applies). Rows read without a join are skipped.
     async fn attach_join_data(
         ctx: &Context,
         rows: &[&Loaded<E::Model>],
@@ -373,7 +371,7 @@ pub(crate) fn lookup_value(kind: &FieldKind, value: &Json) -> Option<Value> {
 #[async_trait]
 impl<R, E> JsonTarget for JsonFor<R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     async fn related_json(
@@ -436,7 +434,7 @@ where
 
 impl<R, E> JsonFor<R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     pub(crate) async fn models_json(
@@ -466,8 +464,8 @@ where
     /// Returns the id of the first row whose `column` equals `value`, used by `RefBy`.
     ///
     /// `None` if `can(View)` is false, the column is missing or the value does not fit the column
-    /// type. Goes through `RepoHandle::find()`, so scope and soft delete apply, and only active
-    /// rows for Activatable, in `default_order`.
+    /// type. Goes through `RepoHandle::find()`, so `row_access` and soft delete apply, and only
+    /// active rows for Activatable, in `default_order`.
     pub(crate) async fn lookup_id(
         &self,
         ctx: &Context,
@@ -503,7 +501,7 @@ where
     }
 }
 
-pub(crate) fn json_join_of<'a, J: GuardedRepo>(
+pub(crate) fn json_join_of<'a, J: Repo>(
     ctx: &'a Context,
     models: &'a [&'a (dyn Any + Send + Sync)],
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Json>, RepoError>> + Send + 'a>>

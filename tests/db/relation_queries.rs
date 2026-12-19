@@ -7,7 +7,7 @@ use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
     Loadable, ManyToManyOf, RelationInfo,
 };
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::policy::{Action, BasicIdentity};
 use cakedome::registry::{EntityMeta, Registry, RepoConfig};
 use cakedome::repo::{FindOptions, FindQuery, Repo, RepoError};
 use cakedome::{Context, RepoHandle};
@@ -29,7 +29,7 @@ const ALL: &[&str] = &[
     "entity.master_tags.*",
 ];
 
-/// Items named "secret" are hidden by the scope; `before_find` drops those named "bf_hidden" and
+/// Items named "secret" are hidden by `row_access`; `before_find` drops those named "bf_hidden" and
 /// logs `primary`.
 struct ItemsRepo {
     log: Log,
@@ -58,34 +58,25 @@ impl Repo for ItemsRepo {
         query.filter(order_items::Column::Name.ne("bf_hidden"));
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for ItemsRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(order_items::Column::Name.ne("secret")))
     }
 }
 
-impl EntityPolicy for ItemsRepo {}
-
-/// Tags with code "hidden" are hidden by the scope.
+/// Tags with code "hidden" are hidden by `row_access`.
 struct TagsRepo;
 
+#[async_trait]
 impl Repo for TagsRepo {
     type Entity = master_tags::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for TagsRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(master_tags::Column::Code.ne("hidden")))
     }
 }
 
-impl EntityPolicy for TagsRepo {}
-
-/// Links with seq 9 are hidden by the scope; `before_find` logs `primary`.
+/// Links with seq 9 are hidden by `row_access`; `before_find` logs `primary`.
 struct LinksRepo {
     log: Log,
 }
@@ -104,32 +95,23 @@ impl Repo for LinksRepo {
         self.log.push(format!("links:{primary}"));
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for LinksRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(setting_order_tags::Column::Seq.ne(9)))
     }
 }
 
-impl EntityPolicy for LinksRepo {}
-
-/// Notes with body "secret" are hidden by the scope.
+/// Notes with body "secret" are hidden by `row_access`.
 struct NotesRepo;
 
+#[async_trait]
 impl Repo for NotesRepo {
     type Entity = customer_notes::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for NotesRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customer_notes::Column::Body.ne("secret")))
     }
 }
-
-impl EntityPolicy for NotesRepo {}
 
 struct CustomersRepo;
 
@@ -151,9 +133,6 @@ impl Repo for CustomersRepo {
             .association(Self::ACCOUNT_NOTES)
     }
 }
-
-impl TablePolicy for CustomersRepo {}
-impl EntityPolicy for CustomersRepo {}
 
 fn not_done() -> Condition {
     Condition::all().add(order_items::Column::Name.ne("done"))
@@ -201,11 +180,7 @@ impl Repo for OrdersRepo {
     }
 }
 
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
-
-/// An association kind of the application's own: it delegates to a hasMany but does not implement
-/// `matching_condition_unchecked`.
+/// An association kind of the application's own: it delegates to a hasMany.
 #[derive(Clone, Copy, Debug)]
 struct CustomItems(HasManyOf<OrdersRepo, ItemsRepo>);
 
@@ -275,6 +250,10 @@ struct Setup {
 }
 
 fn setup(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
+    setup_as(db, identity(patterns))
+}
+
+fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
     let log = Log::default();
     let mut r: Registry = registry();
     r.add(TagsRepo).conventions();
@@ -285,7 +264,7 @@ fn setup(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
     r.add(OrdersRepo);
     r.verify();
     Setup {
-        ctx: context(db, identity(patterns), r),
+        ctx: context(db, identity, r),
         log,
     }
 }
@@ -490,7 +469,7 @@ async fn has_where_adds_to_the_registered_conditions() {
     );
     assert_eq!(items_done, ["done_only"]);
     assert_eq!(pending_a, ["two_visible"]);
-    assert!(hidden.is_empty(), "the target scope still applies");
+    assert!(hidden.is_empty(), "the target row_access still applies");
 }
 
 #[tokio::test]
@@ -744,7 +723,7 @@ async fn an_empty_table_gives_no_rows() {
 }
 
 #[tokio::test]
-async fn unchecked_reads_children_the_policy_hides_but_keeps_the_other_conditions() {
+async fn the_system_reads_children_within_row_access_and_the_other_conditions() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let secret = insert_order(&db, c.id, "secret_only").await;
@@ -755,8 +734,8 @@ async fn unchecked_reads_children_the_policy_hides_but_keeps_the_other_condition
     insert_item(&db, hooked.id, "bf_hidden", true, None).await;
     let done = insert_order(&db, c.id, "done_only").await;
     insert_item(&db, done.id, "done", true, None).await;
-    let s = setup(&db, &[]);
-    let repo = || s.ctx.repo::<OrdersRepo>().unchecked();
+    let s = setup_as(&db, BasicIdentity::system());
+    let repo = || s.ctx.repo::<OrdersRepo>();
 
     let has = orders_matching(repo(), |f| f.has(OrdersRepo::PENDING))
         .await
@@ -765,16 +744,15 @@ async fn unchecked_reads_children_the_policy_hides_but_keeps_the_other_condition
         .await
         .unwrap();
 
+    assert!(has.is_empty(), "{has:?}");
     assert_eq!(
-        has,
-        ["secret_only"],
-        "scope skipped; soft delete, before_find and filter kept"
+        missing,
+        ["bf_only", "deleted_only", "done_only", "secret_only"]
     );
-    assert_eq!(missing, ["bf_only", "deleted_only", "done_only"]);
 }
 
 #[tokio::test]
-async fn unchecked_gives_the_checked_result_when_the_policy_allows_every_row() {
+async fn the_system_gets_the_users_result_with_every_default_permission() {
     let db = db().await;
     let alive = insert_customer(&db, "alive", true).await;
     let gone = insert_customer(&db, "gone", false).await;
@@ -785,88 +763,83 @@ async fn unchecked_gives_the_checked_result_when_the_policy_allows_every_row() {
     let empty = insert_order(&db, gone.id, "empty").await;
     insert_item(&db, empty.id, "gone", false, None).await;
     let s = setup(&db, ALL);
-    let checked = || s.ctx.repo::<OrdersRepo>();
-    let unchecked = || s.ctx.repo::<OrdersRepo>().unchecked();
+    let sys = setup_as(&db, BasicIdentity::system());
+    let user = || s.ctx.repo::<OrdersRepo>();
+    let system = || sys.ctx.repo::<OrdersRepo>();
 
     async fn compare<A: Loadable<OrdersRepo> + Association + Copy>(
-        checked: RepoHandle<'_, OrdersRepo>,
-        unchecked: RepoHandle<'_, OrdersRepo>,
+        user: RepoHandle<'_, OrdersRepo>,
+        system: RepoHandle<'_, OrdersRepo>,
         association: A,
         condition: Condition,
     ) {
         let name = association.name();
-        for (c, u) in [
+        for (u, s) in [
+            (user.find().has(association), system.find().has(association)),
             (
-                checked.find().has(association),
-                unchecked.find().has(association),
+                user.find().doesnt_have(association),
+                system.find().doesnt_have(association),
             ),
             (
-                checked.find().doesnt_have(association),
-                unchecked.find().doesnt_have(association),
-            ),
-            (
-                checked.find().has_where(association, condition.clone()),
-                unchecked.find().has_where(association, condition.clone()),
+                user.find().has_where(association, condition.clone()),
+                system.find().has_where(association, condition.clone()),
             ),
         ] {
-            let c = titles(&c.all().await.unwrap());
             let u = titles(&u.all().await.unwrap());
-            assert_eq!(c, u, "{name}");
+            let s = titles(&s.all().await.unwrap());
+            assert_eq!(u, s, "{name}");
         }
     }
 
     let item_a = Condition::all().add(order_items::Column::Name.eq("a"));
-    compare(checked(), unchecked(), OrdersRepo::ITEMS, item_a.clone()).await;
-    compare(checked(), unchecked(), OrdersRepo::FIRST_ITEM, item_a).await;
+    compare(user(), system(), OrdersRepo::ITEMS, item_a.clone()).await;
+    compare(user(), system(), OrdersRepo::FIRST_ITEM, item_a).await;
     compare(
-        checked(),
-        unchecked(),
+        user(),
+        system(),
         OrdersRepo::CUSTOMER,
         Condition::all().add(customers::Column::Name.eq("alive")),
     )
     .await;
-    s.log.take();
+    sys.log.take();
     compare(
-        checked(),
-        unchecked(),
+        user(),
+        system(),
         OrdersRepo::TAGS,
         Condition::all().add(master_tags::Column::Code.eq("t1")),
     )
     .await;
 
-    let log = s.log.take();
+    let log = sys.log.take();
     assert!(!log.is_empty());
     assert!(
         log.iter().all(|l| l == "links:false"),
         "the join table is read as an association target: {log:?}"
     );
-    unchecked()
-        .find()
-        .has(OrdersRepo::ITEMS)
-        .all()
-        .await
-        .unwrap();
-    assert_eq!(s.log.take(), ["items:false"]);
+    system().find().has(OrdersRepo::ITEMS).all().await.unwrap();
+    assert_eq!(sys.log.take(), ["items:false"]);
 }
 
 #[tokio::test]
-async fn unchecked_needs_unchecked_matching_from_an_association_kind_of_the_app() {
+async fn an_association_kind_of_the_app_matches_for_the_system_too() {
     let db = db().await;
     insert_table(&db).await;
     let s = setup(&db, ALL);
+    let sys = setup_as(&db, BasicIdentity::system());
 
-    let checked = orders_matching(s.ctx.repo(), |f| f.has(CustomItems(OrdersRepo::ITEMS)))
+    let user = orders_matching(s.ctx.repo(), |f| f.has(CustomItems(OrdersRepo::ITEMS)))
         .await
         .unwrap();
-    let unchecked = s
-        .ctx
-        .repo::<OrdersRepo>()
-        .unchecked()
-        .find()
-        .doesnt_have(CustomItems(OrdersRepo::ITEMS))
-        .all()
-        .await;
+    let system = orders_matching(sys.ctx.repo(), |f| f.has(CustomItems(OrdersRepo::ITEMS)))
+        .await
+        .unwrap();
+    let missing = orders_matching(sys.ctx.repo(), |f| {
+        f.doesnt_have(CustomItems(OrdersRepo::ITEMS))
+    })
+    .await
+    .unwrap();
 
-    assert_eq!(checked, ["done_only", "two_visible"]);
-    assert!(matches!(unchecked, Err(RepoError::Db(_))), "{unchecked:?}");
+    assert_eq!(user, ["done_only", "two_visible"]);
+    assert_eq!(system, user);
+    assert_eq!(missing, ["deleted_only", "none", "secret_only"]);
 }

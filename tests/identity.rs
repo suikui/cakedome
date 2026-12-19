@@ -8,9 +8,7 @@ use cakedome::Context;
 use cakedome::DefaultRepo;
 use cakedome::defaults::{CurrentUserId, DynamicDefault};
 use cakedome::key::RowId;
-use cakedome::policy::{
-    Action, AuthzMark, BasicIdentity, EntityPolicy, Identity, PermissionSet, TablePolicy,
-};
+use cakedome::policy::{Action, AuthzMark, BasicIdentity, Identity, PermissionSet};
 use cakedome::registry::Registry;
 use cakedome::repo::{Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
@@ -239,13 +237,11 @@ mod docs {
 
 struct DepartmentDocs;
 
+#[async_trait]
 impl Repo for DepartmentDocs {
     type Entity = docs::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for DepartmentDocs {
-    async fn scope(&self, ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(match ctx.identity().downcast_ref::<AppUser>() {
             Some(user) => {
                 Condition::all().add(docs::Column::Department.eq(user.department.as_str()))
@@ -256,8 +252,6 @@ impl TablePolicy for DepartmentDocs {
     }
 }
 
-impl EntityPolicy for DepartmentDocs {}
-
 fn sql(condition: Condition) -> String {
     docs::Entity::find()
         .filter(condition)
@@ -266,21 +260,24 @@ fn sql(condition: Condition) -> String {
 }
 
 #[tokio::test]
-async fn scope_can_use_fields_of_the_application_identity() {
+async fn row_access_can_use_fields_of_the_application_identity() {
     let user = context(alice());
     assert_eq!(
-        sql(DepartmentDocs.scope(&user, Action::View).await.unwrap()),
+        sql(DepartmentDocs
+            .row_access(&user, Action::View)
+            .await
+            .unwrap()),
         "SELECT `docs`.`id`, `docs`.`department` FROM `docs` WHERE `docs`.`department` = 'sales'"
     );
     assert_eq!(
         sql(DepartmentDocs
-            .scope(&context(BasicIdentity::system()), Action::View)
+            .row_access(&context(BasicIdentity::system()), Action::View)
             .await
             .unwrap()),
         "SELECT `docs`.`id`, `docs`.`department` FROM `docs` WHERE TRUE"
     );
     let _ = DefaultRepo::<docs::Entity>::new()
-        .scope(&user, Action::View)
+        .row_access(&user, Action::View)
         .await
         .unwrap();
 }

@@ -7,9 +7,8 @@ use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{Child, DefaultRepo, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use cakedome::validate::{ValidationInput, Warning};
 use std::sync::{Arc, Mutex};
 
@@ -74,20 +73,7 @@ impl Repo for Customers {
         self.log.push(format!("customers:after_save:{mode:?}"));
         Ok(())
     }
-
-    async fn after_save_commit(
-        &self,
-        _ctx: &Context,
-        _model: &customers::Model,
-        _mode: WriteMode,
-    ) -> Result<(), RepoError> {
-        self.log.push("customers:commit");
-        Ok(())
-    }
 }
-
-impl TablePolicy for Customers {}
-impl EntityPolicy for Customers {}
 
 /// Logs its hooks; `after_save` also logs the names of the order's active items it can read.
 struct Orders {
@@ -118,19 +104,6 @@ impl Repo for Orders {
             .association(Self::TAGS)
     }
 
-    async fn before_rules(
-        &self,
-        _ctx: &Context,
-        am: &mut orders::ActiveModel,
-        _mode: WriteMode,
-        _before: Option<&orders::Model>,
-    ) -> Result<(), RepoError> {
-        if let Some(id) = self.setup.customer_in_rules {
-            am.customer_id = Set(id);
-        }
-        Ok(())
-    }
-
     async fn warnings(
         &self,
         _ctx: &Context,
@@ -156,6 +129,9 @@ impl Repo for Orders {
         _before: Option<&orders::Model>,
     ) -> Result<(), RepoError> {
         self.log.push(format!("orders:before_save:{mode:?}"));
+        if let Some(id) = self.setup.customer_from_hook {
+            am.customer_id = Set(id);
+        }
         if self.setup.unset_title {
             am.title = NotSet;
         } else if let Some(title) = self.setup.retitle {
@@ -188,20 +164,7 @@ impl Repo for Orders {
         }
         Ok(())
     }
-
-    async fn after_save_commit(
-        &self,
-        _ctx: &Context,
-        _model: &orders::Model,
-        _mode: WriteMode,
-    ) -> Result<(), RepoError> {
-        self.log.push("orders:commit");
-        Ok(())
-    }
 }
-
-impl TablePolicy for Orders {}
-impl EntityPolicy for Orders {}
 
 /// Logs its hooks with the item name; refuses the name "bad".
 struct Items {
@@ -245,20 +208,7 @@ impl Repo for Items {
             .push(format!("items:after_save:{mode:?}:{}", model.name));
         Ok(())
     }
-
-    async fn after_save_commit(
-        &self,
-        _ctx: &Context,
-        model: &order_items::Model,
-        _mode: WriteMode,
-    ) -> Result<(), RepoError> {
-        self.log.push(format!("items:commit:{}", model.name));
-        Ok(())
-    }
 }
-
-impl TablePolicy for Items {}
-impl EntityPolicy for Items {}
 
 struct Observed {
     log: Log,
@@ -279,7 +229,7 @@ impl ChangeObserver for Observed {
 
 #[derive(Default)]
 struct Setup {
-    customer_in_rules: Option<i64>,
+    customer_from_hook: Option<i64>,
     unset_title: bool,
     retitle: Option<&'static str>,
     fail_after_save: bool,
@@ -410,7 +360,7 @@ async fn order_with_items(
 }
 
 #[tokio::test]
-async fn unchanged_patch_ignores_values_added_by_rules_without_associations() {
+async fn unchanged_patch_ignores_values_added_by_before_save() {
     let mut db = db().await;
     let (c, o, _) = order_with_items(&db, &[]).await;
     let other = insert_customer(&db, "other", true).await;
@@ -418,7 +368,7 @@ async fn unchanged_patch_ignores_values_added_by_rules_without_associations() {
     let (ctx, log, _) = hooked_context(
         &db,
         Setup {
-            customer_in_rules: Some(other.id),
+            customer_from_hook: Some(other.id),
             ..Setup::default()
         },
     );
@@ -516,7 +466,7 @@ async fn saving_only_the_order_keeps_its_items_and_runs_no_item_hooks() {
 }
 
 #[tokio::test]
-async fn association_operations_run_no_order_save_hooks_and_touch_it() {
+async fn association_operations_run_no_order_save_hooks_and_do_not_write_it() {
     let db = db().await;
     let (_, o, items) = order_with_items(&db, &["a", "b"]).await;
     let tag = insert_tag(&db, "t1", true).await;
@@ -531,17 +481,13 @@ async fn association_operations_run_no_order_save_hooks_and_touch_it() {
         .sync(vec![])
         .await
         .unwrap();
-    let mut edit = repo.edit_relations(o.id).await.unwrap();
-    let mut item_rows = edit.has_many(Orders::ITEMS);
+    let item_rows = repo.has_many(Orders::ITEMS, o.id);
     item_rows.delete(items[1].id).await.unwrap();
     item_rows
-        .append(vec![
-            Child::Update(items[0].id, renamed_item(items[0].id, "a2")),
-            Child::Insert(new_item("c")),
-        ])
+        .update(items[0].id, renamed_item(items[0].id, "a2"))
         .await
         .unwrap();
-    edit.finish().await.unwrap();
+    item_rows.insert(new_item("c")).await.unwrap();
 
     let entries = log.take();
     assert!(
@@ -552,5 +498,5 @@ async fn association_operations_run_no_order_save_hooks_and_touch_it() {
     assert!(entries.contains(&"items:after_save:Edit:a2".to_string()));
     assert!(stamps.lock().unwrap().is_empty());
     assert_eq!(item_names(&db, o.id).await, ["a2", "c"]);
-    assert!(raw_order(&db, o.id).await.modified > past());
+    assert_eq!(raw_order(&db, o.id).await, o);
 }

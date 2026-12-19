@@ -2,7 +2,7 @@
 
 use sea_orm::{ColumnTrait, DbErr, ModelTrait, Value};
 
-use super::{FindWith, GuardedRepo, Loaded, RepoError};
+use super::{FindWith, Loaded, Repo, RepoError};
 use crate::association::{ModelOf, primary_column};
 
 /// Pages of rows in ascending primary key order (keyset paging), created by
@@ -17,7 +17,7 @@ use crate::association::{ModelOf, primary_column};
 ///     // ...
 /// }
 /// ```
-pub struct Chunks<'c, R: GuardedRepo> {
+pub struct Chunks<'c, R: Repo> {
     query: FindWith<'c, R>,
     size: u64,
     /// Primary key of the last row read.
@@ -25,7 +25,7 @@ pub struct Chunks<'c, R: GuardedRepo> {
     done: bool,
 }
 
-impl<'c, R: GuardedRepo> Chunks<'c, R> {
+impl<'c, R: Repo> Chunks<'c, R> {
     pub(super) fn new(mut query: FindWith<'c, R>, size: u64) -> Result<Self, RepoError> {
         if size == 0 {
             return Err(invalid("the page size must be greater than 0"));

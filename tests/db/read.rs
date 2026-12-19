@@ -1,8 +1,8 @@
-//! Conditions always applied on read (permission, soft delete, scope), and `Find` order/count.
+//! Conditions always applied on read (permission, soft delete, row_access), and `Find` order/count.
 
 use crate::common::Conventions;
 use cakedome::Context;
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::policy::Action;
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
@@ -26,18 +26,14 @@ fn names(rows: &[customers::Model]) -> Vec<&str> {
 
 struct ScopedCustomers;
 
+#[async_trait]
 impl Repo for ScopedCustomers {
     type Entity = customers::Entity;
-}
 
-#[async_trait]
-impl TablePolicy for ScopedCustomers {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customers::Column::Name.starts_with("a")))
     }
 }
-
-impl EntityPolicy for ScopedCustomers {}
 
 #[tokio::test]
 async fn find_requires_view_permission() {
@@ -92,7 +88,7 @@ async fn soft_deleted_rows_are_not_read() {
 }
 
 #[tokio::test]
-async fn scope_applies_to_find_count_and_get() {
+async fn row_access_applies_to_find_count_and_get() {
     let db = db().await;
     let apple = insert_customer(&db, "apple", true).await;
     let banana = insert_customer(&db, "banana", true).await;
@@ -109,7 +105,7 @@ async fn scope_applies_to_find_count_and_get() {
 }
 
 #[tokio::test]
-async fn caller_or_condition_cannot_escape_the_scope() {
+async fn caller_or_condition_cannot_escape_row_access() {
     let db = db().await;
     insert_customer(&db, "apple", true).await;
     insert_customer(&db, "banana", true).await;

@@ -32,6 +32,8 @@ mod edge_cases;
 mod extensions;
 #[path = "../db/hidden_columns.rs"]
 mod hidden_columns;
+#[path = "../db/hook_integrity.rs"]
+mod hook_integrity;
 #[path = "../db/hooks.rs"]
 mod hooks;
 #[path = "../db/isolation.rs"]
@@ -64,6 +66,8 @@ mod relation_edit;
 mod relation_links;
 #[path = "../db/relation_order.rs"]
 mod relation_order;
+#[path = "../db/relation_parent.rs"]
+mod relation_parent;
 #[path = "../db/relation_queries.rs"]
 mod relation_queries;
 #[path = "../db/relation_sets.rs"]
@@ -78,10 +82,14 @@ mod repo_config;
 mod row_lock;
 #[path = "../db/save_if.rs"]
 mod save_if;
+#[path = "../db/save_order.rs"]
+mod save_order;
 #[path = "../db/schema.rs"]
 mod schema;
 #[path = "../db/string_keys.rs"]
 mod string_keys;
+#[path = "../db/system.rs"]
+mod system;
 #[path = "../db/target_ops.rs"]
 mod target_ops;
 #[path = "../db/transactions.rs"]

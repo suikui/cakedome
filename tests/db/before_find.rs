@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{Child, DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::policy::Action;
+use cakedome::registry::{Registry, RepoConfig};
+use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Values;
@@ -20,7 +20,9 @@ use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{
+    Log, context, db, identity, insert_customer, insert_tag, past, system_context,
+};
 
 /// Hides customers named `hidden_*`, recording each operation. `OnlyName` narrows to that name.
 struct Hiding {
@@ -53,9 +55,6 @@ impl Repo for Hiding {
     }
 }
 
-impl TablePolicy for Hiding {}
-impl EntityPolicy for Hiding {}
-
 /// Reads the same Entity inside `before_find`.
 struct Looping;
 
@@ -75,13 +74,15 @@ impl Repo for Looping {
     }
 }
 
-impl TablePolicy for Looping {}
-impl EntityPolicy for Looping {}
+fn hiding_registry(log: &Log) -> Registry {
+    let mut r = registry();
+    r.add(Hiding { log: log.clone() }).conventions();
+    r
+}
 
 fn hiding(db: &DatabaseConnection) -> (Context, Log) {
     let log = Log::default();
-    let mut r = registry();
-    r.add(Hiding { log: log.clone() }).conventions();
+    let r = hiding_registry(&log);
     (context(db, identity(&["entity.customers.*"]), r), log)
 }
 
@@ -90,7 +91,7 @@ fn names(rows: &[customers::Model]) -> Vec<&str> {
 }
 
 #[tokio::test]
-async fn before_find_applies_to_all_count_and_get_even_unchecked() {
+async fn before_find_applies_to_all_count_and_get_also_for_the_system() {
     let db = db().await;
     insert_customer(&db, "shown", true).await;
     let hidden = insert_customer(&db, "hidden_a", true).await;
@@ -101,8 +102,12 @@ async fn before_find_applies_to_all_count_and_get_even_unchecked() {
     assert_eq!(repo.find().count().await.unwrap(), 1);
     let res = repo.get(hidden.id).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
-    let unchecked = ctx.repo::<Hiding>().unchecked();
-    assert_eq!(names(&unchecked.find().all().await.unwrap()), ["shown"]);
+    let system = system_context(&db, hiding_registry(&Log::default()));
+    let repo = system.repo::<Hiding>();
+    assert_eq!(names(&repo.find().all().await.unwrap()), ["shown"]);
+    assert_eq!(repo.find().count().await.unwrap(), 1);
+    let res = repo.get(hidden.id).await;
+    assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
 }
 
 #[tokio::test]
@@ -187,7 +192,6 @@ impl Repo for BfCustomers {
         self.calls.lock().unwrap().push((query.action(), primary));
         let off = ctx
             .repo::<DefaultRepo<master_tags::Entity>>()
-            .unchecked()
             .find()
             .filter(master_tags::Column::Code.eq("off"))
             .count()
@@ -201,9 +205,6 @@ impl Repo for BfCustomers {
         Ok(())
     }
 }
-
-impl TablePolicy for BfCustomers {}
-impl EntityPolicy for BfCustomers {}
 
 /// Hides items whose name ends with "hidden".
 struct BfItems;
@@ -224,9 +225,6 @@ impl Repo for BfItems {
     }
 }
 
-impl TablePolicy for BfItems {}
-impl EntityPolicy for BfItems {}
-
 struct BfOrders;
 
 impl BfOrders {
@@ -244,9 +242,6 @@ impl Repo for BfOrders {
             .association(Self::ITEMS)
     }
 }
-
-impl TablePolicy for BfOrders {}
-impl EntityPolicy for BfOrders {}
 
 /// Hides tags whose code ends with "hidden".
 struct BfTags;
@@ -267,9 +262,6 @@ impl Repo for BfTags {
     }
 }
 
-impl TablePolicy for BfTags {}
-impl EntityPolicy for BfTags {}
-
 /// Orders ascending through `Order::Field`, which `FindQuery::order_by` treats as ascending.
 struct FieldOrdered;
 
@@ -288,9 +280,6 @@ impl Repo for FieldOrdered {
         Ok(())
     }
 }
-
-impl TablePolicy for FieldOrdered {}
-impl EntityPolicy for FieldOrdered {}
 
 const BF_ALL: &[&str] = &[
     "entity.customers.*",
@@ -616,9 +605,6 @@ impl Repo for OptOrders {
     }
 }
 
-impl TablePolicy for OptOrders {}
-impl EntityPolicy for OptOrders {}
-
 /// Hides every item if an `OnlyTitle` reaches it.
 struct OptItems;
 
@@ -639,9 +625,6 @@ impl Repo for OptItems {
         Ok(())
     }
 }
-
-impl TablePolicy for OptItems {}
-impl EntityPolicy for OptItems {}
 
 fn opt_context(db: &DatabaseConnection) -> Context {
     let mut r = registry();
@@ -724,9 +707,6 @@ async fn save_patch_reads_the_row_with_the_handle_options() {
     assert_eq!(saved.unwrap().title, "x");
 }
 
-// The original title matches before the update. Adding an item must not cause
-// a second lookup of the renamed order with the old title filter.
-
 #[tokio::test]
 async fn a_direct_delete_is_restricted_and_deleting_the_children_stops_at_a_hidden_one() {
     let db = db().await;
@@ -748,9 +728,7 @@ async fn a_direct_delete_is_restricted_and_deleting_the_children_stops_at_a_hidd
     let orders = ctx.repo::<BfOrders>();
 
     let deleted = orders.delete(o.id).await;
-    let mut deletion = orders.begin_delete(o.id).await.unwrap();
-    let cleared = deletion.has_many(BfOrders::ITEMS).delete_all().await;
-    drop(deletion);
+    let cleared = orders.has_many(BfOrders::ITEMS, o.id).delete_all().await;
 
     assert!(
         matches!(&deleted, Err(RepoError::Restricted(name)) if name == "items"),
@@ -761,13 +739,15 @@ async fn a_direct_delete_is_restricted_and_deleting_the_children_stops_at_a_hidd
         assert!(is_active(id).await, "item {id} is kept");
     }
 
-    let mut deletion = orders.begin_delete(plain.id).await.unwrap();
-    deletion
-        .has_many(BfOrders::ITEMS)
+    let tx = ctx.begin().await.unwrap();
+    let in_tx = tx.repo::<BfOrders>();
+    in_tx
+        .has_many(BfOrders::ITEMS, plain.id)
         .delete_all()
         .await
         .unwrap();
-    deletion.finish().await.unwrap();
+    in_tx.delete(plain.id).await.unwrap();
+    tx.commit().await.unwrap();
     assert!(!is_active(only_shown.id).await);
 }
 
@@ -794,7 +774,6 @@ async fn association_operations_read_the_parent_with_the_handle_options() {
             .belongs_to_many(OptOrders::TAGS, o.id)
             .sync(vec![tag.id])
             .await,
-        other.edit_relations(o.id).await.map(|_| ()),
     ];
     let untouched = (
         active_item_names(&db, o.id).await,
@@ -824,32 +803,6 @@ async fn association_operations_read_the_parent_with_the_handle_options() {
 }
 
 #[tokio::test]
-async fn an_edit_can_change_the_filtered_title_and_then_add_an_item() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let o = bf_order(&db, c.id, "mine").await;
-    let ctx = opt_context(&db);
-    let repo = ctx.repo::<OptOrders>().option(OnlyTitle("mine"));
-
-    let mut edit = repo.edit_relations(o.id).await.unwrap();
-    edit.update(orders::ActiveModel {
-        title: Set("renamed".to_string()),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    edit.has_many(OptOrders::ITEMS)
-        .insert(new_opt_item("new"))
-        .await
-        .unwrap();
-    let saved = edit.finish().await.unwrap();
-
-    assert_eq!(saved.title, "renamed");
-    assert_eq!(order_title(&db, o.id).await, "renamed");
-    assert_eq!(active_item_names(&db, o.id).await, ["new"]);
-}
-
-#[tokio::test]
 async fn the_parent_options_do_not_reach_the_children() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
@@ -857,22 +810,22 @@ async fn the_parent_options_do_not_reach_the_children() {
     let a = bf_item(&db, o.id, "a").await;
     let ctx = opt_context(&db);
 
-    let appended = ctx
+    let items = ctx
         .repo::<OptOrders>()
         .option(OnlyTitle("mine"))
-        .has_many(OptOrders::ITEMS, o.id)
-        .append(vec![
-            Child::Update(
-                a.id,
-                order_items::ActiveModel {
-                    name: Set("a2".to_string()),
-                    ..Default::default()
-                },
-            ),
-            Child::Insert(new_opt_item("b")),
-        ])
+        .has_many(OptOrders::ITEMS, o.id);
+    let updated = items
+        .update(
+            a.id,
+            order_items::ActiveModel {
+                name: Set("a2".to_string()),
+                ..Default::default()
+            },
+        )
         .await;
+    let inserted = items.insert(new_opt_item("b")).await;
 
-    assert!(appended.is_ok(), "{appended:?}");
+    assert!(updated.is_ok(), "{updated:?}");
+    assert!(inserted.is_ok(), "{inserted:?}");
     assert_eq!(active_item_names(&db, o.id).await, ["a2", "b"]);
 }

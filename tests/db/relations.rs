@@ -46,9 +46,6 @@ impl Repo for OrdersRepo {
     }
 }
 
-impl cakedome::policy::TablePolicy for OrdersRepo {}
-impl cakedome::policy::EntityPolicy for OrdersRepo {}
-
 fn orders_registry() -> Registry {
     let mut r = registry();
     r.add(Customers::new()).conventions();

@@ -12,7 +12,7 @@ use crate::context::Context;
 use crate::json::{JsonFor, lookup_value};
 use crate::key::RowId;
 use crate::registry::Registry;
-use crate::repo::{GuardedRepo, RepoEntity, RepoError};
+use crate::repo::{Repo, RepoEntity, RepoError};
 
 /// A default computed per request.
 ///
@@ -42,8 +42,8 @@ pub trait DynamicDefault: Send + Sync {
 
 /// Uses the id of the row in another Repo whose column equals a value, such as the draft status.
 ///
-/// The lookup goes through the target's `JsonFor::lookup_id`, so scope and soft delete apply and
-/// only active rows match. It is null if the identity cannot view, the row is missing or the
+/// The lookup goes through the target's `JsonFor::lookup_id`, so `row_access` and soft delete apply
+/// and only active rows match. It is null if the identity cannot view, the row is missing or the
 /// target is unregistered. `Registry::verify` panics if the target is registered with a different
 /// Repo type or the value does not fit the column type (skipped if unregistered).
 pub struct RefBy {
@@ -61,7 +61,7 @@ type LookupFn =
         &'a Value,
     ) -> Pin<Box<dyn Future<Output = Result<Option<RowId>, RepoError>> + Send + 'a>>;
 
-fn lookup_in<'a, T: GuardedRepo>(
+fn lookup_in<'a, T: Repo>(
     ctx: &'a Context,
     column: &'a str,
     value: &'a Value,
@@ -80,7 +80,7 @@ where
 
 impl RefBy {
     /// Creates a default that looks up the row of Repo `T` whose `column` equals `value`.
-    pub fn new<T: GuardedRepo>(
+    pub fn new<T: Repo>(
         column: <T::Entity as EntityTrait>::Column,
         value: impl Into<Value>,
     ) -> Self {

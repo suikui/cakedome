@@ -6,7 +6,6 @@ use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
@@ -62,9 +61,6 @@ impl Repo for ItemsByTag {
     }
 }
 
-impl TablePolicy for ItemsByTag {}
-impl EntityPolicy for ItemsByTag {}
-
 struct ItemsByCustomer;
 
 impl ItemsByCustomer {
@@ -80,9 +76,6 @@ impl Repo for ItemsByCustomer {
         e.conventions().association(Self::CUSTOMER)
     }
 }
-
-impl TablePolicy for ItemsByCustomer {}
-impl EntityPolicy for ItemsByCustomer {}
 
 fn item(name: &str, tag_id: Option<i64>) -> order_items::ActiveModel {
     order_items::ActiveModel {
@@ -262,9 +255,6 @@ impl Repo for DocRefs {
     }
 }
 
-impl TablePolicy for DocRefs {}
-impl EntityPolicy for DocRefs {}
-
 #[tokio::test]
 async fn a_uuid_binding_key_is_checked_against_the_target() {
     let db = db().await;
@@ -318,9 +308,6 @@ impl Repo for ByName {
     }
 }
 
-impl TablePolicy for ByName {}
-impl EntityPolicy for ByName {}
-
 #[tokio::test]
 async fn before_find_can_order_ascending() {
     let db = db().await;
@@ -359,9 +346,6 @@ impl Repo for NestedOrders {
     }
 }
 
-impl TablePolicy for NestedOrders {}
-impl EntityPolicy for NestedOrders {}
-
 struct NestedTags;
 
 impl NestedTags {
@@ -376,9 +360,6 @@ impl Repo for NestedTags {
         e.conventions().association(Self::ITEMS)
     }
 }
-
-impl TablePolicy for NestedTags {}
-impl EntityPolicy for NestedTags {}
 
 #[tokio::test]
 async fn a_many_to_many_can_contain_an_association_of_its_targets() {

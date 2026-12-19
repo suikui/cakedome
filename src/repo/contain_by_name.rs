@@ -1,7 +1,6 @@
 //! Contains built from a tree of association names, for layers on top of the ORM (such as a JSON
 //! API), with the type-erased declarations they are built from.
 
-use crate::repo::GuardedRepo;
 use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -12,13 +11,13 @@ use serde_json::Value as Json;
 use super::contain::{Containable, ErasedContain, Slot, With, load_all, validate_all};
 use super::{Loaded, Repo, RepoError};
 use crate::association::Association;
-use crate::association::{LoadQuery, Loadable, ModelOf, handle_of};
+use crate::association::{LoadQuery, Loadable, ModelOf};
 use crate::context::Context;
-use crate::json::{JsonFor, JsonTarget, TargetOps, default_tree, ops_of};
+use crate::json::{JsonFor, JsonTarget, TargetOps, default_contain_tree, ops_of};
 use crate::key::{Key, RowId, RowKey};
 use crate::registry::Registry;
 
-pub(crate) trait TypedDecl<S: GuardedRepo>: Send + Sync {
+pub(crate) trait TypedDecl<S: Repo>: Send + Sync {
     fn build(
         &self,
         registry: &Registry,
@@ -32,9 +31,7 @@ pub(crate) trait TypedDecl<S: GuardedRepo>: Send + Sync {
     fn target_ops(&self) -> Arc<dyn TargetOps>;
 }
 
-pub(crate) fn typed_decl_of<S: GuardedRepo>(
-    relation: &dyn Association,
-) -> Option<Arc<dyn TypedDecl<S>>> {
+pub(crate) fn typed_decl_of<S: Repo>(relation: &dyn Association) -> Option<Arc<dyn TypedDecl<S>>> {
     relation
         .typed_contain()
         .downcast_ref::<Arc<dyn TypedDecl<S>>>()
@@ -44,21 +41,21 @@ pub(crate) fn typed_decl_of<S: GuardedRepo>(
 struct Decl<A, T>(A, PhantomData<fn() -> T>);
 
 /// Boxes a typed declaration for `Association::typed_contain`.
-pub fn typed_contain<S: GuardedRepo, A>(declaration: A) -> Box<dyn Any + Send + Sync>
+pub fn typed_contain<S: Repo, A>(declaration: A) -> Box<dyn Any + Send + Sync>
 where
     A: Containable<S> + Loadable<S>,
 {
     Box::new(typed_decl::<S, <A as Loadable<S>>::Target, A>(declaration))
 }
 
-pub(crate) fn typed_decl<S: GuardedRepo, T: GuardedRepo, A>(declaration: A) -> Arc<dyn TypedDecl<S>>
+pub(crate) fn typed_decl<S: Repo, T: Repo, A>(declaration: A) -> Arc<dyn TypedDecl<S>>
 where
     A: Containable<S> + Loadable<S, Target = T>,
 {
     Arc::new(Decl(declaration, PhantomData::<fn() -> T>))
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, A> TypedDecl<S> for Decl<A, T>
+impl<S: Repo, T: Repo, A> TypedDecl<S> for Decl<A, T>
 where
     A: Containable<S> + Loadable<S, Target = T>,
 {
@@ -106,9 +103,8 @@ pub struct NameTree {
     pub(crate) nodes: Vec<(String, NameTree)>,
 }
 
-pub(super) async fn default_contains<R: GuardedRepo>(
+pub(super) async fn default_contains<R: Repo>(
     ctx: &Context,
-    unchecked: bool,
 ) -> Result<Vec<Arc<dyn ErasedContain<R>>>, RepoError> {
     let registry = ctx.registry();
     let Some(meta) = registry.meta_of::<R::Entity>() else {
@@ -116,11 +112,11 @@ pub(super) async fn default_contains<R: GuardedRepo>(
             <R as Repo>::repo_name().to_string(),
         ));
     };
-    let tree = default_tree(ctx, meta, unchecked).await?;
+    let tree = default_contain_tree(ctx, meta).await?;
     build_contains::<R>(registry, &tree.names())
 }
 
-fn build_contains<R: GuardedRepo>(
+fn build_contains<R: Repo>(
     registry: &Registry,
     tree: &NameTree,
 ) -> Result<Vec<Arc<dyn ErasedContain<R>>>, RepoError> {
@@ -141,14 +137,14 @@ fn build_contains<R: GuardedRepo>(
 /// ORM (such as a JSON API).
 ///
 /// Never skips checks; the caller must pass a tree already limited to usable levels.
-pub async fn load_related<R: GuardedRepo>(
+pub async fn load_related<R: Repo>(
     ctx: &Context,
     tree: &NameTree,
     rows: Vec<ModelOf<R>>,
 ) -> Result<Vec<Loaded<ModelOf<R>>>, RepoError> {
     let contains = build_contains::<R>(ctx.registry(), tree)?;
     validate_all(&contains)?;
-    let handle = handle_of::<R>(ctx, false);
+    let handle = ctx.repo::<R>();
     load_all(
         &handle,
         &contains,

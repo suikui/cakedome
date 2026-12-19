@@ -9,11 +9,10 @@ use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::context::Connection;
 use cakedome::key::RowId;
-use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{AuthzMark, ColumnAccess, EntityPolicy, TablePolicy};
+use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess};
 use cakedome::registry::{Registry, RepoConfig, VerifyKeysError};
-use cakedome::repo::{Child, DefaultRepo, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use cakedome::schema::Schema;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -25,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{Log, TestDb, context, db, identity, insert_customer};
+use crate::support::{Log, TestDb, context, db, identity, insert_customer, system_context};
 
 mod regions {
     use sea_orm::entity::prelude::*;
@@ -195,9 +194,7 @@ type Languages = DefaultRepo<languages::Entity>;
 type Links = DefaultRepo<region_languages::Entity>;
 type Customers = DefaultRepo<customers::Entity>;
 
-struct Regions {
-    log: Log,
-}
+struct Regions;
 
 impl Regions {
     const SHOPS: HasManyOf<Self, Shops> = HasManyOf::new("shops", shops::Column::RegionId);
@@ -209,7 +206,6 @@ impl Regions {
     .target_binding_key::<String>(languages::Column::Code);
 }
 
-#[async_trait]
 impl Repo for Regions {
     type Entity = regions::Entity;
 
@@ -218,21 +214,7 @@ impl Repo for Regions {
             .association(Self::SHOPS)
             .association(Self::LANGUAGES)
     }
-
-    async fn after_save_commit(
-        &self,
-        ctx: &Context,
-        model: &regions::Model,
-        _mode: WriteMode,
-    ) -> Result<(), RepoError> {
-        let read = ctx.repo::<Self>().get(model.id.clone()).await;
-        self.log.push(format!("commit:{}", read.is_ok()));
-        Ok(())
-    }
 }
-
-impl TablePolicy for Regions {}
-impl EntityPolicy for Regions {}
 
 struct Shops;
 
@@ -255,9 +237,6 @@ impl Repo for Shops {
     }
 }
 
-impl TablePolicy for Shops {}
-impl EntityPolicy for Shops {}
-
 /// Assigns its own keys.
 struct Seals;
 
@@ -274,28 +253,24 @@ impl Repo for Seals {
     }
 }
 
-impl TablePolicy for Seals {}
-impl EntityPolicy for Seals {}
-
 /// Assigns its own keys and does not let the request choose them.
 struct NumberedRegions(&'static str);
 
+#[async_trait]
 impl Repo for NumberedRegions {
     type Entity = regions::Entity;
 
     fn new_key(&self) -> Option<String> {
         Some(self.0.to_string())
     }
-}
 
-#[async_trait]
-impl TablePolicy for NumberedRegions {
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<regions::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<regions::Entity>, RepoError> {
         Ok(ColumnAccess::all().read_only(regions::Column::Id))
     }
 }
-
-impl EntityPolicy for NumberedRegions {}
 
 /// Keys that a collation or a padding rule may treat as equal.
 const KEYS: [&str; 7] = ["JP", "jp", "JP ", "\u{e9}", "e\u{301}", "001", "1"];
@@ -341,31 +316,43 @@ async fn string_key_db() -> TestDb {
     db
 }
 
-fn string_registry(log: &Log) -> Registry {
+fn string_registry() -> Registry {
     let mut r = registry();
     r.add(Languages::new()).conventions();
     r.add(Links::new()).conventions();
     r.add(Seals).conventions();
     r.add(Shops);
-    r.add(Regions { log: log.clone() });
+    r.add(Regions);
     r.add(Customers::new()).conventions();
     r.verify();
     r
 }
 
 async fn verified(db: &DatabaseConnection, registry: Registry) -> Context {
+    verified_as(db, registry, identity(&["*"])).await
+}
+
+async fn verified_as(
+    db: &DatabaseConnection,
+    registry: Registry,
+    identity: BasicIdentity,
+) -> Context {
     let connection = registry.verify_keys(db).await.unwrap();
     Context::new(
-        identity(&["*"]),
+        identity,
         connection,
         AuthzMark::default(),
         Arc::new(registry),
     )
 }
 
+async fn verified_system(db: &DatabaseConnection) -> Context {
+    verified_as(db, string_registry(), BasicIdentity::system()).await
+}
+
 async fn setup() -> (TestDb, Context) {
     let db = string_key_db().await;
-    let ctx = verified(&db, string_registry(&Log::default())).await;
+    let ctx = verified(&db, string_registry()).await;
     (db, ctx)
 }
 
@@ -535,8 +522,7 @@ fn record_writes(db: &mut DatabaseConnection) -> Log {
 #[tokio::test]
 async fn update_matches_the_exact_string_key_and_rolls_back_with_its_parent() {
     let db = string_key_db().await;
-    let log = Log::default();
-    let ctx = verified(&db, string_registry(&log)).await;
+    let ctx = verified(&db, string_registry()).await;
     let original = insert_region(&db, "JP").await;
     let other = insert_region(&db, "jp").await;
     let changes = || regions::ActiveModel {
@@ -551,7 +537,6 @@ async fn update_matches_the_exact_string_key_and_rolls_back_with_its_parent() {
         .unwrap();
     assert_eq!(row.name, "changed");
     tx.rollback().await.unwrap();
-    assert!(log.take().is_empty());
 
     let repo = ctx.repo::<Regions>();
     assert_eq!(repo.get("JP".into()).await.unwrap(), original);
@@ -561,7 +546,6 @@ async fn update_matches_the_exact_string_key_and_rolls_back_with_its_parent() {
     ));
     assert_eq!(repo.update("JP".into(), changes()).await.unwrap(), row);
     assert_eq!(repo.get("jp".into()).await.unwrap(), other);
-    assert_eq!(log.take(), ["commit:true"]);
 }
 
 #[tokio::test]
@@ -683,8 +667,9 @@ async fn an_empty_string_is_not_a_key_even_on_a_typed_write() {
         validation(shops.save(shop.clone()).await),
         one("region_id", "required")
     );
+    let system = verified_system(&db).await;
     assert_eq!(
-        validation(ctx.repo::<Shops>().unchecked().save(shop.clone()).await),
+        validation(system.repo::<Shops>().save(shop.clone()).await),
         one("region_id", "required")
     );
     assert!(all_shops(&db).await.is_empty());
@@ -738,8 +723,9 @@ async fn a_key_longer_than_its_column_is_refused_before_writing() {
         validation(ctx.repo::<Shops>().save(moved.clone()).await),
         one("region_id", "max_length")
     );
+    let system = verified_system(&db).await;
     assert_eq!(
-        validation(ctx.repo::<Shops>().unchecked().save(moved).await),
+        validation(system.repo::<Shops>().save(moved).await),
         one("region_id", "max_length")
     );
 
@@ -820,7 +806,8 @@ async fn a_binding_key_column_follows_the_exact_key() {
     let lower = insert_language(&db, "ja").await;
     insert_language(&db, "JA").await;
     let shop = insert_shop(&db, "JP", "shop").await;
-    let repo = ctx.repo::<Shops>().unchecked();
+    let system = verified_system(&db).await;
+    let repo = system.repo::<Shops>();
     let speaking = |code: &str| shops::ActiveModel {
         id: Unchanged(shop.id),
         language_code: Set(Some(code.to_string())),
@@ -848,7 +835,7 @@ async fn unchanged_children_are_not_written_and_delete_all_removes_only_the_own_
     let b = insert_shop(&db, "JP", "b").await;
     let other = insert_shop(&db, "jp", "other").await;
     let writes = record_writes(&mut db);
-    let ctx = verified(&db, string_registry(&Log::default())).await;
+    let ctx = verified(&db, string_registry()).await;
     let before = all_shops(&db).await;
     let shops_of = ctx
         .repo::<Regions>()
@@ -858,21 +845,14 @@ async fn unchanged_children_are_not_written_and_delete_all_removes_only_the_own_
         ..Default::default()
     };
 
-    shops_of
-        .append(vec![
-            Child::Update(a.id, named("a")),
-            Child::Update(b.id, named("b")),
-        ])
-        .await
-        .unwrap();
+    shops_of.update(a.id, named("a")).await.unwrap();
+    shops_of.update(b.id, named("b")).await.unwrap();
     assert_eq!(writes.take(), Vec::<String>::new());
     assert_eq!(all_shops(&db).await, before);
 
     // The same row of another region is not a child of this one.
-    let stolen = shops_of
-        .append(vec![Child::Update(other.id, named("x"))])
-        .await;
-    assert_eq!(validation(stolen), one("shops.0.id", "not_found"));
+    let stolen = shops_of.update(other.id, named("x")).await;
+    assert!(matches!(stolen, Err(RepoError::NotFound)), "{stolen:?}");
     assert_eq!(all_shops(&db).await, before);
 
     shops_of.delete_all().await.unwrap();
@@ -926,13 +906,15 @@ async fn many_to_many_rows_follow_the_exact_keys_on_both_sides() {
         matches!(&res, Err(RepoError::Restricted(name)) if name == "languages"),
         "{res:?}"
     );
-    let mut deletion = repo.begin_delete("JP".to_string()).await.unwrap();
-    deletion
-        .belongs_to_many(Regions::LANGUAGES)
+    let tx = ctx.begin().await.unwrap();
+    let in_tx = tx.repo::<Regions>();
+    in_tx
+        .belongs_to_many(Regions::LANGUAGES, "JP".to_string())
         .detach_all()
         .await
         .unwrap();
-    deletion.finish().await.unwrap();
+    in_tx.delete("JP".to_string()).await.unwrap();
+    tx.commit().await.unwrap();
     assert_eq!(all_links(&db).await, [other]);
 }
 
@@ -952,13 +934,15 @@ async fn deleting_a_parent_is_restricted_and_deletes_only_the_children_of_its_ex
         "{res:?}"
     );
     regions.delete("Jp".to_string()).await.unwrap();
-    let mut deletion = regions.begin_delete("JP".to_string()).await.unwrap();
-    deletion
-        .has_many(Regions::SHOPS)
+    let tx = ctx.begin().await.unwrap();
+    let in_tx = tx.repo::<Regions>();
+    in_tx
+        .has_many(Regions::SHOPS, "JP".to_string())
         .delete_all()
         .await
         .unwrap();
-    deletion.finish().await.unwrap();
+    in_tx.delete("JP".to_string()).await.unwrap();
+    tx.commit().await.unwrap();
 
     let mut left: Vec<String> = all_shops(&db).await.into_iter().map(|s| s.name).collect();
     left.sort();
@@ -1151,16 +1135,15 @@ async fn the_key_can_be_entered_only_in_the_schema_of_a_new_row() {
 // ---- verified connections ----
 
 #[tokio::test]
-async fn a_verified_connection_is_kept_by_transactions_and_commit_hooks() {
+async fn a_verified_connection_is_kept_by_transactions() {
     let db = string_key_db().await;
-    let log = Log::default();
-    let ctx = verified(&db, string_registry(&log)).await;
+    let ctx = verified(&db, string_registry()).await;
 
     let tx = ctx.begin().await.unwrap();
     tx.repo::<Regions>().insert(region("JP")).await.unwrap();
     tx.commit().await.unwrap();
 
-    assert_eq!(log.take(), ["commit:true"]);
+    assert!(ctx.repo::<Regions>().get("JP".into()).await.is_ok());
 }
 
 #[tokio::test]
@@ -1170,7 +1153,8 @@ async fn an_unverified_connection_refuses_every_read_and_write() {
     let shop = insert_shop(&db, "JP", "shop").await;
     let language = insert_language(&db, "ja").await;
     let customer = insert_customer(&db, "c", true).await;
-    let ctx = context(&db, identity(&["*"]), string_registry(&Log::default()));
+    let ctx = context(&db, identity(&["*"]), string_registry());
+    let system = system_context(&db, string_registry());
     let repo = ctx.repo::<Regions>();
     let id = || "JP".to_string();
 
@@ -1185,7 +1169,7 @@ async fn an_unverified_connection_refuses_every_read_and_write() {
         ("touch", repo.touch(id()).await.map(drop)),
         ("delete", repo.delete(id()).await),
         ("purge", repo.purge(id()).await),
-        ("unchecked", repo.unchecked().get(id()).await.map(drop)),
+        ("system", system.repo::<Regions>().get(id()).await.map(drop)),
     ];
     let repo = ctx.repo::<Regions>();
     results.push((
@@ -1216,8 +1200,12 @@ async fn an_unverified_connection_refuses_every_read_and_write() {
             .sync(vec![])
             .await,
     ));
-    results.push(("edit_relations", repo.edit_relations(id()).await.map(drop)));
-    results.push(("begin_delete", repo.begin_delete(id()).await.map(drop)));
+    results.push((
+        "detach_all",
+        repo.belongs_to_many(Regions::LANGUAGES, id())
+            .detach_all()
+            .await,
+    ));
     results.push((
         "an integer key of the same registry",
         ctx.repo::<Customers>().get(customer.id).await.map(drop),
@@ -1255,15 +1243,12 @@ async fn an_unverified_connection_refuses_every_read_and_write() {
 async fn a_connection_verified_by_another_registry_is_unverified() {
     let db = string_key_db().await;
     insert_region(&db, "JP").await;
-    let connection = string_registry(&Log::default())
-        .verify_keys(&db)
-        .await
-        .unwrap();
+    let connection = string_registry().verify_keys(&db).await.unwrap();
     let ctx = Context::new(
         identity(&["*"]),
         connection,
         AuthzMark::default(),
-        Arc::new(string_registry(&Log::default())),
+        Arc::new(string_registry()),
     );
 
     assert!(matches!(
@@ -1345,7 +1330,7 @@ async fn create_collations(db: &DatabaseConnection) {
 
 /// The refused columns as `table.column`, sorted, with their reasons.
 async fn refused(db: &DatabaseConnection) -> Vec<(String, String)> {
-    match string_registry(&Log::default()).verify_keys(db).await {
+    match string_registry().verify_keys(db).await {
         Ok(_) => Vec::new(),
         Err(VerifyKeysError::Columns(problems)) => {
             let mut out: Vec<(String, String)> = problems

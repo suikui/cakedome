@@ -1,6 +1,6 @@
 //! Per-row counts of a hasMany or hasOne association, read for `with_count` and `with_exists`.
 
-use crate::repo::GuardedRepo;
+use crate::repo::Repo;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,31 +10,27 @@ use sea_orm::sea_query::{Alias, Expr, ExprTrait, JoinType, Query, SelectStatemen
 use sea_orm::{ConnectionTrait, DbErr, EntityName, ModelTrait, Value as DbValue};
 
 use super::{Loaded, RepoError};
-use crate::association::{
-    Arity, HasOf, ModelOf, handle_of, key_value, primary_column, resolve, row_key,
-};
+use crate::association::{Arity, HasOf, ModelOf, key_value, primary_column, resolve, row_key};
 use crate::context::Context;
 use crate::key::{Key, KeyKind, RowKey};
 
 /// Counts the rows of a hasMany or hasOne association per parent row, for `with_count` and
 /// `with_exists`.
 #[async_trait]
-pub(super) trait ErasedAggregate<R: GuardedRepo>: Send + Sync {
+pub(super) trait ErasedAggregate<R: Repo>: Send + Sync {
     /// Returns the number of visible children per row, in the order of `rows`.
     async fn counts(
         &self,
         ctx: &Context,
-        unchecked: bool,
         rows: &[Loaded<ModelOf<R>>],
     ) -> Result<Vec<u64>, RepoError>;
 }
 
 #[async_trait]
-impl<R: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> ErasedAggregate<R> for HasOf<R, T, K, C> {
+impl<R: Repo, T: Repo, K: RowKey, C: Arity> ErasedAggregate<R> for HasOf<R, T, K, C> {
     async fn counts(
         &self,
         ctx: &Context,
-        unchecked: bool,
         rows: &[Loaded<ModelOf<R>>],
     ) -> Result<Vec<u64>, RepoError> {
         let registered = resolve::<R, Self>(ctx, self.name())?;
@@ -45,7 +41,7 @@ impl<R: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> ErasedAggregate<R> for
         }
         let foreign_key = registered.foreign_key();
         let (condition, _) = registered.association_query(ctx).await?;
-        let mut find = handle_of::<T>(ctx, unchecked).find().for_association();
+        let mut find = ctx.repo::<T>().find().for_association();
         if let Some(condition) = condition {
             find = find.filter(condition);
         }
@@ -115,7 +111,7 @@ async fn counts_by_id<K: RowKey>(
 }
 
 /// One aggregate statement, shared by `with_count` and `with_exists` on the same declaration.
-pub(super) struct Aggregate<R: GuardedRepo> {
+pub(super) struct Aggregate<R: Repo> {
     pub(super) name: &'static str,
     pub(super) declaration: TypeId,
     pub(super) aggregate: Arc<dyn ErasedAggregate<R>>,
@@ -123,7 +119,7 @@ pub(super) struct Aggregate<R: GuardedRepo> {
     pub(super) exists: bool,
 }
 
-impl<R: GuardedRepo> Clone for Aggregate<R> {
+impl<R: Repo> Clone for Aggregate<R> {
     fn clone(&self) -> Self {
         Self {
             name: self.name,

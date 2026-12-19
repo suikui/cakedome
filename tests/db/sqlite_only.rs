@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use cakedome::Context;
 use cakedome::marshal::WriteMode;
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::ColumnTrait;
@@ -96,9 +95,6 @@ impl Repo for Racing {
     }
 }
 
-impl TablePolicy for Racing {}
-impl EntityPolicy for Racing {}
-
 /// Runs two `save_if` calls on the same row at once, outside any transaction.
 async fn race(
     db: &sea_orm::DatabaseConnection,
@@ -156,7 +152,6 @@ mod string_keys {
     use crate::common::Conventions;
 
     use cakedome::association::HasManyOf;
-    use cakedome::policy::{EntityPolicy, TablePolicy};
     use cakedome::registry::{Registry, RepoConfig, VerifyKeysError};
     use cakedome::repo::Repo;
     use sea_orm::entity::prelude::*;
@@ -188,8 +183,6 @@ mod string_keys {
                 .association(HasManyOf::<Self, Self>::new("children", Column::Parent))
         }
     }
-    impl TablePolicy for Nodes {}
-    impl EntityPolicy for Nodes {}
 
     fn registry() -> Registry {
         let mut r = crate::common::registry();

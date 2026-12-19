@@ -18,6 +18,7 @@ impl OrdersRepo {
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
+#[async_trait]
 impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
@@ -28,17 +29,12 @@ impl Repo for OrdersRepo {
             .modified_column(orders::Column::Modified)
             .association(Self::CUSTOMER)
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
     // Logged-in users may do anything but delete.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(action != Action::Delete && ctx.identity().is_authenticated())
     }
 }
-
-impl EntityPolicy for OrdersRepo {}
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let mut registry = Registry::new(&[], &[]);

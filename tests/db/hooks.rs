@@ -1,11 +1,10 @@
-//! Hook order for save/delete and transactions (post-commit hooks, rollback, savepoints).
+//! Hook order for save/delete and transactions (rollback, savepoints).
 
 use crate::common::Conventions;
 use std::time::Duration;
 
 use cakedome::Context;
 use cakedome::marshal::{FieldErrors, WriteMode};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::Registry;
 use cakedome::repo::{Repo, RepoError};
 use cakedome::validate::ValidationInput;
@@ -23,7 +22,6 @@ use crate::support::{Log, context, db, identity, insert_customer, raw_customer};
 /// - `validate` errors on name `ng`.
 /// - `before_save` derives `email` from the name.
 /// - `after_save` returns `Err` on name `after_ng`, `after_delete` on name `delete_ng`.
-/// - Post-commit hooks also record whether the committed row is visible through the given `ctx`.
 struct Hooked {
     log: Log,
 }
@@ -46,18 +44,6 @@ fn name_of(am: &customers::ActiveModel) -> String {
 impl Repo for Hooked {
     type Entity = customers::Entity;
 
-    async fn before_rules(
-        &self,
-        _ctx: &Context,
-        am: &mut customers::ActiveModel,
-        m: WriteMode,
-        _before: Option<&customers::Model>,
-    ) -> Result<(), RepoError> {
-        self.log
-            .push(format!("before_rules:{}:{}", mode(m), name_of(am)));
-        Ok(())
-    }
-
     fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
         let name = name_of(input.after);
         self.log
@@ -65,19 +51,6 @@ impl Repo for Hooked {
         if name == "ng" {
             errors.add("name", "ng", "使えない名前");
         }
-    }
-
-    async fn after_rules(
-        &self,
-        _ctx: &Context,
-        am: &customers::ActiveModel,
-        m: WriteMode,
-        _before: Option<&customers::Model>,
-        _errors: &mut FieldErrors,
-    ) -> Result<(), RepoError> {
-        self.log
-            .push(format!("after_rules:{}:{}", mode(m), name_of(am)));
-        Ok(())
     }
 
     async fn before_save(
@@ -124,18 +97,6 @@ impl Repo for Hooked {
         Ok(())
     }
 
-    async fn after_save_commit(
-        &self,
-        ctx: &Context,
-        model: &customers::Model,
-        m: WriteMode,
-    ) -> Result<(), RepoError> {
-        let seen = ctx.repo::<Self>().get(model.id).await.is_ok();
-        self.log
-            .push(format!("commit:{}:{}:{seen}", mode(m), model.name));
-        Ok(())
-    }
-
     async fn before_delete(
         &self,
         _ctx: &Context,
@@ -156,19 +117,7 @@ impl Repo for Hooked {
         }
         Ok(())
     }
-
-    async fn after_delete_commit(
-        &self,
-        _ctx: &Context,
-        model: &customers::Model,
-    ) -> Result<(), RepoError> {
-        self.log.push(format!("delete_commit:{}", model.name));
-        Ok(())
-    }
 }
-
-impl TablePolicy for Hooked {}
-impl EntityPolicy for Hooked {}
 
 fn hooked(db: &DatabaseConnection) -> (Context, Log) {
     let log = Log::default();
@@ -196,7 +145,7 @@ async fn names(db: &DatabaseConnection) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn add_runs_hooks_in_order_and_the_commit_hook_right_after() {
+async fn add_runs_hooks_in_order() {
     let db = db().await;
     let (ctx, log) = hooked(&db);
 
@@ -204,14 +153,7 @@ async fn add_runs_hooks_in_order_and_the_commit_hook_right_after() {
 
     assert_eq!(
         log.take(),
-        [
-            "before_rules:add:a",
-            "validate:add:a",
-            "after_rules:add:a",
-            "before_save:add:a",
-            "after_save:add:a",
-            "commit:add:a:true",
-        ]
+        ["before_save:add:a", "validate:add:a", "after_save:add:a"]
     );
     assert_eq!(
         saved.email.as_deref(),
@@ -238,12 +180,9 @@ async fn edit_runs_the_same_hooks() {
     assert_eq!(
         log.take(),
         [
-            "before_rules:edit:after",
-            "validate:edit:after",
-            "after_rules:edit:after",
             "before_save:edit:after",
+            "validate:edit:after",
             "after_save:edit:after",
-            "commit:edit:after:true",
         ]
     );
 }
@@ -263,12 +202,9 @@ async fn update_runs_the_edit_hooks_of_save() {
     assert_eq!(
         log.take(),
         [
-            "before_rules:edit:after",
-            "validate:edit:after",
-            "after_rules:edit:after",
             "before_save:edit:after",
+            "validate:edit:after",
             "after_save:edit:after",
-            "commit:edit:after:true",
         ]
     );
     assert_eq!(saved.id, row.id);
@@ -276,7 +212,7 @@ async fn update_runs_the_edit_hooks_of_save() {
 }
 
 #[tokio::test]
-async fn an_unchanged_edit_runs_the_rules_but_not_the_save_hooks() {
+async fn an_unchanged_edit_runs_neither_the_validation_nor_the_save_hooks() {
     let db = db().await;
     let row = insert_customer(&db, "same", true).await;
     let (ctx, log) = hooked(&db);
@@ -290,19 +226,12 @@ async fn an_unchanged_edit_runs_the_rules_but_not_the_save_hooks() {
         .await
         .unwrap();
 
-    assert_eq!(
-        log.take(),
-        [
-            "before_rules:edit:-",
-            "validate:edit:-",
-            "after_rules:edit:-"
-        ]
-    );
+    assert!(log.take().is_empty());
     assert_eq!(saved, row);
 }
 
 #[tokio::test]
-async fn validation_error_stops_before_before_save() {
+async fn a_validation_error_after_before_save_stops_the_save() {
     let db = db().await;
     let (ctx, log) = hooked(&db);
 
@@ -314,60 +243,26 @@ async fn validation_error_stops_before_before_save() {
         }
         other => panic!("expected Validation: {other:?}"),
     }
-    assert_eq!(
-        log.take(),
-        [
-            "before_rules:add:ng",
-            "validate:add:ng",
-            "after_rules:add:ng"
-        ]
-    );
+    assert_eq!(log.take(), ["before_save:add:ng", "validate:add:ng"]);
     assert!(names(&db).await.is_empty());
 }
 
 #[tokio::test]
-async fn commit_hooks_wait_for_the_outermost_commit() {
+async fn rollback_discards_writes() {
     let db = db().await;
-    let (ctx, log) = hooked(&db);
-
-    let tx = ctx.begin().await.unwrap();
-    tx.repo::<Hooked>().save(new_customer("a")).await.unwrap();
-    let inner = tx.begin().await.unwrap();
-    inner
-        .repo::<Hooked>()
-        .save(new_customer("b"))
-        .await
-        .unwrap();
-    inner.commit().await.unwrap();
-    let before_commit: Vec<String> = log
-        .take()
-        .into_iter()
-        .filter(|e| e.starts_with("commit:"))
-        .collect();
-    tx.commit().await.unwrap();
-
-    assert!(before_commit.is_empty(), "{before_commit:?}");
-    assert_eq!(log.take(), ["commit:add:a:true", "commit:add:b:true"]);
-    assert_eq!(names(&db).await, ["a", "b"]);
-}
-
-#[tokio::test]
-async fn rollback_discards_writes_and_commit_hooks() {
-    let db = db().await;
-    let (ctx, log) = hooked(&db);
+    let (ctx, _) = hooked(&db);
 
     let tx = ctx.begin().await.unwrap();
     tx.repo::<Hooked>().save(new_customer("a")).await.unwrap();
     tx.rollback().await.unwrap();
 
-    assert!(log.take().iter().all(|e| !e.starts_with("commit:")));
     assert!(names(&db).await.is_empty());
 }
 
 #[tokio::test]
 async fn inner_rollback_discards_only_the_savepoint() {
     let db = db().await;
-    let (ctx, log) = hooked(&db);
+    let (ctx, _) = hooked(&db);
 
     let tx = ctx.begin().await.unwrap();
     tx.repo::<Hooked>().save(new_customer("a")).await.unwrap();
@@ -378,24 +273,21 @@ async fn inner_rollback_discards_only_the_savepoint() {
         .await
         .unwrap();
     inner.rollback().await.unwrap();
-    log.take();
     tx.commit().await.unwrap();
 
-    assert_eq!(log.take(), ["commit:add:a:true"]);
     assert_eq!(names(&db).await, ["a"]);
 }
 
 #[tokio::test]
 async fn after_save_error_in_a_transaction_rolls_back_with_finish() {
     let db = db().await;
-    let (ctx, log) = hooked(&db);
+    let (ctx, _) = hooked(&db);
 
     let tx = ctx.begin().await.unwrap();
     let res = tx.repo::<Hooked>().save(new_customer("after_ng")).await;
     let res = tx.finish(res).await;
 
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    assert!(log.take().iter().all(|e| !e.starts_with("commit:")));
     assert!(names(&db).await.is_empty());
 }
 
@@ -403,7 +295,7 @@ async fn after_save_error_in_a_transaction_rolls_back_with_finish() {
 async fn an_after_save_error_outside_a_transaction_leaves_no_change() {
     let db = db().await;
     let row = insert_customer(&db, "before", true).await;
-    let (ctx, log) = hooked(&db);
+    let (ctx, _) = hooked(&db);
     let repo = ctx.repo::<Hooked>();
     let rename = || customers::ActiveModel {
         id: Unchanged(row.id),
@@ -426,18 +318,13 @@ async fn an_after_save_error_outside_a_transaction_leaves_no_change() {
     }
     assert_eq!(names(&db).await, ["before"]);
     assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
-    let entries = log.take();
-    assert!(
-        entries.iter().all(|e| !e.starts_with("commit:")),
-        "{entries:?}"
-    );
 }
 
 #[tokio::test]
 async fn an_after_delete_error_outside_a_transaction_keeps_the_row() {
     let db = db().await;
     let row = insert_customer(&db, "delete_ng", true).await;
-    let (ctx, log) = hooked(&db);
+    let (ctx, _) = hooked(&db);
     let repo = ctx.repo::<Hooked>();
 
     let deleted = repo.delete(row.id).await;
@@ -446,17 +333,12 @@ async fn an_after_delete_error_outside_a_transaction_keeps_the_row() {
     assert!(matches!(deleted, Err(RepoError::Forbidden)), "{deleted:?}");
     assert!(matches!(purged, Err(RepoError::Forbidden)), "{purged:?}");
     assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
-    let entries = log.take();
-    assert!(
-        entries.iter().all(|e| !e.starts_with("delete_commit:")),
-        "{entries:?}"
-    );
 }
 
 #[tokio::test]
 async fn a_failed_save_inside_a_transaction_rolls_back_only_itself() {
     let db = db().await;
-    let (ctx, log) = hooked(&db);
+    let (ctx, _) = hooked(&db);
 
     let tx = ctx.begin().await.unwrap();
     let repo = tx.repo::<Hooked>();
@@ -466,12 +348,6 @@ async fn a_failed_save_inside_a_transaction_rolls_back_only_itself() {
 
     assert!(matches!(failed, Err(RepoError::Forbidden)), "{failed:?}");
     assert_eq!(names(&db).await, ["kept"]);
-    let commits: Vec<String> = log
-        .take()
-        .into_iter()
-        .filter(|e| e.starts_with("commit:"))
-        .collect();
-    assert_eq!(commits, ["commit:add:kept:true"]);
 }
 
 /// Try to open the second savepoint before the first rolls back (after its INSERT)
@@ -493,7 +369,7 @@ impl Race {
 
 async fn overlapping_saves(first: &'static str, second: &'static str) {
     let db = db().await;
-    let (ctx, log) = hooked(&db);
+    let (ctx, _) = hooked(&db);
     let ctx = ctx.with_extension(Race {
         first,
         ..Race::default()
@@ -515,10 +391,8 @@ async fn overlapping_saves(first: &'static str, second: &'static str) {
     let (kept, failed) = if first == "kept" { (a, b) } else { (b, a) };
     assert_eq!(kept.unwrap().name, "kept");
     assert!(matches!(failed, Err(RepoError::Forbidden)));
-    assert!(log.take().iter().all(|e| !e.starts_with("commit:")));
     tx.commit().await.unwrap();
     assert_eq!(names(&db).await, ["kept"]);
-    assert_eq!(log.take(), ["commit:add:kept:true"]);
 }
 
 #[tokio::test]
@@ -559,19 +433,15 @@ async fn a_touch_is_not_undone_by_an_overlapping_save_that_fails() {
 #[tokio::test]
 async fn a_save_from_a_hook_can_open_its_own_savepoint() {
     let db = db().await;
-    let (ctx, log) = hooked(&db);
+    let (ctx, _) = hooked(&db);
     let tx = ctx.begin().await.unwrap();
     let repo = tx.repo::<Hooked>();
     timeout(Duration::from_secs(5), repo.save(new_customer("outer")))
         .await
         .unwrap()
         .unwrap();
-    assert!(log.take().iter().all(|e| !e.starts_with("commit:")));
     tx.commit().await.unwrap();
-    assert_eq!(
-        log.take(),
-        ["commit:add:nested:true", "commit:add:outer:true"]
-    );
+    assert_eq!(names(&db).await, ["outer", "nested"]);
 }
 
 #[tokio::test]
@@ -582,24 +452,17 @@ async fn delete_runs_hooks_in_order() {
 
     ctx.repo::<Hooked>().delete(row.id).await.unwrap();
 
-    assert_eq!(
-        log.take(),
-        [
-            "before_delete:gone",
-            "after_delete:gone",
-            "delete_commit:gone"
-        ]
-    );
+    assert_eq!(log.take(), ["before_delete:gone", "after_delete:gone"]);
 }
 
-/// `before_rules` always sets the name to "hook".
-struct NamingRules;
+/// `before_save` always sets the name to "hook".
+struct NamingHook;
 
 #[async_trait]
-impl Repo for NamingRules {
+impl Repo for NamingHook {
     type Entity = customers::Entity;
 
-    async fn before_rules(
+    async fn before_save(
         &self,
         _ctx: &Context,
         am: &mut customers::ActiveModel,
@@ -611,18 +474,15 @@ impl Repo for NamingRules {
     }
 }
 
-impl TablePolicy for NamingRules {}
-impl EntityPolicy for NamingRules {}
-
 #[tokio::test]
-async fn a_before_rules_value_is_written_only_with_a_column_to_write() {
+async fn a_before_save_value_is_written_only_with_a_column_to_write() {
     let db = db().await;
     let c = insert_customer(&db, "initial", true).await;
     let mut r = registry();
-    r.add(NamingRules).conventions();
+    r.add(NamingHook).conventions();
     r.verify();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
-    let repo = ctx.repo::<NamingRules>();
+    let repo = ctx.repo::<NamingHook>();
 
     let saved = repo
         .save(customers::ActiveModel {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf};
-use cakedome::policy::{Action, BasicIdentity, EntityPolicy, TablePolicy};
+use cakedome::policy::{Action, BasicIdentity};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{FindOptions, FindQuery, Loaded, Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
@@ -31,7 +31,7 @@ const ALL: &[&str] = &[
 /// The order (id, new customer id) that the next child read updates, as a concurrent change would.
 type Reassign = Arc<Mutex<Option<(i64, i64)>>>;
 
-/// Items named "secret" are hidden by the scope; `before_find` drops those named "bf_hidden",
+/// Items named "secret" are hidden by `row_access`; `before_find` drops those named "bf_hidden",
 /// logs `primary` and, when reading for an association, applies `reassign`.
 struct ItemsRepo {
     log: Log,
@@ -61,16 +61,11 @@ impl Repo for ItemsRepo {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for ItemsRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(order_items::Column::Name.ne("secret")))
     }
 }
-
-impl EntityPolicy for ItemsRepo {}
 
 fn not_done() -> Condition {
     Condition::all().add(order_items::Column::Name.ne("done"))
@@ -111,17 +106,11 @@ impl Repo for OrdersRepo {
     }
 }
 
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
-
 struct NotesRepo;
 
 impl Repo for NotesRepo {
     type Entity = customer_notes::Entity;
 }
-
-impl TablePolicy for NotesRepo {}
-impl EntityPolicy for NotesRepo {}
 
 struct CustomersRepo;
 
@@ -143,9 +132,6 @@ impl Repo for CustomersRepo {
     }
 }
 
-impl TablePolicy for CustomersRepo {}
-impl EntityPolicy for CustomersRepo {}
-
 /// An integer primary key: countries in the same region.
 struct CountriesRepo;
 
@@ -163,9 +149,6 @@ impl Repo for CountriesRepo {
     }
 }
 
-impl TablePolicy for CountriesRepo {}
-impl EntityPolicy for CountriesRepo {}
-
 /// A UUID primary key with a different UUID as the binding key.
 struct DocumentsRepo;
 
@@ -182,9 +165,6 @@ impl Repo for DocumentsRepo {
         e.conventions().association(Self::SAME_FOLDER)
     }
 }
-
-impl TablePolicy for DocumentsRepo {}
-impl EntityPolicy for DocumentsRepo {}
 
 struct Setup {
     ctx: Context,
@@ -559,7 +539,7 @@ async fn no_aggregate_statement_runs_without_parents() {
 }
 
 #[tokio::test]
-async fn unchecked_counts_children_the_policy_hides_but_keeps_the_other_conditions() {
+async fn the_system_counts_children_within_row_access_and_the_other_conditions() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let o = insert_order(&db, c.id, "o").await;
@@ -572,24 +552,19 @@ async fn unchecked_counts_children_the_policy_hides_but_keeps_the_other_conditio
     ] {
         insert_item(&db, o.id, name, active).await;
     }
-    let s = setup(&db, &[]);
+    let s = setup_as(&db, BasicIdentity::system());
     s.log.take();
 
     let rows = s
         .ctx
         .repo::<OrdersRepo>()
-        .unchecked()
         .find()
         .with_count(OrdersRepo::PENDING)
         .all()
         .await
         .unwrap();
 
-    assert_eq!(
-        rows[0].count(OrdersRepo::PENDING).unwrap(),
-        2,
-        "a and secret"
-    );
+    assert_eq!(rows[0].count(OrdersRepo::PENDING).unwrap(), 1, "a");
     assert_eq!(s.log.take(), ["items:false"]);
 }
 
