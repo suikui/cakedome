@@ -1,3 +1,4 @@
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
@@ -16,6 +17,58 @@ use crate::entities::{
 
 pub use crate::backend::db;
 
+/// A test's connection. On drop it also drops the test's own PostgreSQL schema or MySQL database,
+/// so that a run does not fill the test server's disk.
+pub struct TestDb {
+    db: DatabaseConnection,
+    name: Option<String>,
+}
+
+impl TestDb {
+    pub fn new(db: DatabaseConnection, name: Option<String>) -> Self {
+        Self { db, name }
+    }
+
+    /// The schema (PostgreSQL) or database (MySQL) the test owns; `None` on in-memory SQLite.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+impl Deref for TestDb {
+    type Target = DatabaseConnection;
+
+    fn deref(&self) -> &DatabaseConnection {
+        &self.db
+    }
+}
+
+impl DerefMut for TestDb {
+    fn deref_mut(&mut self) -> &mut DatabaseConnection {
+        &mut self.db
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let Some(name) = self.name.take() else {
+            return;
+        };
+        // Drop runs inside the test's runtime, which cannot be blocked on, so the drop runs on a
+        // runtime of its own. Errors are ignored; the next run's sweep drops what is left.
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(crate::backend::drop_test_db(&name));
+        })
+        .join();
+    }
+}
+
 const TEST_DB_PREFIX: &str = "cakedome_test_";
 
 /// The creation time (ms since the epoch) in the name of a test DB, which is `cakedome_test_`
@@ -28,7 +81,10 @@ pub fn test_db_created_at_ms(name: &str) -> Option<u64> {
     u64::from_str_radix(&id[..12], 16).ok()
 }
 
-/// Whether a test DB is old enough (over ten minutes) to be left over from an earlier run.
+/// Longer than one test runs, and short enough that repeated runs do not fill the server's disk.
+const STALE_AFTER_MS: u64 = 120_000;
+
+/// Whether a test DB is old enough to be left over from an earlier test.
 pub fn is_stale_test_db(name: &str) -> bool {
     let Some(created) = test_db_created_at_ms(name) else {
         return false;
@@ -36,7 +92,7 @@ pub fn is_stale_test_db(name: &str) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    now.saturating_sub(created) >= 600_000
+    now.saturating_sub(created) >= STALE_AFTER_MS
 }
 
 #[test]
@@ -49,10 +105,9 @@ fn the_creation_time_is_read_from_a_test_db_name() {
         .as_millis() as u64;
     assert!(now.saturating_sub(read) < 60_000);
     assert!(!is_stale_test_db(&name));
-    assert!(is_stale_test_db(&format!(
-        "{TEST_DB_PREFIX}{:012x}70008000000000000000",
-        now - 7_200_000
-    )));
+    let aged = |ms: u64| format!("{TEST_DB_PREFIX}{:012x}70008000000000000000", now - ms);
+    assert!(!is_stale_test_db(&aged(STALE_AFTER_MS / 2)));
+    assert!(is_stale_test_db(&aged(STALE_AFTER_MS)));
     assert_eq!(test_db_created_at_ms("cakedome_test_abc"), None);
     assert_eq!(
         test_db_created_at_ms("other_0192f3b4c5d67890abcdef0123456789"),
@@ -62,6 +117,18 @@ fn the_creation_time_is_read_from_a_test_db_name() {
         test_db_created_at_ms(&format!("{TEST_DB_PREFIX}{}", "z".repeat(32))),
         None
     );
+}
+
+#[tokio::test]
+async fn a_test_db_is_dropped_with_its_handle() {
+    let db = db().await;
+    // An in-memory SQLite DB has no name and goes away with its connection.
+    let Some(name) = db.name().map(str::to_string) else {
+        return;
+    };
+    assert!(crate::backend::test_db_exists(&name).await, "{name}");
+    drop(db);
+    assert!(!crate::backend::test_db_exists(&name).await, "{name}");
 }
 
 pub async fn connect(options: ConnectOptions) -> DatabaseConnection {
@@ -83,6 +150,10 @@ pub async fn connect(options: ConnectOptions) -> DatabaseConnection {
     create(&db, &schema, setting_order_tags::Entity).await;
     create(&db, &schema, order_tag_links::Entity).await;
     db
+}
+
+pub async fn create_table<E: EntityTrait>(db: &DatabaseConnection, entity: E) {
+    create(db, &Schema::new(db.get_database_backend()), entity).await;
 }
 
 async fn create<E: EntityTrait>(db: &DatabaseConnection, schema: &Schema, entity: E) {
@@ -111,7 +182,11 @@ pub fn context(db: &DatabaseConnection, identity: BasicIdentity, registry: Regis
     )
 }
 
-/// created / modified for directly inserted rows; always differs from the Repo's current time.
+pub fn system_context(db: &DatabaseConnection, registry: Registry) -> Context {
+    context(db, BasicIdentity::system(), registry)
+}
+
+/// created / modified for directly inserted rows; always differs from the time a Repo writes.
 pub fn past() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap()
 }

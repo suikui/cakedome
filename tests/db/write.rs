@@ -1,8 +1,10 @@
-//! Save and delete: managed columns, soft vs hard delete, uniqueness, optimistic locking.
+//! Save and delete: managed columns, soft vs hard delete, uniqueness, conditional saves.
 
-use cakedome::repo::{DefaultRepo, RepoError};
+use crate::common::Conventions;
+use cakedome::dome::DefaultDome;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
-use sea_orm::{ActiveModelTrait, EntityTrait};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait};
 
 use crate::common::registry;
 use crate::entities::{customers, logs, master_tags};
@@ -10,15 +12,15 @@ use crate::support::{
     assert_between, context, db, identity, insert_customer, insert_tag, past, raw_customer,
 };
 
-type Customers = DefaultRepo<customers::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
-type Logs = DefaultRepo<logs::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Logs = DefaultDome<logs::Entity>;
 
 fn full_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Customers::new());
-    r.add(Tags::new());
-    r.add(Logs::new());
+    r.add(Customers::new()).conventions();
+    r.add(Tags::new()).conventions();
+    r.add(Logs::new()).conventions();
     r
 }
 
@@ -88,6 +90,45 @@ async fn edit_writes_set_columns_and_modified_only() {
 }
 
 #[tokio::test]
+async fn update_uses_the_supplied_key_and_never_inserts() {
+    let db = db().await;
+    let row = insert_customer(&db, "before", true).await;
+    let ctx = context(&db, identity(ALL), full_registry());
+    let repo = ctx.repo::<Customers>();
+    let saved = repo.update(row.id, new_customer("after")).await.unwrap();
+    assert_eq!(saved.id, row.id);
+    assert_eq!(saved.name, "after");
+    assert_eq!(saved.created, row.created);
+    assert_eq!(
+        repo.update(row.id, Default::default()).await.unwrap(),
+        saved
+    );
+    assert!(matches!(
+        repo.update(row.id + 1, new_customer("missing")).await,
+        Err(RepoError::NotFound)
+    ));
+    assert_eq!(customers::Entity::find().all(&*db).await.unwrap(), [saved]);
+}
+
+#[tokio::test]
+async fn update_rejects_a_different_key_even_when_unchanged() {
+    let db = db().await;
+    let first = insert_customer(&db, "first", true).await;
+    let other = insert_customer(&db, "other", true).await;
+    let ctx = context(&db, identity(ALL), full_registry());
+    for id in [Set(other.id), Unchanged(other.id)] {
+        let changes = customers::ActiveModel {
+            id,
+            ..new_customer("changed")
+        };
+        let result = ctx.repo::<Customers>().update(first.id, changes).await;
+        assert!(matches!(result, Err(RepoError::ManagedColumn(c)) if c == "id"));
+    }
+    assert_eq!(raw_customer(&db, first.id).await, Some(first));
+    assert_eq!(raw_customer(&db, other.id).await, Some(other));
+}
+
+#[tokio::test]
 async fn managed_columns_cannot_be_set() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
@@ -113,7 +154,7 @@ async fn managed_columns_cannot_be_set() {
         "{res:?}"
     );
 
-    assert_eq!(customers::Entity::find().all(&db).await.unwrap(), [row]);
+    assert_eq!(customers::Entity::find().all(&*db).await.unwrap(), [row]);
 }
 
 #[tokio::test]
@@ -138,7 +179,7 @@ async fn delete_of_hard_delete_table_removes_the_row() {
         message: Set("hello".to_string()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let ctx = context(&db, identity(ALL), full_registry());
@@ -146,7 +187,7 @@ async fn delete_of_hard_delete_table_removes_the_row() {
     ctx.repo::<Logs>().delete(row.id).await.unwrap();
 
     assert_eq!(
-        logs::Entity::find_by_id(row.id).one(&db).await.unwrap(),
+        logs::Entity::find_by_id(row.id).one(&*db).await.unwrap(),
         None
     );
 }
@@ -162,7 +203,7 @@ async fn rows_of_activatable_table_cannot_be_deleted() {
     assert!(matches!(res, Err(RepoError::NotDeletable)), "{res:?}");
     assert_eq!(
         master_tags::Entity::find_by_id(tag.id)
-            .one(&db)
+            .one(&*db)
             .await
             .unwrap(),
         Some(tag)
@@ -189,7 +230,10 @@ async fn unique_columns_are_checked_before_writing() {
         Err(RepoError::Validation(errors)) => assert_eq!(codes(&errors, "code"), ["unique"]),
         other => panic!("expected unique: {other:?}"),
     }
-    assert_eq!(master_tags::Entity::find().all(&db).await.unwrap().len(), 1);
+    assert_eq!(
+        master_tags::Entity::find().all(&*db).await.unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -209,7 +253,7 @@ async fn db_unique_violation_is_duplicate() {
 }
 
 #[tokio::test]
-async fn save_if_unmodified_rejects_a_stale_modified() {
+async fn save_if_rejects_a_stale_modified() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = context(&db, identity(ALL), full_registry());
@@ -218,12 +262,18 @@ async fn save_if_unmodified_rejects_a_stale_modified() {
     let stale = past() - chrono::Duration::seconds(1);
     let res = tx
         .repo::<Customers>()
-        .save_if_unmodified(rename(row.id, "stale"), stale)
+        .save_if(
+            rename(row.id, "stale"),
+            customers::Column::Modified.eq(stale),
+        )
         .await;
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     let saved = tx
         .repo::<Customers>()
-        .save_if_unmodified(rename(row.id, "fresh"), row.modified)
+        .save_if(
+            rename(row.id, "fresh"),
+            customers::Column::Modified.eq(row.modified),
+        )
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -265,35 +315,8 @@ async fn a_table_without_modified_is_added_and_updated() {
 
     assert_eq!(updated.message, "b");
     assert_eq!(
-        logs::Entity::find_by_id(added.id).one(&db).await.unwrap(),
+        logs::Entity::find_by_id(added.id).one(&*db).await.unwrap(),
         Some(updated)
-    );
-}
-
-#[tokio::test]
-async fn save_if_unmodified_needs_a_modified_column() {
-    let db = db().await;
-    let row = insert_log(&db, "a").await;
-    let ctx = context(&db, identity(ALL), full_registry());
-
-    let res = ctx
-        .repo::<Logs>()
-        .save_if_unmodified(
-            logs::ActiveModel {
-                id: Unchanged(row.id),
-                message: Set("b".to_string()),
-            },
-            past(),
-        )
-        .await;
-
-    assert!(
-        matches!(&res, Err(RepoError::Db(e)) if e.to_string().contains("the modified column does not exist")),
-        "{res:?}"
-    );
-    assert_eq!(
-        logs::Entity::find_by_id(row.id).one(&db).await.unwrap(),
-        Some(row)
     );
 }
 

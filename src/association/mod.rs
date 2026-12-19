@@ -1,6 +1,5 @@
 //! Registered associations: the `Association` trait and its typed implementations (belongsTo,
-//! hasMany, hasOne, many-to-many), with the declarations in `typed` and the write side in the
-//! other modules.
+//! hasMany, hasOne, many-to-many), with the declarations in `typed` and writes in `repo`.
 //!
 //! The foreign key of a declaration is a column of the owning Entity, so a column of another
 //! Entity is a compile error.
@@ -31,11 +30,11 @@
 //! #     pub enum Relation {}
 //! #     impl ActiveModelBehavior for ActiveModel {}
 //! # }
-//! # use cakedome::DefaultRepo;
+//! # use cakedome::DefaultDome;
 //! # use cakedome::association::BelongsToOf;
-//! # type CustomersRepo = DefaultRepo<customers::Entity>;
-//! # type OrdersRepo = DefaultRepo<orders::Entity>;
-//! const CUSTOMER: BelongsToOf<OrdersRepo, CustomersRepo> =
+//! # type CustomersDome = DefaultDome<customers::Entity>;
+//! # type OrdersDome = DefaultDome<orders::Entity>;
+//! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", orders::Column::CustomerId);
 //! ```
 //!
@@ -65,57 +64,46 @@
 //! #     pub enum Relation {}
 //! #     impl ActiveModelBehavior for ActiveModel {}
 //! # }
-//! # use cakedome::DefaultRepo;
+//! # use cakedome::DefaultDome;
 //! # use cakedome::association::BelongsToOf;
-//! # type CustomersRepo = DefaultRepo<customers::Entity>;
-//! # type OrdersRepo = DefaultRepo<orders::Entity>;
-//! const CUSTOMER: BelongsToOf<OrdersRepo, CustomersRepo> =
+//! # type CustomersDome = DefaultDome<customers::Entity>;
+//! # type OrdersDome = DefaultDome<orders::Entity>;
+//! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", customers::Column::Id);
 //! ```
 
 mod belongs_to;
 mod filter;
 mod has;
-mod has_many;
+mod load;
 mod many_to_many;
-mod prepared;
 pub(crate) mod reference;
 mod typed;
 pub(crate) mod util;
 
-pub(crate) use belongs_to::ParentRow;
 pub use filter::{RelationCondition, SortOrder};
 pub use has::{Arity, Many, One};
-pub use has_many::SaveStrategy;
-pub(crate) use has_many::{ChildRow, ChildRows, UnlinkChildren, row_prefix};
-pub(crate) use many_to_many::{LinkSpec, LinksOf, UnlinkLinks};
-pub use prepared::{PreparedChildren, PreparedParent};
+pub use load::{LoadQuery, Loadable};
+pub(crate) use load::{registered, resolve};
 pub use typed::{
-    BelongsToOf, Declaration, Finder, FinderFuture, HasManyOf, HasOf, HasOneOf, LoadQuery,
-    Loadable, ManyToManyOf,
+    BelongsToOf, Declaration, Finder, FinderFuture, HasManyOf, HasOf, HasOneOf, ManyToManyOf,
 };
-pub(crate) use typed::{fk_column, registered, resolve};
-pub(crate) use util::{ModelOf, handle_of, key_value, row_id_of_value};
+pub use util::target_subquery;
+pub(crate) use util::{ModelOf, key_value, row_id_of_value};
 pub(crate) use util::{primary_column, row_key};
-pub use util::{target_subquery, target_subquery_unchecked};
 
 use std::any::Any;
 use std::collections::HashSet;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{Condition, DbErr, Order};
-use serde_json::Value as Json;
+use sea_orm::{Condition, Order};
 
 use crate::context::Context;
 use crate::json::TargetOps;
 use crate::key::{KeyKind, RowId, RowKey};
-use crate::marshal::FieldErrors;
 use crate::meta::FieldKind;
-use crate::patch::PatchError;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::RepoError;
 
@@ -147,9 +135,9 @@ pub struct RelationInfo {
     /// Name used in `contain`.
     pub name: &'static str,
     pub kind: RelationKind,
-    /// Name of the target Repo.
+    /// Name of the target Dome.
     pub target: &'static str,
-    /// Join table Repo name (many-to-many).
+    /// Join table Dome name (many-to-many).
     pub through: Option<&'static str>,
     /// Own column (belongsTo), child column (hasMany) or join table column to this entity.
     pub foreign_key: &'static str,
@@ -160,16 +148,11 @@ pub struct RelationInfo {
     /// `bindingKey` on the target side of a many-to-many; `None` is the primary key.
     pub target_binding_key: Option<&'static str>,
     pub label: Option<&'static str>,
-    /// Save strategy. A hasOne with `.save()` reports `Some(Append)`.
-    pub save: Option<SaveStrategy>,
     /// Whether a `filter` is set.
     pub filtered: bool,
     /// Whether a `finder` is set.
     pub finder: bool,
     pub sort: Vec<(&'static str, SortOrder)>,
-    pub dependent: bool,
-    /// Whether removals and NULL updates go row by row via the target Repo (true for belongsTo).
-    pub cascade_callbacks: bool,
 }
 
 /// How an association connects the two tables, so layers need not know the kind.
@@ -194,106 +177,12 @@ pub enum Cardinality {
     Many,
 }
 
-/// How deep nested associations are read when saving; `read_input` receives the child-row side.
-#[derive(Clone, Debug, Default)]
-pub struct NestedScope {
-    /// Accepted association paths such as `orders.items`; `None` accepts all (one level in rows).
-    pub associated: Option<Vec<String>>,
-    /// Depth of this row; the parent row is 0.
-    pub depth: usize,
-    /// Id of the parent row that owns the association, set only when passed to `read_input`.
-    /// `None` for rows being inserted. A hasOne uses it to read the current target before writing.
-    pub owner_id: Option<RowId>,
-}
-
-impl NestedScope {
-    pub(crate) fn top_names(&self) -> Option<Vec<&str>> {
-        self.associated.as_ref().map(|v| {
-            v.iter()
-                .map(|n| n.split('.').next().unwrap_or(""))
-                .collect()
-        })
-    }
-
-    /// Returns the scope for the target rows of association `name`: paths starting with `name`
-    /// with that first step removed. The default (`None`) reads one level only, so the result
-    /// accepts no associations.
-    pub fn child(&self, name: &str) -> NestedScope {
-        NestedScope {
-            associated: Some(match self.associated.as_ref() {
-                Some(v) => v
-                    .iter()
-                    .filter_map(|n| n.strip_prefix(name)?.strip_prefix('.'))
-                    .map(str::to_string)
-                    .collect(),
-                None => Vec::new(),
-            }),
-            depth: self.depth + 1,
-            owner_id: None,
-        }
-    }
-
-    pub(crate) fn none(&self) -> NestedScope {
-        NestedScope {
-            associated: Some(Vec::new()),
-            depth: self.depth,
-            owner_id: None,
-        }
-    }
-}
-
-/// Result of reading an association value from the request body.
-pub enum RelationInput {
-    /// Not treated as body input (belongsTo); the key stays in the parent input.
-    Ignored,
-    /// The key is removed from the parent input; a `read_only` error was already added.
-    ReadOnly,
-    /// The key is removed; the function is called at marshal time to prepare the write.
-    Write(PrepareFn),
-    /// A belongsTo target row: the key and the foreign key column are removed, and the function
-    /// prepares a write that happens before the parent.
-    WriteParent(PrepareParentFn),
-}
-
-/// Future returned by a `PrepareParentFn`.
-pub type PrepareParentFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<Box<dyn PreparedParent>>, PatchError>> + Send + 'a>>;
-
-/// Prepares the write of a belongsTo target. `Ok(None)` if the target is not registered; validation
-/// errors are `Invalid` with keys `name.field`.
-pub type PrepareParentFn = Box<dyn for<'a> FnOnce(&'a Context) -> PrepareParentFuture<'a> + Send>;
-
-/// Builds a `PrepareParentFn`; fixes the closure types.
-pub fn prepare_parent_fn(
-    f: impl for<'a> FnOnce(&'a Context) -> PrepareParentFuture<'a> + Send + 'static,
-) -> PrepareParentFn {
-    Box::new(f)
-}
-
-/// Future returned by a `PrepareFn`.
-pub type PrepareFuture<'a> = Pin<
-    Box<dyn Future<Output = Result<Option<Box<dyn PreparedChildren>>, PatchError>> + Send + 'a>,
->;
-
-/// Prepares a write of children or pairs. `Ok(None)` if the target is not registered; validation
-/// errors (`Invalid`) are returned. Async because column permissions may need a DB read. Build it
-/// with `prepare_fn`.
-pub type PrepareFn = Box<dyn for<'a> FnOnce(&'a Context) -> PrepareFuture<'a> + Send>;
-
-/// Builds a `PrepareFn`; fixes the closure lifetimes.
-pub fn prepare_fn(
-    f: impl for<'a> FnOnce(&'a Context) -> PrepareFuture<'a> + Send + 'static,
-) -> PrepareFn {
-    Box::new(f)
-}
-
 /// A registered association, implemented by the typed declarations.
 ///
 /// The Registry holds it as `Arc<dyn Association>`. An application can add its own kind by
 /// implementing this trait with `Declaration`, `Related`, `Loadable` and `Containable`, and
-/// registering through `RepoConfig::add_association`; `target_subquery`, `repo::typed_contain` and
-/// `LoadQuery::into_parts` help with the pieces, and `target_subquery_unchecked` with
-/// `matching_condition_unchecked`.
+/// registering through `DomeConfig::add_association`; `target_subquery`, `repo::typed_contain` and
+/// `LoadQuery::into_parts` help with the pieces.
 #[async_trait]
 pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Name used in `contain` and as the JSON key.
@@ -334,17 +223,17 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
 
     /// Returns whether the viewer may use the association.
     ///
-    /// Needs `can(View)` on the target (and on the join table for many-to-many) and `can_contain`
-    /// on the parent; belongsTo also needs the foreign key column to be readable in every row.
-    /// Async because a Policy may read the DB.
+    /// Needs `can(View)` on the target (and on the join table for many-to-many); belongsTo also
+    /// needs the foreign key column to be readable in every row. Async because a permission method
+    /// may read the DB.
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError>;
 
     /// Returns how the association connects the tables.
     fn association_type(&self) -> AssociationType;
 
     /// Returns the order the targets are read in, ahead of the target's default order: the
-    /// `finder` order, then `sort`. The schema takes `orderBy` and `reorderable` of a hasMany from
-    /// its first entry. Runs the `finder` without reading rows.
+    /// `finder` order, then `sort`. The schema takes `orderBy` of a hasMany from its first entry.
+    /// Runs the `finder` without reading rows.
     ///
     /// The default is `info().sort`; a kind whose loading adds other orders overrides it.
     async fn read_order(&self, _ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
@@ -358,29 +247,13 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
 
     /// Turns a condition on the target rows into `column IN (subquery)` on the own side.
     ///
-    /// The subquery carries the scope and soft delete of the target (and join table) and the
+    /// The subquery carries the `row_access` and soft delete of the target (and join table) and the
     /// association `filter` and `finder`. Parent rows are not duplicated.
     async fn matching_condition(
         &self,
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError>;
-
-    /// Same as `matching_condition`, but reads the target (and the join table for many-to-many)
-    /// `unchecked`: the Policy checks and the scope are skipped, while soft delete, the
-    /// association `filter` and `finder`, and `before_find` still apply.
-    ///
-    /// The default returns an error, as the kind does not support it.
-    async fn matching_condition_unchecked(
-        &self,
-        _ctx: &Context,
-        _target: Condition,
-    ) -> Result<Condition, RepoError> {
-        Err(RepoError::Db(DbErr::Custom(format!(
-            "association {}: this association kind does not support unchecked matching",
-            self.name()
-        ))))
-    }
 
     /// Builds the typed contain, boxed as `Arc<dyn TypedDecl<S>>`; the caller downcasts it.
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync>;
@@ -396,37 +269,15 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
         Ok(true)
     }
 
-    /// Reads the association value of the request body. Returns `BadRequest` for a wrong shape;
-    /// `read_only` and `duplicate` errors are added to `errors`. `scope` is for the target rows.
-    /// The default is `Ignored`.
-    fn read_input(
-        &self,
-        _ctx: &Context,
-        _value: &Json,
-        _errors: &mut FieldErrors,
-        _scope: &NestedScope,
-    ) -> Result<RelationInput, PatchError> {
-        Ok(RelationInput::Ignored)
-    }
-
-    /// Whether deleting the parent also deletes the children or pairs.
-    fn dependent(&self) -> bool {
-        false
-    }
-
-    /// Whether removals and NULL updates go through the target Repo row by row (default true);
-    /// false uses one UPDATE or DELETE statement.
-    fn cascade_callbacks(&self) -> bool {
-        true
-    }
-
-    /// Deletes the children or pairs of `parent`. Called only when `dependent` is true.
-    async fn delete_dependents(
+    /// Returns `Restricted` with the association name if a row still refers to the locked parent
+    /// whose binding value is `parent`, before the parent is deleted. Neither the association's
+    /// `filter` and `finder` nor any permission hides a row from it. Soft-deleted rows count only
+    /// with `physical`. The default finds no reference.
+    async fn check_parent_delete(
         &self,
         _ctx: &Context,
         _parent: &RowId,
-        _unchecked: bool,
-        _purge: bool,
+        _physical: bool,
     ) -> Result<(), RepoError> {
         Ok(())
     }
@@ -456,13 +307,7 @@ pub(crate) fn check_key_type(table: &str, column: &str, meta: &EntityMeta, key: 
     let Some(field) = meta.fields.iter().find(|f| f.name == column) else {
         return;
     };
-    let matches = matches!(
-        (field.kind, key),
-        (FieldKind::BigInteger, KeyKind::BigInteger)
-            | (FieldKind::Uuid, KeyKind::Uuid)
-            | (FieldKind::String { .. }, KeyKind::String)
-    );
-    if !matches {
+    if key_kind_of(field.kind) != Some(key) {
         panic!(
             "{table}.{column}: foreign key column type {} does not match the primary key type {} of the target",
             field.kind.as_str(),

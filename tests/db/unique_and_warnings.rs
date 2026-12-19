@@ -1,12 +1,13 @@
-//! Uniqueness checks before a write (`unique`, with column groups) and duplicate / Repo warnings,
-//! on integer, UUID and string primary keys.
+//! Uniqueness checks before a write (`unique`, with column groups) and duplicate / Dome warnings,
+//! on integer and UUID primary keys.
 
+use crate::common::Conventions;
 use cakedome::Context;
+use cakedome::dome::{DefaultDome, Dome};
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::Registry;
-use cakedome::repo::{DefaultRepo, GuardedRepo, Repo, RepoError};
+use cakedome::repo::RepoError;
 use cakedome::validate::{ValidationInput, Warning};
 use sea_orm::ActiveValue::{self, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -17,13 +18,13 @@ use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::{countries, customers, documents, master_tags, order_items};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, identity, insert_customer, insert_tag, past, system_context};
 
-type Tags = DefaultRepo<master_tags::Entity>;
-type Customers = DefaultRepo<customers::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
-type Documents = DefaultRepo<documents::Entity>;
-type Countries = DefaultRepo<countries::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Items = DefaultDome<order_items::Entity>;
+type Documents = DefaultDome<documents::Entity>;
+type Countries = DefaultDome<countries::Entity>;
 
 const ALL: &[&str] = &[
     "entity.master_tags.*",
@@ -85,7 +86,7 @@ fn item_edit(id: i64) -> order_items::ActiveModel {
 async fn add_with_a_duplicate_code_is_a_unique_error() {
     let db = db().await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(ALL), r);
     insert_tag(&db, "un_add", true).await;
 
@@ -95,19 +96,21 @@ async fn add_with_a_duplicate_code_is_a_unique_error() {
 }
 
 #[tokio::test]
-async fn inactive_rows_count_and_unchecked_also_checks() {
+async fn inactive_rows_count_and_the_system_also_checks() {
     let db = db().await;
-    let mut r = registry();
-    r.add(Tags::new());
-    let ctx = context(&db, identity(ALL), r);
+    let tags = || {
+        let mut r = registry();
+        r.add(Tags::new()).conventions();
+        r
+    };
+    let ctx = context(&db, identity(ALL), tags());
     insert_tag(&db, "un_inactive", false).await;
 
     let res = ctx.repo::<Tags>().save(new_tag("un_inactive")).await;
     assert_eq!(unique_keys(res), ["code"]);
 
-    let res = ctx
+    let res = system_context(&db, tags())
         .repo::<Tags>()
-        .unchecked()
         .save(new_tag("un_inactive"))
         .await;
     assert_eq!(unique_keys(res), ["code"]);
@@ -117,7 +120,7 @@ async fn inactive_rows_count_and_unchecked_also_checks() {
 async fn edit_checks_only_when_the_code_changes_to_another_rows_value() {
     let db = db().await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(ALL), r);
     let a = insert_tag(&db, "un_edit_a", true).await;
     insert_tag(&db, "un_edit_b", true).await;
@@ -144,6 +147,7 @@ async fn a_column_group_compares_the_unchanged_column_with_the_current_row() {
     let db = db().await;
     let mut r = registry();
     r.add(Items::new())
+        .conventions()
         .unique([order_items::Column::OrderId, order_items::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     let repo = ctx.repo::<Items>();
@@ -197,11 +201,15 @@ async fn a_column_group_compares_the_unchanged_column_with_the_current_row() {
 }
 
 #[tokio::test]
-async fn unique_on_uuid_and_string_keys_ignores_the_row_itself_and_finds_others() {
+async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others() {
     let db = db().await;
     let mut r = registry();
-    r.add(Documents::new()).unique([documents::Column::Title]);
-    r.add(Countries::new()).unique([countries::Column::Name]);
+    r.add(Documents::new())
+        .conventions()
+        .unique([documents::Column::Title]);
+    r.add(Countries::new())
+        .conventions()
+        .unique([countries::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     let docs = ctx.repo::<Documents>();
     let new_doc = |title: &str| documents::ActiveModel {
@@ -213,6 +221,7 @@ async fn unique_on_uuid_and_string_keys_ignores_the_row_itself_and_finds_others(
     let rename = |title: &str| documents::ActiveModel {
         id: Unchanged(d2.id),
         title: Set(title.to_string()),
+        ..Default::default()
     };
 
     assert_eq!(unique_keys(docs.save(new_doc("un_t1")).await), ["title"]);
@@ -221,19 +230,21 @@ async fn unique_on_uuid_and_string_keys_ignores_the_row_itself_and_finds_others(
     docs.save(rename("un_t3")).await.unwrap();
 
     let countries = ctx.repo::<Countries>();
-    let country = |id: &str, name: &str| countries::ActiveModel {
-        id: Set(id.to_string()),
+    let country = |id: i64, name: &str| countries::ActiveModel {
+        id: Set(id),
+        region_id: Set(None),
         name: Set(name.to_string()),
     };
-    countries.insert(country("JP", "un_Japan")).await.unwrap();
-    countries.insert(country("US", "un_USA")).await.unwrap();
+    countries.insert(country(81, "un_Japan")).await.unwrap();
+    countries.insert(country(1, "un_USA")).await.unwrap();
     assert_eq!(
-        unique_keys(countries.insert(country("XX", "un_Japan")).await),
+        unique_keys(countries.insert(country(99, "un_Japan")).await),
         ["name"]
     );
     let rename_us = |name: &str| countries::ActiveModel {
-        id: Unchanged("US".to_string()),
+        id: Unchanged(1),
         name: Set(name.to_string()),
+        ..Default::default()
     };
     assert_eq!(
         unique_keys(countries.save(rename_us("un_Japan")).await),
@@ -245,12 +256,12 @@ async fn unique_on_uuid_and_string_keys_ignores_the_row_itself_and_finds_others(
 
 // ---- warnings ----
 
-async fn patch_save<R: GuardedRepo>(
+async fn patch_save<D: Dome>(
     ctx: &Context,
-    id: Option<Key<R>>,
+    id: Option<Key<D>>,
     body: Value,
-) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
-    let repo = ctx.repo::<R>();
+) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+    let repo = ctx.repo::<D>();
     let patch = repo.patch(id, &body).await?;
     repo.save_patch(patch).await
 }
@@ -273,6 +284,7 @@ async fn tags_named(db: &DatabaseConnection, name: &str) -> u64 {
 fn tag_registry() -> Registry {
     let mut r = registry();
     r.add(Tags::new())
+        .conventions()
         .warn_duplicate([master_tags::Column::Name]);
     r
 }
@@ -335,7 +347,7 @@ async fn editing_without_changing_the_name_has_no_warning() {
     tag_with_name(&db, "wn_edit_b", "wn_edit").await;
     let b = master_tags::Entity::find()
         .filter(master_tags::Column::Code.eq("wn_edit_b"))
-        .one(&db)
+        .one(&*db)
         .await
         .unwrap()
         .unwrap();
@@ -372,9 +384,10 @@ async fn duplicate_warnings_ignore_soft_deleted_rows_but_not_inactive_masters() 
     let db = db().await;
     let mut r = registry();
     r.add(Customers::new())
-        .optimistic_lock(false)
+        .conventions()
         .warn_duplicate([customers::Column::Name]);
     r.add(Tags::new())
+        .conventions()
         .warn_duplicate([master_tags::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     insert_customer(&db, "wn_soft", false).await;
@@ -384,7 +397,7 @@ async fn duplicate_warnings_ignore_soft_deleted_rows_but_not_inactive_masters() 
         is_active: Set(false),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
 
@@ -420,7 +433,7 @@ async fn duplicate_warnings_ignore_soft_deleted_rows_but_not_inactive_masters() 
 struct WarnCustomers;
 
 #[async_trait]
-impl Repo for WarnCustomers {
+impl Dome for WarnCustomers {
     type Entity = customers::Entity;
 
     async fn warnings(
@@ -438,14 +451,11 @@ impl Repo for WarnCustomers {
     }
 }
 
-impl TablePolicy for WarnCustomers {}
-impl EntityPolicy for WarnCustomers {}
-
 #[tokio::test]
-async fn repo_warnings_stop_until_accepted() {
+async fn dome_warnings_stop_until_accepted() {
     let db = db().await;
     let mut r = registry();
-    r.add(WarnCustomers);
+    r.add(WarnCustomers).conventions();
     let ctx = context(&db, identity(ALL), r);
     let body = |accept: Value| json!({"data": {"name": "wn_hook?"}, "acceptWarnings": accept});
 
@@ -462,7 +472,7 @@ async fn a_warning_group_compares_the_unchanged_column_with_the_current_row() {
     let db = db().await;
     let mut r = registry();
     r.add(Items::new())
-        .optimistic_lock(false)
+        .conventions()
         .warn_duplicate([order_items::Column::OrderId, order_items::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     let a = insert_item(&db, 1, "a", true).await;
@@ -492,12 +502,14 @@ async fn a_warning_group_compares_the_unchanged_column_with_the_current_row() {
 }
 
 #[tokio::test]
-async fn warnings_on_uuid_and_string_keys_ignore_the_row_itself_and_find_others() {
+async fn warnings_on_uuid_and_integer_keys_ignore_the_row_itself_and_find_others() {
     let db = db().await;
     let mut r = registry();
     r.add(Documents::new())
+        .conventions()
         .warn_duplicate([documents::Column::Title]);
     r.add(Countries::new())
+        .conventions()
         .warn_duplicate([countries::Column::Name]);
     let ctx = context(&db, identity(ALL), r);
     let add_doc = |title: &str| {
@@ -521,23 +533,23 @@ async fn warnings_on_uuid_and_string_keys_ignore_the_row_itself_and_find_others(
     rename("wn_t2").await.unwrap();
     rename("wn_t3").await.unwrap();
 
-    let add_country = |id: &str, name: &str| {
+    let add_country = |name: &str| {
         patch_save::<Countries>(
             &ctx,
             None,
-            json!({"data": {"id": id, "name": name}, "acceptWarnings": []}),
+            json!({"data": {"name": name}, "acceptWarnings": []}),
         )
     };
-    add_country("JP", "wn_Japan").await.unwrap();
-    add_country("US", "wn_USA").await.unwrap();
+    add_country("wn_Japan").await.unwrap();
+    let us = add_country("wn_USA").await.unwrap();
     assert_eq!(
-        warning_keys(add_country("XX", "wn_Japan").await),
+        warning_keys(add_country("wn_Japan").await),
         ["name.duplicate"]
     );
     let rename_us = |name: &str| {
         patch_save::<Countries>(
             &ctx,
-            Some("US".to_string()),
+            Some(us.id),
             json!({"data": {"name": name}, "acceptWarnings": []}),
         )
     };

@@ -1,10 +1,12 @@
-//! Physical deletes regardless of the table lifecycle (`RepoHandle::purge`).
+//! Physical deletes regardless of the table lifecycle (`Repo::purge`).
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::policy::Action;
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
@@ -13,29 +15,27 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past, raw_customer};
+use crate::support::{
+    Log, context, db, identity, insert_customer, insert_tag, past, raw_customer, system_context,
+};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Items = DefaultDome<order_items::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, Items> =
-        HasManyOf::new("items", order_items::Column::OrderId).dependent(true);
+impl OrdersDome {
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::ITEMS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 /// Sees only names starting with `a`, and logs the delete hooks.
 struct ScopedCustomers {
@@ -43,7 +43,7 @@ struct ScopedCustomers {
 }
 
 #[async_trait]
-impl Repo for ScopedCustomers {
+impl Dome for ScopedCustomers {
     type Entity = customers::Entity;
 
     async fn before_delete(
@@ -63,20 +63,15 @@ impl Repo for ScopedCustomers {
         self.log.push(format!("after_delete {}", model.name));
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for ScopedCustomers {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customers::Column::Name.starts_with("a")))
     }
 }
 
-impl EntityPolicy for ScopedCustomers {}
-
 fn scoped_registry(log: &Log) -> Registry {
     let mut r = registry();
-    r.add(ScopedCustomers { log: log.clone() });
+    r.add(ScopedCustomers { log: log.clone() }).conventions();
     r
 }
 
@@ -115,7 +110,7 @@ async fn purge_removes_soft_deleted_and_active_rows() {
     let a = insert_customer(&db, "a", true).await;
     let b = insert_customer(&db, "b", true).await;
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Customers>();
     repo.delete(a.id).await.unwrap();
@@ -136,7 +131,7 @@ async fn purge_removes_a_master_row_that_delete_refuses() {
     let db = db().await;
     let tag = insert_tag(&db, "t", true).await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
     let repo = ctx.repo::<Tags>();
 
@@ -148,14 +143,14 @@ async fn purge_removes_a_master_row_that_delete_refuses() {
         "{deleted:?}"
     );
     let left = master_tags::Entity::find_by_id(tag.id)
-        .one(&db)
+        .one(&*db)
         .await
         .unwrap();
     assert_eq!(left, None);
 }
 
 #[tokio::test]
-async fn purge_needs_delete_permission_applies_the_scope_and_runs_delete_hooks() {
+async fn purge_needs_delete_permission_applies_row_access_and_runs_delete_hooks() {
     let db = db().await;
     let inside = insert_customer(&db, "a_in", true).await;
     let outside = insert_customer(&db, "b_out", true).await;
@@ -190,44 +185,58 @@ async fn purge_needs_delete_permission_applies_the_scope_and_runs_delete_hooks()
 }
 
 #[tokio::test]
-async fn unchecked_purge_skips_the_policy() {
+async fn the_system_purges_with_the_default_permissions_but_only_within_row_access() {
     let db = db().await;
-    let c = insert_customer(&db, "b_out", true).await;
+    let inside = insert_customer(&db, "a_in", true).await;
+    let outside = insert_customer(&db, "b_out", true).await;
     let log = Log::default();
-    let ctx = context(&db, identity(&[]), scoped_registry(&log));
+    let ctx = system_context(&db, scoped_registry(&log));
 
-    let hidden = ctx.repo::<ScopedCustomers>().unchecked().purge(c.id).await;
+    let hidden = ctx.repo::<ScopedCustomers>().purge(outside.id).await;
+    ctx.repo::<ScopedCustomers>()
+        .purge(inside.id)
+        .await
+        .unwrap();
 
-    // Unchecked skips `can` and the scope, so the row outside the scope is purged.
-    assert!(hidden.is_ok(), "{hidden:?}");
-    assert_eq!(raw_customer(&db, c.id).await, None);
+    assert!(matches!(hidden, Err(RepoError::NotFound)), "{hidden:?}");
+    assert_eq!(log.take(), ["before_delete a_in", "after_delete a_in"]);
+    assert_eq!(raw_customer(&db, inside.id).await, None);
+    assert!(raw_customer(&db, outside.id).await.is_some());
 }
 
 #[tokio::test]
-async fn purge_also_purges_dependent_children_including_deactivated_ones() {
+async fn purge_is_restricted_by_children_including_soft_deleted_ones() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let order = insert_order(&db, c.id).await;
-    insert_item(&db, order.id, true).await;
     insert_item(&db, order.id, false).await;
     let mut r = registry();
-    r.add(Items::new());
-    r.add(OrdersRepo);
+    r.add(Items::new()).conventions();
+    r.add(OrdersDome);
     r.verify();
     let ctx = context(
         &db,
         identity(&["entity.orders.*", "entity.order_items.*"]),
         r,
     );
+    let orders = ctx.repo::<OrdersDome>();
 
-    ctx.repo::<OrdersRepo>().purge(order.id).await.unwrap();
+    let res = orders.purge(order.id).await;
+    assert!(
+        matches!(&res, Err(RepoError::Restricted(name)) if name == "items"),
+        "{res:?}"
+    );
+    orders.delete(order.id).await.unwrap();
 
-    let order_left = orders::Entity::find_by_id(order.id).one(&db).await.unwrap();
-    let items_left = order_items::Entity::find()
-        .filter(order_items::Column::OrderId.eq(order.id))
-        .count(&db)
+    let order_left = orders::Entity::find_by_id(order.id)
+        .one(&*db)
         .await
         .unwrap();
-    assert_eq!(order_left, None);
-    assert_eq!(items_left, 0);
+    let items_left = order_items::Entity::find()
+        .filter(order_items::Column::OrderId.eq(order.id))
+        .count(&*db)
+        .await
+        .unwrap();
+    assert!(order_left.is_some_and(|o| !o.is_active));
+    assert_eq!(items_left, 1);
 }

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use crate::marshal::WriteMode;
 use crate::policy::Identity;
 
-/// The content about to be saved, passed to `Repo::validate`.
+/// The content about to be saved, passed to `Dome::validate`.
 pub struct ValidationInput<'a, E: EntityTrait> {
     pub identity: &'a dyn Identity,
     /// Add or update.

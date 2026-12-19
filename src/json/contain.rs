@@ -1,6 +1,6 @@
 //! The tree of associations to include (`ContainTree`) and JSON conversion of typed `Loaded` rows.
 
-use crate::repo::GuardedRepo;
+use crate::dome::Dome;
 use std::sync::Arc;
 
 use sea_orm::DbErr;
@@ -72,9 +72,9 @@ impl ContainTree {
     }
 }
 
-impl<R, E> JsonFor<R>
+impl<D, E> JsonFor<D>
 where
-    R: GuardedRepo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     pub(crate) async fn attach_loaded(
@@ -90,7 +90,7 @@ where
                     "association {name} was not loaded (the typed contain does not match the tree)"
                 )))
             };
-            let target = typed_decl_of::<R>(node.relation.as_ref())
+            let target = typed_decl_of::<D>(node.relation.as_ref())
                 .ok_or_else(|| {
                     RepoError::from(DbErr::Custom(format!(
                         "cannot look up the typed declaration of association {name}"
@@ -112,11 +112,11 @@ where
     }
 }
 
-pub(crate) async fn loaded_to_json<R: GuardedRepo>(
+pub(crate) async fn loaded_to_json<D: Dome>(
     ctx: &Context,
-    rows: &[Loaded<<R::Entity as sea_orm::EntityTrait>::Model>],
+    rows: &[Loaded<<D::Entity as sea_orm::EntityTrait>::Model>],
 ) -> Result<Vec<Json>, RepoError> {
-    JsonFor::<R>::of(ctx)?.loaded_data(ctx, rows).await
+    JsonFor::<D>::of(ctx)?.loaded_data(ctx, rows).await
 }
 
 /// Follows a path level by level and returns the associations found, and whether every level was
@@ -129,16 +129,6 @@ pub async fn trace(
     meta: &EntityMeta,
     path: &str,
 ) -> Result<(Vec<Arc<dyn Association>>, bool), RepoError> {
-    trace_path(ctx, meta, path, false).await
-}
-
-// Unchecked only requires registration.
-pub(crate) async fn trace_path(
-    ctx: &Context,
-    meta: &EntityMeta,
-    path: &str,
-    unchecked: bool,
-) -> Result<(Vec<Arc<dyn Association>>, bool), RepoError> {
     let mut found: Vec<Arc<dyn Association>> = Vec::new();
     for segment in path.split('.') {
         let relations = match found.last() {
@@ -149,7 +139,7 @@ pub(crate) async fn trace_path(
                 .map(|target| &target.relations),
         };
         let next = match relations.and_then(|rs| rs.iter().find(|r| r.name() == segment)) {
-            Some(r) if unchecked || r.usable(ctx).await? => Some(r.clone()),
+            Some(r) if r.usable(ctx).await? => Some(r.clone()),
             _ => None,
         };
         match next {
@@ -165,25 +155,17 @@ pub async fn default_contain_tree(
     ctx: &Context,
     meta: &EntityMeta,
 ) -> Result<ContainTree, RepoError> {
-    default_tree(ctx, meta, false).await
-}
-
-pub(crate) async fn default_tree(
-    ctx: &Context,
-    meta: &EntityMeta,
-    unchecked: bool,
-) -> Result<ContainTree, RepoError> {
     let mut tree = ContainTree::default();
     for path in &meta.default_contain {
-        let (found, _) = trace_path(ctx, meta, path, unchecked).await?;
+        let (found, _) = trace(ctx, meta, path).await?;
         tree.insert(&found);
     }
     Ok(tree)
 }
 
-impl<R, E> JsonFor<R>
+impl<D, E> JsonFor<D>
 where
-    R: GuardedRepo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     /// Loads the associations of `tree` for `rows` with a typed contain and puts them in `datas`
@@ -197,7 +179,7 @@ where
         if tree.nodes.is_empty() {
             return Ok(());
         }
-        let loaded = load_related::<R>(ctx, &tree.names(), rows).await?;
+        let loaded = load_related::<D>(ctx, &tree.names(), rows).await?;
         let refs: Vec<&Loaded<E::Model>> = loaded.iter().collect();
         Self::attach_loaded(ctx, &refs, datas, tree).await
     }

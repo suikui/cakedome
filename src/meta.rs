@@ -1,6 +1,6 @@
-//! Column and table information: `column_named`, `TableSpec` (the result of the app's
-//! `TableRules`), `FieldMeta` built from column definitions (`fields_of`) and the default order.
-//! Naming and common-column conventions are the app's: cakedome knows no column or table prefixes.
+//! Column and table information: `column_named`, `Lifecycle`, `FieldMeta` built from column
+//! definitions (`fields_of`) and the default order. The Dome names the managed columns in
+//! `Dome::initialize`: cakedome guesses nothing from table or column names.
 
 use sea_orm::sea_query::{SimpleExpr, StringLen};
 use sea_orm::{
@@ -8,35 +8,45 @@ use sea_orm::{
 };
 use serde_json::Value;
 
+use crate::registry::EntityMeta;
+
 /// Returns the column of `E` named `name`, or `None`.
 pub fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
     E::Column::iter().find(|c| c.as_str() == name)
 }
 
-/// Returns the active flag column of `E`, if it resolves.
+/// Returns the flag column of `meta` as a column of `E`, or `None` for `HardDelete`.
 ///
-/// Fails when the table is not `HardDelete` and `active_column` names no column of `E`, so a
-/// misconfigured table is neither read without the flag nor deleted physically.
-pub(crate) fn active_column<E: EntityTrait>(spec: &TableSpec) -> Result<Option<E::Column>, DbErr> {
-    let column = spec.active_column.and_then(column_named::<E>);
-    if column.is_none() && spec.lifecycle != Lifecycle::HardDelete {
-        let table = E::default().table_name();
-        return Err(DbErr::Custom(match spec.active_column {
-            Some(name) => format!("{table}: active column {name} does not exist"),
-            None => format!(
-                "{table}: lifecycle is {:?} but active_column is missing",
-                spec.lifecycle
-            ),
-        }));
+/// Fails when the flag names no column of `E`, so a table whose settings do not fit `E` is neither
+/// read without the flag nor deleted physically.
+pub(crate) fn flag_column<E: EntityTrait>(meta: &EntityMeta) -> Result<Option<E::Column>, DbErr> {
+    let Some(name) = meta.lifecycle.flag_column() else {
+        return Ok(None);
+    };
+    column_named::<E>(name).map(Some).ok_or_else(|| {
+        DbErr::Custom(format!(
+            "{}: the flag column {name} does not exist",
+            meta.name
+        ))
+    })
+}
+
+/// Returns the soft-delete flag column of `meta` as a column of `E`, or `None` unless the table is
+/// `SoftDelete`.
+pub(crate) fn soft_delete_column<E: EntityTrait>(
+    meta: &EntityMeta,
+) -> Result<Option<E::Column>, DbErr> {
+    match meta.lifecycle {
+        Lifecycle::SoftDelete(_) => flag_column::<E>(meta),
+        Lifecycle::HardDelete | Lifecycle::Activatable(_) => Ok(None),
     }
-    Ok(column)
 }
 
 /// Resolves the `uniques` or `warn_duplicates` groups (`role` is `unique` or `warn_duplicates`) to
 /// columns of `E`.
 ///
-/// Fails, with the same text as `Registry::verify`, on a name that is not a column of `E` or an
-/// empty group, so a misconfigured group stops saves instead of being skipped.
+/// Fails on a name that is not a column of `E` or an empty group, so a misconfigured group stops
+/// saves instead of being skipped.
 pub(crate) fn resolve_groups<E: EntityTrait>(
     groups: &[Vec<&'static str>],
     role: &str,
@@ -60,75 +70,28 @@ pub(crate) fn resolve_groups<E: EntityTrait>(
         .collect()
 }
 
-/// What the active flag column means for a table, decided by the app's rules.
+/// How a table deletes rows, set by `DomeConfig::hard_delete`, `soft_delete` and `activatable`.
+///
+/// The flag column is the one the Dome names; nothing is guessed from column names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifecycle {
-    /// The flag means "usable"; inactive rows are still found, got and saved, and it is a normal
-    /// writable column. Nothing is deleted.
-    Activatable,
-    /// The flag is a soft-delete flag managed by the Repo; reads and lists target active rows only.
-    SoftDelete,
-    /// No flag; delete is physical.
+    /// No flag; delete is physical. The default.
     HardDelete,
+    /// The flag column is a soft-delete flag managed by the Repo: set to true on an add and to
+    /// false on a delete. Reads and lists target active rows only.
+    SoftDelete(&'static str),
+    /// The flag column means "usable": inactive rows are still found, got and saved, and it is a
+    /// normal writable column, set to true on an add that leaves it unset. Nothing is deleted.
+    Activatable(&'static str),
 }
 
-/// The result of the rules for one table, stored as `spec` in the entity meta.
-/// `RepoConfig::table_spec` overrides it per entity.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TableSpec {
-    pub lifecycle: Lifecycle,
-    /// The active flag column; must be `Some` unless `lifecycle` is `HardDelete` (else registration
-    /// panics).
-    pub active_column: Option<&'static str>,
-    /// The creation time column, filled by the Repo.
-    pub created_column: Option<&'static str>,
-    /// The update time column, filled by the Repo and used for optimistic locking.
-    pub modified_column: Option<&'static str>,
-    /// The order column (first in the default order, ascending).
-    pub order_column: Option<&'static str>,
-    /// Defaults (column, JSON) for columns omitted on an add.
-    pub defaults: Vec<(&'static str, Value)>,
-    /// Groups of columns that must be unique, checked before saving (like DB UNIQUE indexes).
-    pub uniques: Vec<Vec<&'static str>>,
-    /// Groups of columns that raise a warning on a duplicate row, without blocking the save.
-    pub warn_duplicates: Vec<Vec<&'static str>>,
-}
-
-impl TableSpec {
-    /// Returns a spec with no rules: hard delete, no time or order columns, no defaults.
-    pub fn plain() -> Self {
-        TableSpec {
-            lifecycle: Lifecycle::HardDelete,
-            active_column: None,
-            created_column: None,
-            modified_column: None,
-            order_column: None,
-            defaults: Vec::new(),
-            uniques: Vec::new(),
-            warn_duplicates: Vec::new(),
+impl Lifecycle {
+    pub(crate) fn flag_column(self) -> Option<&'static str> {
+        match self {
+            Lifecycle::HardDelete => None,
+            Lifecycle::SoftDelete(column) | Lifecycle::Activatable(column) => Some(column),
         }
     }
-}
-
-/// The table rules, implemented by the app and passed to `Registry::new`.
-pub trait TableRules: Send + Sync {
-    /// Builds a `TableSpec` from the table name and column names (in definition order), or
-    /// `Err(reason)` if the rules are not met (for example a required column is missing).
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String>;
-
-    /// Returns the default column used for the `label` of choices and associations; `None` means
-    /// the primary key. `Repo::initialize`'s `display_field` wins. Not part of `TableSpec`, so
-    /// `table_spec` overrides do not change it. Registration panics if the column does not exist.
-    fn display_field(&self, _table: &str, _columns: &[&'static str]) -> Option<&'static str> {
-        None
-    }
-}
-
-/// Calls `rules.spec` with the table and column names of `E`.
-pub fn spec_for<E: EntityTrait>(rules: &dyn TableRules) -> Result<TableSpec, String> {
-    let table = E::default().table_name().to_string();
-    let columns: Vec<&'static str> = E::Column::iter().map(|c| c.as_str()).collect();
-    rules.spec(&table, &columns)
 }
 
 /// The type of a field, decided by the DB column type.
@@ -193,7 +156,7 @@ pub struct FieldMeta {
     /// Whether NULL is allowed.
     pub nullable: bool,
     pub primary_key: bool,
-    /// Set by the Repo: the created/modified columns and the soft-delete flag.
+    /// Written only by the Repo: the created/modified columns and the soft-delete flag.
     pub managed: bool,
     /// The soft-delete flag: left out of output, schema and initial values, and `read_only` on
     /// input.
@@ -209,18 +172,13 @@ pub struct FieldMeta {
 /// The kind comes from the column type: `String(N)` or `Char(Some(n))` to `String`, `Text`,
 /// `Integer`, `BigInteger`, `Uuid`, `Boolean`, `Date`, `TimestampWithTimeZone` to `DateTime`,
 /// `Double`, `Json` or `JsonBinary` to `Json`, `Decimal(Some((p, s)))` to `Decimal`. `managed` and
-/// `internal` come from `spec` (the soft-delete flag is both), `default` from `spec.defaults`.
+/// `internal` are false and `default` is `None`; registration sets them from `DomeConfig`.
 ///
 /// Panics naming `table.column` for an unsupported type, a string without a length or a
 /// `Decimal(None)`, so a misconfiguration surfaces at startup. Use `column_type =
 /// "String(StringLen::N(n))"` or `"Decimal(Some((10, 2)))"` on the entity column.
-pub fn fields_of<E: EntityTrait>(spec: &TableSpec) -> Vec<FieldMeta> {
+pub fn fields_of<E: EntityTrait>() -> Vec<FieldMeta> {
     let table = E::default().table_name().to_string();
-    let soft_active = if spec.lifecycle == Lifecycle::SoftDelete {
-        spec.active_column
-    } else {
-        None
-    };
     let primary: Vec<&'static str> = E::PrimaryKey::iter()
         .map(|k| k.into_column().as_str())
         .collect();
@@ -255,41 +213,32 @@ pub fn fields_of<E: EntityTrait>(spec: &TableSpec) -> Vec<FieldMeta> {
                 kind,
                 nullable: def.is_null(),
                 primary_key: primary.contains(&name),
-                managed: spec.created_column == Some(name)
-                    || spec.modified_column == Some(name)
-                    || soft_active == Some(name),
-                internal: soft_active == Some(name),
+                managed: false,
+                internal: false,
                 hidden: false,
-                default: spec
-                    .defaults
-                    .iter()
-                    .find(|(c, _)| *c == name)
-                    .map(|(_, v)| v.clone()),
+                default: None,
             }
         })
         .collect()
 }
 
-/// Returns the default order of `E`: `spec.order_column` (ascending) then the primary key, or the
+/// Returns the default order of `E`: `meta.order_column` (ascending) then the primary key, or the
 /// primary key alone.
-pub fn default_order<E: EntityTrait>(spec: &TableSpec) -> Vec<(E::Column, Order)> {
+pub fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column, Order)> {
     let pk = E::PrimaryKey::iter()
         .next()
         .expect("the entity has a primary key")
         .into_column();
-    match spec.order_column.and_then(column_named::<E>) {
+    match meta.order_column.and_then(column_named::<E>) {
         Some(order) => vec![(order, Order::Asc), (pk, Order::Asc)],
         None => vec![(pk, Order::Asc)],
     }
 }
 
-pub(crate) fn active_filter<E: EntityTrait>(spec: &TableSpec) -> Option<SimpleExpr> {
-    if spec.lifecycle == Lifecycle::Activatable {
-        spec.active_column
-            .and_then(column_named::<E>)
-            .map(|c| c.eq(true))
-    } else {
-        None
+pub(crate) fn active_filter<E: EntityTrait>(meta: &EntityMeta) -> Option<SimpleExpr> {
+    match meta.lifecycle {
+        Lifecycle::Activatable(flag) => column_named::<E>(flag).map(|c| c.eq(true)),
+        Lifecycle::HardDelete | Lifecycle::SoftDelete(_) => None,
     }
 }
 
@@ -312,30 +261,8 @@ fn sample_of(kind: FieldKind) -> (sea_orm::Value, &'static str) {
 }
 
 /// Run at registration because SeaORM's `ActiveModel::set` panics on a type mismatch at runtime.
-pub(crate) fn check_value_types<E: EntityTrait>(
-    table: &str,
-    fields: &[FieldMeta],
-    spec: &TableSpec,
-) {
+pub(crate) fn check_value_types<E: EntityTrait>(table: &str, fields: &[FieldMeta]) {
     use sea_orm::ActiveModelTrait;
-
-    let roles: [(Option<&'static str>, FieldKind, &str); 4] = [
-        (spec.created_column, FieldKind::DateTime, "DateTime"),
-        (spec.modified_column, FieldKind::DateTime, "DateTime"),
-        (spec.active_column, FieldKind::Boolean, "Boolean"),
-        (spec.order_column, FieldKind::Integer, "Integer"),
-    ];
-    for (column, expected, label) in roles {
-        let Some(column) = column else { continue };
-        if let Some(field) = fields.iter().find(|f| f.name == column)
-            && std::mem::discriminant(&field.kind) != std::mem::discriminant(&expected)
-        {
-            panic!(
-                "{table}.{column}: the rule column type must be {label} (found {})",
-                field.kind.as_str()
-            );
-        }
-    }
 
     for field in fields {
         let Some(column) = column_named::<E>(field.name) else {

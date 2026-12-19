@@ -64,9 +64,14 @@ impl BasicIdentity {
 
     /// Creates the system identity (batch, seed, scheduled jobs).
     ///
-    /// It is treated as logged in and `can` is always true, so policies written with
-    /// `identity.can(..)` allow everything without `unchecked()`. `user_id` is `None`, so a
-    /// `CurrentUserId` default is null; policies using `user_id()` must handle the system (`None`).
+    /// Only trusted code builds a Context with it, never from values sent by a user. It is treated
+    /// as logged in, `can` is always true and `is_system()` is true, so the default permissions
+    /// (`entity.<dome name>.<action>`) and permission methods written with `ctx.identity().can(..)`
+    /// allow it. The Dome's own `can`, `row_access` and `column_access`, its hooks and the
+    /// validation still apply. `user_id` is `None`, so a `CurrentUserId` default is null;
+    /// permission methods using `user_id()` must handle the system (`None`), and check
+    /// `is_system()` to treat it apart. Do not pass what a system Context reads straight to a
+    /// user's output.
     pub fn system() -> Self {
         Self {
             user_id: None,

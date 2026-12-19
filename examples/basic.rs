@@ -9,53 +9,41 @@ use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-// Your table rules decide each table's lifecycle and managed columns.
-struct Rules;
+type CustomersDome = DefaultDome<customers::Entity>;
 
-impl TableRules for Rules {
-    fn spec(&self, _table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        Ok(TableSpec {
-            lifecycle: Lifecycle::SoftDelete,
-            active_column: has("is_active"),
-            created_column: has("created"),
-            modified_column: has("modified"),
-            ..TableSpec::plain()
-        })
-    }
-}
+struct OrdersDome;
 
-type CustomersRepo = DefaultRepo<customers::Entity>;
-
-struct OrdersRepo;
-
-impl OrdersRepo {
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
-impl Repo for OrdersRepo {
+#[async_trait]
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.soft_delete(orders::Column::IsActive)
+            .created_column(orders::Column::Created)
+            .modified_column(orders::Column::Modified)
+            .association(Self::CUSTOMER)
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
     // Logged-in users may do anything but delete.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(action != Action::Delete && ctx.identity().is_authenticated())
     }
 }
 
-impl EntityPolicy for OrdersRepo {}
-
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
-    let mut registry = Registry::new(Rules, &[], &[]);
-    registry.add(CustomersRepo::new());
-    registry.add(OrdersRepo);
+    let mut registry = Registry::new(&[], &[]);
+    registry
+        .add(CustomersDome::new())
+        .soft_delete(customers::Column::IsActive)
+        .created_column(customers::Column::Created)
+        .modified_column(customers::Column::Modified);
+    registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
@@ -64,13 +52,13 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let ctx = Context::new(identity, db, AuthzMark::default(), registry);
 
     let customer = ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .save(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
-    let orders = ctx.repo::<OrdersRepo>();
+    let orders = ctx.repo::<OrdersDome>();
     orders
         .save(orders::ActiveModel {
             customer_id: Set(customer.id),
@@ -79,7 +67,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
         })
         .await?;
 
-    let rows = orders.find().contain(OrdersRepo::CUSTOMER).all().await?;
+    let rows = orders.find().contain(OrdersDome::CUSTOMER).all().await?;
     let json = orders.to_json(&rows).await?; // [{"id": 1, "title": …, "customer": {…}}]
     println!("{}", serde_json::to_string_pretty(&json).unwrap());
     Ok(())

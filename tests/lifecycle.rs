@@ -1,4 +1,4 @@
-//! `is_active` semantics per table class (`TableRules` output), reflected in fields, JSON, Schema.
+//! `is_active` semantics per table class (the test conventions), reflected in fields, JSON, Schema.
 
 mod common;
 
@@ -88,45 +88,6 @@ mod setting_links {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-mod master_broken {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "master_broken")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i64,
-        #[sea_orm(column_type = "String(StringLen::N(50))")]
-        pub name: String,
-        pub is_active: bool,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-mod master_no_flag {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "master_no_flag")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i64,
-        #[sea_orm(column_type = "String(StringLen::N(20))")]
-        pub code: String,
-        #[sea_orm(column_type = "String(StringLen::N(50))")]
-        pub name: String,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
 fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
     fields
         .iter()
@@ -137,19 +98,19 @@ fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
 #[test]
 fn lifecycle_depends_on_table_name_and_is_active() {
     assert_eq!(
-        common::spec::<master_colors::Entity>().lifecycle,
-        Lifecycle::Activatable
+        common::meta::<master_colors::Entity>().lifecycle,
+        Lifecycle::Activatable("is_active")
     );
     assert_eq!(
-        common::spec::<users::Entity>().lifecycle,
-        Lifecycle::Activatable
+        common::meta::<users::Entity>().lifecycle,
+        Lifecycle::Activatable("is_active")
     );
     assert_eq!(
-        common::spec::<notes::Entity>().lifecycle,
-        Lifecycle::SoftDelete
+        common::meta::<notes::Entity>().lifecycle,
+        Lifecycle::SoftDelete("is_active")
     );
     assert_eq!(
-        common::spec::<setting_links::Entity>().lifecycle,
+        common::meta::<setting_links::Entity>().lifecycle,
         Lifecycle::HardDelete
     );
 }
@@ -173,16 +134,4 @@ fn is_active_is_managed_only_for_soft_delete() {
     let fs = common::fields::<master_colors::Entity>();
     assert!(field(&fs, "created").managed);
     assert!(field(&fs, "modified").managed);
-}
-
-#[test]
-#[should_panic(expected = "master_broken")]
-fn master_without_required_columns_is_rejected() {
-    common::fields::<master_broken::Entity>();
-}
-
-#[test]
-#[should_panic(expected = "master_no_flag")]
-fn master_without_is_active_is_rejected() {
-    common::fields::<master_no_flag::Entity>();
 }

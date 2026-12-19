@@ -2,7 +2,8 @@
 
 mod common;
 
-use cakedome::DefaultRepo;
+use crate::common::Conventions;
+use cakedome::DefaultDome;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::registry::Registry;
 use sea_orm::EntityTrait;
@@ -104,9 +105,9 @@ mod setting_item_colors {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Colors = DefaultRepo<master_colors::Entity>;
-type Items = DefaultRepo<items::Entity>;
-type ItemColors = DefaultRepo<setting_item_colors::Entity>;
+type Colors = DefaultDome<master_colors::Entity>;
+type Items = DefaultDome<items::Entity>;
+type ItemColors = DefaultDome<setting_item_colors::Entity>;
 
 const COLOR: BelongsToOf<Items, Colors> = BelongsToOf::new("color", items::Column::ColorId);
 const ALT_COLOR: BelongsToOf<Items, Colors> =
@@ -139,13 +140,14 @@ fn label<E: EntityTrait>(r: &Registry, name: &str) -> String {
 }
 
 fn base() -> Registry {
-    Registry::new(common::TestRules, &[], BASE)
+    Registry::new(&[], BASE)
 }
 
 #[test]
 fn base_labels_apply_and_other_columns_keep_their_name() {
     let mut r = base();
-    r.add(DefaultRepo::<master_colors::Entity>::new());
+    r.add(DefaultDome::<master_colors::Entity>::new())
+        .conventions();
 
     assert_eq!(label::<master_colors::Entity>(&r, "id"), "ID");
     assert_eq!(label::<master_colors::Entity>(&r, "code"), "コード");
@@ -157,7 +159,8 @@ fn base_labels_apply_and_other_columns_keep_their_name() {
 #[test]
 fn explicit_labels_override_base() {
     let mut r = base();
-    r.add(DefaultRepo::<items::Entity>::new())
+    r.add(DefaultDome::<items::Entity>::new())
+        .conventions()
         .labels([(items::Column::Title, "品名")])
         .field(items::Column::Id, |f| f.label("品目番号"));
 
@@ -168,15 +171,18 @@ fn explicit_labels_override_base() {
 #[test]
 fn relations_do_not_change_foreign_key_labels() {
     let mut r = base();
-    r.add(DefaultRepo::<master_colors::Entity>::new())
+    r.add(DefaultDome::<master_colors::Entity>::new())
+        .conventions()
         .label("色")
         .association(COLOR_ITEMS);
-    r.add(DefaultRepo::<items::Entity>::new())
+    r.add(DefaultDome::<items::Entity>::new())
+        .conventions()
         .label("品目")
         .association(COLOR)
         .association(ALT_COLOR)
         .association(ITEM_COLORS);
-    r.add(DefaultRepo::<setting_item_colors::Entity>::new());
+    r.add(DefaultDome::<setting_item_colors::Entity>::new())
+        .conventions();
     r.verify();
 
     assert_eq!(
@@ -203,8 +209,10 @@ fn relations_do_not_change_foreign_key_labels() {
 #[test]
 fn explicit_foreign_key_label_overrides_base() {
     let mut r = base();
-    r.add(DefaultRepo::<master_colors::Entity>::new());
-    r.add(DefaultRepo::<items::Entity>::new())
+    r.add(DefaultDome::<master_colors::Entity>::new())
+        .conventions();
+    r.add(DefaultDome::<items::Entity>::new())
+        .conventions()
         .association(COLOR)
         .labels([(items::Column::ColorId, "色")]);
     r.verify();
@@ -216,12 +224,15 @@ const ENTITY_LABELS: &[(&str, &str)] = &[("master_colors", "色"), ("items", "�
 
 #[test]
 fn entity_labels_come_from_the_dictionary_and_define_overrides() {
-    let mut r = Registry::new(common::TestRules, ENTITY_LABELS, BASE);
-    r.add(DefaultRepo::<master_colors::Entity>::new());
-    r.add(DefaultRepo::<items::Entity>::new())
+    let mut r = Registry::new(ENTITY_LABELS, BASE);
+    r.add(DefaultDome::<master_colors::Entity>::new())
+        .conventions();
+    r.add(DefaultDome::<items::Entity>::new())
+        .conventions()
         .label("商品")
         .association(COLOR);
-    r.add(DefaultRepo::<setting_item_colors::Entity>::new());
+    r.add(DefaultDome::<setting_item_colors::Entity>::new())
+        .conventions();
     r.verify();
 
     assert_eq!(r.label_of::<master_colors::Entity>(), Some("色"));

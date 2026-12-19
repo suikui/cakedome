@@ -5,14 +5,13 @@ mod common;
 use std::sync::Arc;
 
 use cakedome::Context;
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::defaults::{CurrentUserId, DynamicDefault};
+use cakedome::dome::Dome;
 use cakedome::key::RowId;
-use cakedome::policy::{
-    Action, AuthzMark, BasicIdentity, EntityPolicy, Identity, PermissionSet, TablePolicy,
-};
+use cakedome::policy::{Action, AuthzMark, BasicIdentity, Identity, PermissionSet};
 use cakedome::registry::Registry;
-use cakedome::repo::{Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, QueryFilter, QueryTrait,
@@ -84,7 +83,7 @@ fn context(identity: impl Identity) -> Context {
         identity,
         DatabaseConnection::default(),
         AuthzMark::default(),
-        Arc::new(Registry::new(common::TestRules, &[], &[])),
+        Arc::new(Registry::new(&[], &[])),
     )
 }
 
@@ -149,7 +148,7 @@ fn context_is_built_from_a_shared_identity() {
         shared.clone(),
         DatabaseConnection::default(),
         AuthzMark::default(),
-        Arc::new(Registry::new(common::TestRules, &[], &[])),
+        Arc::new(Registry::new(&[], &[])),
     );
     assert!(std::ptr::addr_eq(ctx.identity(), &*shared), "not cloned");
     assert!(ctx.identity_as::<AppUser>().is_some());
@@ -159,7 +158,7 @@ fn context_is_built_from_a_shared_identity() {
         anonymous,
         DatabaseConnection::default(),
         AuthzMark::default(),
-        Arc::new(Registry::new(common::TestRules, &[], &[])),
+        Arc::new(Registry::new(&[], &[])),
     );
     assert!(ctx.identity_as::<AppUser>().is_none());
     assert!(!ctx.identity().is_authenticated());
@@ -204,16 +203,18 @@ fn basic_identity_keeps_its_behavior() {
 }
 
 #[test]
-fn basic_identity_user_id_may_be_a_string_or_uuid() {
-    let s = BasicIdentity::user("u-001".to_string(), None, PermissionSet::empty());
-    assert_eq!(
-        (&s as &dyn Identity).user_id(),
-        Some(RowId::Str("u-001".to_string()))
-    );
+fn basic_identity_user_id_may_be_an_integer_uuid_or_string() {
+    let s = BasicIdentity::user(1_i64, None, PermissionSet::empty());
+    assert_eq!((&s as &dyn Identity).user_id(), Some(RowId::Int(1)));
     let u = BasicIdentity::user(Uuid::parse_str(ID).unwrap(), None, PermissionSet::empty());
     assert_eq!(
         (&u as &dyn Identity).user_id(),
         Some(RowId::Uuid(Uuid::parse_str(ID).unwrap()))
+    );
+    let name = BasicIdentity::user("u-001".to_string(), None, PermissionSet::empty());
+    assert_eq!(
+        (&name as &dyn Identity).user_id(),
+        Some(RowId::Str("u-001".to_string()))
     );
 }
 
@@ -237,13 +238,11 @@ mod docs {
 
 struct DepartmentDocs;
 
-impl Repo for DepartmentDocs {
-    type Entity = docs::Entity;
-}
-
 #[async_trait]
-impl TablePolicy for DepartmentDocs {
-    async fn scope(&self, ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+impl Dome for DepartmentDocs {
+    type Entity = docs::Entity;
+
+    async fn row_access(&self, ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(match ctx.identity().downcast_ref::<AppUser>() {
             Some(user) => {
                 Condition::all().add(docs::Column::Department.eq(user.department.as_str()))
@@ -254,8 +253,6 @@ impl TablePolicy for DepartmentDocs {
     }
 }
 
-impl EntityPolicy for DepartmentDocs {}
-
 fn sql(condition: Condition) -> String {
     docs::Entity::find()
         .filter(condition)
@@ -264,21 +261,24 @@ fn sql(condition: Condition) -> String {
 }
 
 #[tokio::test]
-async fn scope_can_use_fields_of_the_application_identity() {
+async fn row_access_can_use_fields_of_the_application_identity() {
     let user = context(alice());
     assert_eq!(
-        sql(DepartmentDocs.scope(&user, Action::View).await.unwrap()),
+        sql(DepartmentDocs
+            .row_access(&user, Action::View)
+            .await
+            .unwrap()),
         "SELECT `docs`.`id`, `docs`.`department` FROM `docs` WHERE `docs`.`department` = 'sales'"
     );
     assert_eq!(
         sql(DepartmentDocs
-            .scope(&context(BasicIdentity::system()), Action::View)
+            .row_access(&context(BasicIdentity::system()), Action::View)
             .await
             .unwrap()),
         "SELECT `docs`.`id`, `docs`.`department` FROM `docs` WHERE TRUE"
     );
-    let _ = DefaultRepo::<docs::Entity>::new()
-        .scope(&user, Action::View)
+    let _ = DefaultDome::<docs::Entity>::new()
+        .row_access(&user, Action::View)
         .await
         .unwrap();
 }

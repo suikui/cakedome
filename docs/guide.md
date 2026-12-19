@@ -13,12 +13,12 @@ This guide walks through using cakedome in an application. The examples use five
 | `setting_order_tags` | `id`, `order_id`, `tag_id`, `seq` | join table of orders and tags |
 
 Each entity is an ordinary SeaORM entity (`DeriveEntityModel`, with an empty `Relation`).
-Associations are declared on the Repos instead.
+Associations are declared on the Domes instead.
 
 1. [Setup](#1-setup)
-2. [Table rules](#2-table-rules)
-3. [Repos](#3-repos)
-4. [Policies](#4-policies)
+2. [Table settings](#2-table-settings)
+3. [Domes](#3-domes)
+4. [Permissions](#4-permissions)
 5. [Registry and Context](#5-registry-and-context)
 6. [Reading](#6-reading)
 7. [Writing](#7-writing)
@@ -36,93 +36,87 @@ cakedome = "0.1"
 sea-orm = { version = "2.0", features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
 ```
 
-cakedome does not pick a database driver or an async runtime; enable the ones your application
-uses on SeaORM. Most items come in with:
+Enable the database driver and async runtime your application uses on SeaORM. For string keys
+on SQLite, also enable the `sqlite` feature on cakedome so `Registry::verify_keys` can read
+the column collations. Most items come in with:
 
 ```rust
 use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 ```
 
-## 2. Table rules
+## 2. Table settings
 
-cakedome knows no naming conventions. One `TableRules` implementation turns each table's name and
-columns into a `TableSpec`:
+cakedome guesses nothing from table or column names. Each Dome names its managed columns in
+`Dome::initialize`, or on the `DomeConfig` that `Registry::add` returns. A table without settings
+has no managed column, and `delete` removes its rows.
 
-| `TableSpec` field | Meaning |
+| Setting | Meaning |
 |---|---|
-| `lifecycle` | `SoftDelete` (delete sets the active flag to false), `Activatable` (rows are deactivated, never deleted) or `HardDelete` |
-| `active_column` | The active flag; required unless `HardDelete` |
-| `created_column`, `modified_column` | Timestamps cakedome sets; `modified` is also used by optimistic locking |
-| `order_column` | An `i32` column that keeps the order of children and join rows |
-| `defaults` | Defaults for omitted columns on an add |
-| `uniques` | Column groups checked for uniqueness before saving |
-| `warn_duplicates` | Column groups that raise a Warning when duplicated |
+| `soft_delete(column)` | `delete` sets the Boolean flag to false; reads see only rows where it is true |
+| `activatable(column)` | Rows are deactivated with the flag, never deleted; inactive rows are still read |
+| `hard_delete()` | `delete` removes the row (the default) |
+| `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update |
+| `order_column(column)` | An `i32` column that orders children and join rows when they are read; the application writes it |
+
+The last of `soft_delete`, `activatable` and `hard_delete` wins, and so does the last setting of
+each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
+a column does not fit its role: the flag must be Boolean, the time columns DateTime and the order
+column `Integer`.
+
+Share your conventions with a function that each Dome calls first, so that the Dome's own
+settings come after it:
 
 ```rust
-struct AppRules;
-
-impl TableRules for AppRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        let active_column = has("is_active");
-        let lifecycle = match active_column {
-            None => Lifecycle::HardDelete,
-            Some(_) if table.starts_with("master_") => Lifecycle::Activatable,
-            Some(_) => Lifecycle::SoftDelete,
-        };
-        Ok(TableSpec {
-            lifecycle,
-            active_column,
-            created_column: has("created"),
-            modified_column: has("modified"),
-            order_column: has("seq"),
-            ..TableSpec::plain()
-        })
-    }
+fn tracked<E: EntityTrait>(
+    e: DomeConfig<'_, E>,
+    flag: E::Column,
+    created: E::Column,
+    modified: E::Column,
+) -> DomeConfig<'_, E> {
+    e.soft_delete(flag)
+        .created_column(created)
+        .modified_column(modified)
 }
 ```
-
-Return `Err` to stop at startup when a table breaks your conventions. A single table can override
-the result with `RepoConfig::table_spec`.
 
 The order column can have any name (`seq` is only this example's convention). A join table without
 one keeps no order, and its links are read in key order.
 
-## 3. Repos
+## 3. Domes
 
-Each entity has a Repo: configuration, validation and hooks (`impl Repo`) and access rules
-(`impl TablePolicy`, `impl EntityPolicy`). `DefaultRepo<E>` is a Repo with every default.
+Each entity has a Dome (`impl Dome`): configuration, permissions, validation and hooks. Every
+method has a default, so a Dome that needs nothing names only its entity. `DefaultDome<E>` is a
+Dome with every default. The rows of the entity are read and written through the `Repo` that
+`ctx.repo::<D>()` returns ([section 6](#6-reading)).
 
 ```rust
-type CustomersRepo = DefaultRepo<customers::Entity>;
-type OrderItemsRepo = DefaultRepo<order_items::Entity>;
-type OrderTagsRepo = DefaultRepo<setting_order_tags::Entity>;
-type TagsRepo = DefaultRepo<master_tags::Entity>;
+type CustomersDome = DefaultDome<customers::Entity>;
+type OrderItemsDome = DefaultDome<order_items::Entity>;
+type TagsDome = DefaultDome<master_tags::Entity>;
 
-pub struct OrdersRepo;
+pub struct OrdersDome;
 
-impl OrdersRepo {
-    pub const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    pub const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    pub const ITEMS: HasManyOf<Self, OrderItemsRepo> =
-        HasManyOf::new("items", order_items::Column::OrderId)
-            .save(SaveStrategy::Replace)
-            .dependent(true);
-    pub const TAGS: ManyToManyOf<Self, OrderTagsRepo, TagsRepo> = ManyToManyOf::new(
+    pub const ITEMS: HasManyOf<Self, OrderItemsDome> =
+        HasManyOf::new("items", order_items::Column::OrderId);
+    pub const TAGS: ManyToManyOf<Self, OrderTagsDome, TagsDome> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
-    )
-    .save(SaveStrategy::Replace);
+    );
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.label("Order")
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        use orders::Column::{Created, IsActive, Modified};
+        tracked(e, IsActive, Created, Modified)
+            .label("Order")
             .field(orders::Column::Title, |f| f.label("Title"))
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -149,20 +143,46 @@ impl Repo for OrdersRepo {
         Ok(())
     }
 }
+
+pub struct OrderTagsDome;
+
+#[async_trait]
+impl Dome for OrderTagsDome {
+    type Entity = setting_order_tags::Entity;
+
+    // `attach` and `sync` set only the two foreign keys; a new pair goes last.
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        am: &mut setting_order_tags::ActiveModel,
+        mode: WriteMode,
+        _before: Option<&setting_order_tags::Model>,
+    ) -> Result<(), RepoError> {
+        if mode == WriteMode::Add && am.seq.is_not_set() {
+            am.seq = Set(i32::MAX);
+        }
+        Ok(())
+    }
+}
 ```
 
-Associations are constants on the Repo, so foreign keys are typed columns:
+Associations are constants on the Dome, so foreign keys are typed columns:
 
 | Declaration | The foreign key is on | Options |
 |---|---|---|
-| `BelongsToOf<S, T>` | `S` (this entity) | `binding_key`, `save`, `finder` |
-| `HasManyOf<S, T>` | `T` (the children) | `save(strategy)`, `dependent`, `cascade_callbacks`, `filter`, `sort`, `label`, `binding_key`, `finder` |
-| `HasOneOf<S, T>` | `T` (the child) | `save()`, `dependent`, `cascade_callbacks`, `filter`, `label`, `binding_key`, `finder` |
-| `ManyToManyOf<S, J, T>` | `J` (the join table) | `save(strategy)`, `dependent`, `cascade_callbacks`, `filter`, `sort`, `label`, `binding_key`, `finder` |
+| `BelongsToOf<S, T>` | `S` (this entity) | `binding_key`, `finder` |
+| `HasManyOf<S, T>` | `T` (the children) | `filter`, `sort`, `label`, `binding_key`, `finder` |
+| `HasOneOf<S, T>` | `T` (the child) | `filter`, `label`, `binding_key`, `finder` |
+| `ManyToManyOf<S, J, T>` | `J` (the join table) | `filter`, `sort`, `label`, `binding_key`, `target_binding_key`, `finder` |
 
-`SaveStrategy::Replace` makes the sent children the full set (others are dropped and the order
-column, if any, is renumbered); `Append` only adds and updates. `dependent(true)` deletes the children with
-the parent.
+A declaration says how the tables are joined and how the rows are read; it holds no save or delete
+setting. Saving a row never writes its associations: the application calls each association
+operation explicitly ([section 7](#7-writing)).
+
+`filter` and `finder` narrow the rows read and make a hasMany, hasOne or many-to-many declaration
+read-only: an operation through it returns a `Db` error before writing. To write, use a
+declaration without them, such as `items` next to a filtered `bulk_items`. `sort` and `label` do
+not restrict writes, and `sort` never writes the order column.
 
 Other settings in `initialize`:
 
@@ -174,51 +194,51 @@ Other settings in `initialize`:
 | `unique([columns])`, `warn_duplicate([columns])` | Unique checks and duplicate Warnings |
 | `default_contain([names])` | Associations loaded by `get_detail` and `contain_default` |
 | `display_field(column)` | The column used as a row's label |
-| `optimistic_lock(false)` | Do not check `modified` on saves from request data |
-| `table_spec(\|spec\| ..)` | Override the table rules for this entity |
 | `skip_observer(name)` | Skip an observer for this entity |
 | `extension(value)` | Attach your own value, read with `Registry::extension` |
 
 ```rust
-struct NotesRepo;
+struct NotesDome;
 
-impl Repo for NotesRepo {
+impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 
     fn initialize(
-        e: RepoConfig<'_, customer_notes::Entity>,
-    ) -> RepoConfig<'_, customer_notes::Entity> {
-        e.default(customer_notes::Column::Body, json!("(empty)"))
+        e: DomeConfig<'_, customer_notes::Entity>,
+    ) -> DomeConfig<'_, customer_notes::Entity> {
+        e.created_column(customer_notes::Column::Created)
+            .modified_column(customer_notes::Column::Modified)
+            .default(customer_notes::Column::Body, json!("(empty)"))
             .default_from(customer_notes::Column::CustomerId, CurrentUserId)
-            .optimistic_lock(false)
     }
 }
-
-impl TablePolicy for NotesRepo {}
-impl EntityPolicy for NotesRepo {}
 ```
 
-## 4. Policies
+## 4. Permissions
+
+Three methods of `Dome` decide what an identity may do. Each takes `&Context` and is async, so it
+may read the DB.
 
 | Method | Default | Decides |
 |---|---|---|
-| `TablePolicy::can(ctx, action)` | the permission string `entity.<name>.<action>` | whether the action is allowed at all |
-| `TablePolicy::scope(ctx, action)` | all rows | which rows can be seen or changed (a SQL condition) |
-| `TablePolicy::columns(ctx)` | all columns | readable and writable columns, and columns hidden per row |
-| `TablePolicy::can_contain(ctx, name)` | true | whether an association can be loaded |
-| `EntityPolicy::can_add`, `can_edit`, `can_delete` | true | per-row decisions with the row's values |
+| `can(ctx, action)` | the permission string `entity.<name>.<action>` | whether the action is allowed at all |
+| `row_access(ctx, action)` | all rows | which existing rows can be seen, edited or deleted (a SQL condition) |
+| `column_access(ctx)` | all columns | readable and writable columns, and columns hidden per row |
+
+These methods go in the same `impl Dome for OrdersDome` as section 3:
 
 ```rust
-#[async_trait]
-impl TablePolicy for OrdersRepo {
-    async fn scope(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         if action == Action::View || ctx.identity().can("entity.orders.all") {
             return Ok(Condition::all());
         }
         Ok(Condition::all().add(orders::Column::Title.not_like("locked%")))
     }
 
-    async fn columns(&self, ctx: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        ctx: &Context,
+    ) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         let access = ColumnAccess::all();
         Ok(if ctx.identity().can("entity.orders.rename") {
             access
@@ -226,39 +246,68 @@ impl TablePolicy for OrdersRepo {
             access.read_only(orders::Column::Title)
         })
     }
-}
 
-#[async_trait]
-impl EntityPolicy for OrdersRepo {
-    async fn can_delete(&self, _ctx: &Context, model: &orders::Model) -> Result<bool, RepoError> {
-        Ok(model.customer_id != 0)
+    async fn before_delete(&self, _ctx: &Context, model: &orders::Model) -> Result<(), RepoError> {
+        if model.customer_id == 0 {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(())
     }
-}
 ```
 
 - A denied `can` returns `Forbidden` for a logged-in identity and `Unauthenticated` otherwise; rows
-  outside the `scope` are `NotFound`.
-- `TablePolicy` answers are reused within one `Context`; `EntityPolicy` runs per row.
-- `ctx.repo::<R>().unchecked()` skips every Policy decision (for seeds, batches and login).
-- `ctx.repo::<R>().can(action)` and `.columns()` read the answers without acting, for example to
-  show or hide buttons.
+  outside `row_access` are `NotFound`. Overriding `can` replaces the default; combine it with
+  `ctx.identity().can(&entity_permission::<Self>(action))` to keep the permission string.
+- Lists, counts, gets, associations and aggregates share the View condition, so a row cannot be
+  seen one way and hidden another. `Add` has no existing row, so `row_access` is not used for it.
+- A decision on one row goes in `before_save` or `before_delete`: return `Err(RepoError::Forbidden)`
+  ([section 9](#9-hooks-and-observers)).
+- Associations follow the target's Dome: an association is usable when the target (and the join
+  table) may be viewed and, for belongsTo, the foreign key column is readable.
+- The answers of `can`, `row_access` and `column_access` are reused within one `Context` and the
+  transactions begun from it. `with_extension` starts over. Hooks run for every row.
+- `ctx.repo::<D>().can(action)` and `.column_access()` read the answers without acting, for
+  example to show or hide buttons. They do not mark the request as authorized, and `can(Edit)`
+  does not say whether one particular row may be edited.
 
 Identities: implement `Identity` on your user type (`user_id`, `has_permission`), or use
 `BasicIdentity::user(id, role, PermissionSet::new(["entity.orders.*"]))`, `anonymous()` or
 `system()`. `identity.can(..)` is always true for the system and false for anonymous.
+
+Seeds, batches and lookups before login use a `Context` of their own with
+`BasicIdentity::system()`. Nothing skips the permission methods: the system passes the default
+`can`, but the Dome's own `can`, `row_access`, `column_access`, hooks and checks still apply. Its
+`user_id()` is `None`, so a rule on the user id must handle the system with `is_system()`. Do not
+switch to the system because of a value sent by a user, and do not pass what the system read
+straight to a user.
 
 ## 5. Registry and Context
 
 Build the registry once at startup:
 
 ```rust
-let mut registry = Registry::new(AppRules, &[("orders", "Order")], &[("title", "Title")]);
-registry.add(CustomersRepo::new());
-registry.add(OrderItemsRepo::new());
-registry.add(OrderTagsRepo::new());
-registry.add(TagsRepo::new());
-registry.add(OrdersRepo);
-registry.add(NotesRepo);
+let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
+tracked(
+    registry.add(CustomersDome::new()),
+    customers::Column::IsActive,
+    customers::Column::Created,
+    customers::Column::Modified,
+);
+tracked(
+    registry.add(OrderItemsDome::new()),
+    order_items::Column::IsActive,
+    order_items::Column::Created,
+    order_items::Column::Modified,
+)
+.order_column(order_items::Column::Seq);
+registry
+    .add(OrderTagsDome)
+    .order_column(setting_order_tags::Column::Seq);
+registry
+    .add(TagsDome::new())
+    .activatable(master_tags::Column::IsActive);
+registry.add(OrdersDome);
+registry.add(NotesDome);
 registry.observe(AuditLog);
 registry.set_messages(&[("required", "必須です"), ("max_length", "{max} 文字以内")]);
 registry.verify();
@@ -278,10 +327,16 @@ let ctx = Context::new(identity, db.clone(), AuthzMark::default(), registry.clon
 `AuthzMark` records that some operation passed authorization; a request handler can check
 `ctx.authz().is_marked()` and reject handlers that never checked anything.
 
+Look up associations by registered Dome name with `registry.associations("orders")`, or
+one by name with `registry.association("orders", "items")`. Use
+`registry.associations_between("orders", "order_items")` to iterate over all declarations
+in that direction. `registry.incoming_associations("orders")` yields pairs of source metadata
+and association. These are registration details. Check permissions before exposing them.
+
 ## 6. Reading
 
 ```rust
-let orders = ctx.repo::<OrdersRepo>();
+let orders = ctx.repo::<OrdersDome>();
 let one = orders.get(order.id).await?;
 let recent = orders
     .find()
@@ -298,20 +353,21 @@ Load associations with `contain` (one `IN` query per association) and read them 
 ```rust
 let rows = orders
     .find()
-    .contain(OrdersRepo::CUSTOMER)
-    .contain(OrdersRepo::ITEMS)
+    .contain(OrdersDome::CUSTOMER)
+    .contain(OrdersDome::ITEMS)
     .all()
     .await?;
 for row in &rows {
-    let customer = row.related(OrdersRepo::CUSTOMER).expect("contained"); // Option<&Loaded<..>>
-    let items = row.related(OrdersRepo::ITEMS).expect("contained"); // &[Loaded<..>]
+    let customer = row.related(OrdersDome::CUSTOMER).expect("contained"); // Option<&Loaded<..>>
+    let items = row.related(OrdersDome::ITEMS).expect("contained"); // &[Loaded<..>]
 }
 let json = orders.to_json(&rows).await?;
-let items = orders.load(&recent, OrdersRepo::ITEMS).await?; // order id -> Vec<order_items::Model>
+let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<order_items::Model>
 ```
 
-- Soft-deleted rows are never read. Targets of associations go through their own Repo's Policy.
-- `to_json` returns only the columns the Policy lets this identity read.
+- Soft-deleted rows are never read. Targets of associations go through their own Dome's
+  permissions.
+- `to_json` returns only the columns `column_access` lets this identity read.
 - `get_detail(id)` reads one row with the `default_contain` associations.
 
 ## 7. Writing
@@ -326,38 +382,130 @@ let order = orders
     .await?;
 ```
 
-`save` inserts or updates, runs the Policy, `validate`, unique and reference checks and the hooks,
-and sets `created`, `modified` and the active flag. Errors are `RepoError`: `Validation(errors)`,
+`save` inserts or updates, checks the permissions, runs `before_save`, then `validate`, unique
+and reference checks on the values it will write, and `after_save`, and sets `created`,
+`modified` and the active flag. Errors are `RepoError`: `Validation(errors)`,
 `Forbidden`, `NotFound`, `Duplicate` and so on.
 
-Children and links in one call:
+Use `insert(am)` for a new row, including one with a caller-supplied key. Use
+`update(id, changes)` to edit an existing row. Leave the primary key in `changes` unset or
+supply the same key. A different key returns `ManagedColumn`. A missing or out-of-scope
+row returns `NotFound`.
+
+Associations: `save` writes only the row itself. Children, join rows and a belongsTo foreign key
+are written by operations the application calls. Each operation runs in its own transaction; to
+run several as one, call them on the Repo of a transaction:
 
 ```rust
-let item = order_items::ActiveModel { name: Set("Pen".into()), ..Default::default() };
-let order = orders
-    .save_with(order.into_active_model())
-    .replace(OrdersRepo::ITEMS, vec![item])
-    .replace_links(OrdersRepo::TAGS, vec![tag.id])
-    .save()
+let item = order_items::ActiveModel {
+    name: Set("Pen".into()),
+    seq: Set(1),
+    ..Default::default()
+};
+let tx = ctx.begin().await?;
+let in_tx = tx.repo::<OrdersDome>();
+in_tx.has_many(OrdersDome::ITEMS, order.id).insert(item).await?;
+in_tx
+    .belongs_to_many(OrdersDome::TAGS, order.id)
+    .sync(vec![tag.id])
     .await?;
-orders.link(OrdersRepo::TAGS, &order, vec![tag.id]).await?;
-orders.unlink(OrdersRepo::TAGS, &order, vec![tag.id]).await?;
+tx.commit().await?;
+
+let tags = orders.belongs_to_many(OrdersDome::TAGS, order.id);
+tags.detach(vec![tag.id]).await?;
+tags.attach(vec![tag.id]).await?;
 ```
 
-Transactions and optimistic locking:
+If a `?` returns early, the transaction is dropped and every operation in it is rolled back. If
+you catch an error and go on, decide yourself whether to commit what came before.
+
+| Kind | Handle | Operations |
+|---|---|---|
+| belongsTo | `belongs_to(A, id)` | `select(target)`, `clear()` |
+| hasOne | `has_one(A, id)` | `insert(am)`, `update(changes)`, `delete()`, `nullify()` |
+| hasMany | `has_many(A, id)` | `insert(am)`, `update(id, changes)`, `delete(id)`, `delete_all()`, `nullify(id)` |
+| many-to-many | `belongs_to_many(A, id)` | `attach(ids)`, `detach(ids)`, `detach_all()`, `sync(ids)`, `update_join(target, changes)` |
+
+- Rows an operation does not name are kept. A child is deleted only by `delete` or `delete_all`.
+  `sync` deletes join rows only; the tags themselves are kept.
+- An operation on children or join rows needs only the parent's View: `can(View)` and the parent
+  within `row_access(View)`, otherwise `Forbidden` or `NotFound`. The parent is locked during the
+  operation but never written: its Edit, its save hooks and its `modified` are not involved. To
+  change the parent as well, call `update`, `save_if` or `touch` on it in the same transaction.
+- A rule such as "no items on a confirmed order" belongs to the application: check the order in
+  the item Dome's `before_save`, or in your service, since the order's hooks do not run.
+- cakedome sets the child's foreign key and the join row's two keys from the parent; setting them
+  yourself is `ManagedColumn`. A child of another parent is `NotFound`, and a target that cannot be
+  selected is `invalid_ref`.
+- Each child and join row is written through its own Repo, with the permissions, column access,
+  validation, hooks and observers of its Dome.
+- belongsTo `select` and `clear` update the row holding the foreign key, with its Edit permission
+  and column access, like `update`. The target row is not changed.
+- `nullify` keeps the child and sets its foreign key to NULL. If the column is not nullable, it is
+  a `required` error; the child is not deleted instead.
+- `delete_all`, `detach_all` and `sync` need every row of the parent to be visible to the user
+  (`Forbidden` otherwise, before anything is changed). `detach_all` also detaches join rows whose
+  target is soft-deleted or missing.
+- To change the order of children, update their order column yourself; the declared
+  `order_column` is still used as the default order when reading.
+
+Transactions and conditional saves:
 
 ```rust
 let tx = ctx.begin().await?;
-let current = tx.repo::<OrdersRepo>().get(order.id).await?;
+let current = tx.repo::<OrdersDome>().get(order.id).await?;
 let mut am = current.clone().into_active_model();
 am.title = Set("Second".into());
-tx.repo::<OrdersRepo>()
-    .save_if_unmodified(am, current.modified)
+tx.repo::<OrdersDome>()
+    .save_if(am, orders::Column::Modified.eq(current.modified))
     .await?; // Conflict if someone saved in between
 tx.commit().await?;
 ```
 
+`save_if(am, condition)` updates a row only while the condition holds on it. It locks the row,
+runs the usual permission, `row_access` and column checks, then checks the condition in the same
+transaction, before `before_save`. A false condition is `Conflict`: nothing changes and no hook or
+observer runs. The condition can be
+a version column (`Column::Version.eq(read)`, with the next version set in `am`), the `modified`
+value read from the database, a business rule such as `Column::Status.eq("draft")`, or several of
+them with `Condition::all()`. `save` and `update` check no condition.
+
+For checks of your own, `find().lock_exclusive()` reads rows with `SELECT … FOR UPDATE` until the
+transaction ends (SQLite has no row lock). Use it, for example, to check a condition on the parent
+before changing its children without updating it.
+
 Dropping a `Transaction` without `commit` rolls back. Nested `begin` uses a savepoint.
+
+On the same transaction, Repo reads, saves, deletes and `touch` wait for a save or delete to
+finish its savepoint. A failed operation rolls back only its own changes. Use the `Context`
+passed to a hook to read or save inside that savepoint. If you open a savepoint yourself, await
+other work first and use the innermost transaction until you commit or roll it back.
+
+Direct queries through `ctx.conn()` bypass this lock. Await them separately from other work on
+the same transaction, including in hooks and permission methods. If a save is cancelled while a direct query
+holds the connection, SeaORM can panic and return an open transaction to the pool.
+
+For PostgreSQL, we recommend this additional check when creating the pool. It closes a connection
+if SQLx still tracks an open transaction when the connection returns to the pool.
+
+```rust
+use sea_orm::{ConnectOptions, Database, sqlx::Connection as _};
+
+let mut options = ConnectOptions::new(url);
+options.map_sqlx_postgres_pool_opts(|pool| {
+    pool.after_release(|conn, _| Box::pin(async move { Ok(!conn.is_in_transaction()) }))
+});
+let db = Database::connect(options).await?;
+```
+
+If you already use `after_release`, include the check in your existing callback. This check
+cannot prevent the panic or detect transactions that SQLx does not track, such as a raw `BEGIN`.
+
+A transaction can become unusable, such as after a deadlock on MySQL. Every later Repo operation
+on it and `commit` then return an error. Roll back and start the whole transaction again.
+
+On SQLite, a save or delete can fail at once with `database is locked` when another connection
+writes between its read and its write. Try it again.
 
 Deleting:
 
@@ -366,8 +514,31 @@ Deleting:
 | `delete(id)` | sets the active flag to false | `NotDeletable` | deletes the row |
 | `purge(id)` | deletes the row (also when already deactivated) | deletes the row | deletes the row |
 
-Both check `can(Delete)`, the `scope` and `can_delete`, run the delete hooks, and delete
-`dependent` children (`purge` deletes them physically too).
+Both check `can(Delete)`, `row_access(Delete)` and `before_find`, run `before_delete`, then check
+the references, delete and run `after_delete`. They never change children or join rows: while a row of a registered hasMany, hasOne or
+many-to-many still refers to the parent, they fail with `RepoError::Restricted(name)`. A soft
+delete counts the rows that are not soft-deleted, deactivated `Activatable` rows included; a hard
+delete and `purge` count soft-deleted rows too. Rows the user cannot see and rows outside a
+`filter` or `finder` count as well.
+
+To delete a parent with its children, release them first in the same transaction:
+
+```rust
+let tx = ctx.begin().await?;
+let in_tx = tx.repo::<OrdersDome>();
+in_tx.has_many(OrdersDome::ITEMS, order.id).delete_all().await?;
+in_tx
+    .belongs_to_many(OrdersDome::TAGS, order.id)
+    .detach_all()
+    .await?;
+in_tx.delete(order.id).await?;
+tx.commit().await?;
+```
+
+Each child and join row is deleted with the permissions and hooks of its own Dome. The parent's
+Delete permission and `before_delete` are checked at `in_tx.delete`, after the children are gone;
+if it is refused, dropping the transaction rolls the children back too. The tags themselves are
+kept.
 
 ## 8. Saving request data
 
@@ -375,39 +546,97 @@ Both check `can(Delete)`, the `scope` and `can_delete`, run the delete hooks, an
 saves it in one transaction:
 
 ```rust
-let body = json!({
-    "data": {"title": "Third", "items": [{"name": "Ink"}]},
-    "modified": current_modified.to_rfc3339(),
-    "associated": ["items"],
-});
+let body = json!({"data": {"title": "Third"}});
 let patch = orders.patch(Some(order.id), &body).await?;
 let saved = orders.save_patch(patch).await?;
 ```
 
 | Key | Meaning |
 |---|---|
-| `data` | Column values, and association values by name |
-| `modified` | The `modified` value read before editing; required on updates while the optimistic lock is on |
-| `associated` | Association paths to save (`"items"`, `"orders.items"`); defaults to one level |
+| `data` | Column values of the one row |
 | `acceptWarnings` | Warning keys the user has accepted |
+
+To save only if the row is unchanged, pass a condition to `save_patch_if`. It is checked like
+`save_if`, and a false one returns `Conflict { current }` with the current row:
+
+```rust
+let patch = orders.patch(Some(order.id), &body).await?;
+let saved = orders
+    .save_patch_if(patch, orders::Column::Modified.eq(read_at))
+    .await?;
+```
+
+`patch` does not read a `modified` key at the top level of the body: a body with one is a
+`BadRequest`, so a client that still sends it does not silently lose its check. Take the value out
+of the body and pass it as the condition.
+
+`patch` converts one row. An association name in `data` is an `unknown` field error, and a body
+with `associated` is a `BadRequest`. Save the associations with the operations of
+[section 7](#7-writing), after the row and in the same transaction if they belong together. A
+JSON-specific change to the body is up to the application before `patch`; cakedome keeps the type
+conversion and the checks of the input.
+
+A column the identity may not write is refused even when the hook would overwrite it:
+`read_only` for a read-only column and `unknown` for a hidden one. On updates, `save_patch` checks
+permissions (and `save_patch_if` its condition), then drops input values equal to the current
+row. If the form sends only unchanged values, nothing more runs: no `before_save`, validation,
+UPDATE, change to `modified`, or observer notification. In code, `save` honors an explicit `Set`
+even when the value is unchanged.
 
 `PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict { current }`,
 `Warnings(..)`, `BadRequest(..)` or `Repo(RepoError)`. `FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
+**When to reload a row.** The row returned by `save_patch` or `update` is not read again after
+every hook has run. For example, if an item's `after_save` updates the order total in a separate
+write after the order's `update` in the same transaction, the order it returned still carries the
+old total and `modified`. Using that timestamp as the condition of the next edit can cause a
+conflict even without another user editing the order.
+
+If the application needs the latest values, reload the order after saving with
+`let current = orders.get(saved.id).await?;`. This read uses the usual view permissions and
+`before_find` filters. Use the reloaded values and their `modified` together for the next edit.
+
 ## 9. Hooks and observers
 
 | Hook | When |
 |---|---|
 | `before_find` | Before rows are read: add conditions and ordering |
-| `before_marshal`, `after_marshal` | Around the conversion of request data |
-| `validate` | Second-stage validation of every save (part of the rules stage) |
-| `warnings` | Warnings for saves from request data |
-| `before_rules`, `after_rules` | Around the rules stage (`validate`, reference and unique checks); `after_rules` may change the errors |
-| `before_save`, `after_save` | Around the write, inside the transaction |
-| `after_save_commit`, `after_delete_commit` | After the outermost transaction commits |
-| `before_delete`, `after_delete` | Around a delete or purge |
+| `before_save` | After the permission, row, column and condition checks, before validation: change the values to write, or refuse with `Err(RepoError::Forbidden)` |
+| `after_save` | After the write, inside the transaction, before the observers |
+| `before_delete` | After the row is found within `row_access(Delete)`, before the reference check: refuse with `Err(RepoError::Forbidden)` |
+| `after_delete` | After a delete or purge, inside the transaction, before the observers |
+
+`validate` (business rules on every save) and `warnings` (things a person should confirm, for
+saves from request data) are not hooks but run in the same order. A save runs:
+
+1. `can(Add)` or `can(Edit)`.
+2. For an update, the current row within `row_access(Edit)`, soft delete and `before_find`
+   (`NotFound` otherwise).
+3. `column_access` on the columns the caller writes, even if the value is unchanged.
+4. The condition of `save_if` and `save_patch_if` (`Conflict`).
+5. `before_save`.
+6. `validate`, reference and unique checks, on the values from `before_save` too.
+7. Warnings, on the values that passed validation.
+8. The write, with `created`, `modified` and the key set by cakedome.
+9. `after_save` and the observers.
+
+Values `before_save` sets are not checked against `column_access`, so it can fill a read-only
+column such as the user who made the change. Take such values from the authenticated identity,
+never from another input column. Changing the primary key of an update, a managed column, or the
+child's foreign key and the join row's keys an association operation set is a `ManagedColumn`.
+An update without a column to write runs none of steps 5 to 9. When a save is tried again after
+a validation error or with accepted Warnings, `before_save` runs again, so keep it free of side
+effects outside the database.
+
+**Hooks and association operations.** Saving a row runs only its own hooks. An association
+operation runs the hooks and observers of each child or join row it writes, never the parent's.
+
+**After the commit.** cakedome runs no hook after a commit. Send mail and other notifications
+from the application after the outermost transaction commits. A failed notification cannot undo
+a committed save. Record changes that must roll back with the save, such as an audit trail, in an
+observer.
 
 Observers run for every entity's saves and deletes, inside the transaction:
 
@@ -430,6 +659,18 @@ impl ChangeObserver for AuditLog {
 `change.before` and `change.after` hold the row as JSON. Write with SeaORM directly inside an
 observer; writing through a Repo would call the observers again.
 
+Hooks and observers run in the transaction of the save. On PostgreSQL, a failed statement makes
+that whole transaction unusable, so a hook that ignores the error still makes the save fail. To go
+on after an error, run the statement in a savepoint:
+
+```rust
+let savepoint = ctx.begin().await?;
+let written = log.insert(&savepoint.conn()).await;
+if let Err(error) = savepoint.finish(written).await {
+    tracing::warn!(%error, "audit log not written");
+}
+```
+
 ## 10. Messages
 
 Validation errors carry a `code`, `params` and a `message`. Default messages are English; pass a
@@ -444,7 +685,7 @@ default.
 
 ## 11. Values on the Context
 
-Give Policies and hooks values that are not about who is asking:
+Give permission methods and hooks values that are not about who is asking:
 
 ```rust
 struct RequestInfo {
@@ -456,11 +697,10 @@ let ctx = Context::new(identity, db, AuthzMark::default(), registry)
 let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 ```
 
-Values are inherited by transactions and after-commit hooks. Set them when you create the
-Context.
+Values are inherited by transactions. Set them when you create the Context.
 
 ## 12. Building layers
 
 `cakedome::layer` has the building blocks for a generic layer over all registered entities, such
-as a JSON API that finds Repos by name: `JsonFor`, contain trees, `load_related`, `read_in` and
+as a JSON API that finds Domes by name: `JsonFor`, contain trees, `load_related`, `read_in` and
 the value conversions. They may change during 0.x. Business code does not need them.

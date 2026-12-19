@@ -1,10 +1,11 @@
 //! A contained association takes its keys from the registered declaration, also when the caller
 //! passes another declaration of the same name and type (whose keys are not part of the type).
 
+use crate::common::Conventions;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::policy::{EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Loaded, Repo};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::registry::Registry;
+use cakedome::repo::Loaded;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 
 use crate::common::registry;
@@ -18,42 +19,39 @@ const ALL: &[&str] = &[
     "entity.setting_order_tags.*",
 ];
 
-type Tags = DefaultRepo<master_tags::Entity>;
-type Links = DefaultRepo<setting_order_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Links = DefaultDome<setting_order_tags::Entity>;
 
-struct ItemsRepo;
+struct ItemsDome;
 
-impl ItemsRepo {
-    const ORDER: BelongsToOf<Self, OrdersRepo> =
+impl ItemsDome {
+    const ORDER: BelongsToOf<Self, OrdersDome> =
         BelongsToOf::new("order", order_items::Column::OrderId);
     /// Not registered: `ORDER` with another foreign key.
-    const ORDER_BY_TAG: BelongsToOf<Self, OrdersRepo> =
+    const ORDER_BY_TAG: BelongsToOf<Self, OrdersDome> =
         BelongsToOf::new("order", order_items::Column::TagId);
 }
 
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::ORDER)
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
+        e.conventions().association(Self::ORDER)
     }
 }
 
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
-
 /// Registered with `binding_key(customer_id)`: the children of an order are those whose order id
 /// is the order's customer id. The `_BARE` declarations are not registered and bind to `id`.
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId)
+impl OrdersDome {
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId)
         .binding_key(orders::Column::CustomerId);
-    const ITEMS_BARE: HasManyOf<Self, ItemsRepo> =
+    const ITEMS_BARE: HasManyOf<Self, ItemsDome> =
         HasManyOf::new("items", order_items::Column::OrderId);
-    const ITEM: HasOneOf<Self, ItemsRepo> =
+    const ITEM: HasOneOf<Self, ItemsDome> =
         HasOneOf::new("item", order_items::Column::OrderId).binding_key(orders::Column::CustomerId);
-    const ITEM_BARE: HasOneOf<Self, ItemsRepo> =
+    const ITEM_BARE: HasOneOf<Self, ItemsDome> =
         HasOneOf::new("item", order_items::Column::OrderId);
     const TAGS: ManyToManyOf<Self, Links, Tags> = ManyToManyOf::new(
         "tags",
@@ -68,18 +66,16 @@ impl OrdersRepo {
     );
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions()
+            .association(Self::ITEMS)
             .association(Self::ITEM)
             .association(Self::TAGS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 /// Orders 1 and 2 with crossed customer ids (2 and 1). Item "x" has order 1 and tag 2, "y" order
 /// 2 and tag 1; tag "t1" is linked to order 1 and "t2" to order 2.
@@ -132,10 +128,10 @@ async fn setup(db: &DatabaseConnection) -> cakedome::Context {
         .unwrap();
     }
     let mut r: Registry = registry();
-    r.add(Tags::new());
-    r.add(Links::new());
-    r.add(ItemsRepo);
-    r.add(OrdersRepo);
+    r.add(Tags::new()).conventions();
+    r.add(Links::new()).conventions();
+    r.add(ItemsDome);
+    r.add(OrdersDome);
     r.verify();
     context(db, identity(ALL), r)
 }
@@ -144,9 +140,9 @@ type Summary = (i64, Vec<String>, Option<String>, Vec<String>);
 
 fn summary(
     rows: &[Loaded<orders::Model>],
-    items: HasManyOf<OrdersRepo, ItemsRepo>,
-    item: HasOneOf<OrdersRepo, ItemsRepo>,
-    tags: ManyToManyOf<OrdersRepo, Links, Tags>,
+    items: HasManyOf<OrdersDome, ItemsDome>,
+    item: HasOneOf<OrdersDome, ItemsDome>,
+    tags: ManyToManyOf<OrdersDome, Links, Tags>,
 ) -> Vec<Summary> {
     let mut out: Vec<Summary> = rows
         .iter()
@@ -187,7 +183,7 @@ async fn has_and_many_to_many_children_go_to_the_parent_the_registration_names()
         let ctx = &ctx;
         async move {
             let rows = ctx
-                .repo::<OrdersRepo>()
+                .repo::<OrdersDome>()
                 .find()
                 .contain(items)
                 .contain(item)
@@ -199,28 +195,28 @@ async fn has_and_many_to_many_children_go_to_the_parent_the_registration_names()
         }
     };
 
-    let registered = read(OrdersRepo::ITEMS, OrdersRepo::ITEM, OrdersRepo::TAGS).await;
+    let registered = read(OrdersDome::ITEMS, OrdersDome::ITEM, OrdersDome::TAGS).await;
     let bare = read(
-        OrdersRepo::ITEMS_BARE,
-        OrdersRepo::ITEM_BARE,
-        OrdersRepo::TAGS_BARE,
+        OrdersDome::ITEMS_BARE,
+        OrdersDome::ITEM_BARE,
+        OrdersDome::TAGS_BARE,
     )
     .await;
     let mut chunks = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .contain(OrdersRepo::ITEMS_BARE)
-        .contain(OrdersRepo::ITEM_BARE)
-        .contain(OrdersRepo::TAGS_BARE)
+        .contain(OrdersDome::ITEMS_BARE)
+        .contain(OrdersDome::ITEM_BARE)
+        .contain(OrdersDome::TAGS_BARE)
         .chunk_by_id(1)
         .unwrap();
     let mut paged = Vec::new();
     while let Some(page) = chunks.next_page().await.unwrap() {
         paged.extend(summary(
             &page,
-            OrdersRepo::ITEMS_BARE,
-            OrdersRepo::ITEM_BARE,
-            OrdersRepo::TAGS_BARE,
+            OrdersDome::ITEMS_BARE,
+            OrdersDome::ITEM_BARE,
+            OrdersDome::TAGS_BARE,
         ));
     }
 
@@ -233,12 +229,12 @@ async fn has_and_many_to_many_children_go_to_the_parent_the_registration_names()
 async fn a_belongs_to_target_and_its_nested_children_follow_the_registration() {
     let db = db().await;
     let ctx = setup(&db).await;
-    let read = |order: BelongsToOf<ItemsRepo, OrdersRepo>,
-                tags: ManyToManyOf<OrdersRepo, Links, Tags>| {
+    let read = |order: BelongsToOf<ItemsDome, OrdersDome>,
+                tags: ManyToManyOf<OrdersDome, Links, Tags>| {
         let ctx = &ctx;
         async move {
             let rows = ctx
-                .repo::<ItemsRepo>()
+                .repo::<ItemsDome>()
                 .find()
                 .contain(order.with(tags))
                 .all()
@@ -257,8 +253,8 @@ async fn a_belongs_to_target_and_its_nested_children_follow_the_registration() {
         }
     };
 
-    let registered = read(ItemsRepo::ORDER, OrdersRepo::TAGS).await;
-    let bare = read(ItemsRepo::ORDER_BY_TAG, OrdersRepo::TAGS_BARE).await;
+    let registered = read(ItemsDome::ORDER, OrdersDome::TAGS).await;
+    let bare = read(ItemsDome::ORDER_BY_TAG, OrdersDome::TAGS_BARE).await;
 
     let expected = vec![
         ("x".to_string(), 1, vec!["t2".to_string()]),

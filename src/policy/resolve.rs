@@ -1,8 +1,9 @@
-//! Reuses `TablePolicy` results within one `Context`.
+//! Reuses the results of the permission methods of `Dome` within one `Context`.
 //!
-//! Every `TablePolicy` call in cakedome goes through these functions. The key is the Repo type, the
-//! method and its argument. The cache lives in `Context` and is shared with transactions begun from
-//! it. No lock is held across a call, and `Err` is not cached.
+//! Every call of `Dome::can`, `row_access` and `column_access` in cakedome goes through these
+//! functions. The key is the Dome type, the method and its argument. The cache lives in `Context`
+//! and is shared with transactions begun from it. No lock is held across a call, and `Err` is not
+//! cached.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -13,19 +14,19 @@ use sea_orm::Condition;
 
 use super::{Action, ColumnAccess};
 use crate::context::Context;
-use crate::repo::{GuardedRepo, RepoError};
+use crate::dome::Dome;
+use crate::repo::RepoError;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum What {
     Can(Action),
-    Scope(Action),
-    Columns,
-    CanContain(String),
+    RowAccess(Action),
+    ColumnAccess,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    repo: TypeId,
+    dome: TypeId,
     what: What,
 }
 
@@ -52,14 +53,14 @@ impl PolicyCache {
     }
 }
 
-async fn cached<R, T, F>(ctx: &Context, what: What, compute: F) -> Result<T, RepoError>
+async fn cached<D, T, F>(ctx: &Context, what: What, compute: F) -> Result<T, RepoError>
 where
-    R: 'static,
+    D: 'static,
     T: Clone + Send + Sync + 'static,
     F: Future<Output = Result<T, RepoError>>,
 {
     let key = CacheKey {
-        repo: TypeId::of::<R>(),
+        dome: TypeId::of::<D>(),
         what,
     };
     if let Some(hit) = ctx.policy_cache().get::<T>(&key) {
@@ -70,41 +71,28 @@ where
     Ok(value)
 }
 
-pub(crate) async fn can<R: GuardedRepo>(
+pub(crate) async fn can<D: Dome>(
     ctx: &Context,
-    repo: &R,
+    dome: &D,
     action: Action,
 ) -> Result<bool, RepoError> {
-    cached::<R, _, _>(ctx, What::Can(action), repo.can(ctx, action)).await
+    cached::<D, _, _>(ctx, What::Can(action), dome.can(ctx, action)).await
 }
 
-pub(crate) async fn scope<R: GuardedRepo>(
+pub(crate) async fn row_access<D: Dome>(
     ctx: &Context,
-    repo: &R,
+    dome: &D,
     action: Action,
 ) -> Result<Condition, RepoError> {
-    cached::<R, _, _>(ctx, What::Scope(action), repo.scope(ctx, action)).await
+    cached::<D, _, _>(ctx, What::RowAccess(action), dome.row_access(ctx, action)).await
 }
 
-pub(crate) async fn columns<R: GuardedRepo>(
+pub(crate) async fn column_access<D: Dome>(
     ctx: &Context,
-    repo: &R,
-) -> Result<Arc<ColumnAccess<R::Entity>>, RepoError> {
-    cached::<R, _, _>(ctx, What::Columns, async {
-        Ok(Arc::new(repo.columns(ctx).await?))
+    dome: &D,
+) -> Result<Arc<ColumnAccess<D::Entity>>, RepoError> {
+    cached::<D, _, _>(ctx, What::ColumnAccess, async {
+        Ok(Arc::new(dome.column_access(ctx).await?))
     })
-    .await
-}
-
-pub(crate) async fn can_contain<R: GuardedRepo>(
-    ctx: &Context,
-    repo: &R,
-    name: &str,
-) -> Result<bool, RepoError> {
-    cached::<R, _, _>(
-        ctx,
-        What::CanContain(name.to_string()),
-        repo.can_contain(ctx, name),
-    )
     .await
 }

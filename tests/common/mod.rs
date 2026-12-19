@@ -1,63 +1,69 @@
-//! Table rules used by cakedome tests.
+//! Settings shared by cakedome tests.
 
 #![allow(dead_code)]
 
-use cakedome::meta::FieldMeta;
-use cakedome::meta::{Lifecycle, TableRules, TableSpec, spec_for};
-use cakedome::registry::Registry;
+use cakedome::dome::{DefaultDome, DomeConfig};
+use cakedome::meta::{FieldMeta, column_named};
+use cakedome::registry::{EntityMeta, Registry};
+use cakedome::repo::RepoEntity;
 use sea_orm::EntityTrait;
 use serde_json::json;
 
-pub struct TestRules;
+pub fn registry() -> Registry {
+    Registry::new(&[], &[])
+}
 
-impl TableRules for TestRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        if table.starts_with("master_") {
-            for required in ["id", "code", "name", "is_active"] {
-                if has(required).is_none() {
-                    return Err(format!("master_* requires a {required} column"));
-                }
-            }
-        }
-        if table.starts_with("setting_") && has("seq").is_none() {
-            return Err("setting_* requires a seq column".to_string());
-        }
-        let active_column = has("is_active");
-        let lifecycle = match active_column {
-            None => Lifecycle::HardDelete,
-            Some(_) if table.starts_with("master_") || table == "users" => Lifecycle::Activatable,
-            Some(_) => Lifecycle::SoftDelete,
+/// The settings the tests' tables share, chosen by the table name and columns:
+///
+/// - `is_active`: the flag of an activatable table (default true) for `master_*` and `users`, else
+///   the soft-delete flag.
+/// - `created`, `modified` and `seq`: the creation time, update time and order columns.
+/// - `master_*`: `code` is unique. `setting_*`: `seq` defaults to 0.
+///
+/// Call it first in `Dome::initialize`, or right after `Registry::add` for a Dome without one, so
+/// that the Dome's own settings come after it.
+pub fn conventions<E: EntityTrait>(t: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
+    let table = E::default().table_name();
+    let master = table.starts_with("master_");
+    let column = column_named::<E>;
+    let mut t = t;
+    if let Some(flag) = column("is_active") {
+        t = if master || table == "users" {
+            t.activatable(flag).default(flag, json!(true))
+        } else {
+            t.soft_delete(flag)
         };
-        let mut defaults = Vec::new();
-        if let (Lifecycle::Activatable, Some(c)) = (lifecycle, active_column) {
-            defaults.push((c, json!(true)));
+    }
+    if let Some(created) = column("created") {
+        t = t.created_column(created);
+    }
+    if let Some(modified) = column("modified") {
+        t = t.modified_column(modified);
+    }
+    if let Some(seq) = column("seq") {
+        t = t.order_column(seq);
+        if table.starts_with("setting_") {
+            t = t.default(seq, json!(0));
         }
-        if let (true, Some(c)) = (table.starts_with("setting_"), has("seq")) {
-            defaults.push((c, json!(0)));
-        }
-        Ok(TableSpec {
-            lifecycle,
-            active_column,
-            created_column: has("created"),
-            modified_column: has("modified"),
-            order_column: has("seq"),
-            defaults,
-            uniques: if table.starts_with("master_") {
-                vec![vec!["code"]]
-            } else {
-                Vec::new()
-            },
-            warn_duplicates: Vec::new(),
-        })
+    }
+    if master && let Some(code) = column("code") {
+        t = t.unique([code]);
+    }
+    t
+}
+
+pub trait Conventions {
+    /// Applies `conventions`.
+    fn conventions(self) -> Self;
+}
+
+impl<E: EntityTrait> Conventions for DomeConfig<'_, E> {
+    fn conventions(self) -> Self {
+        conventions(self)
     }
 }
 
-pub fn registry() -> Registry {
-    Registry::new(TestRules, &[], &[])
-}
-
-/// Context without a DB (for Policy-only tests; reading the DB fails).
+/// Context without a DB (for permission-only tests; reading the DB fails).
 pub fn context(identity: impl cakedome::policy::Identity) -> cakedome::Context {
     cakedome::Context::new(
         identity,
@@ -67,11 +73,13 @@ pub fn context(identity: impl cakedome::policy::Identity) -> cakedome::Context {
     )
 }
 
-/// Rule result for `E` (panics with the reason if the rules reject it).
-pub fn spec<E: EntityTrait>() -> TableSpec {
-    spec_for::<E>(&TestRules).unwrap_or_else(|e| panic!("{}: {e}", E::default().table_name()))
+/// The meta of `E` registered alone with `DefaultDome` and `conventions`.
+pub fn meta<E: RepoEntity>() -> EntityMeta {
+    let mut r = registry();
+    r.add(DefaultDome::<E>::new()).conventions();
+    r.meta_of::<E>().expect("registered above").clone()
 }
 
-pub fn fields<E: EntityTrait>() -> Vec<FieldMeta> {
-    cakedome::meta::fields_of::<E>(&spec::<E>())
+pub fn fields<E: RepoEntity>() -> Vec<FieldMeta> {
+    meta::<E>().fields
 }

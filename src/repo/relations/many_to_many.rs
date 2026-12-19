@@ -1,0 +1,679 @@
+//! Many-to-many operations: `attach`, `detach`, `update_join`, the whole-set `sync`, and
+//! `detach_all`, which releases every join row of the parent. They change join rows only, never
+//! the targets.
+
+use std::collections::HashSet;
+use std::marker::PhantomData;
+
+use sea_orm::{
+    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, IdenStatic,
+    ModelTrait, QueryFilter, QuerySelect, Value,
+};
+
+use super::{rows_of_parent, set_changed, validation, writable};
+use crate::association::reference::{binding_values, selectable};
+use crate::association::util::{
+    ColumnOf, ModelOf, left_the_association, require_parent, row_id_of, strip_same_values,
+};
+use crate::association::{ManyToManyOf, primary_column, row_key};
+use crate::context::Context;
+use crate::dome::Dome;
+use crate::key::{Key, RowId, RowKey};
+use crate::marshal::FieldErrors;
+use crate::meta::soft_delete_column;
+use crate::repo::{Repo, RepoEntity, RepoError, shared_lock};
+
+impl<'c, D, E> Repo<'c, D>
+where
+    D: Dome<Entity = E>,
+    E: RepoEntity,
+{
+    /// Returns the many-to-many operations of `association` on the row `parent_id`.
+    ///
+    /// Each operation checks and locks the parent like those of `has_many`, in its own transaction
+    /// (a savepoint inside one): the parent needs only `can(View)` and `row_access(View)`, and is
+    /// not written.
+    ///
+    /// To delete a row, release its join rows first in the same transaction:
+    ///
+    /// ```text
+    /// let tx = ctx.begin().await?;
+    /// let orders = tx.repo::<OrdersDome>();
+    /// orders.has_many(OrdersDome::ITEMS, 42).delete_all().await?;
+    /// orders.belongs_to_many(OrdersDome::TAGS, 42).detach_all().await?;
+    /// orders.delete(42).await?;
+    /// tx.commit().await?;
+    /// ```
+    pub fn belongs_to_many<J: Dome, T: Dome, K: RowKey, TK: RowKey>(
+        &self,
+        association: ManyToManyOf<D, J, T, K, TK>,
+        parent_id: Key<D>,
+    ) -> ManyToManyHandle<'c, D, J, T, K, TK> {
+        ManyToManyHandle {
+            handle: self.with_context(self.context()),
+            association,
+            parent_id,
+        }
+    }
+}
+
+/// The many-to-many operations of one association on one parent row, from
+/// `Repo::belongs_to_many`.
+///
+/// The declaration must match the registered one and have no `filter` or `finder`: such a
+/// declaration is read-only, and every operation returns a `Db` error before writing. The
+/// association must be `usable` (`Forbidden`). Join rows are read and written through the join
+/// table's Dome, so its permissions, validation, hooks and observers apply; target rows are never
+/// changed.
+///
+/// Current pairs are the join rows of the parent within the join Dome's `row_access(View)` and
+/// `before_find` whose target is within the target Dome's `row_access(View)` and `before_find`. A
+/// pair whose target is missing or soft-deleted is not a pair of the association.
+pub struct ManyToManyHandle<'c, D: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> {
+    handle: Repo<'c, D>,
+    association: ManyToManyOf<D, J, T, K, TK>,
+    parent_id: Key<D>,
+}
+
+impl<'c, D, E, J, T, K, TK> ManyToManyHandle<'c, D, J, T, K, TK>
+where
+    D: Dome<Entity = E>,
+    E: RepoEntity,
+    J: Dome,
+    T: Dome,
+    K: RowKey,
+    TK: RowKey,
+{
+    /// Links the parent to the targets `ids` it is not linked to yet. Pairs that exist are left as
+    /// they are, attributes and order included.
+    ///
+    /// Before writing: a NULL parent `binding_key` value is `invalid` under `name`, a repeated id
+    /// is `duplicate` under `name.index`, and a new target that is not `selectable` is
+    /// `invalid_ref` under `name.index`. A new join row gets only the two key columns before its
+    /// Dome's hooks run; its validation errors are under `name.index._joinData`.
+    ///
+    /// A pair hidden by the join Dome's `row_access(View)` or `before_find` is not a current pair,
+    /// so its target gets a second pair. If join rows can be hidden, a unique index on the parent
+    /// and target columns refuses that.
+    pub async fn attach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Links::open(&tx, self.association, &parent)
+                .await?
+                .attach(ids)
+                .await
+        }
+        .await;
+        tx.finish(result).await
+    }
+
+    /// Unlinks the parent from the targets `ids` by deleting their current pairs in order,
+    /// through the join Dome's `Repo::delete`. A target without a current pair is left as it is.
+    ///
+    /// Before writing: a NULL parent `binding_key` value is `invalid` under `name`, and a repeated
+    /// id is `duplicate` under `name.index`. If a hook moves a pair away from the parent or its
+    /// target before it is deleted, it is a `Db` error.
+    pub async fn detach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Links::open(&tx, self.association, &parent)
+                .await?
+                .detach(ids)
+                .await
+        }
+        .await;
+        tx.finish(result).await
+    }
+
+    /// Deletes every join row of the parent through the join Dome's `Repo::delete`, in primary
+    /// key order, also those whose target is missing or soft-deleted.
+    ///
+    /// A join row hidden by the join Dome's `row_access(View)` or `before_find` makes it
+    /// `Forbidden` before anything is deleted. If a hook moves a join row away before it is
+    /// deleted, it is a `Db` error.
+    pub async fn detach_all(&self) -> Result<(), RepoError> {
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Links::open(&tx, self.association, &parent)
+                .await?
+                .detach_all()
+                .await
+        }
+        .await;
+        tx.finish(result).await
+    }
+
+    /// Makes `ids` the targets of the parent. It first deletes the current pairs of other targets,
+    /// in primary key order, through the join Dome's `Repo::delete`, then adds the missing pairs
+    /// in order like `attach`. Kept pairs are left as they are, attributes and order included.
+    ///
+    /// It needs every pair of the parent to be a current pair: a pair or a target hidden by the
+    /// `row_access(View)` or `before_find` of its Dome makes it `Forbidden`. A pair whose target
+    /// is missing or soft-deleted is not one of its pairs and is kept, so `sync(vec![])` does not
+    /// release every join row; `detach_all` does. The ids are checked like `attach`. If hooks
+    /// move a pair away before it is deleted, or add or remove pairs, it is a `Db` error.
+    pub async fn sync(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Links::open(&tx, self.association, &parent)
+                .await?
+                .sync(ids)
+                .await
+        }
+        .await;
+        tx.finish(result).await
+    }
+
+    /// Updates the current pair of the target `target` and returns it, writing only values that
+    /// differ from the current row (no write and the current row if none do).
+    ///
+    /// A `Set` key column to the parent or the target, or a primary key other than the pair's, is
+    /// a `ManagedColumn`. A target without a current pair is `NotFound`. Validation error keys have
+    /// no prefix.
+    pub async fn update_join(
+        &self,
+        target: Key<T>,
+        changes: <J::Entity as EntityTrait>::ActiveModel,
+    ) -> Result<ModelOf<J>, RepoError> {
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Links::open(&tx, self.association, &parent)
+                .await?
+                .update_join(target, changes)
+                .await
+        }
+        .await;
+        tx.finish(result).await
+    }
+}
+
+fn row_ids<K: RowKey>(ids: Vec<K>) -> Vec<RowId> {
+    ids.into_iter().map(RowKey::into_row_id).collect()
+}
+
+// The registered declaration of a many-to-many, with the parent's value of its binding column.
+struct Links<'a, J: Dome, T: Dome, TK: RowKey> {
+    ctx: &'a Context,
+    dome: &'static str,
+    name: &'static str,
+    binding_key: Option<&'static str>,
+    parent_column: ColumnOf<J>,
+    target_column: ColumnOf<J>,
+    target_binding: ColumnOf<T>,
+    binds_target: bool,
+    parent: Option<RowId>,
+    _key: PhantomData<fn() -> TK>,
+}
+
+impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
+    async fn open<D: Dome, K: RowKey>(
+        ctx: &'a Context,
+        association: ManyToManyOf<D, J, T, K, TK>,
+        parent: &ModelOf<D>,
+    ) -> Result<Self, RepoError> {
+        let name = association.name();
+        let (registered, info) = writable::<D, ManyToManyOf<D, J, T, K, TK>>(ctx, name).await?;
+        Ok(Self {
+            ctx,
+            dome: <D as Dome>::dome_name(),
+            name,
+            binding_key: info.binding_key,
+            parent_column: registered.foreign_key(),
+            target_column: registered.target_foreign_key(),
+            target_binding: registered.target_binding_column(),
+            binds_target: info.target_binding_key.is_some(),
+            parent: row_id_of(parent, registered.binding_column()),
+            _key: PhantomData,
+        })
+    }
+
+    fn join(&self) -> Repo<'a, J> {
+        self.ctx.repo::<J>()
+    }
+
+    async fn attach<K: RowKey>(&self, ids: Vec<K>) -> Result<(), RepoError> {
+        let mut errors = FieldErrors::default();
+        let Some(parent) = self.require_parent(!ids.is_empty(), &mut errors) else {
+            return validation(errors);
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids = row_ids(ids);
+        let repeated = self.repeated(&ids, &mut errors);
+        let values = self.target_values(&ids).await?;
+        let mut linked: HashSet<RowId> = self
+            .pairs(&parent, None)
+            .await?
+            .iter()
+            .filter_map(|pair| self.target_of(pair))
+            .collect();
+        let adding = self
+            .new_targets(&ids, values, &repeated, &mut linked, &mut errors)
+            .await?;
+        validation(errors)?;
+        self.add(&parent, adding).await
+    }
+
+    async fn detach<K: RowKey>(&self, ids: Vec<K>) -> Result<(), RepoError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut errors = FieldErrors::default();
+        let Some(parent) = self.require_parent(true, &mut errors) else {
+            return validation(errors);
+        };
+        let ids = row_ids(ids);
+        self.repeated(&ids, &mut errors);
+        validation(errors)?;
+        let mut seen = HashSet::new();
+        let values: Vec<RowId> = self
+            .target_values(&ids)
+            .await?
+            .into_iter()
+            .flatten()
+            .filter(|value| seen.insert(value.clone()))
+            .collect();
+        if values.is_empty() {
+            return Ok(());
+        }
+        let pairs = self.current(&parent, Some(values.as_slice())).await?;
+        let join = self.join();
+        for value in &values {
+            for id in self.keys_of(&pairs, value) {
+                self.check_still_linked(&parent, &id, value).await?;
+                join.remove_without_transaction(id, false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    // Concerns the join rows themselves, independent of the targets.
+    async fn detach_all(&self) -> Result<(), RepoError> {
+        let Some(parent) = self.parent.as_ref() else {
+            return Ok(());
+        };
+        let all = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
+            .all(self.ctx.repo_conn().await?.db())
+            .await?;
+        let mut ids: Vec<_> = all.iter().filter_map(row_key::<J>).collect();
+        let visible: HashSet<_> = self
+            .pairs(parent, None)
+            .await?
+            .iter()
+            .filter_map(row_key::<J>)
+            .collect();
+        if ids.len() != all.len()
+            || ids.len() != visible.len()
+            || !ids.iter().all(|id| visible.contains(id))
+        {
+            return Err(RepoError::Forbidden);
+        }
+        ids.sort();
+        let join = self.join();
+        for id in ids {
+            let value: Value = id.clone().into();
+            if rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
+                .filter(primary_column::<J>().eq(value))
+                .one(self.ctx.repo_conn().await?.db())
+                .await?
+                .is_none()
+            {
+                return Err(left_the_association(self.dome, self.name));
+            }
+            join.remove_without_transaction(id, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn sync<K: RowKey>(&self, ids: Vec<K>) -> Result<(), RepoError> {
+        let mut errors = FieldErrors::default();
+        let Some(parent) = self.require_parent(!ids.is_empty(), &mut errors) else {
+            return validation(errors);
+        };
+        let current = self.whole_set(&parent).await?;
+        let ids = row_ids(ids);
+        let repeated = self.repeated(&ids, &mut errors);
+        let values = self.target_values(&ids).await?;
+        let wanted: HashSet<RowId> = values.iter().flatten().cloned().collect();
+        let mut linked: HashSet<RowId> = current
+            .iter()
+            .filter_map(|pair| self.target_of(pair))
+            .collect();
+        let adding = self
+            .new_targets(&ids, values, &repeated, &mut linked, &mut errors)
+            .await?;
+        validation(errors)?;
+        let mut left_out: Vec<(Key<J>, RowId)> = current
+            .iter()
+            .filter_map(|pair| Some((row_key::<J>(pair)?, self.target_of(pair)?)))
+            .filter(|(_, value)| !wanted.contains(value))
+            .collect();
+        left_out.sort();
+        let join = self.join();
+        for (id, value) in left_out {
+            self.check_still_linked(&parent, &id, &value).await?;
+            join.remove_without_transaction(id, false).await?;
+        }
+        self.add(&parent, adding).await?;
+        // Delete and save hooks may have added or removed pairs.
+        let now: HashSet<RowId> = self
+            .all(&parent)
+            .await?
+            .iter()
+            .filter_map(|pair| self.target_of(pair))
+            .collect();
+        if now != wanted {
+            return Err(set_changed(
+                self.dome,
+                self.name,
+                "the pairs changed while being synced",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn update_join<K: RowKey>(
+        &self,
+        target: K,
+        mut changes: <J::Entity as EntityTrait>::ActiveModel,
+    ) -> Result<ModelOf<J>, RepoError> {
+        self.check_changes(&changes)?;
+        let Some(parent) = self.parent.clone() else {
+            return Err(RepoError::NotFound);
+        };
+        let Some(value) = self
+            .target_values(&[target.into_row_id()])
+            .await?
+            .pop()
+            .flatten()
+        else {
+            return Err(RepoError::NotFound);
+        };
+        let now = self
+            .current(&parent, Some(std::slice::from_ref(&value)))
+            .await?
+            .into_iter()
+            .min_by_key(row_key::<J>)
+            .ok_or(RepoError::NotFound)?;
+        let pk = primary_column::<J>();
+        let key: Value = now.get(pk);
+        if changes
+            .get(pk)
+            .into_value()
+            .is_some_and(|value| value != key)
+        {
+            return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
+        }
+        changes.try_set(pk, key)?;
+        strip_same_values::<J>(&mut changes, &now);
+        let fixed = [
+            (self.parent_column, now.get(self.parent_column)),
+            (self.target_column, now.get(self.target_column)),
+        ];
+        self.join().save_fixed_row(changes, false, &fixed).await
+    }
+
+    fn target_of(&self, pair: &ModelOf<J>) -> Option<RowId> {
+        row_id_of(pair, self.target_column)
+    }
+
+    // The primary keys of the pairs of the target `value`, in ascending order.
+    fn keys_of(&self, pairs: &[ModelOf<J>], value: &RowId) -> Vec<Key<J>> {
+        let mut keys: Vec<Key<J>> = pairs
+            .iter()
+            .filter(|pair| self.target_of(pair).as_ref() == Some(value))
+            .filter_map(row_key::<J>)
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn require_parent(&self, has_input: bool, errors: &mut FieldErrors) -> Option<RowId> {
+        require_parent(
+            self.ctx.registry().messages(),
+            self.parent.clone(),
+            self.name,
+            self.binding_key,
+            has_input,
+            errors,
+        )
+    }
+
+    fn check_changes(&self, am: &<J::Entity as EntityTrait>::ActiveModel) -> Result<(), RepoError> {
+        for column in [self.parent_column, self.target_column] {
+            if matches!(am.get(column), ActiveValue::Set(_)) {
+                return Err(RepoError::ManagedColumn(column.as_str().to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    // Adds `duplicate` under `name.index` for an id seen before, and returns which ids repeat one.
+    fn repeated(&self, ids: &[RowId], errors: &mut FieldErrors) -> Vec<bool> {
+        let messages = self.ctx.registry().messages();
+        let mut seen: HashSet<&RowId> = HashSet::new();
+        let repeated: Vec<bool> = ids.iter().map(|id| !seen.insert(id)).collect();
+        for (index, _) in repeated.iter().enumerate().filter(|(_, r)| **r) {
+            errors.add(
+                &format!("{}.{index}", self.name),
+                "duplicate",
+                &messages.text("duplicate", &[]),
+            );
+        }
+        repeated
+    }
+
+    // The value for the join table's target column of each id: the target's `binding_key` column
+    // if set (`None` if the target is missing or the value is null), else the id.
+    async fn target_values(&self, ids: &[RowId]) -> Result<Vec<Option<RowId>>, RepoError> {
+        if !self.binds_target {
+            return Ok(ids.iter().cloned().map(Some).collect());
+        }
+        let found = binding_values::<T>(self.ctx, self.target_binding, ids).await?;
+        Ok(ids.iter().map(|id| found.get(id).cloned()).collect())
+    }
+
+    // The join rows of the parent within the join Dome's `row_access(View)` and `before_find`,
+    // locked so that MySQL does not read them from an older snapshot. `only` narrows them to the
+    // given target values.
+    async fn pairs(
+        &self,
+        parent: &RowId,
+        only: Option<&[RowId]>,
+    ) -> Result<Vec<ModelOf<J>>, RepoError> {
+        let mut find = self
+            .join()
+            .find()
+            .for_association()
+            .filter(self.parent_column.eq(Value::from(parent)))
+            .lock_exclusive();
+        if let Some(values) = only {
+            find = find.filter(self.target_column.is_in(values.iter().map(Value::from)));
+        }
+        find.all().await
+    }
+
+    // The pairs whose target is within the target Dome's `row_access(View)` and `before_find`. The
+    // targets are read with a shared lock, so that MySQL does not take them from an older snapshot.
+    async fn current(
+        &self,
+        parent: &RowId,
+        only: Option<&[RowId]>,
+    ) -> Result<Vec<ModelOf<J>>, RepoError> {
+        let pairs = self.pairs(parent, only).await?;
+        let mut targets: Vec<TK> = pairs
+            .iter()
+            .filter_map(|pair| TK::from_row_id(&self.target_of(pair)?))
+            .collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        targets.sort();
+        targets.dedup();
+        let visible: HashSet<RowId> = self
+            .ctx
+            .repo::<T>()
+            .find()
+            .for_association()
+            .filter(self.target_binding.is_in(targets))
+            .lock_shared()
+            .all()
+            .await?
+            .iter()
+            .filter_map(|target| row_id_of(target, self.target_binding))
+            .collect();
+        Ok(pairs
+            .into_iter()
+            .filter(|pair| self.target_of(pair).is_some_and(|v| visible.contains(&v)))
+            .collect())
+    }
+
+    // Every pair of the parent, read from the join table itself so that neither Dome's `row_access`
+    // nor `before_find` leaves one out, with a target that exists and is not soft-deleted. Locked
+    // like `pairs`.
+    async fn all(&self, parent: &RowId) -> Result<Vec<ModelOf<J>>, RepoError> {
+        let pairs = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
+            .all(self.ctx.repo_conn().await?.db())
+            .await?;
+        let targets: Vec<RowId> = pairs
+            .iter()
+            .filter_map(|pair| self.target_of(pair))
+            .collect();
+        let alive = self.alive_targets(&targets).await?;
+        Ok(pairs
+            .into_iter()
+            .filter(|pair| self.target_of(pair).is_some_and(|v| alive.contains(&v)))
+            .collect())
+    }
+
+    // Join rows are deleted one by one from a list read first, and a hook of an earlier row may
+    // have moved the join row `id` away from the parent or the target `value`.
+    async fn check_still_linked(
+        &self,
+        parent: &RowId,
+        id: &Key<J>,
+        value: &RowId,
+    ) -> Result<(), RepoError> {
+        let key: Value = id.clone().into();
+        let found = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
+            .filter(primary_column::<J>().eq(key))
+            .filter(self.target_column.eq(Value::from(value)))
+            .one(self.ctx.repo_conn().await?.db())
+            .await?;
+        if found.is_none() {
+            return Err(left_the_association(self.dome, self.name));
+        }
+        Ok(())
+    }
+
+    // The `values` whose target exists and is not soft-deleted, read from the target table itself
+    // without its Dome's `row_access` or `before_find`, with a shared lock like `current`.
+    async fn alive_targets(&self, values: &[RowId]) -> Result<HashSet<RowId>, RepoError> {
+        let mut keys: Vec<TK> = values.iter().filter_map(TK::from_row_id).collect();
+        if keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        keys.sort();
+        keys.dedup();
+        let soft = soft_delete_column::<T::Entity>(self.ctx.registry().registered_meta::<T>()?)?;
+        let mut select = <T::Entity as EntityTrait>::find().filter(self.target_binding.is_in(keys));
+        if let Some(flag) = soft {
+            select = select.filter(flag.eq(true));
+        }
+        let conn = self.ctx.repo_conn().await?;
+        if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
+            select = select.lock(lock);
+        }
+        Ok(select
+            .all(conn.db())
+            .await?
+            .iter()
+            .filter_map(|target| row_id_of(target, self.target_binding))
+            .collect())
+    }
+
+    // The current pairs, if they are every pair of the parent. Otherwise `Forbidden`, without
+    // telling which or how many are hidden.
+    async fn whole_set(&self, parent: &RowId) -> Result<Vec<ModelOf<J>>, RepoError> {
+        let all: HashSet<Key<J>> = self
+            .all(parent)
+            .await?
+            .iter()
+            .filter_map(row_key::<J>)
+            .collect();
+        let current = self.current(parent, None).await?;
+        let visible: HashSet<Key<J>> = current.iter().filter_map(row_key::<J>).collect();
+        if all != visible {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(current)
+    }
+
+    // Checks the targets of `ids` that have no pair in `linked` and returns them with their
+    // index: one that is not `selectable` is `invalid_ref` under `name.index`. Repeated ids are
+    // skipped.
+    async fn new_targets(
+        &self,
+        ids: &[RowId],
+        values: Vec<Option<RowId>>,
+        repeated: &[bool],
+        linked: &mut HashSet<RowId>,
+        errors: &mut FieldErrors,
+    ) -> Result<Vec<(usize, RowId)>, RepoError> {
+        let messages = self.ctx.registry().messages();
+        let mut adding = Vec::new();
+        for (index, (id, value)) in ids.iter().zip(values).enumerate() {
+            if repeated[index] {
+                continue;
+            }
+            if let Some(value) = &value
+                && linked.contains(value)
+            {
+                continue;
+            }
+            let usable = match &value {
+                None => false,
+                Some(_) => selectable::<T>(self.ctx, id).await?,
+            };
+            match value {
+                Some(value) if usable => {
+                    linked.insert(value.clone());
+                    adding.push((index, value));
+                }
+                _ => errors.add(
+                    &format!("{}.{index}", self.name),
+                    "invalid_ref",
+                    &messages.text("invalid_ref", &[]),
+                ),
+            }
+        }
+        Ok(adding)
+    }
+
+    // Adds a join row with only the two key columns for each target, in order. Validation errors
+    // of a row are collected under `name.index._joinData` and the other rows are still written;
+    // other errors return at once.
+    async fn add(&self, parent: &RowId, adding: Vec<(usize, RowId)>) -> Result<(), RepoError> {
+        let join = self.join();
+        let mut errors = FieldErrors::default();
+        for (index, value) in adding {
+            let mut am = <<J::Entity as EntityTrait>::ActiveModel as ActiveModelTrait>::default();
+            let fixed = [
+                (self.parent_column, Value::from(parent)),
+                (self.target_column, Value::from(&value)),
+            ];
+            for (column, key) in &fixed {
+                am.try_set(*column, key.clone())?;
+            }
+            match join.save_fixed_row(am, true, &fixed).await {
+                Ok(_) => {}
+                Err(RepoError::Validation(e)) => {
+                    errors.merge_prefixed(&format!("{}.{index}._joinData", self.name), e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        validation(errors)
+    }
+}

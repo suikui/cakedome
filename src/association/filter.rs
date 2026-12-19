@@ -8,9 +8,11 @@ use std::sync::Arc;
 
 use sea_orm::{Condition, Order};
 
-use super::typed::{Finder, LoadQuery};
+use super::load::LoadQuery;
+use super::typed::Finder;
 use crate::context::Context;
-use crate::repo::{GuardedRepo, RepoError};
+use crate::dome::Dome;
+use crate::repo::RepoError;
 
 type ConditionFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Condition>, RepoError>> + Send + 'a>>;
@@ -19,9 +21,9 @@ trait ErasedFinder: Send + Sync {
     fn run<'a>(&'a self, ctx: &'a Context) -> ConditionFuture<'a>;
 }
 
-struct FinderCall<T: GuardedRepo>(Finder<T>);
+struct FinderCall<T: Dome>(Finder<T>);
 
-impl<T: GuardedRepo> ErasedFinder for FinderCall<T> {
+impl<T: Dome> ErasedFinder for FinderCall<T> {
     fn run<'a>(&'a self, ctx: &'a Context) -> ConditionFuture<'a> {
         Box::pin(async move {
             let (condition, _) = (self.0)(ctx, LoadQuery::<T>::new()).await?.into_parts();
@@ -32,7 +34,7 @@ impl<T: GuardedRepo> ErasedFinder for FinderCall<T> {
 
 /// The `filter` and `finder` conditions of an association, type-erased.
 ///
-/// The `finder` is async and takes a Context, so it runs at write time (also when `unchecked`).
+/// The `finder` is async and takes a Context, so it runs at write time.
 #[derive(Clone, Default)]
 pub struct RelationCondition {
     filter: Option<fn() -> Condition>,
@@ -40,7 +42,7 @@ pub struct RelationCondition {
 }
 
 impl RelationCondition {
-    pub(crate) fn of<T: GuardedRepo>(
+    pub(crate) fn of<T: Dome>(
         filter: Option<fn() -> Condition>,
         finder: Option<Finder<T>>,
     ) -> Self {

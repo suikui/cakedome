@@ -2,7 +2,8 @@
 
 mod common;
 
-use cakedome::DefaultRepo;
+use crate::common::Conventions;
+use cakedome::DefaultDome;
 use cakedome::marshal::{FieldErrors, WriteMode, defaults_json, from_json, to_json};
 use cakedome::messages::Messages;
 use cakedome::meta::{FieldKind, FieldMeta};
@@ -136,7 +137,8 @@ mod configs {
 
 fn registry() -> Registry {
     let mut r = common::registry();
-    r.add(DefaultRepo::<samples::Entity>::new())
+    r.add(DefaultDome::<samples::Entity>::new())
+        .conventions()
         .label("サンプル")
         .field(samples::Column::Name, |f| f.label("名前"))
         .field(samples::Column::Active, |f| {
@@ -311,7 +313,7 @@ fn registry_sets_label_field_label_default_and_hidden() {
 #[test]
 fn registry_label_defaults_to_table_name() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<samples::Entity>::new());
+    r.add(DefaultDome::<samples::Entity>::new()).conventions();
 
     assert_eq!(r.label_of::<samples::Entity>(), Some("samples"));
     assert_eq!(r.fields_of::<samples::Entity>().unwrap().len(), 13);
@@ -637,8 +639,9 @@ fn defaults_json_lists_input_fields_with_defaults() {
 // ---- Schema ----
 
 mod defined_items {
-    use cakedome::registry::RepoConfig;
-    use cakedome::repo::Repo;
+    use crate::common::Conventions;
+
+    use cakedome::dome::{Dome, DomeConfig};
     use sea_orm::entity::prelude::*;
     use serde_json::json;
 
@@ -658,27 +661,24 @@ mod defined_items {
 
     impl ActiveModelBehavior for ActiveModel {}
 
-    pub struct DefinedItemsRepo;
+    pub struct DefinedItemsDome;
 
-    impl Repo for DefinedItemsRepo {
+    impl Dome for DefinedItemsDome {
         type Entity = Entity;
 
-        fn initialize(e: RepoConfig<'_, Entity>) -> RepoConfig<'_, Entity> {
-            e.label("定義した品目")
+        fn initialize(e: DomeConfig<'_, Entity>) -> DomeConfig<'_, Entity> {
+            e.conventions()
+                .label("定義した品目")
                 .labels([(Column::Id, "ID"), (Column::Name, "名前")])
                 .default(Column::Flag, json!(true))
         }
     }
-
-    impl cakedome::policy::TablePolicy for DefinedItemsRepo {}
-
-    impl cakedome::policy::EntityPolicy for DefinedItemsRepo {}
 }
 
 #[test]
 fn add_returns_the_config_for_app_settings() {
     let mut r = common::registry();
-    r.add(defined_items::DefinedItemsRepo).label("上書き");
+    r.add(defined_items::DefinedItemsDome).label("上書き");
 
     assert_eq!(r.label_of::<defined_items::Entity>(), Some("上書き"));
 }
@@ -725,7 +725,7 @@ fn merge_prefixed_puts_the_prefix_before_each_key() {
 
 fn amount_fields() -> Vec<FieldMeta> {
     let mut r = common::registry();
-    r.add(DefaultRepo::<amounts::Entity>::new());
+    r.add(DefaultDome::<amounts::Entity>::new()).conventions();
     r.fields_of::<amounts::Entity>()
         .expect("registered")
         .to_vec()
@@ -757,7 +757,8 @@ fn decimal_column_has_its_precision_and_scale() {
 #[should_panic(expected = "unsized_decimals.amount")]
 fn decimal_without_precision_and_scale_panics_at_registration() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<unsized_decimals::Entity>::new());
+    r.add(DefaultDome::<unsized_decimals::Entity>::new())
+        .conventions();
 }
 
 #[test]
@@ -822,7 +823,7 @@ fn decimal_rejects_other_forms_and_too_many_digits() {
 
 fn measure_fields() -> Vec<FieldMeta> {
     let mut r = common::registry();
-    r.add(DefaultRepo::<measures::Entity>::new());
+    r.add(DefaultDome::<measures::Entity>::new()).conventions();
     r.fields_of::<measures::Entity>()
         .expect("registered")
         .to_vec()
@@ -876,7 +877,7 @@ fn double_reads_json_numbers_only() {
 
 fn config_fields() -> Vec<FieldMeta> {
     let mut r = common::registry();
-    r.add(DefaultRepo::<configs::Entity>::new());
+    r.add(DefaultDome::<configs::Entity>::new()).conventions();
     r.fields_of::<configs::Entity>()
         .expect("registered")
         .to_vec()

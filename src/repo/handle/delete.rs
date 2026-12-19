@@ -1,97 +1,119 @@
-//! Deleting and purging a row with its dependents.
+//! Authorize and lock the row first, check references last.
 
-use sea_orm::{ActiveModelTrait, DbErr, IntoActiveModel, ModelTrait, QueryFilter, Value};
+use sea_orm::{
+    ActiveModelTrait, DbErr, IdenStatic, IntoActiveModel, ModelTrait, QueryFilter, QuerySelect,
+    Value,
+};
 
-use super::RepoHandle;
-use crate::association::row_id_of_value;
+use super::Repo;
+use crate::association::{AssociationType, row_id_of_value};
 use crate::clock;
-use crate::context::Context;
+
+use crate::dome::Dome;
 use crate::key::{Key, RowKey};
-use crate::meta::{Lifecycle, active_column, column_named};
+use crate::meta::{Lifecycle, column_named, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::guard::{authorize, scoped_condition};
-use crate::repo::{GuardedRepo, RepoEntity, RepoError};
+use crate::repo::{RepoEntity, RepoError};
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: GuardedRepo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
-    pub(super) async fn remove(&self, id: Key<R>, purge: bool) -> Result<(), RepoError> {
-        let has_dependent = self
-            .ctx
-            .registry()
-            .relations_of::<E>()
-            .unwrap_or_default()
-            .iter()
-            .any(|a| a.dependent());
-        if !has_dependent {
-            return self.delete_inner(self.ctx, id, purge).await;
-        }
-        let tx = self.ctx.begin().await?;
-        let result = self.delete_inner(&tx, id, purge).await;
-        tx.finish(result).await
+    // `delete` or `purge` for callers that already hold a transaction, so no savepoint is added.
+    pub(crate) async fn remove_without_transaction(
+        &self,
+        id: Key<D>,
+        purge: bool,
+    ) -> Result<(), RepoError> {
+        let parent = self.lock_for_delete(id, purge).await?;
+        self.finish_delete(parent, purge).await
     }
 
-    async fn delete_inner(&self, ctx: &Context, id: Key<R>, purge: bool) -> Result<(), RepoError> {
-        let spec = ctx.registry().spec_of::<E>();
-        if !purge && spec.lifecycle == Lifecycle::Activatable {
+    async fn lock_for_delete(&self, id: Key<D>, purge: bool) -> Result<E::Model, RepoError> {
+        let ctx = self.ctx;
+        let lifecycle = ctx.registry().registered_meta::<D>()?.lifecycle;
+        if !purge && matches!(lifecycle, Lifecycle::Activatable(_)) {
             return Err(RepoError::NotDeletable);
         }
-        // An explicit purge deletes physically and does not need the flag.
-        let active = if purge {
-            None
-        } else {
-            active_column::<E>(&spec)?
-        };
-        let guard = authorize::<R>(ctx, Action::Delete, self.unchecked).await?;
-        let condition = scoped_condition::<E>(ctx, &guard, Action::Delete, !purge).await?;
+        let guard = authorize::<D>(ctx, Action::Delete).await?;
+        let condition = scoped_condition(ctx, &guard, Action::Delete, !purge).await?;
         let found = self
-            .before_find_condition(ctx, &guard.repo, Action::Delete)
+            .before_find_condition(ctx, &guard.dome, Action::Delete)
             .await?;
+        // Locked before the rows the associations manage are read, so that an association
+        // operation adding a child to this row commits first and its child is seen.
         let model = E::find_by_id(id.clone())
             .filter(condition)
             .filter(found)
-            .one(&ctx.conn())
+            .lock_exclusive()
+            .one(ctx.repo_conn().await?.db())
             .await?
             .ok_or(RepoError::NotFound)?;
-        if !guard.can_delete(ctx, &model).await? {
-            return Err(RepoError::Forbidden);
-        }
-        guard.repo.before_delete(ctx, &model).await?;
-        self.delete_dependents(ctx, &id, &model, purge).await?;
-        match (spec.lifecycle, active) {
-            (Lifecycle::SoftDelete, Some(is_active)) => {
-                let mut am = model.clone().into_active_model();
-                am.try_set(is_active, Value::from(false))?;
-                if let Some(modified) = spec.modified_column.and_then(column_named::<E>) {
-                    am.try_set(modified, Value::from(clock::now()))?;
-                }
-                am.update(&ctx.conn()).await?;
-            }
-            _ => {
-                E::delete_by_id(id.clone()).exec(&ctx.conn()).await?;
-            }
-        }
-        guard.repo.after_delete(ctx, &model).await?;
-        self.notify(ctx, ChangeKind::Delete, id, Some(&model), None)
-            .await?;
-        ctx.after_delete_commit(guard.repo.clone(), &model).await;
-        Ok(())
+        guard.dome.before_delete(ctx, &model).await?;
+
+        Ok(model)
     }
 
-    // A `bindingKey` association is looked up by the deleted row's value of that column; null does
-    // nothing.
-    async fn delete_dependents(
+    async fn finish_delete(&self, model: E::Model, purge: bool) -> Result<(), RepoError> {
+        let ctx = self.ctx;
+        let meta = ctx.registry().registered_meta::<D>()?;
+        let physical = purge || meta.lifecycle == Lifecycle::HardDelete;
+        // An explicit purge deletes physically and does not need the flag.
+        let soft = if purge {
+            None
+        } else {
+            soft_delete_column::<E>(meta)?
+        };
+        let modified = meta.modified_column.and_then(column_named::<E>);
+        let dome = super::registered::<D>(ctx)?;
+        let id = crate::association::row_key::<D>(&model)
+            .ok_or_else(|| DbErr::Custom("the parent row has no id".into()))?;
+        self.check_references(&id, &model, physical).await?;
+        match soft {
+            Some(flag) => {
+                let mut am = model.clone().into_active_model();
+                am.try_set(flag, Value::from(false))?;
+                if let Some(modified) = modified {
+                    am.try_set(modified, Value::from(clock::now()))?;
+                }
+                am.update(ctx.repo_conn().await?.db()).await?;
+            }
+            None => {
+                E::delete_by_id(id.clone())
+                    .exec(ctx.repo_conn().await?.db())
+                    .await?;
+            }
+        }
+        dome.after_delete(ctx, &model).await?;
+        self.notify(ctx, ChangeKind::Delete, id, Some(&model), None)
+            .await
+    }
+
+    // Aliases of the same edge share a single check. A null binding value has no children.
+    async fn check_references(
         &self,
-        ctx: &Context,
-        id: &Key<R>,
+        id: &Key<D>,
         model: &E::Model,
-        purge: bool,
+        physical: bool,
     ) -> Result<(), RepoError> {
-        for relation in ctx.registry().relations_of::<E>().unwrap_or_default() {
-            if !relation.dependent() {
+        let ctx = self.ctx;
+        let relations = ctx.registry().relations_of::<E>().unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let primary = crate::association::primary_column::<D>();
+        for relation in relations {
+            if relation.association_type() == AssociationType::ManyToOne {
+                continue;
+            }
+            let info = relation.info();
+            let binding = relation.binding_key().unwrap_or(primary.as_str());
+            if !seen.insert((
+                info.through.unwrap_or(info.target),
+                info.foreign_key,
+                binding,
+            )) {
                 continue;
             }
             let parent = match relation.binding_key() {
@@ -105,9 +127,8 @@ where
                 }
                 None => id.clone().into_row_id(),
             };
-            relation
-                .delete_dependents(ctx, &parent, self.unchecked, purge)
-                .await?;
+
+            relation.check_parent_delete(ctx, &parent, physical).await?;
         }
         Ok(())
     }

@@ -1,54 +1,58 @@
 //! Checks that a row may be chosen as the target of a foreign key, and bulk helpers that work
-//! without the target's Policy.
+//! without the target's permissions.
 
-use crate::repo::GuardedRepo;
+use crate::dome::Dome;
 use std::collections::{HashMap, HashSet};
 
-use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, DbErr, EntityTrait, QueryFilter, Value};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Value,
+};
 
 use super::util::{ColumnOf, primary_column, row_id_of, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
-use crate::meta::{active_column, active_filter, column_named};
+use crate::meta::{active_filter, soft_delete_column};
 use crate::policy::{Action, resolve};
-use crate::repo::RepoError;
+use crate::repo::{RepoError, shared_lock};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
-/// False without `can(View)` on `R`; otherwise the row must be within scope and soft delete, and
-/// active if `R` is Activatable.
-pub async fn selectable<R: GuardedRepo>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
-    selectable_by::<R, Key<R>>(ctx, primary_column::<R>(), id, None).await
+/// False without `can(View)` on `D`; otherwise the row must be within `row_access` and soft delete,
+/// and active if `D` is Activatable. The row is read with a shared lock as strong as the database's
+/// own foreign key check takes (`FOR KEY SHARE` on PostgreSQL, `FOR SHARE` on MySQL, none on
+/// SQLite), so that MySQL sees a row committed after the first read of the transaction.
+pub async fn selectable<D: Dome>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
+    selectable_by::<D, Key<D>>(ctx, primary_column::<D>(), id, None).await
 }
 
 /// A `value` that is not a `K` counts as not found.
-pub(crate) async fn selectable_by<R: GuardedRepo, K: RowKey>(
+pub(crate) async fn selectable_by<D: Dome, K: RowKey>(
     ctx: &Context,
-    column: ColumnOf<R>,
+    column: ColumnOf<D>,
     value: &RowId,
     extra: Option<Condition>,
 ) -> Result<bool, RepoError> {
     let Some(id) = K::from_row_id(value) else {
         return Ok(false);
     };
-    let viewable = match ctx.registry().repo::<R>() {
-        Some(repo) => resolve::can(ctx, &*repo, Action::View).await?,
+    let viewable = match ctx.registry().dome::<D>() {
+        Some(dome) => resolve::can(ctx, &*dome, Action::View).await?,
         None => false,
     };
     if !viewable {
         return Ok(false);
     }
     let mut find = ctx
-        .repo::<R>()
+        .repo::<D>()
         .find()
         .for_association()
         .filter(column.eq(id))
-        .limit(1);
+        .limit(1)
+        .lock_shared();
     if let Some(extra) = extra {
         find = find.filter(extra);
     }
-    if let Some(active) = active_filter::<R::Entity>(&ctx.registry().spec_of::<R::Entity>()) {
+    if let Some(active) = active_filter::<D::Entity>(ctx.registry().registered_meta::<D>()?) {
         find = find.filter(active);
     }
     Ok(!find.all().await?.is_empty())
@@ -56,206 +60,79 @@ pub(crate) async fn selectable_by<R: GuardedRepo, K: RowKey>(
 
 /// Returns the `column` values among `ids` whose rows match the association condition.
 ///
-/// Policy and soft delete are deliberately skipped: the condition alone defines which rows are
-/// related, so the pairs a Replace removes do not depend on the viewer.
-pub(crate) async fn matching_by<R: GuardedRepo, K: RowKey>(
+/// Permissions and soft delete are deliberately skipped: the condition alone defines which rows are
+/// related, so the targets an association operation accepts do not depend on the viewer. Read with
+/// a shared lock like `selectable`.
+pub(crate) async fn matching_by<D: Dome, K: RowKey>(
     ctx: &Context,
-    column: ColumnOf<R>,
+    column: ColumnOf<D>,
     ids: &[RowId],
     filter: Condition,
 ) -> Result<HashSet<RowId>, RepoError> {
+    ctx.check_usable()?;
     let ids: Vec<K> = ids.iter().filter_map(K::from_row_id).collect();
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let rows = R::Entity::find()
-        .filter(column.is_in(ids))
-        .filter(filter)
-        .all(&ctx.conn())
-        .await?;
+    let mut select = D::Entity::find().filter(column.is_in(ids)).filter(filter);
+    let conn = ctx.repo_conn().await?;
+    if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
+        select = select.lock(lock);
+    }
+    let rows = select.all(conn.db()).await?;
     Ok(rows.iter().filter_map(|m| row_id_of(m, column)).collect())
 }
 
-pub(crate) async fn binding_values<R: GuardedRepo>(
+// Read with a shared lock like `selectable`.
+pub(crate) async fn binding_values<D: Dome>(
     ctx: &Context,
-    column: ColumnOf<R>,
+    column: ColumnOf<D>,
     ids: &[RowId],
 ) -> Result<HashMap<RowId, RowId>, RepoError> {
-    let ids: Vec<Key<R>> = ids.iter().filter_map(Key::<R>::from_row_id).collect();
+    ctx.check_usable()?;
+    let ids: Vec<Key<D>> = ids.iter().filter_map(Key::<D>::from_row_id).collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = R::Entity::find()
-        .filter(primary_column::<R>().is_in(ids))
-        .all(&ctx.conn())
-        .await?;
+    let mut select = D::Entity::find().filter(primary_column::<D>().is_in(ids));
+    let conn = ctx.repo_conn().await?;
+    if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
+        select = select.lock(lock);
+    }
+    let rows = select.all(conn.db()).await?;
     Ok(rows
         .iter()
-        .filter_map(|m| Some((row_key::<R>(m)?.into_row_id(), row_id_of(m, column)?)))
+        .filter_map(|m| Some((row_key::<D>(m)?.into_row_id(), row_id_of(m, column)?)))
         .collect())
 }
 
-/// Returns the ids of rows with `column = value` and the association condition, skipping
-/// soft-deleted rows. No Policy or scope. Returns `DbErr` if the column does not exist.
-pub(crate) async fn ids_where<R: GuardedRepo>(
+// A locking read sees the latest rows even in an older MySQL snapshot. A single reference
+// suffices. In particular no join to the target, finder or permission can hide a reference.
+pub(super) async fn restrict<D: Dome>(
     ctx: &Context,
-    column: &str,
-    value: &RowId,
-    filter: Option<Condition>,
-    include_deleted: bool,
-) -> Result<Vec<RowId>, RepoError> {
-    let column = column_named::<R::Entity>(column)
-        .ok_or_else(|| DbErr::Custom(format!("column {column} does not exist")))?;
-    let mut select = R::Entity::find().filter(column.eq(Value::from(value)));
-    if let Some(filter) = filter {
-        select = select.filter(filter);
+    name: &str,
+    fk: ColumnOf<D>,
+    parent: &RowId,
+    physical: bool,
+) -> Result<(), RepoError> {
+    let mut query = D::Entity::find().filter(fk.eq(Value::from(parent)));
+    if !physical && let Some(alive) = not_soft_deleted::<D>(ctx)? {
+        query = query.filter(alive);
     }
-    if !include_deleted && let Some(alive) = not_soft_deleted::<R::Entity>(ctx)? {
-        select = select.filter(alive);
-    }
-    Ok(select
-        .all(&ctx.conn())
+    if query
+        .lock_exclusive()
+        .one(ctx.repo_conn().await?.db())
         .await?
-        .iter()
-        .filter_map(row_key::<R>)
-        .map(RowKey::into_row_id)
-        .collect())
-}
-
-pub(crate) async fn links_where<R: GuardedRepo>(
-    ctx: &Context,
-    column: &str,
-    value: &RowId,
-    other: &str,
-    include_deleted: bool,
-) -> Result<Vec<(RowId, RowId)>, RepoError> {
-    let (Some(column), Some(other)) = (
-        column_named::<R::Entity>(column),
-        column_named::<R::Entity>(other),
-    ) else {
-        return Err(DbErr::Custom(format!("neither column {column} nor {other} exists")).into());
-    };
-    let mut select = R::Entity::find().filter(column.eq(Value::from(value)));
-    if !include_deleted && let Some(alive) = not_soft_deleted::<R::Entity>(ctx)? {
-        select = select.filter(alive);
-    }
-    Ok(select
-        .all(&ctx.conn())
-        .await?
-        .iter()
-        .filter_map(|m| Some((row_key::<R>(m)?.into_row_id(), row_id_of(m, other)?)))
-        .collect())
-}
-
-pub(crate) async fn delete<R: GuardedRepo>(
-    ctx: &Context,
-    id: &RowId,
-    unchecked: bool,
-) -> Result<(), RepoError> {
-    let Some(id) = Key::<R>::from_row_id(id) else {
-        return Err(RepoError::NotFound);
-    };
-    super::util::handle_of::<R>(ctx, unchecked)
-        .without_before_find()
-        .delete(id)
-        .await
-}
-
-pub(crate) async fn purge<R: GuardedRepo>(
-    ctx: &Context,
-    id: &RowId,
-    unchecked: bool,
-) -> Result<(), RepoError> {
-    let Some(id) = Key::<R>::from_row_id(id) else {
-        return Err(RepoError::NotFound);
-    };
-    super::util::handle_of::<R>(ctx, unchecked)
-        .without_before_find()
-        .purge(id)
-        .await
-}
-
-/// Physically deletes the child rows `ids` with one statement, whatever the table lifecycle.
-/// Policy, hooks and observers are skipped.
-pub(crate) async fn bulk_purge<R: GuardedRepo>(
-    ctx: &Context,
-    ids: &[RowId],
-) -> Result<(), RepoError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let values: Vec<Value> = ids.iter().map(Value::from).collect();
-    R::Entity::delete_many()
-        .filter(primary_column::<R>().is_in(values))
-        .exec(&ctx.conn())
-        .await?;
-    Ok(())
-}
-
-/// Deletes the child rows `ids` with one statement (no per-row callbacks).
-///
-/// Soft-delete tables get an UPDATE setting `is_active = false` and `modified`. Policy, hooks,
-/// observers and history are skipped, and the children's `dependent` associations are not followed.
-pub(crate) async fn bulk_delete<R: GuardedRepo>(
-    ctx: &Context,
-    ids: &[RowId],
-) -> Result<(), RepoError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let values: Vec<Value> = ids.iter().map(Value::from).collect();
-    let pk = primary_column::<R>();
-    let spec = ctx.registry().spec_of::<R::Entity>();
-    let active = active_column::<R::Entity>(&spec)?;
-    match (spec.lifecycle == crate::meta::Lifecycle::SoftDelete, active) {
-        (true, Some(active)) => {
-            let mut update = R::Entity::update_many()
-                .col_expr(active, Expr::value(false))
-                .filter(pk.is_in(values));
-            if let Some(modified) = spec.modified_column.and_then(column_named::<R::Entity>) {
-                update = update.col_expr(modified, Expr::value(crate::clock::now()));
-            }
-            update.exec(&ctx.conn()).await?;
-        }
-        _ => {
-            R::Entity::delete_many()
-                .filter(pk.is_in(values))
-                .exec(&ctx.conn())
-                .await?;
-        }
+        .is_some()
+    {
+        return Err(RepoError::Restricted(name.to_string()));
     }
     Ok(())
 }
 
-/// Sets the foreign key `column` of the child rows `ids` to NULL with one statement, advancing
-/// `modified`. Policy, hooks, observers and history are skipped.
-pub(crate) async fn bulk_nullify<R: GuardedRepo>(
+fn not_soft_deleted<D: Dome>(
     ctx: &Context,
-    column: ColumnOf<R>,
-    ids: &[RowId],
-) -> Result<(), RepoError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let values: Vec<Value> = ids.iter().map(Value::from).collect();
-    let spec = ctx.registry().spec_of::<R::Entity>();
-    let mut update = R::Entity::update_many()
-        .col_expr(column, Expr::cust("NULL"))
-        .filter(primary_column::<R>().is_in(values));
-    if let Some(modified) = spec.modified_column.and_then(column_named::<R::Entity>) {
-        update = update.col_expr(modified, Expr::value(crate::clock::now()));
-    }
-    update.exec(&ctx.conn()).await?;
-    Ok(())
-}
-
-fn not_soft_deleted<E: sea_orm::EntityTrait>(
-    ctx: &Context,
-) -> Result<Option<sea_orm::sea_query::SimpleExpr>, DbErr> {
-    let spec = ctx.registry().spec_of::<E>();
-    let active = active_column::<E>(&spec)?;
-    if spec.lifecycle != crate::meta::Lifecycle::SoftDelete {
-        return Ok(None);
-    }
-    Ok(active.map(|c| c.eq(true)))
+) -> Result<Option<sea_orm::sea_query::SimpleExpr>, RepoError> {
+    let meta = ctx.registry().registered_meta::<D>()?;
+    Ok(soft_delete_column::<D::Entity>(meta)?.map(|c| c.eq(true)))
 }

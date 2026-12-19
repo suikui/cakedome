@@ -1,10 +1,12 @@
 //! Reading rows page by page in primary key order: `chunk_by_id` and `Chunks::next_page`.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, GuardedRepo, Loaded, Repo, RepoError};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::policy::Action;
+use cakedome::registry::Registry;
+use cakedome::repo::{FindOptions, FindQuery, Loaded, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, Set,
@@ -21,38 +23,37 @@ const ALL: &[&str] = &[
     "entity.countries.*",
 ];
 
-type Documents = DefaultRepo<documents::Entity>;
-type Countries = DefaultRepo<countries::Entity>;
+type Documents = DefaultDome<documents::Entity>;
+type Countries = DefaultDome<countries::Entity>;
 
-struct ItemsRepo;
+struct ItemsDome;
 
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 }
-
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
 
 fn not_done() -> Condition {
     Condition::all().add(order_items::Column::Name.ne("done"))
 }
 
-/// Orders titled "hidden" are hidden by the scope. `before_find` drops those titled "skip" and
+/// Orders titled "hidden" are hidden by `row_access`. `before_find` drops those titled "skip" and
 /// orders by title descending, which a chunked read must ignore.
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
-    const PENDING: HasManyOf<Self, ItemsRepo> =
+impl OrdersDome {
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId);
+    const PENDING: HasManyOf<Self, ItemsDome> =
         HasManyOf::new("pending", order_items::Column::OrderId).filter(not_done);
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS).association(Self::PENDING)
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions()
+            .association(Self::ITEMS)
+            .association(Self::PENDING)
     }
 
     async fn before_find(
@@ -66,23 +67,18 @@ impl Repo for OrdersRepo {
         query.order_by_desc(orders::Column::Title);
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(orders::Column::Title.ne("hidden")))
     }
 }
 
-impl EntityPolicy for OrdersRepo {}
-
 fn setup(db: &DatabaseConnection) -> Context {
     let mut r: Registry = registry();
-    r.add(ItemsRepo);
-    r.add(OrdersRepo);
-    r.add(Documents::new());
-    r.add(Countries::new());
+    r.add(ItemsDome).conventions();
+    r.add(OrdersDome);
+    r.add(Documents::new()).conventions();
+    r.add(Countries::new()).conventions();
     r.verify();
     context(db, identity(ALL), r)
 }
@@ -123,9 +119,9 @@ async fn insert_orders(db: &DatabaseConnection, orders: &[(&str, &[&str])]) -> V
 
 /// Reads every page; returns the page sizes and the rows in read order. Checks that the reader
 /// keeps returning `None` at the end.
-async fn read_all<R: GuardedRepo>(
-    mut chunks: cakedome::repo::Chunks<'_, R>,
-) -> (Vec<usize>, Vec<Loaded<<R::Entity as EntityTrait>::Model>>) {
+async fn read_all<D: Dome>(
+    mut chunks: cakedome::repo::Chunks<'_, D>,
+) -> (Vec<usize>, Vec<Loaded<<D::Entity as EntityTrait>::Model>>) {
     let mut sizes = Vec::new();
     let mut rows = Vec::new();
     while let Some(page) = chunks.next_page().await.unwrap() {
@@ -150,32 +146,34 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
         documents::ActiveModel {
             id: Set(uuid::Uuid::new_v4()),
             title: Set(format!("d{i}")),
+            ..Default::default()
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .unwrap();
     }
-    for code in ["us", "fr", "jp", "de", "br", "cn", "in"] {
+    for code in [7, 4, 6, 3, 1, 2, 5] {
         countries::ActiveModel {
-            id: Set(code.to_string()),
-            name: Set(code.to_uppercase()),
+            id: Set(code),
+            name: Set(format!("c{code}")),
+            ..Default::default()
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .unwrap();
     }
 
     let (sizes, orders) = read_all(
-        ctx.repo::<OrdersRepo>()
+        ctx.repo::<OrdersDome>()
             .find()
-            .contain(OrdersRepo::ITEMS)
+            .contain(OrdersDome::ITEMS)
             .chunk_by_id(3)
             .unwrap(),
     )
     .await;
     let order_ids: Vec<i64> = orders.iter().map(|o| o.id).collect();
     let all_orders: Vec<i64> = orders::Entity::find()
-        .all(&db)
+        .all(&*db)
         .await
         .unwrap()
         .into_iter()
@@ -188,7 +186,7 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
     assert!(
         orders
             .iter()
-            .all(|o| o.related(OrdersRepo::ITEMS).unwrap().len() == 2)
+            .all(|o| o.related(OrdersDome::ITEMS).unwrap().len() == 2)
     );
 
     let (sizes, docs) = read_all(ctx.repo::<Documents>().find().chunk_by_id(3).unwrap()).await;
@@ -208,13 +206,13 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
     let (sizes, countries) = read_all(ctx.repo::<Countries>().find().chunk_by_id(3).unwrap()).await;
     assert_eq!(sizes, [3, 3, 1]);
     assert_eq!(
-        countries.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-        ["br", "cn", "de", "fr", "in", "jp", "us"]
+        countries.iter().map(|c| c.id).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7]
     );
 }
 
 #[tokio::test]
-async fn the_scope_and_before_find_conditions_stay_and_its_order_is_dropped() {
+async fn the_row_access_and_before_find_conditions_stay_and_its_order_is_dropped() {
     let db = db().await;
     let ctx = setup(&db);
     let ids = insert_orders(
@@ -229,7 +227,7 @@ async fn the_scope_and_before_find_conditions_stay_and_its_order_is_dropped() {
     )
     .await;
 
-    let (sizes, rows) = read_all(ctx.repo::<OrdersRepo>().find().chunk_by_id(2).unwrap()).await;
+    let (sizes, rows) = read_all(ctx.repo::<OrdersDome>().find().chunk_by_id(2).unwrap()).await;
 
     assert_eq!(sizes, [2, 1]);
     assert_eq!(
@@ -255,10 +253,10 @@ async fn has_and_aggregates_apply_on_every_page() {
     .await;
 
     let (sizes, rows) = read_all(
-        ctx.repo::<OrdersRepo>()
+        ctx.repo::<OrdersDome>()
             .find()
-            .has(OrdersRepo::PENDING)
-            .with_count(OrdersRepo::ITEMS)
+            .has(OrdersDome::PENDING)
+            .with_count(OrdersDome::ITEMS)
             .chunk_by_id(2)
             .unwrap(),
     )
@@ -267,7 +265,7 @@ async fn has_and_aggregates_apply_on_every_page() {
     assert_eq!(sizes, [2, 1]);
     let got: Vec<(String, u64)> = rows
         .iter()
-        .map(|o| (o.title.clone(), o.count(OrdersRepo::ITEMS).unwrap()))
+        .map(|o| (o.title.clone(), o.count(OrdersDome::ITEMS).unwrap()))
         .collect();
     assert_eq!(
         got,
@@ -288,7 +286,7 @@ async fn page_boundaries_neither_skip_nor_repeat_rows() {
         let rows: Vec<(&str, &[&str])> = titles.iter().map(|t| (t.as_str(), &[][..])).collect();
         let ids = insert_orders(&db, &rows).await;
 
-        let (sizes, read) = read_all(ctx.repo::<OrdersRepo>().find().chunk_by_id(3).unwrap()).await;
+        let (sizes, read) = read_all(ctx.repo::<OrdersDome>().find().chunk_by_id(3).unwrap()).await;
 
         assert_eq!(sizes, expected, "{n} rows");
         assert_eq!(read.iter().map(|o| o.id).collect::<Vec<_>>(), ids);
@@ -302,7 +300,7 @@ async fn deleting_rows_already_read_does_not_shift_the_next_page() {
     let titles: Vec<String> = (0..7).map(|i| format!("o{i}")).collect();
     let rows: Vec<(&str, &[&str])> = titles.iter().map(|t| (t.as_str(), &[][..])).collect();
     let ids = insert_orders(&db, &rows).await;
-    let mut chunks = ctx.repo::<OrdersRepo>().find().chunk_by_id(3).unwrap();
+    let mut chunks = ctx.repo::<OrdersDome>().find().chunk_by_id(3).unwrap();
 
     let first: Vec<i64> = chunks
         .next_page()
@@ -314,7 +312,7 @@ async fn deleting_rows_already_read_does_not_shift_the_next_page() {
         .collect();
     orders::Entity::delete_many()
         .filter(orders::Column::Id.is_in(first.clone()))
-        .exec(&db)
+        .exec(&*db)
         .await
         .unwrap();
     let (sizes, rest) = read_all(chunks).await;
@@ -328,7 +326,7 @@ async fn deleting_rows_already_read_does_not_shift_the_next_page() {
 async fn a_page_size_of_zero_or_a_caller_order_limit_or_offset_is_an_error() {
     let db = db().await;
     let ctx = setup(&db);
-    let repo = || ctx.repo::<OrdersRepo>();
+    let repo = || ctx.repo::<OrdersDome>();
 
     let zero = repo().find().chunk_by_id(0);
     let ordered = repo()
@@ -340,9 +338,9 @@ async fn a_page_size_of_zero_or_a_caller_order_limit_or_offset_is_an_error() {
     let contained_limit = repo()
         .find()
         .limit(1)
-        .contain(OrdersRepo::ITEMS)
+        .contain(OrdersDome::ITEMS)
         .chunk_by_id(2);
-    let contained = repo().find().contain(OrdersRepo::ITEMS).chunk_by_id(2);
+    let contained = repo().find().contain(OrdersDome::ITEMS).chunk_by_id(2);
 
     assert!(matches!(zero, Err(RepoError::Db(_))));
     assert!(matches!(ordered, Err(RepoError::Db(_))));

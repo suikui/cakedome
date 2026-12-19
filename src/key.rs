@@ -1,5 +1,5 @@
-//! Primary key types: `RowKey` for typed layers, `RowId` for type-erased layers, `Key<R>` for a
-//! Repo.
+//! Primary key types: `RowKey` for typed layers, `RowId` for type-erased layers, `Key<D>` for a
+//! Dome.
 
 use std::fmt::{self, Debug};
 use std::hash::Hash;
@@ -7,7 +7,7 @@ use std::hash::Hash;
 use sea_orm::sea_query::{Nullable, ValueType};
 use sea_orm::{EntityTrait, PrimaryKeyTrait};
 
-use crate::repo::Repo;
+use crate::dome::Dome;
 
 /// The kind of a primary key type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,9 +18,26 @@ pub enum KeyKind {
     String,
 }
 
-/// A type usable as a primary key; implemented by `i64`, `Uuid` and `String`.
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for i64 {}
+    impl Sealed for uuid::Uuid {}
+    impl Sealed for String {}
+}
+
+/// A primary or association key. Sealed to `i64`, `Uuid` and `String`.
+///
+/// A `String` is compared exactly, as Rust compares it, so its columns must do the same; see
+/// `Registry::verify_keys`.
+///
+/// ```compile_fail
+/// use cakedome::key::RowKey;
+/// fn require_key<K: RowKey>() {}
+/// require_key::<i32>();
+/// ```
 pub trait RowKey:
-    Clone
+    sealed::Sealed
+    + Clone
     + Eq
     + Hash
     + Ord
@@ -34,13 +51,14 @@ pub trait RowKey:
 {
     const KIND: KeyKind;
 
-    /// Converts to JSON (`i64` as a number).
+    /// Converts to JSON (`i64` as a number, others as strings).
     fn to_json(&self) -> serde_json::Value;
-    /// Reads from JSON; `None` for a string or fraction given for `i64`, or out of range.
+    /// Reads from JSON; `None` for a string or fraction given for `i64`, or out of range, and for
+    /// a number or an empty string given for `String`.
     fn from_json(value: &serde_json::Value) -> Option<Self>;
-    /// Reads from a URL string.
+    /// Reads from a URL string; an empty one is not a key.
     fn parse(s: &str) -> Option<Self>;
-    /// Generates the key of a new row; `None` (the default) leaves it to the DB.
+    /// Generates the key of a new row; `None` (the default) leaves it to the DB or the caller.
     fn generate() -> Option<Self> {
         None
     }
@@ -91,7 +109,7 @@ impl RowKey for String {
     }
 
     fn from_json(value: &serde_json::Value) -> Option<Self> {
-        value.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+        Self::parse(value.as_str()?)
     }
 
     fn parse(s: &str) -> Option<Self> {
@@ -150,6 +168,7 @@ impl KeyKind {
 
 /// A primary key in type-erased layers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum RowId {
     Int(i64),
     Uuid(uuid::Uuid),
@@ -207,5 +226,5 @@ impl From<uuid::Uuid> for RowId {
     }
 }
 
-/// The primary key type of Repo `R`.
-pub type Key<R> = <<<R as Repo>::Entity as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;
+/// The primary key type of Dome `D`.
+pub type Key<D> = <<<D as Dome>::Entity as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;

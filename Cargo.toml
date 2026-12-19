@@ -11,6 +11,7 @@ categories = ["database"]
 exclude = [".github/", "deny.toml"]
 
 [dependencies]
+libsqlite3-sys = { version = ">=0.30.1, <0.38.0", optional = true }
 sea-orm = { version = "2.0", default-features = false, features = ["macros", "with-json", "with-chrono", "with-uuid", "with-rust_decimal"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 thiserror = "2"
@@ -18,13 +19,17 @@ tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v7"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 
 [dev-dependencies]
+# Exercise SQLite string keys in plain cargo test without selecting a driver for consumers.
+cakedome = { path = ".", features = ["sqlite"] }
 sea-orm = { version = "2.0", default-features = false, features = ["sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [features]
+# Read declared column collations for Registry::verify_keys on SQLite.
+sqlite = ["sea-orm/sqlx-sqlite", "dep:libsqlite3-sys"]
 # Build the PostgreSQL and MySQL test suites (they need CAKEDOME_TEST_PG_URL / CAKEDOME_TEST_MYSQL_URL).
 test-postgres = []
 test-mysql = []

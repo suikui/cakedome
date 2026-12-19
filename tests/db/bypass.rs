@@ -1,12 +1,15 @@
-//! What `unchecked`, `before_save` and `cascade_callbacks(false)` skip, and what they keep.
+//! What a system save keeps, what a value set in `before_save` skips and what it does not, and
+//! that deleting the children with their parent goes through the child Dome.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{Repo, RepoError};
+use cakedome::policy::{Action, ColumnAccess};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{self, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -14,7 +17,7 @@ use sea_orm::{ActiveModelTrait, Condition, DatabaseConnection, EntityTrait};
 
 use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, past};
+use crate::support::{Log, context, db, identity, insert_customer, past, system_context};
 
 fn email_of(am: &customers::ActiveModel) -> Option<String> {
     match &am.email {
@@ -30,26 +33,16 @@ fn mode(mode: WriteMode) -> &'static str {
     }
 }
 
-/// `email` is read-only for callers and `validate` rejects one ending with "@hook"; `before_save`
-/// sets exactly such an email when the name is "derive". Every hook is logged.
+/// `email` is read-only for callers and `validate` rejects one ending with "@hook". `before_save`
+/// sets the email "derived@site" for the name "derive" and "derived@hook" for "derive_ng". Every
+/// hook is logged.
 struct Guarded {
     log: Log,
 }
 
 #[async_trait]
-impl Repo for Guarded {
+impl Dome for Guarded {
     type Entity = customers::Entity;
-
-    async fn before_rules(
-        &self,
-        _ctx: &Context,
-        _am: &mut customers::ActiveModel,
-        m: WriteMode,
-        _before: Option<&customers::Model>,
-    ) -> Result<(), RepoError> {
-        self.log.push(format!("before_rules:{}", mode(m)));
-        Ok(())
-    }
 
     fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
         self.log.push("validate");
@@ -63,18 +56,6 @@ impl Repo for Guarded {
         }
     }
 
-    async fn after_rules(
-        &self,
-        _ctx: &Context,
-        _am: &customers::ActiveModel,
-        m: WriteMode,
-        _before: Option<&customers::Model>,
-        _errors: &mut FieldErrors,
-    ) -> Result<(), RepoError> {
-        self.log.push(format!("after_rules:{}", mode(m)));
-        Ok(())
-    }
-
     async fn before_save(
         &self,
         _ctx: &Context,
@@ -83,8 +64,12 @@ impl Repo for Guarded {
         _before: Option<&customers::Model>,
     ) -> Result<(), RepoError> {
         self.log.push(format!("before_save:{}", mode(m)));
-        if matches!(&am.name, ActiveValue::Set(n) | ActiveValue::Unchanged(n) if n == "derive") {
-            am.email = Set(Some("derived@hook".to_string()));
+        if let ActiveValue::Set(name) | ActiveValue::Unchanged(name) = &am.name {
+            match name.as_str() {
+                "derive" => am.email = Set(Some("derived@site".to_string())),
+                "derive_ng" => am.email = Set(Some("derived@hook".to_string())),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -100,31 +85,24 @@ impl Repo for Guarded {
         Ok(())
     }
 
-    async fn after_save_commit(
+    async fn column_access(
         &self,
         _ctx: &Context,
-        _model: &customers::Model,
-        m: WriteMode,
-    ) -> Result<(), RepoError> {
-        self.log.push(format!("commit:{}", mode(m)));
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl TablePolicy for Guarded {
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
         Ok(ColumnAccess::all().read_only(customers::Column::Email))
     }
 }
 
-impl EntityPolicy for Guarded {}
+fn guarded_registry(log: &Log) -> Registry {
+    let mut r: Registry = registry();
+    r.add(Guarded { log: log.clone() }).conventions();
+    r.verify();
+    r
+}
 
 fn guarded(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log) {
     let log = Log::default();
-    let mut r: Registry = registry();
-    r.add(Guarded { log: log.clone() });
-    r.verify();
+    let r = guarded_registry(&log);
     (context(db, identity(patterns), r), log)
 }
 
@@ -143,20 +121,14 @@ async fn raw_customer(db: &DatabaseConnection, id: i64) -> customers::Model {
         .unwrap()
 }
 
-const HOOKS_ON_ADD: [&str; 6] = [
-    "before_rules:add",
-    "validate",
-    "after_rules:add",
-    "before_save:add",
-    "after_save:add",
-    "commit:add",
-];
+const HOOKS_ON_ADD: [&str; 3] = ["before_save:add", "validate", "after_save:add"];
 
 #[tokio::test]
-async fn an_unchecked_save_still_runs_validate_and_every_hook() {
+async fn a_system_save_runs_validate_and_every_hook() {
     let db = db().await;
-    let (ctx, log) = guarded(&db, &[]);
-    let repo = ctx.repo::<Guarded>().unchecked();
+    let log = Log::default();
+    let ctx = system_context(&db, guarded_registry(&log));
+    let repo = ctx.repo::<Guarded>();
 
     let saved = repo.save(new_customer("u_ok")).await.unwrap();
 
@@ -169,74 +141,64 @@ async fn an_unchecked_save_still_runs_validate_and_every_hook() {
         matches!(refused, Err(RepoError::Validation(_))),
         "{refused:?}"
     );
-    assert_eq!(
-        log.take(),
-        ["before_rules:add", "validate", "after_rules:add"]
-    );
+    assert_eq!(log.take(), ["before_save:add", "validate"]);
+}
+
+fn assert_refused_email(res: Result<customers::Model, RepoError>) {
+    match res {
+        Err(RepoError::Validation(errors)) => assert_eq!(errors.0["email"][0].code, "hook"),
+        other => panic!("expected Validation: {other:?}"),
+    }
 }
 
 #[tokio::test]
-async fn an_unchecked_save_writes_a_column_the_caller_cannot_write() {
-    let db = db().await;
-    let (ctx, _log) = guarded(&db, &["entity.customers.*"]);
-    let mut am = new_customer("u_email");
-    am.email = Set(Some("u@example.com".to_string()));
-
-    let checked = ctx.repo::<Guarded>().save(am.clone()).await;
-    let unchecked = ctx.repo::<Guarded>().unchecked().save(am).await.unwrap();
-
-    assert!(matches!(checked, Err(RepoError::Forbidden)), "{checked:?}");
-    assert_eq!(unchecked.email.as_deref(), Some("u@example.com"));
-}
-
-#[tokio::test]
-async fn a_value_set_in_before_save_skips_can_write_and_validate() {
+async fn a_value_set_in_before_save_skips_can_write_but_not_validate() {
     let db = db().await;
     let (ctx, log) = guarded(&db, &["entity.customers.*"]);
     let repo = ctx.repo::<Guarded>();
 
     let mut typed = new_customer("typed");
     typed.email = Set(Some("typed@hook".to_string()));
-    let checked = repo.save(typed.clone()).await;
-    let unchecked = ctx.repo::<Guarded>().unchecked().save(typed).await;
-    log.take();
-    let derived = repo.save(new_customer("derive")).await.unwrap();
-
+    let checked = repo.save(typed).await;
     assert!(matches!(checked, Err(RepoError::Forbidden)), "{checked:?}");
-    assert!(
-        matches!(unchecked, Err(RepoError::Validation(_))),
-        "{unchecked:?}"
-    );
+    assert!(log.take().is_empty());
+
+    assert_refused_email(repo.save(new_customer("derive_ng")).await);
+    assert_eq!(log.take(), ["before_save:add", "validate"]);
+
+    let derived = repo.save(new_customer("derive")).await.unwrap();
     assert_eq!(log.take(), HOOKS_ON_ADD);
     assert_eq!(
         raw_customer(&db, derived.id).await.email.as_deref(),
-        Some("derived@hook")
+        Some("derived@site")
     );
 }
 
 #[tokio::test]
-async fn a_value_set_in_before_save_on_edit_also_skips_can_write_and_validate() {
+async fn a_value_set_in_before_save_on_edit_also_skips_can_write_but_not_validate() {
     let db = db().await;
     let c = insert_customer(&db, "before", true).await;
     let (ctx, _log) = guarded(&db, &["entity.customers.*"]);
+    let repo = ctx.repo::<Guarded>();
+    let rename = |name: &str| customers::ActiveModel {
+        id: Unchanged(c.id),
+        name: Set(name.to_string()),
+        ..Default::default()
+    };
 
-    ctx.repo::<Guarded>()
-        .save(customers::ActiveModel {
-            id: Unchanged(c.id),
-            name: Set("derive".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    assert_refused_email(repo.save(rename("derive_ng")).await);
+    assert_eq!(raw_customer(&db, c.id).await, c);
+
+    repo.save(rename("derive")).await.unwrap();
 
     assert_eq!(
         raw_customer(&db, c.id).await.email.as_deref(),
-        Some("derived@hook")
+        Some("derived@site")
     );
 }
 
 /// Order items that refuse deletion in three ways: `can(Delete)` is false when `refuse_can`, the
-/// Delete scope hides the item named "hidden", and `can_delete` refuses the one named "locked".
+/// `row_access(Delete)` hides the item named "hidden", and `before_delete` refuses the one named "locked".
 /// `before_delete` is logged.
 struct Items {
     log: Log,
@@ -244,7 +206,7 @@ struct Items {
 }
 
 #[async_trait]
-impl Repo for Items {
+impl Dome for Items {
     type Entity = order_items::Entity;
 
     async fn before_delete(
@@ -252,18 +214,18 @@ impl Repo for Items {
         _ctx: &Context,
         model: &order_items::Model,
     ) -> Result<(), RepoError> {
+        if model.name == "locked" {
+            return Err(RepoError::Forbidden);
+        }
         self.log.push(format!("before_delete:{}", model.name));
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for Items {
     async fn can(&self, _ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(!(self.refuse_can && action == Action::Delete))
     }
 
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::Delete => Condition::all().add(sea_orm::ColumnTrait::ne(
                 &order_items::Column::Name,
@@ -274,53 +236,19 @@ impl TablePolicy for Items {
     }
 }
 
-#[async_trait]
-impl EntityPolicy for Items {
-    async fn can_delete(
-        &self,
-        _ctx: &Context,
-        model: &order_items::Model,
-    ) -> Result<bool, RepoError> {
-        Ok(model.name != "locked")
-    }
+struct OrdersDome;
+
+impl OrdersDome {
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
-struct OrdersRepo;
-
-impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, Items> =
-        HasManyOf::new("items", order_items::Column::OrderId).dependent(true);
-}
-
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::ITEMS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
-
-struct BulkOrdersRepo;
-
-impl BulkOrdersRepo {
-    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId)
-        .dependent(true)
-        .cascade_callbacks(false);
-}
-
-impl Repo for BulkOrdersRepo {
-    type Entity = orders::Entity;
-
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
-    }
-}
-
-impl TablePolicy for BulkOrdersRepo {}
-impl EntityPolicy for BulkOrdersRepo {}
 
 /// Logs the table of every change it sees.
 struct Tables {
@@ -346,17 +274,14 @@ struct Setup {
     changes: Log,
 }
 
-fn setup<P: Repo + TablePolicy + EntityPolicy>(
-    db: &DatabaseConnection,
-    parent: P,
-    refuse_can: bool,
-) -> Setup {
+fn setup<P: Dome>(db: &DatabaseConnection, parent: P, refuse_can: bool) -> Setup {
     let (hooks, changes) = (Log::default(), Log::default());
     let mut r = registry();
     r.add(Items {
         log: hooks.clone(),
         refuse_can,
-    });
+    })
+    .conventions();
     r.add(parent);
     r.observe(Tables {
         log: changes.clone(),
@@ -425,35 +350,20 @@ async fn active(db: &DatabaseConnection, order: i64, items: &[i64]) -> (bool, Ve
     (order, out)
 }
 
-#[tokio::test]
-async fn bulk_dependent_deletes_skip_the_child_policy_hooks_and_observers() {
-    for (names, refuse_can) in [
-        (&["a", "b"][..], true),
-        (&["a", "hidden"][..], false),
-        (&["a", "locked"][..], false),
-    ] {
-        let db = db().await;
-        let (order, items) = insert_order(&db, names).await;
-        let s = setup(&db, BulkOrdersRepo, refuse_can);
-
-        s.ctx
-            .repo::<BulkOrdersRepo>()
-            .delete(order.id)
-            .await
-            .unwrap_or_else(|e| panic!("{names:?}: {e:?}"));
-
-        assert_eq!(
-            active(&db, order.id, &items).await,
-            (false, vec![false, false]),
-            "{names:?}"
-        );
-        assert!(s.hooks.take().is_empty(), "{names:?}: no child hooks");
-        assert_eq!(s.changes.take(), ["orders:delete"], "{names:?}");
-    }
+async fn delete_with_items(ctx: &Context, order: i64) -> Result<(), RepoError> {
+    let tx = ctx.begin().await?;
+    let orders = tx.repo::<OrdersDome>();
+    orders
+        .has_many(OrdersDome::ITEMS, order)
+        .delete_all()
+        .await?;
+    orders.delete(order).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn row_by_row_dependent_deletes_stop_at_the_child_policy() {
+async fn deleting_the_children_with_the_parent_stops_at_the_child_permissions() {
     for (names, refuse_can) in [
         (&["a", "b"][..], true),
         (&["a", "hidden"][..], false),
@@ -461,9 +371,9 @@ async fn row_by_row_dependent_deletes_stop_at_the_child_policy() {
     ] {
         let db = db().await;
         let (order, items) = insert_order(&db, names).await;
-        let s = setup(&db, OrdersRepo, refuse_can);
+        let s = setup(&db, OrdersDome, refuse_can);
 
-        let deleted = s.ctx.repo::<OrdersRepo>().delete(order.id).await;
+        let deleted = delete_with_items(&s.ctx, order.id).await;
 
         assert!(deleted.is_err(), "{names:?}: {deleted:?}");
         assert_eq!(
@@ -475,12 +385,12 @@ async fn row_by_row_dependent_deletes_stop_at_the_child_policy() {
 }
 
 #[tokio::test]
-async fn row_by_row_dependent_deletes_run_the_child_hooks_and_observers() {
+async fn deleting_the_children_with_the_parent_runs_the_child_hooks_and_observers() {
     let db = db().await;
     let (order, items) = insert_order(&db, &["a", "b"]).await;
-    let s = setup(&db, OrdersRepo, false);
+    let s = setup(&db, OrdersDome, false);
 
-    s.ctx.repo::<OrdersRepo>().delete(order.id).await.unwrap();
+    delete_with_items(&s.ctx, order.id).await.unwrap();
 
     assert_eq!(
         active(&db, order.id, &items).await,

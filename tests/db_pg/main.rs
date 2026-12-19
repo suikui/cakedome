@@ -12,6 +12,8 @@ mod support;
 
 #[path = "../db/association_conditions.rs"]
 mod association_conditions;
+#[path = "../db/association_hooks.rs"]
+mod association_hooks;
 #[path = "../db/before_find.rs"]
 mod before_find;
 #[path = "../db/bypass.rs"]
@@ -24,12 +26,16 @@ mod chunks;
 mod contain;
 #[path = "../db/declared_keys.rs"]
 mod declared_keys;
+#[path = "../db/dome_config.rs"]
+mod dome_config;
 #[path = "../db/edge_cases.rs"]
 mod edge_cases;
 #[path = "../db/extensions.rs"]
 mod extensions;
 #[path = "../db/hidden_columns.rs"]
 mod hidden_columns;
+#[path = "../db/hook_integrity.rs"]
+mod hook_integrity;
 #[path = "../db/hooks.rs"]
 mod hooks;
 #[path = "../db/isolation.rs"]
@@ -38,16 +44,12 @@ mod isolation;
 mod keys;
 #[path = "../db/lookups.rs"]
 mod lookups;
-#[path = "../db/missing_columns.rs"]
-mod missing_columns;
 #[path = "../db/observers.rs"]
 mod observers;
 #[path = "../db/patch.rs"]
 mod patch;
 #[path = "../db/patch_associations.rs"]
 mod patch_associations;
-#[path = "../db/patch_links.rs"]
-mod patch_links;
 #[path = "../db/policy.rs"]
 mod policy;
 #[path = "../db/policy_matrix.rs"]
@@ -58,17 +60,39 @@ mod purge;
 mod read;
 #[path = "../db/relation_aggregates.rs"]
 mod relation_aggregates;
+#[path = "../db/relation_delete.rs"]
+mod relation_delete;
+#[path = "../db/relation_edit.rs"]
+mod relation_edit;
+#[path = "../db/relation_links.rs"]
+mod relation_links;
+#[path = "../db/relation_order.rs"]
+mod relation_order;
+#[path = "../db/relation_parent.rs"]
+mod relation_parent;
 #[path = "../db/relation_queries.rs"]
 mod relation_queries;
+#[path = "../db/relation_sets.rs"]
+mod relation_sets;
+#[path = "../db/relation_single.rs"]
+mod relation_single;
 #[path = "../db/relations.rs"]
 mod relations;
 mod row_lock;
-#[path = "../db/save_associations.rs"]
-mod save_associations;
+#[path = "../db/save_if.rs"]
+mod save_if;
+#[path = "../db/save_order.rs"]
+mod save_order;
 #[path = "../db/schema.rs"]
 mod schema;
+#[path = "../db/string_keys.rs"]
+mod string_keys;
+#[path = "../db/system.rs"]
+mod system;
 #[path = "../db/target_ops.rs"]
 mod target_ops;
+#[path = "../db/transactions.rs"]
+mod transactions;
 #[path = "../db/unique_and_warnings.rs"]
 mod unique_and_warnings;
 #[path = "../db/unordered_links.rs"]

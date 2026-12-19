@@ -1,92 +1,49 @@
-//! The registered Repo with its unchecked flag, plus `authorize` and `base_condition`.
+//! The registered Dome of an authorized operation, plus `authorize` and `base_condition`.
 //!
-//! Policies are called only from here and `policy::resolve`.
+//! The permission methods are called only from here and `policy::resolve`.
 
 use std::sync::Arc;
 
-use sea_orm::{ColumnTrait, Condition, EntityTrait};
+use sea_orm::{ColumnTrait, Condition};
 
-use super::{ActiveModelOf, GuardedRepo, ModelOf, RepoError};
+use super::RepoError;
 use crate::context::Context;
-use crate::meta::{Lifecycle, active_column};
-use crate::policy::{Action, ColumnAccess, EntityPolicy, resolve};
+use crate::dome::Dome;
+use crate::meta::soft_delete_column;
+use crate::policy::{Action, ColumnAccess, resolve};
 
-// When unchecked, everything is allowed and scope adds no condition. `validate` is never skipped.
-pub(super) struct Guard<R: GuardedRepo> {
-    pub(super) repo: Arc<R>,
-    unchecked: bool,
+pub(super) struct Guard<D: Dome> {
+    pub(super) dome: Arc<D>,
 }
 
-impl<R: GuardedRepo> Guard<R> {
-    async fn scope(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
-        if self.unchecked {
-            Ok(Condition::all())
-        } else {
-            resolve::scope(ctx, &*self.repo, action).await
-        }
+impl<D: Dome> Guard<D> {
+    async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+        resolve::row_access(ctx, &*self.dome, action).await
     }
 
-    pub(super) async fn columns(
+    pub(super) async fn column_access(
         &self,
         ctx: &Context,
-    ) -> Result<Arc<ColumnAccess<R::Entity>>, RepoError> {
-        if self.unchecked {
-            Ok(Arc::new(ColumnAccess::all()))
-        } else {
-            resolve::columns(ctx, &*self.repo).await
-        }
-    }
-
-    pub(super) async fn can_add(
-        &self,
-        ctx: &Context,
-        after: &ActiveModelOf<R::Entity>,
-    ) -> Result<bool, RepoError> {
-        if self.unchecked {
-            return Ok(true);
-        }
-        EntityPolicy::can_add(&*self.repo, ctx, after).await
-    }
-
-    pub(super) async fn can_edit(
-        &self,
-        ctx: &Context,
-        before: &ModelOf<R::Entity>,
-        after: &ActiveModelOf<R::Entity>,
-    ) -> Result<bool, RepoError> {
-        if self.unchecked {
-            return Ok(true);
-        }
-        EntityPolicy::can_edit(&*self.repo, ctx, before, after).await
-    }
-
-    pub(super) async fn can_delete(
-        &self,
-        ctx: &Context,
-        model: &ModelOf<R::Entity>,
-    ) -> Result<bool, RepoError> {
-        if self.unchecked {
-            return Ok(true);
-        }
-        EntityPolicy::can_delete(&*self.repo, ctx, model).await
+    ) -> Result<Arc<ColumnAccess<D::Entity>>, RepoError> {
+        resolve::column_access(ctx, &*self.dome).await
     }
 }
 
-pub(super) fn registered<R: GuardedRepo>(ctx: &Context) -> Result<Arc<R>, RepoError> {
+pub(super) fn registered<D: Dome>(ctx: &Context) -> Result<Arc<D>, RepoError> {
     ctx.registry()
-        .repo::<R>()
-        .ok_or_else(|| RepoError::NotRegistered(<R as super::Repo>::repo_name().to_string()))
+        .dome::<D>()
+        .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))
 }
 
-// Not registered fails with `NotRegistered` even when unchecked, without marking.
-// Unchecked skips `can` but still marks.
-pub(super) async fn authorize<R: GuardedRepo>(
+// Not registered fails with `NotRegistered`, and an unusable connection with the error of
+// `check_usable`, both without marking.
+pub(super) async fn authorize<D: Dome>(
     ctx: &Context,
     action: Action,
-    unchecked: bool,
-) -> Result<Guard<R>, RepoError> {
-    let repo = registered::<R>(ctx)?;
-    if !unchecked && !resolve::can(ctx, &*repo, action).await? {
+) -> Result<Guard<D>, RepoError> {
+    let dome = registered::<D>(ctx)?;
+    ctx.check_usable()?;
+    if !resolve::can(ctx, &*dome, action).await? {
         return Err(if ctx.identity().is_authenticated() {
             RepoError::Forbidden
         } else {
@@ -94,36 +51,34 @@ pub(super) async fn authorize<R: GuardedRepo>(
         });
     }
     ctx.authz().mark();
-    Ok(Guard { repo, unchecked })
+    Ok(Guard { dome })
 }
 
-// `Activatable` rows are not filtered by `is_active`: inactive rows are still targets.
-pub(super) async fn base_condition<E: EntityTrait>(
+// `Activatable` rows are not filtered by their flag: inactive rows are still targets.
+pub(super) async fn base_condition<D: Dome>(
     ctx: &Context,
-    guard: &Guard<impl GuardedRepo<Entity = E>>,
+    guard: &Guard<D>,
     action: Action,
 ) -> Result<Condition, RepoError> {
     scoped_condition(ctx, guard, action, true).await
 }
 
 // `only_active` false keeps soft-deleted rows.
-pub(super) async fn scoped_condition<E: EntityTrait>(
+pub(super) async fn scoped_condition<D: Dome>(
     ctx: &Context,
-    guard: &Guard<impl GuardedRepo<Entity = E>>,
+    guard: &Guard<D>,
     action: Action,
     only_active: bool,
 ) -> Result<Condition, RepoError> {
-    let spec = ctx.registry().spec_of::<E>();
-    let active = if only_active {
-        active_column::<E>(&spec)?
+    let meta = ctx.registry().registered_meta::<D>()?;
+    let soft = if only_active {
+        soft_delete_column::<D::Entity>(meta)?
     } else {
         None
     };
-    let mut cond = Condition::all().add(guard.scope(ctx, action).await?);
-    if spec.lifecycle == Lifecycle::SoftDelete
-        && let Some(is_active) = active
-    {
-        cond = cond.add(is_active.eq(true));
+    let mut cond = Condition::all().add(guard.row_access(ctx, action).await?);
+    if let Some(flag) = soft {
+        cond = cond.add(flag.eq(true));
     }
     Ok(cond)
 }

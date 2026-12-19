@@ -1,8 +1,10 @@
-//! Conditions always applied on read (permission, soft delete, scope), and `Find` order/count.
+//! Conditions always applied on read (permission, soft delete, row_access), and `Find` order/count.
 
+use crate::common::Conventions;
 use cakedome::Context;
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::dome::{DefaultDome, Dome};
+use cakedome::policy::Action;
+use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
@@ -10,12 +12,12 @@ use crate::common::registry;
 use crate::entities::{customers, master_tags};
 use crate::support::{context, db, identity, insert_customer, insert_tag};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 fn customers_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r
 }
 
@@ -25,18 +27,14 @@ fn names(rows: &[customers::Model]) -> Vec<&str> {
 
 struct ScopedCustomers;
 
-impl Repo for ScopedCustomers {
-    type Entity = customers::Entity;
-}
-
 #[async_trait]
-impl TablePolicy for ScopedCustomers {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+impl Dome for ScopedCustomers {
+    type Entity = customers::Entity;
+
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customers::Column::Name.starts_with("a")))
     }
 }
-
-impl EntityPolicy for ScopedCustomers {}
 
 #[tokio::test]
 async fn find_requires_view_permission() {
@@ -91,12 +89,12 @@ async fn soft_deleted_rows_are_not_read() {
 }
 
 #[tokio::test]
-async fn scope_applies_to_find_count_and_get() {
+async fn row_access_applies_to_find_count_and_get() {
     let db = db().await;
     let apple = insert_customer(&db, "apple", true).await;
     let banana = insert_customer(&db, "banana", true).await;
     let mut r = registry();
-    r.add(ScopedCustomers);
+    r.add(ScopedCustomers).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
     let repo = ctx.repo::<ScopedCustomers>();
 
@@ -108,12 +106,12 @@ async fn scope_applies_to_find_count_and_get() {
 }
 
 #[tokio::test]
-async fn caller_or_condition_cannot_escape_the_scope() {
+async fn caller_or_condition_cannot_escape_row_access() {
     let db = db().await;
     insert_customer(&db, "apple", true).await;
     insert_customer(&db, "banana", true).await;
     let mut r = registry();
-    r.add(ScopedCustomers);
+    r.add(ScopedCustomers).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
 
     let rows = ctx
@@ -139,7 +137,7 @@ async fn all_count_and_subquery_select_the_same_rows() {
     insert_customer(&db, "apricot", false).await;
     insert_customer(&db, "banana", true).await;
     let mut r = registry();
-    r.add(ScopedCustomers);
+    r.add(ScopedCustomers).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
     let find = || {
         ctx.repo::<ScopedCustomers>()
@@ -152,7 +150,7 @@ async fn all_count_and_subquery_select_the_same_rows() {
     let sub = find().subquery(customers::Column::Id).await.unwrap();
     let mut by_subquery: Vec<i64> = customers::Entity::find()
         .filter(customers::Column::Id.in_subquery(sub))
-        .all(&db)
+        .all(&*db)
         .await
         .unwrap()
         .iter()
@@ -171,7 +169,7 @@ async fn inactive_rows_of_activatable_table_are_read() {
     insert_tag(&db, "on", true).await;
     let off = insert_tag(&db, "off", false).await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(&["entity.master_tags.view"]), r);
     let repo = ctx.repo::<Tags>();
 

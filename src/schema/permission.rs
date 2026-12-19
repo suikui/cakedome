@@ -3,7 +3,7 @@
 use super::Permissions;
 use crate::context::Context;
 use crate::json::TargetOps;
-use crate::meta::{Lifecycle, TableSpec};
+use crate::meta::Lifecycle;
 use crate::policy::Action;
 use crate::repo::RepoError;
 
@@ -11,12 +11,13 @@ use crate::repo::RepoError;
 pub(crate) async fn permissions_of(
     ctx: &Context,
     ops: &dyn TargetOps,
-    spec: &TableSpec,
+    lifecycle: Lifecycle,
 ) -> Result<Permissions, RepoError> {
     Ok(Permissions {
         view: ops.can(ctx, Action::View).await?,
         add: ops.can(ctx, Action::Add).await?,
         edit: ops.can(ctx, Action::Edit).await?,
-        delete: spec.lifecycle != Lifecycle::Activatable && ops.can(ctx, Action::Delete).await?,
+        delete: !matches!(lifecycle, Lifecycle::Activatable(_))
+            && ops.can(ctx, Action::Delete).await?,
     })
 }

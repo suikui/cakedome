@@ -1,21 +1,18 @@
 //! Branches and public functions that no other test reaches, without a DB: `Debug` output,
-//! defaults of the `Association` and `PreparedChildren` traits, a decimal that does not parse and a
-//! rules error at `Registry::add`.
+//! defaults of the `Association` trait and a decimal that does not parse.
 
 mod common;
 
+use crate::common::Conventions;
 use std::any::Any;
 
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
-    ManyToManyOf, NestedScope, PreparedChildren, RelationCondition, RelationInfo, RelationInput,
-    RelationKind,
+    ManyToManyOf, RelationCondition, RelationInfo, RelationKind,
 };
 use cakedome::key::RowId;
-use cakedome::marshal::FieldErrors;
 use cakedome::messages::Messages;
-use cakedome::meta::{TableRules, TableSpec};
 use cakedome::policy::{BasicIdentity, ColumnAccess, PermissionSet};
 use cakedome::registry::{EntityMeta, Registry};
 use cakedome::repo::RepoError;
@@ -59,8 +56,8 @@ mod owners {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Wides = DefaultRepo<wide::Entity>;
-type Owners = DefaultRepo<owners::Entity>;
+type Wides = DefaultDome<wide::Entity>;
+type Owners = DefaultDome<owners::Entity>;
 
 fn context() -> Context {
     common::context(BasicIdentity::user(
@@ -109,7 +106,7 @@ fn column_access_and_entity_meta_can_be_printed_and_cloned() {
     assert!(format!("{access:?}").starts_with("ColumnAccess"));
 
     let mut r = common::registry();
-    r.add(Wides::new());
+    r.add(Wides::new()).conventions();
     let meta: &EntityMeta = r.meta("wides").unwrap();
     assert!(format!("{meta:?}").contains("wides"));
 }
@@ -147,12 +144,9 @@ impl Association for Plain {
             binding_key: None,
             target_binding_key: None,
             label: None,
-            save: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),
-            dependent: false,
-            cascade_callbacks: true,
         }
     }
 
@@ -196,39 +190,11 @@ async fn an_association_with_only_the_required_methods_gets_the_defaults() {
     assert_eq!(plain.owner_foreign_key(), None);
     assert_eq!(plain.child_foreign_key(), None);
     assert_eq!(plain.binding_key(), None);
-    assert!(!plain.dependent());
-    assert!(plain.cascade_callbacks());
     assert!(plain.check_exists(&ctx, &RowId::Int(1)).await.unwrap());
     plain
-        .delete_dependents(&ctx, &RowId::Int(1), false, false)
+        .check_parent_delete(&ctx, &RowId::Int(1), false)
         .await
         .unwrap();
-    let mut errors = FieldErrors::default();
-    let input = plain
-        .read_input(&ctx, &json!([]), &mut errors, &NestedScope::default())
-        .unwrap();
-    assert!(matches!(input, RelationInput::Ignored));
-    assert!(errors.is_empty());
-}
-
-struct Rows;
-
-#[async_trait]
-impl PreparedChildren for Rows {
-    async fn write(
-        self: Box<Self>,
-        _tx: &Context,
-        _parent_id: Option<RowId>,
-        _unchecked: bool,
-        _errors: &mut FieldErrors,
-    ) -> Result<bool, RepoError> {
-        Ok(false)
-    }
-}
-
-#[test]
-fn prepared_children_are_keyed_by_the_primary_key_by_default() {
-    assert_eq!(Rows.parent_key(), None);
 }
 
 #[test]
@@ -241,19 +207,4 @@ fn a_decimal_that_the_type_cannot_hold_is_a_type_error() {
     let (code, _, _) = layer::json_to_value(amount, &json!("1".repeat(35)), &messages).unwrap_err();
     assert_eq!(code, "type");
     assert!(layer::json_to_value(amount, &json!("12345"), &messages).is_ok());
-}
-
-struct Broken;
-
-impl TableRules for Broken {
-    fn spec(&self, _table: &str, _columns: &[&'static str]) -> Result<TableSpec, String> {
-        Err("no rules for this table".to_string())
-    }
-}
-
-#[test]
-#[should_panic(expected = "owners: no rules for this table")]
-fn adding_an_entity_whose_rules_fail_panics_with_the_table_name() {
-    let mut r = Registry::new(Broken, &[], &[]);
-    r.add(Owners::new());
 }

@@ -1,6 +1,6 @@
 //! `Loaded`, a row with its contained associations, and `Related` for typed access to them.
 
-use crate::repo::GuardedRepo;
+use crate::dome::Dome;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
@@ -96,9 +96,9 @@ impl<M> Loaded<M> {
         _association: ManyToManyOf<S, J, T, K, TK>,
     ) -> Option<&ModelOf<J>>
     where
-        S: GuardedRepo,
-        J: GuardedRepo,
-        T: GuardedRepo,
+        S: Dome,
+        J: Dome,
+        T: Dome,
         K: RowKey,
         TK: RowKey,
         M: Is<ModelOf<T>>,
@@ -120,8 +120,8 @@ impl<M> Loaded<M> {
     /// `with_count` was not given for a declaration of the same name and type.
     pub fn count<S, T, K>(&self, association: HasManyOf<S, T, K>) -> Result<u64, NotLoaded>
     where
-        S: GuardedRepo,
-        T: GuardedRepo,
+        S: Dome,
+        T: Dome,
         K: RowKey,
         HasManyOf<S, T, K>: Related<M>,
     {
@@ -138,8 +138,8 @@ impl<M> Loaded<M> {
         association: HasOf<S, T, K, C>,
     ) -> Result<bool, NotLoaded>
     where
-        S: GuardedRepo,
-        T: GuardedRepo,
+        S: Dome,
+        T: Dome,
         K: RowKey,
         HasOf<S, T, K, C>: Related<M>,
     {
@@ -216,7 +216,7 @@ pub trait Related<M> {
     fn pick(value: &Self::Value) -> Self::Ref<'_>;
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> Related<ModelOf<S>> for BelongsToOf<S, T, K> {
+impl<S: Dome, T: Dome, K: RowKey> Related<ModelOf<S>> for BelongsToOf<S, T, K> {
     type Value = Option<Loaded<ModelOf<T>>>;
     type Ref<'a> = Option<&'a Loaded<ModelOf<T>>>;
 
@@ -229,9 +229,7 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> Related<ModelOf<S>> for BelongsT
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> Related<ModelOf<S>>
-    for HasOf<S, T, K, C>
-{
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Related<ModelOf<S>> for HasOf<S, T, K, C> {
     type Value = C::Value<Loaded<ModelOf<T>>>;
     type Ref<'a> = C::Ref<'a, Loaded<ModelOf<T>>>;
 
@@ -244,7 +242,7 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> Related<ModelOf<S>>
     }
 }
 
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey> Related<ModelOf<S>>
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Related<ModelOf<S>>
     for ManyToManyOf<S, J, T, K, TK>
 {
     type Value = Vec<Loaded<ModelOf<T>>>;

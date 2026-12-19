@@ -1,22 +1,20 @@
 //! The order a hasMany's children are read in, and what the schema says about it: `orderBy` is the
-//! first column children are read by, and `reorderable` only when reading gives back the order the
-//! rows were saved in.
+//! first column children are read by.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{Association, FinderFuture, HasManyOf, LoadQuery, SortOrder};
-use cakedome::patch::Patching;
-use cakedome::policy::{EntityPolicy, TablePolicy};
-use cakedome::registry::{RepoConfig, SaveStrategy};
-use cakedome::repo::{Containable, DefaultRepo, GuardedRepo, Repo};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::repo::Containable;
 use cakedome::schema::RelationSchema;
-use sea_orm::ColumnTrait;
-use serde_json::json;
+use sea_orm::ActiveValue::Set;
+use sea_orm::{ActiveModelTrait, ColumnTrait};
 
 use crate::common::registry;
 use crate::entities::{order_items, orders};
-use crate::support::{context, db, identity, insert_customer};
+use crate::support::{context, db, identity, insert_customer, past};
 
-type Items = DefaultRepo<order_items::Entity>;
+type Items = DefaultDome<order_items::Entity>;
 
 macro_rules! orders_with_items_sorted_by {
     ($name:ident, $sort:expr $(, finder: $finder:expr)?) => {
@@ -25,21 +23,17 @@ macro_rules! orders_with_items_sorted_by {
         impl $name {
             const ITEMS: HasManyOf<Self, Items> =
                 HasManyOf::new("items", order_items::Column::OrderId)
-                    .save(SaveStrategy::Replace)
                     .sort($sort)
                     $(.finder($finder))?;
         }
 
-        impl Repo for $name {
+        impl Dome for $name {
             type Entity = orders::Entity;
 
-            fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-                e.association(Self::ITEMS)
+            fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+                e.conventions().association(Self::ITEMS)
             }
         }
-
-        impl TablePolicy for $name {}
-        impl EntityPolicy for $name {}
     };
 }
 
@@ -58,33 +52,47 @@ fn without_blocked(_ctx: &Context, q: LoadQuery<Items>) -> FinderFuture<'_, Item
     Box::pin(async move { Ok(q.filter(order_items::Column::Name.ne("blocked"))) })
 }
 
-/// Saves an order with items Z and A in that order, reads them back with `items`, and checks the
-/// schema of `items` against the order read.
-async fn check<R: GuardedRepo<Entity = orders::Entity>, A: Containable<R> + Association>(
-    repo: R,
+/// Stores an order with items Z (seq 1) and A (seq 2), reads them back with `items`, and checks
+/// the `orderBy` of `items` in the schema.
+async fn check<D: Dome<Entity = orders::Entity>, A: Containable<D> + Association>(
+    dome: D,
     items: A,
     order_by: &str,
-    reorderable: bool,
     names_read: [&str; 2],
 ) {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
     let mut r = registry();
-    r.add(repo);
-    r.add(Items::new());
+    r.add(dome);
+    r.add(Items::new()).conventions();
     r.verify();
     let ctx = context(&db, identity(&["*"]), r);
-    let handle = ctx.repo::<R>();
-
-    let patch = handle
-        .patch(
-            None,
-            &json!({"data": {"customer_id": customer.id, "title": "注文",
-                             "items": [{"name": "Z"}, {"name": "A"}]}}),
-        )
+    let handle = ctx.repo::<D>();
+    let saved = orders::ActiveModel {
+        customer_id: Set(customer.id),
+        title: Set("注文".to_string()),
+        is_active: Set(true),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+    .insert(&*db)
+    .await
+    .unwrap();
+    for (seq, name) in [(1, "Z"), (2, "A")] {
+        order_items::ActiveModel {
+            order_id: Set(saved.id),
+            name: Set(name.to_string()),
+            seq: Set(seq),
+            is_active: Set(true),
+            created: Set(past()),
+            modified: Set(past()),
+            ..Default::default()
+        }
+        .insert(&*db)
         .await
         .unwrap();
-    let saved = handle.save_patch(patch).await.unwrap();
+    }
 
     let rows = handle
         .find()
@@ -106,55 +114,41 @@ async fn check<R: GuardedRepo<Entity = orders::Entity>, A: Containable<R> + Asso
     let [
         RelationSchema::HasMany {
             order_by: schema_order_by,
-            reorderable: schema_reorderable,
-            schema: child,
             ..
         },
     ] = schema.relations.as_slice()
     else {
         panic!("{:?}", schema.relations);
     };
-    assert_eq!(
-        (schema_order_by.as_str(), *schema_reorderable),
-        (order_by, reorderable)
-    );
-    // `Replace` numbers `seq` in the order sent, so it is never entered.
-    assert!(child.fields.iter().all(|f| f.name != "seq"));
+    assert_eq!(schema_order_by, order_by);
 }
 
 #[tokio::test]
-async fn without_a_sort_the_saved_order_is_read_back_and_reorderable() {
-    check(Unsorted, Unsorted::ITEMS, "seq", true, ["Z", "A"]).await;
+async fn without_a_sort_children_are_read_by_the_order_column() {
+    check(Unsorted, Unsorted::ITEMS, "seq", ["Z", "A"]).await;
 }
 
 #[tokio::test]
-async fn a_sort_by_the_order_column_ascending_is_reorderable() {
-    check(BySeq, BySeq::ITEMS, "seq", true, ["Z", "A"]).await;
+async fn a_sort_by_the_order_column_ascending_reads_by_it() {
+    check(BySeq, BySeq::ITEMS, "seq", ["Z", "A"]).await;
 }
 
 #[tokio::test]
-async fn a_descending_sort_by_the_order_column_is_not_reorderable() {
-    check(BySeqDesc, BySeqDesc::ITEMS, "seq", false, ["A", "Z"]).await;
+async fn a_descending_sort_by_the_order_column_reads_in_reverse() {
+    check(BySeqDesc, BySeqDesc::ITEMS, "seq", ["A", "Z"]).await;
 }
 
 #[tokio::test]
-async fn a_sort_by_another_column_is_not_reorderable_and_names_that_column() {
-    check(ByName, ByName::ITEMS, "name", false, ["A", "Z"]).await;
+async fn a_sort_by_another_column_names_that_column() {
+    check(ByName, ByName::ITEMS, "name", ["A", "Z"]).await;
 }
 
 #[tokio::test]
-async fn an_order_set_by_the_finder_comes_first_and_is_not_reorderable() {
-    check(ByNameFinder, ByNameFinder::ITEMS, "name", false, ["A", "Z"]).await;
+async fn an_order_set_by_the_finder_comes_first() {
+    check(ByNameFinder, ByNameFinder::ITEMS, "name", ["A", "Z"]).await;
 }
 
 #[tokio::test]
 async fn a_finder_that_only_filters_keeps_the_saved_order() {
-    check(
-        FilteringFinder,
-        FilteringFinder::ITEMS,
-        "seq",
-        true,
-        ["Z", "A"],
-    )
-    .await;
+    check(FilteringFinder, FilteringFinder::ITEMS, "seq", ["Z", "A"]).await;
 }

@@ -1,10 +1,10 @@
 //! `EntityMeta`, the static information of an entity, and how it is built and changed.
 //!
-//! Only `EntityMeta::new` builds it and only the `set_*` methods change it, which keeps the marks
-//! of explicit defaults inside.
+//! Only `EntityMeta::new` builds it and only the `set_*` methods change it, which keeps the
+//! `managed` and `internal` marks of the fields in line with the managed columns.
 
 use std::any::{Any, TypeId};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -14,9 +14,7 @@ use serde_json::Value;
 use crate::association::Association;
 use crate::json::LABEL_KEY;
 use crate::key::KeyKind;
-use crate::meta::{
-    FieldMeta, Lifecycle, TableRules, TableSpec, check_value_types, fields_of, spec_for,
-};
+use crate::meta::{FieldKind, FieldMeta, Lifecycle, check_value_types, fields_of};
 
 #[derive(Clone, Default)]
 struct Extensions(HashMap<TypeId, Arc<dyn Any + Send + Sync>>);
@@ -29,8 +27,8 @@ impl fmt::Debug for Extensions {
 
 /// Static information of an entity, built at registration and independent of Identity.
 ///
-/// `spec` holds the result of the rules; `RepoConfig` changes it during registration and it is
-/// read-only afterwards. Applications attach per-entity data by type (`RepoConfig::extension`,
+/// `DomeConfig` sets it during registration (`Dome::initialize`); it is read-only afterwards.
+/// Applications attach per-entity data by type (`DomeConfig::extension`,
 /// `Registry::set_extension`) and can read it by name (`Registry::extension::<T>("orders")`,
 /// `EntityMeta::extension`).
 #[derive(Debug, Clone)]
@@ -42,51 +40,54 @@ pub struct EntityMeta {
     pub label: String,
     /// The kind of the primary key.
     pub key: KeyKind,
-    /// The result of the rules (`TableRules`); `table_spec` overrides it.
-    pub spec: TableSpec,
-    /// The fields, built from column definitions and adjusted by `RepoConfig`.
+    /// How rows are deleted (`DomeConfig::hard_delete`, `soft_delete`, `activatable`); defaults to
+    /// `HardDelete`.
+    pub lifecycle: Lifecycle,
+    /// The creation time column, filled by the Repo (`DomeConfig::created_column`).
+    pub created_column: Option<&'static str>,
+    /// The update time column, filled by the Repo (`DomeConfig::modified_column`).
+    pub modified_column: Option<&'static str>,
+    /// The order column, first in the default order (`DomeConfig::order_column`).
+    pub order_column: Option<&'static str>,
+    /// Groups of columns that must be unique, checked before saving like DB UNIQUE indexes
+    /// (`DomeConfig::unique`). A string primary key is one.
+    pub uniques: Vec<Vec<&'static str>>,
+    /// Groups of columns that raise a warning on a duplicate row, without blocking the save
+    /// (`DomeConfig::warn_duplicate`).
+    pub warn_duplicates: Vec<Vec<&'static str>>,
+    /// The fields, built from column definitions and adjusted by `DomeConfig`.
     pub fields: Vec<FieldMeta>,
     /// The registered associations, in registration order.
     pub relations: Vec<Arc<dyn Association>>,
     /// The association names a get includes by default.
     pub default_contain: Vec<&'static str>,
-    /// The column used for the `label` of choices and associations; defaults to the rules'
-    /// `display_field`, else the primary key. `RepoConfig::display_field` overrides it.
+    /// The column used for the `label` of choices and associations; defaults to the primary key.
+    /// `DomeConfig::display_field` sets it.
     pub display_field: &'static str,
     /// Whether the entity is exposed to generic layers (such as a JSON API); false for tables
-    /// registered only for associations. Set with `RepoConfig::api`.
+    /// registered only for associations. Set with `DomeConfig::api`.
     pub api: bool,
-    /// Whether saves from request data check the optimistic lock (default true). Only tables with a
-    /// modified column are checked.
-    pub optimistic_lock: bool,
-    /// Columns whose default was set explicitly; `set_spec` does not overwrite them with rule
-    /// defaults.
-    explicit_defaults: HashSet<&'static str>,
     /// Writable during registration only.
     extensions: Extensions,
 }
 
 impl EntityMeta {
-    /// Builds the meta from the rules and dictionaries.
+    /// Builds the meta from the column definitions and dictionaries, with no managed column.
     ///
-    /// Panics if the rules return `Err` (`table: reason`), the spec is invalid or a column type is
-    /// unsupported.
+    /// Panics if a column type is unsupported or does not fit the Rust type, or a column is named
+    /// `_label`.
     pub(crate) fn new<E: EntityTrait>(
         name: &str,
         key: KeyKind,
-        rules: &dyn TableRules,
         entity_labels: &HashMap<String, String>,
         labels: &HashMap<String, String>,
     ) -> Self {
         let name = name.to_string();
-        let table = E::default().table_name();
-        let spec = spec_for::<E>(rules).unwrap_or_else(|reason| panic!("{name}: {reason}"));
-        check_spec(&name, &spec);
-        let mut fields = fields_of::<E>(&spec);
+        let mut fields = fields_of::<E>();
         if fields.iter().any(|f| f.name == LABEL_KEY) {
             panic!("{name}: column name {LABEL_KEY} is reserved");
         }
-        check_value_types::<E>(&name, &fields, &spec);
+        check_value_types::<E>(&name, &fields);
         for field in &mut fields {
             if let Some(label) = labels.get(field.name) {
                 field.label = label.clone();
@@ -96,24 +97,21 @@ impl EntityMeta {
             .get(&name)
             .cloned()
             .unwrap_or_else(|| name.clone());
-        let columns: Vec<&'static str> = E::Column::iter().map(|c| c.as_str()).collect();
-        let display_field = match rules.display_field(table, &columns) {
-            Some(column) if columns.contains(&column) => column,
-            Some(column) => panic!("{name}: display field column {column} does not exist"),
-            None => primary_key_of::<E>(),
-        };
         EntityMeta {
             name,
             label,
             key,
-            spec,
+            lifecycle: Lifecycle::HardDelete,
+            created_column: None,
+            modified_column: None,
+            order_column: None,
+            uniques: Vec::new(),
+            warn_duplicates: Vec::new(),
             fields,
             relations: Vec::new(),
             default_contain: Vec::new(),
-            display_field,
+            display_field: primary_key_of::<E>(),
             api: true,
-            optimistic_lock: true,
-            explicit_defaults: HashSet::new(),
             extensions: Extensions::default(),
         }
     }
@@ -130,57 +128,78 @@ impl EntityMeta {
         self.extensions.0.insert(TypeId::of::<T>(), Arc::new(value));
     }
 
-    /// Replaces `spec`, checking it and rebuilding `managed` / `internal` and rule defaults of the
-    /// fields (explicit defaults are kept).
-    pub(crate) fn set_spec<E: EntityTrait>(&mut self, spec: TableSpec) {
-        check_spec(&self.name, &spec);
-        check_value_types::<E>(&self.name, &self.fields, &spec);
-        let rebuilt = fields_of::<E>(&spec);
-        for field in &mut self.fields {
-            let new = rebuilt
-                .iter()
-                .find(|r| r.name == field.name)
-                .expect("a column of the same entity");
-            field.managed = new.managed;
-            field.internal = new.internal;
-            if !self.explicit_defaults.contains(field.name) {
-                field.default = new.default.clone();
-            }
+    /// Sets the lifecycle; panics if its flag column is not Boolean.
+    pub(crate) fn set_lifecycle(&mut self, lifecycle: Lifecycle) {
+        if let Some(column) = lifecycle.flag_column() {
+            self.check_kind(column, "flag", "Boolean", |k| k == FieldKind::Boolean);
         }
-        self.spec = spec;
+        self.lifecycle = lifecycle;
+        self.mark_managed();
     }
 
-    /// Panics if a column of the final spec is not a column of the entity, or a `uniques` or
-    /// `warn_duplicates` group is empty. Run by `Registry::verify`, after `initialize` has had its
-    /// chance to fix what the rules returned.
-    pub(crate) fn verify_spec(&self) {
-        let name = &self.name;
-        let spec = &self.spec;
-        let mut columns: Vec<(&str, &str)> = [
-            ("active", spec.active_column),
-            ("created", spec.created_column),
-            ("modified", spec.modified_column),
-            ("order", spec.order_column),
-        ]
-        .into_iter()
-        .filter_map(|(role, column)| Some((role, column?)))
-        .collect();
-        columns.extend(spec.defaults.iter().map(|(column, _)| ("default", *column)));
-        for (role, groups) in [
-            ("unique", &spec.uniques),
-            ("warn_duplicates", &spec.warn_duplicates),
-        ] {
-            for group in groups {
-                if group.is_empty() {
-                    panic!("{name}: empty {role} group");
-                }
-                columns.extend(group.iter().map(|column| (role, *column)));
-            }
+    /// Sets the creation time column; panics if it is not DateTime.
+    pub(crate) fn set_created_column(&mut self, column: &'static str) {
+        self.check_kind(column, "created", "DateTime", |k| k == FieldKind::DateTime);
+        self.created_column = Some(column);
+        self.mark_managed();
+    }
+
+    /// Sets the update time column; panics if it is not DateTime.
+    pub(crate) fn set_modified_column(&mut self, column: &'static str) {
+        self.check_kind(column, "modified", "DateTime", |k| k == FieldKind::DateTime);
+        self.modified_column = Some(column);
+        self.mark_managed();
+    }
+
+    /// Sets the order column; panics if it is not an `Integer`.
+    pub(crate) fn set_order_column(&mut self, column: &'static str) {
+        self.check_kind(column, "order", "an integer", |k| k == FieldKind::Integer);
+        self.order_column = Some(column);
+    }
+
+    pub(crate) fn add_unique(&mut self, group: Vec<&'static str>) {
+        if !group.is_empty() && !self.uniques.contains(&group) {
+            self.uniques.push(group);
         }
-        for (role, column) in columns {
-            if !self.fields.iter().any(|f| f.name == column) {
-                panic!("{name}: {role} column {column} does not exist");
-            }
+    }
+
+    pub(crate) fn add_warn_duplicate(&mut self, group: Vec<&'static str>) {
+        if !group.is_empty() && !self.warn_duplicates.contains(&group) {
+            self.warn_duplicates.push(group);
+        }
+    }
+
+    fn check_kind(
+        &self,
+        column: &'static str,
+        role: &str,
+        expected: &str,
+        fits: impl Fn(FieldKind) -> bool,
+    ) {
+        let field = self
+            .fields
+            .iter()
+            .find(|f| f.name == column)
+            .expect("the column is in fields_of");
+        if !fits(field.kind) {
+            panic!(
+                "{}: the {role} column {column} must be {expected}",
+                self.name
+            );
+        }
+    }
+
+    // Rebuilt from the current settings so that a replaced flag or time column keeps no mark.
+    fn mark_managed(&mut self) {
+        let soft = match self.lifecycle {
+            Lifecycle::SoftDelete(column) => Some(column),
+            Lifecycle::HardDelete | Lifecycle::Activatable(_) => None,
+        };
+        for field in &mut self.fields {
+            let name = Some(field.name);
+            field.internal = soft == name;
+            field.managed =
+                field.internal || self.created_column == name || self.modified_column == name;
         }
     }
 
@@ -190,7 +209,6 @@ impl EntityMeta {
 
     pub(crate) fn set_default(&mut self, column: &'static str, value: Value) {
         self.field_mut(column).default = Some(value);
-        self.explicit_defaults.insert(column);
     }
 
     pub(crate) fn set_display_field(&mut self, column: &'static str) {
@@ -204,18 +222,9 @@ impl EntityMeta {
             .expect("the column is in fields_of")
     }
 
-    /// Puts back a field edited by a `FieldConfig` closure, marking the default explicit if it was
-    /// set.
-    pub(crate) fn replace_field(
-        &mut self,
-        column: &'static str,
-        field: FieldMeta,
-        default_set: bool,
-    ) {
+    /// Puts back a field edited by a `FieldConfig` closure.
+    pub(crate) fn replace_field(&mut self, column: &'static str, field: FieldMeta) {
         *self.field_mut(column) = field;
-        if default_set {
-            self.explicit_defaults.insert(column);
-        }
     }
 }
 
@@ -225,13 +234,4 @@ fn primary_key_of<E: EntityTrait>() -> &'static str {
         .expect("the entity has a primary key")
         .into_column()
         .as_str()
-}
-
-fn check_spec(table: &str, spec: &TableSpec) {
-    if spec.lifecycle != Lifecycle::HardDelete && spec.active_column.is_none() {
-        panic!(
-            "{table}: lifecycle is {:?} but active_column is missing",
-            spec.lifecycle
-        );
-    }
 }

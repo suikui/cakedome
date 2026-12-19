@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Map, Value as Json};
 use uuid::Uuid;
 
-use crate::key::{RowId, RowKey};
+use crate::key::RowKey;
 use crate::messages::{Messages, params};
 use crate::meta::{FieldKind, FieldMeta, column_named};
 
@@ -23,45 +23,6 @@ use crate::meta::{FieldKind, FieldMeta, column_named};
 pub enum WriteMode {
     Add,
     Edit,
-}
-
-/// Context passed to before_marshal / after_marshal.
-#[derive(Clone, Debug)]
-pub struct MarshalOptions {
-    mode: WriteMode,
-    id: Option<RowId>,
-    association: Option<&'static str>,
-}
-
-impl MarshalOptions {
-    pub(crate) fn new(
-        mode: WriteMode,
-        id: Option<RowId>,
-        association: Option<&'static str>,
-    ) -> Self {
-        Self {
-            mode,
-            id,
-            association,
-        }
-    }
-
-    /// Returns whether this is an add or an edit.
-    pub fn mode(&self) -> WriteMode {
-        self.mode
-    }
-
-    /// Returns the id of the row being edited (the URL id for a parent, the body row's id for a
-    /// child).
-    pub fn id(&self) -> Option<&RowId> {
-        self.id.as_ref()
-    }
-
-    /// Returns the association name from the parent (`"items"`) for a child row; `None` for a
-    /// parent.
-    pub fn association(&self) -> Option<&'static str> {
-        self.association
-    }
 }
 
 /// An error on one field: a machine-readable `code`, a `message` for display and the `params` used.
@@ -80,7 +41,7 @@ pub struct FieldError {
 pub struct FieldErrors(pub BTreeMap<String, Vec<FieldError>>);
 
 impl FieldErrors {
-    /// Adds an error to `field`; used by `Repo::validate`, the second validation stage.
+    /// Adds an error to `field`; used by `Dome::validate`, the second validation stage.
     pub fn add(&mut self, field: &str, code: &'static str, message: &str) {
         self.add_with_params(field, code, message, Map::new());
     }
@@ -222,8 +183,8 @@ fn decimal_digits(s: &str) -> (usize, usize) {
 ///   `precision - scale` (no rounding; trailing zeros do not count). `max_length` if a string
 ///   exceeds its length, or TEXT exceeds 65,535 bytes.
 /// - `Add` fills omitted columns with defaults (also non-writable ones) and reports `required` for
-///   writable NOT NULL columns without one; `Edit` leaves omitted columns `NotSet`. Primary keys
-///   are never taken from JSON.
+///   writable NOT NULL columns without one, but not for a primary key, which may still come from
+///   `Dome::new_key`; `Edit` leaves omitted columns `NotSet`.
 ///
 /// A value that does not match the column's Rust type becomes a `type_mismatch` error under key
 /// `""`; use `try_from_json` to keep that apart from input errors.
@@ -336,13 +297,8 @@ pub(crate) fn json_to_value(
     match f.kind {
         FieldKind::String { max_length } => {
             let s = value.as_str().ok_or_else(invalid)?;
-            if s.chars().count() > max_length as usize {
-                return Err(rejected(
-                    messages,
-                    "max_length",
-                    "max_length",
-                    params([("max", max_length.into()), ("unit", "chars".into())]),
-                ));
+            if let Some(too_long) = too_long(s, max_length, messages) {
+                return Err(too_long);
             }
             Ok(text_value(f, s))
         }
@@ -459,6 +415,18 @@ pub(crate) fn json_to_value(
             })
         }
     }
+}
+
+/// The `max_length` error of a string column, if `s` has more than `max_length` characters.
+pub(crate) fn too_long(s: &str, max_length: u32, messages: &Messages) -> Option<Rejected> {
+    (s.chars().count() > max_length as usize).then(|| {
+        rejected(
+            messages,
+            "max_length",
+            "max_length",
+            params([("max", max_length.into()), ("unit", "chars".into())]),
+        )
+    })
 }
 
 fn rejected(

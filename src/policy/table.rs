@@ -1,6 +1,6 @@
 //! The operation kind `Action` and permission strings used by policies.
 
-use crate::repo::Repo;
+use crate::dome::Dome;
 
 /// The kind of operation a policy decides on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,7 +24,7 @@ impl Action {
     }
 }
 
-/// Returns `entity.<repo name>.<action>`.
-pub fn entity_permission<R: Repo>(action: Action) -> String {
-    format!("entity.{}.{}", R::repo_name(), action.as_str())
+/// Returns `entity.<dome name>.<action>`.
+pub fn entity_permission<D: Dome>(action: Action) -> String {
+    format!("entity.{}.{}", D::dome_name(), action.as_str())
 }

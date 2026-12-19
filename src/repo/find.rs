@@ -1,31 +1,32 @@
-//! `Find`, a query builder that checks the Policy when `all` or `count` runs.
+//! `Find`, a query builder that checks the permissions when `all` or `count` runs.
 
 use std::any::Any;
 use std::sync::Arc;
 
-use sea_orm::sea_query::{IntoCondition, SelectStatement};
+use sea_orm::sea_query::{IntoCondition, LockType, SelectStatement};
 use sea_orm::{
-    ColumnTrait, Condition, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait, Select,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, Order, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Select,
 };
 
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition};
-use super::{ColumnOf, FindOptions, GuardedRepo, RepoEntity, RepoError};
+use super::{ColumnOf, FindOptions, RepoEntity, RepoError};
 use crate::association::{
     Arity, Association, HasManyOf, HasOf, Loadable, primary_column, registered,
 };
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::RowKey;
 use crate::policy::Action;
 
-/// A query over a Repo's rows, created by `RepoHandle::find`.
+/// A query over a Dome's rows, created by `Repo::find`.
 ///
-/// Nothing is read until `all` or `count`, which check `can(View)` and add the scope (and
+/// Nothing is read until `all` or `count`, which check `can(View)` and add `row_access(View)` (and
 /// `is_active = TRUE` for soft delete). Callers cannot remove those conditions.
 ///
 /// ```text
-/// let rows = ctx.repo::<CustomersRepo>()
+/// let rows = ctx.repo::<CustomersDome>()
 ///     .find()
 ///     .filter(customers::Column::Name.contains("a"))
 ///     .order_by_asc(customers::Column::Name)
@@ -36,19 +37,19 @@ use crate::policy::Action;
 /// `has`, `has_where` and `doesnt_have` keep the rows by the rows of an association:
 ///
 /// ```text
-/// let with_items = ctx.repo::<OrdersRepo>()
+/// let with_items = ctx.repo::<OrdersDome>()
 ///     .find()
-///     .has(OrdersRepo::ITEMS)
+///     .has(OrdersDome::ITEMS)
 ///     .all()
 ///     .await?;
-/// let with_item_a = ctx.repo::<OrdersRepo>()
+/// let with_item_a = ctx.repo::<OrdersDome>()
 ///     .find()
-///     .has_where(OrdersRepo::ITEMS, order_items::Column::Name.eq("a"))
+///     .has_where(OrdersDome::ITEMS, order_items::Column::Name.eq("a"))
 ///     .count()
 ///     .await?;
-/// let untagged = ctx.repo::<OrdersRepo>()
+/// let untagged = ctx.repo::<OrdersDome>()
 ///     .find()
-///     .doesnt_have(OrdersRepo::TAGS)
+///     .doesnt_have(OrdersDome::TAGS)
 ///     .all()
 ///     .await?;
 /// ```
@@ -56,18 +57,17 @@ use crate::policy::Action;
 /// `with_count` and `with_exists` read the number of rows of an association per row:
 ///
 /// ```text
-/// let rows = ctx.repo::<OrdersRepo>()
+/// let rows = ctx.repo::<OrdersDome>()
 ///     .find()
-///     .with_count(OrdersRepo::ITEMS)
+///     .with_count(OrdersDome::ITEMS)
 ///     .all()
 ///     .await?;
-/// let items = rows[0].count(OrdersRepo::ITEMS)?;
+/// let items = rows[0].count(OrdersDome::ITEMS)?;
 /// ```
-pub struct Find<'c, R: GuardedRepo> {
+pub struct Find<'c, D: Dome> {
     pub(super) ctx: &'c Context,
-    pub(super) unchecked: bool,
     pub(super) condition: Condition,
-    pub(super) orders: Vec<(ColumnOf<R::Entity>, Order)>,
+    pub(super) orders: Vec<(ColumnOf<D::Entity>, Order)>,
     pub(super) limit: Option<u64>,
     pub(super) offset: Option<u64>,
     pub(super) options: FindOptions,
@@ -80,6 +80,36 @@ pub struct Find<'c, R: GuardedRepo> {
     pub(super) relation_error: Option<RepoError>,
     /// Set by `Chunks`, whose pages follow the primary key only.
     pub(super) drop_found_orders: bool,
+    pub(super) lock: Option<RowLock>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RowLock {
+    // `SELECT … FOR UPDATE` (SeaORM adds nothing on SQLite).
+    Exclusive,
+    // `shared_lock` of the connection's database.
+    Shared,
+}
+
+impl RowLock {
+    fn on(self, backend: DbBackend) -> Option<LockType> {
+        match self {
+            Self::Exclusive => Some(LockType::Update),
+            Self::Shared => shared_lock(backend),
+        }
+    }
+}
+
+/// The shared row lock for reading a row that another row is about to refer to: as strong as the
+/// database's own foreign key check takes. PostgreSQL's `FOR KEY SHARE` lets updates of the other
+/// columns go on; MySQL has only `FOR SHARE` (sea-query would write `FOR KEY SHARE` there too,
+/// which MySQL does not parse); SQLite has no row lock.
+pub(crate) fn shared_lock(backend: DbBackend) -> Option<LockType> {
+    match backend {
+        DbBackend::Postgres => Some(LockType::KeyShare),
+        DbBackend::MySql => Some(LockType::Share),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -89,9 +119,9 @@ pub(super) struct RelationMatch {
     exists: bool,
 }
 
-impl<'c, R, E> Find<'c, R>
+impl<'c, D, E> Find<'c, D>
 where
-    R: GuardedRepo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     /// Adds a condition with AND.
@@ -132,6 +162,41 @@ where
         self
     }
 
+    /// Reads the rows with an exclusive row lock, for checks a service makes before writing them.
+    ///
+    /// Use it inside a transaction from `Context::begin`, with the `Repo` of that transaction:
+    /// outside one, the lock is released when the statement ends. On PostgreSQL and MySQL the
+    /// read is `SELECT … FOR UPDATE`, and other transactions that lock or update the rows wait
+    /// until this one ends. SQLite has no row lock: nothing is locked, and a write that races
+    /// another connection fails at the write with `Db` (`database is locked`).
+    ///
+    /// Only the rows of this Dome that `all` returns are locked, also after `contain`,
+    /// `contain_default`, `with_count`, `with_exists` and in each page of `chunk_by_id`. The
+    /// contained associations and the counts are read without the lock, and `count` and
+    /// `subquery` ignore it.
+    ///
+    /// ```text
+    /// let tx = ctx.begin().await?;
+    /// let rows = tx
+    ///     .repo::<ProductsDome>()
+    ///     .find()
+    ///     .filter(products::Column::Id.eq(42))
+    ///     .lock_exclusive()
+    ///     .all()
+    ///     .await?;
+    /// // check the rows, then save them through `tx`
+    /// tx.commit().await?;
+    /// ```
+    pub fn lock_exclusive(mut self) -> Self {
+        self.lock = Some(RowLock::Exclusive);
+        self
+    }
+
+    pub(crate) fn lock_shared(mut self) -> Self {
+        self.lock = Some(RowLock::Shared);
+        self
+    }
+
     /// Limits the number of rows.
     pub fn limit(mut self, limit: u64) -> Self {
         self.limit = Some(limit);
@@ -146,17 +211,16 @@ where
 
     /// Keeps the rows that have at least one row of `association`.
     ///
-    /// Uses the association registered on this Repo under the same name, which must have the same
+    /// Uses the association registered on this Dome under the same name, which must have the same
     /// type; otherwise `all`, `count` and `subquery` fail with `RepoError::Db`. They fail with
-    /// `Forbidden` before reading any row if the association is not `usable`. When `unchecked`,
-    /// `usable` is not checked and the condition comes from `matching_condition_unchecked`.
-    pub fn has<A: Loadable<R> + Association>(self, association: A) -> Self {
+    /// `Forbidden` before reading any row if the association is not `usable`.
+    pub fn has<A: Loadable<D> + Association>(self, association: A) -> Self {
         self.matching(association, Condition::all(), true)
     }
 
     /// Same as `has`, counting only the target rows that meet `condition`, in addition to the
     /// registered association `filter` and `finder`.
-    pub fn has_where<A: Loadable<R> + Association>(
+    pub fn has_where<A: Loadable<D> + Association>(
         self,
         association: A,
         condition: impl IntoCondition,
@@ -167,7 +231,7 @@ where
     /// Keeps the rows that have no row of `association`, with the same checks as `has`.
     ///
     /// A row is kept when its own column or the foreign key of a child row is NULL.
-    pub fn doesnt_have<A: Loadable<R> + Association>(self, association: A) -> Self {
+    pub fn doesnt_have<A: Loadable<D> + Association>(self, association: A) -> Self {
         self.matching(association, Condition::all(), false)
     }
 
@@ -177,7 +241,7 @@ where
         condition: Condition,
         exists: bool,
     ) -> Self {
-        match registered::<R, A>(self.ctx, association.name()) {
+        match registered::<D, A>(self.ctx, association.name()) {
             Ok(association) => self.relations.push(RelationMatch {
                 association,
                 condition,
@@ -193,7 +257,7 @@ where
     /// Returns the matching rows. Fails with `Forbidden` or `Unauthenticated` without `can(View)`.
     pub async fn all(self) -> Result<Vec<E::Model>, RepoError> {
         let ctx = self.ctx;
-        let (limit, offset) = (self.limit, self.offset);
+        let (limit, offset, lock) = (self.limit, self.offset, self.lock);
         let (mut select, orders) = self.select().await?;
         for (column, order) in orders {
             select = select.order_by(column, order);
@@ -204,22 +268,26 @@ where
         if let Some(offset) = offset {
             select = select.offset(offset);
         }
-        Ok(select.all(&ctx.conn()).await?)
+        let conn = ctx.repo_conn().await?;
+        if let Some(lock) = lock.and_then(|lock| lock.on(conn.db().get_database_backend())) {
+            select = select.lock(lock);
+        }
+        Ok(select.all(conn.db()).await?)
     }
 
     /// Reads with `association` contained. Set conditions, ordering and limits before this.
-    pub fn contain<A: super::Containable<R>>(self, association: A) -> super::FindWith<'c, R> {
+    pub fn contain<A: super::Containable<D>>(self, association: A) -> super::FindWith<'c, D> {
         super::FindWith::new(self).contain(association)
     }
 
     /// Reads with the associations of `default_contain` contained; `contain` can add more.
-    pub fn contain_default(self) -> super::FindWith<'c, R> {
+    pub fn contain_default(self) -> super::FindWith<'c, D> {
         super::FindWith::new(self).contain_default()
     }
 
     /// Reads the rows `size` at a time in ascending primary key order; the same as
     /// `FindWith::chunk_by_id` without `contain`.
-    pub fn chunk_by_id(self, size: u64) -> Result<super::Chunks<'c, R>, RepoError> {
+    pub fn chunk_by_id(self, size: u64) -> Result<super::Chunks<'c, D>, RepoError> {
         super::FindWith::new(self).chunk_by_id(size)
     }
 
@@ -228,7 +296,6 @@ where
     pub(super) fn duplicate(&self) -> Self {
         Self {
             ctx: self.ctx,
-            unchecked: self.unchecked,
             condition: self.condition.clone(),
             orders: self.orders.clone(),
             limit: self.limit,
@@ -239,33 +306,34 @@ where
             aggregated: self.aggregated.clone(),
             relation_error: None,
             drop_found_orders: self.drop_found_orders,
+            lock: self.lock,
         }
     }
 
     /// Reads with the number of rows of the hasMany `association` per row, for `Loaded::count`.
     ///
-    /// Uses the association registered on this Repo under the same name and type (otherwise
+    /// Uses the association registered on this Dome under the same name and type (otherwise
     /// `RepoError::Db`). Before reading any row, `all` fails with `Forbidden` if the association is
-    /// not `usable`; `unchecked` skips that and reads the children `unchecked`. The children are
-    /// counted with their scope, soft delete, `before_find` and the association `filter` and
-    /// `finder`, in one statement per association whatever the number of rows. A child belongs to
-    /// a row when the DB finds their key columns equal (under the column collation), as in `has`.
+    /// not `usable`. The children are counted with their `row_access`, soft delete, `before_find`
+    /// and the association `filter` and `finder`, in one statement per association whatever the
+    /// number of rows. A child belongs to a row when the DB finds their key columns equal, as in
+    /// `has`.
     /// It is a statement apart from the rows, so read inside `Context::begin_with` when both must
     /// see the same point in time.
-    pub fn with_count<T: GuardedRepo, K: RowKey>(
+    pub fn with_count<T: Dome, K: RowKey>(
         self,
-        association: HasManyOf<R, T, K>,
-    ) -> super::FindWith<'c, R> {
+        association: HasManyOf<D, T, K>,
+    ) -> super::FindWith<'c, D> {
         super::FindWith::new(self).with_count(association)
     }
 
     /// Reads whether each row has a row of the hasMany or hasOne `association`, for
     /// `Loaded::exists`. Checked and read like `with_count`; with both on one association, one
     /// statement serves the two.
-    pub fn with_exists<T: GuardedRepo, K: RowKey, C: Arity>(
+    pub fn with_exists<T: Dome, K: RowKey, C: Arity>(
         self,
-        association: HasOf<R, T, K, C>,
-    ) -> super::FindWith<'c, R> {
+        association: HasOf<D, T, K, C>,
+    ) -> super::FindWith<'c, D> {
         super::FindWith::new(self).with_exists(association)
     }
 
@@ -273,10 +341,11 @@ where
     pub async fn count(self) -> Result<u64, RepoError> {
         let ctx = self.ctx;
         let (select, _) = self.select().await?;
-        Ok(select.count(&ctx.conn()).await?)
+        Ok(select.count(ctx.repo_conn().await?.db()).await?)
     }
 
-    /// Builds `SELECT column FROM E WHERE scope AND soft delete AND filter` without running it.
+    /// Builds `SELECT column FROM E WHERE row_access AND soft delete AND filter` without running
+    /// it.
     ///
     /// Checks `can(View)` like `all`. Ordering, limit and offset are ignored. Used for
     /// `column IN (subquery)` filters across associations.
@@ -285,24 +354,22 @@ where
         Ok(select.select_only().column(column).into_query())
     }
 
-    /// Checks `can(View)` and builds the select with the scope, soft delete, `before_find` and
+    /// Checks `can(View)` and builds the select with `row_access`, soft delete, `before_find` and
     /// association conditions. Returns it with the orders, the caller's first.
     async fn select(self) -> Result<(Select<E>, Vec<(E::Column, Order)>), RepoError> {
         if let Some(error) = self.relation_error {
             return Err(error);
         }
-        let guard = authorize::<R>(self.ctx, Action::View, self.unchecked).await?;
-        if !self.unchecked {
-            for association in &self.aggregated {
-                if !association.usable(self.ctx).await? {
-                    return Err(RepoError::Forbidden);
-                }
+        let guard = authorize::<D>(self.ctx, Action::View).await?;
+        for association in &self.aggregated {
+            if !association.usable(self.ctx).await? {
+                return Err(RepoError::Forbidden);
             }
         }
-        let base = base_condition::<E>(self.ctx, &guard, Action::View).await?;
-        let found = run_before_find::<R>(
+        let base = base_condition(self.ctx, &guard, Action::View).await?;
+        let found = run_before_find::<D>(
             self.ctx,
-            &guard.repo,
+            &guard.dome,
             Action::View,
             &self.options,
             self.primary,
@@ -313,8 +380,7 @@ where
             .filter(self.condition)
             .filter(found.condition);
         for relation in self.relations {
-            select =
-                select.filter(Self::relation_condition(self.ctx, self.unchecked, relation).await?);
+            select = select.filter(Self::relation_condition(self.ctx, relation).await?);
         }
         let found_orders = if self.drop_found_orders {
             Vec::new()
@@ -327,7 +393,6 @@ where
 
     async fn relation_condition(
         ctx: &Context,
-        unchecked: bool,
         relation: RelationMatch,
     ) -> Result<Condition, RepoError> {
         let RelationMatch {
@@ -335,21 +400,16 @@ where
             condition,
             exists,
         } = relation;
-        let matching = if unchecked {
-            association
-                .matching_condition_unchecked(ctx, condition)
-                .await?
-        } else if association.usable(ctx).await? {
-            association.matching_condition(ctx, condition).await?
-        } else {
+        if !association.usable(ctx).await? {
             return Err(RepoError::Forbidden);
-        };
+        }
+        let matching = association.matching_condition(ctx, condition).await?;
         if exists {
             return Ok(matching);
         }
         // NOT IN over the child's foreign key would drop every row once the subquery yields a
         // NULL, so the matching rows are selected by their own primary key instead.
-        let key = primary_column::<R>();
+        let key = primary_column::<D>();
         let matched = E::find()
             .select_only()
             .column(key)

@@ -3,11 +3,14 @@
 [日本語](README.ja.md)
 
 An ORM layer on [SeaORM](https://www.sea-ql.org/SeaORM/) that puts every read and write of an
-entity through a Repo with a Policy.
+entity through its permissions.
+
+A `Dome` covers one Entity: its configuration, permissions, validation and hooks. Every read and
+write of the Entity's rows goes through it, by way of the `Repo` that `ctx.repo::<D>()` returns.
 
 Inspired by the [CakePHP](https://cakephp.org/) ORM: table classes with associations, `contain`
-for eager loading, request data marshalled into entities with validation, and nested saves. The
-same ideas are written for Rust with typed declarations.
+for eager loading, and request data marshalled into entities with validation. The same ideas are
+written for Rust with typed declarations.
 
 Status: 0.x. The API may change between minor versions.
 
@@ -16,33 +19,47 @@ Claude) under the maintainer's direction.
 
 ## Features
 
-- **Every read and write goes through the Policy.** `TablePolicy` decides whether an action is
-  allowed (`can`), which rows can be seen or changed (`scope`) and which columns can be read or
-  written (`columns`). `EntityPolicy` looks at a row's values to decide whether it may be added,
-  edited or deleted. Reads and writes through `ctx.repo::<R>()` cannot skip the Policy; only a
-  handle explicitly made with `unchecked()` (for seeds and batches) does.
+- **Every read and write goes through the Dome's permissions.** `can` decides whether an action
+  is allowed, `row_access` which rows can be seen or changed and `column_access` which columns can
+  be read or written. A Dome that overrides none of them still requires `entity.<name>.<action>`.
+  `before_save` and `before_delete` refuse single rows. Nothing skips these checks: seeds and
+  batches use a `Context` with `BasicIdentity::system()`, which holds every permission string but
+  still meets the Dome's own rules.
+- **Keys.** Each entity has one `i64`, `Uuid` or `String` primary key. Foreign keys and alternate
+  binding keys use the same type as the column they reference. String keys match exactly, so
+  `Registry::verify_keys` checks on each connection that the key columns compare that way (on
+  MySQL, `VARCHAR` with the collation `utf8mb4_0900_bin`). For string keys on SQLite, enable
+  cakedome's `sqlite` feature and use the built-in `BINARY` collation for the columns and their
+  entries in primary keys and unique indexes.
 - **Typed associations.** `BelongsToOf`, `HasManyOf`, `HasOneOf` and `ManyToManyOf` are declared
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
-  `IN` query per association (`load`, `contain`), filter across associations, and save nested
-  rows (`save_with`, `link`, `unlink`).
-- **Table lifecycles.** Soft delete, activatable masters and hard delete are decided by your table
-  rules; created and modified timestamps are managed for you.
+  `IN` query per association (`load`, `contain`) and filter across associations. Saving a row
+  never writes its associations: the application calls each operation explicitly
+  (`has_many(..).insert`, `belongs_to_many(..).sync`), in a transaction for several at once.
+  An operation on children needs only the parent's View and never writes the parent.
+- **Table lifecycles.** Each Dome names its soft-delete or activatable flag and its timestamp
+  columns, which cakedome then manages; nothing is guessed from column names.
 - **JSON in and out.** Request data becomes an ActiveModel with validation errors as codes and
-  parameters (`required`, `max_length {max}`, …); rows become JSON with the Policy's columns only.
+  parameters (`required`, `max_length {max}`, …); rows become JSON with only the columns the identity may read.
   Default messages are English; pass your own table to translate them.
-- **Hooks and observers.** `before_find`, `before_save`, `after_save`, after-commit hooks and
-  observers for every change.
-- **Optimistic locking** with `save_if_unmodified`.
+- **Hooks and observers.** `before_find`, `before_save`, `after_save`, `before_delete` and
+  `after_delete`, and observers for every change. Values set in `before_save` are validated
+  before they are written.
+- **Conditional saves.** `save_if(am, Column::Version.eq(3))` locks the row and saves only while
+  the condition holds, for optimistic locking or business rules such as "only drafts".
 - **SQLite, PostgreSQL and MySQL.** The test suite runs on all three.
 
 ## What cakedome does and what you write
 
 cakedome does:
 
-- Runs the Policy on every read and write, and reuses `TablePolicy` answers within a `Context`.
-- Reads and writes rows through SeaORM with soft delete, timestamps, optimistic locking,
-  transactions (savepoints when nested) and after-commit hooks.
-- Loads, filters across and saves associations, including nested saves and dependent deletes.
+- Checks the permissions on every read and write, and reuses the answers of `can`, `row_access`
+  and `column_access` within a `Context`.
+- Reads and writes rows through SeaORM with soft delete, timestamps, conditional saves and
+  transactions (savepoints when nested).
+- Loads and filters across associations, and runs the association operations the application
+  chooses, checking ownership and permissions. Deleting a parent that still has children or
+  links fails with `Restricted`; release them first in the same transaction.
 - Turns request data into ActiveModels (type and length checks, unique and reference checks) and
   rows into JSON.
 - Checks the registrations at startup: column and Rust types, association keys, default
@@ -51,15 +68,16 @@ cakedome does:
 You write:
 
 - SeaORM entities and the database schema (migrations). cakedome does not create tables.
-- One `TableRules` implementation: your naming conventions decide each table's lifecycle, managed
-  columns, sort column, defaults and unique groups.
-- A Repo per entity (`impl Repo`, `TablePolicy` and `EntityPolicy`), or `DefaultRepo` when the
-  defaults are enough: labels, defaults, associations, validation, hooks and access rules.
+- A Dome per entity (`impl Dome`), or `DefaultDome` when the defaults are enough: lifecycle,
+  managed columns, labels, defaults, unique groups, associations, permissions, validation and
+  hooks. Share your conventions with a function each Dome calls.
 - Your user type (`impl Identity`), or `BasicIdentity` with permission strings.
 - Startup: build the `Registry`, optionally add translated messages (`set_messages`) and
   observers, then call `verify()`.
 - Per request: create a `Context` with the identity, the DB connection to use and any values your
-  Policies need (`with_extension`).
+  permission checks need (`with_extension`).
+- Transactions that group several operations: begin one, call the operations on its Repos and
+  commit. Send notifications such as mail after the commit.
 - Everything around the ORM: HTTP, authentication and sessions, mapping `RepoError` to responses,
   and a generic JSON API if you want one (`layer` has the building blocks).
 
@@ -73,53 +91,41 @@ use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-// Your table rules decide each table's lifecycle and managed columns.
-struct Rules;
+type CustomersDome = DefaultDome<customers::Entity>;
 
-impl TableRules for Rules {
-    fn spec(&self, _table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        Ok(TableSpec {
-            lifecycle: Lifecycle::SoftDelete,
-            active_column: has("is_active"),
-            created_column: has("created"),
-            modified_column: has("modified"),
-            ..TableSpec::plain()
-        })
-    }
-}
+struct OrdersDome;
 
-type CustomersRepo = DefaultRepo<customers::Entity>;
-
-struct OrdersRepo;
-
-impl OrdersRepo {
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
-impl Repo for OrdersRepo {
+#[async_trait]
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.soft_delete(orders::Column::IsActive)
+            .created_column(orders::Column::Created)
+            .modified_column(orders::Column::Modified)
+            .association(Self::CUSTOMER)
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
     // Logged-in users may do anything but delete.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(action != Action::Delete && ctx.identity().is_authenticated())
     }
 }
 
-impl EntityPolicy for OrdersRepo {}
-
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
-    let mut registry = Registry::new(Rules, &[], &[]);
-    registry.add(CustomersRepo::new());
-    registry.add(OrdersRepo);
+    let mut registry = Registry::new(&[], &[]);
+    registry
+        .add(CustomersDome::new())
+        .soft_delete(customers::Column::IsActive)
+        .created_column(customers::Column::Created)
+        .modified_column(customers::Column::Modified);
+    registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
@@ -128,13 +134,13 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let ctx = Context::new(identity, db, AuthzMark::default(), registry);
 
     let customer = ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .save(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
-    let orders = ctx.repo::<OrdersRepo>();
+    let orders = ctx.repo::<OrdersDome>();
     orders
         .save(orders::ActiveModel {
             customer_id: Set(customer.id),
@@ -143,7 +149,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
         })
         .await?;
 
-    let rows = orders.find().contain(OrdersRepo::CUSTOMER).all().await?;
+    let rows = orders.find().contain(OrdersDome::CUSTOMER).all().await?;
     let json = orders.to_json(&rows).await?; // [{"id": 1, "title": …, "customer": {…}}]
     println!("{}", serde_json::to_string_pretty(&json).unwrap());
     Ok(())
@@ -153,17 +159,17 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 `customers` and `orders` are ordinary SeaORM entities with `is_active`, `created` and `modified`
 columns; [`examples/basic.rs`](examples/basic.rs) is the complete program.
 
-See the [guide](docs/guide.md) for every step: table rules, Repos, Policies, reading, writing,
-saving request data, hooks and messages.
+See the [guide](docs/guide.md) for every step: table settings, Domes, permissions, reading,
+writing, saving request data, hooks and messages.
 
 ## Concepts
 
 | | |
 |---|---|
-| `Repo` | Per-entity configuration: labels, defaults, associations, validation and hooks |
-| `TablePolicy`, `EntityPolicy` | Who may do what, on which rows and columns |
-| `Registry` | All Repos, built once at startup and checked with `verify()` |
-| `Context` | The identity, connection and your values of one request; `ctx.repo::<R>()` returns a `RepoHandle` |
+| `Dome` | Per-entity configuration, permissions (`can`, `row_access`, `column_access`), validation and hooks |
+| `Repo` | Reads and writes the rows of a Dome's entity through its permissions; returned by `ctx.repo::<D>()` |
+| `Registry` | All Domes, built once at startup and checked with `verify()` |
+| `Context` | The identity, connection and your values of one request; `ctx.repo::<D>()` returns a `Repo` |
 | `Identity` | Your user type; `BasicIdentity` checks permission strings like `entity.orders.edit` |
 | `AuthzMark` | Records that an operation passed authorization, so a request handler can verify it |
 | `layer` | Building blocks for layers on top of the ORM, such as a JSON API |
@@ -171,9 +177,10 @@ saving request data, hooks and messages.
 ## Database notes
 
 - On MySQL use `DATETIME(6)` for timestamp columns; `TIMESTAMP` and `DATETIME` round to seconds,
-  which breaks optimistic locking.
-- SQLite has no row locks. A concurrent `save_if_unmodified` fails with `database is locked`
-  instead of `Conflict`; it never overwrites the first save.
+  so a `save_if` on `modified` cannot tell two saves in the same second apart.
+- SQLite has no row locks. A concurrent `save_if` fails with `database is locked` instead of
+  `Conflict`; it never overwrites the first save. Other saves and deletes can fail the
+  same way when another connection writes at the same time; try them again.
 
 ## Development
 

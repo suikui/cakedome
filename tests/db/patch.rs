@@ -1,51 +1,47 @@
 //! Body conversion and save (`cakedome::patch`) called directly, without an HTTP layer.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::key::Key;
-use cakedome::patch::{PatchError, PatchOptions, Patching};
-use cakedome::registry::{Registry, RepoConfig, SaveStrategy};
-use cakedome::repo::{DefaultRepo, GuardedRepo, Repo, RepoError};
+use cakedome::patch::{PatchError, Patching};
+use cakedome::registry::Registry;
 use sea_orm::prelude::Decimal;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::{configs, customers, logs, measures, order_items, orders, prices};
 use crate::support::{context, db, identity, insert_customer, past};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Items = DefaultDome<order_items::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const ITEMS: HasManyOf<Self, Items> =
-        HasManyOf::new("items", order_items::Column::OrderId).save(SaveStrategy::Replace);
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .default_contain(["items"])
     }
 }
 
-impl cakedome::policy::TablePolicy for OrdersRepo {}
-impl cakedome::policy::EntityPolicy for OrdersRepo {}
-
 fn orders_registry() -> Registry {
     let mut r = registry();
-    r.add(Customers::new());
-    r.add(Items::new());
-    r.add(OrdersRepo);
+    r.add(Customers::new()).conventions();
+    r.add(Items::new()).conventions();
+    r.add(OrdersDome);
     r.verify();
     r
 }
@@ -70,73 +66,13 @@ async fn insert_order(db: &DatabaseConnection, customer_id: i64, title: &str) ->
     .unwrap()
 }
 
-async fn items_of(db: &DatabaseConnection, order_id: i64) -> Vec<(String, i32)> {
-    order_items::Entity::find()
-        .filter(order_items::Column::OrderId.eq(order_id))
-        .order_by_asc(order_items::Column::Id)
-        .all(db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|i| (i.name, i.seq))
-        .collect()
-}
-
-#[tokio::test]
-async fn patch_and_save_patch_write_the_parent_and_its_children() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let repo = ctx.repo::<OrdersRepo>();
-
-    let p = repo
-        .patch(
-            None,
-            &json!({"data": {"customer_id": c.id, "title": "o",
-                             "items": [{"name": "A"}, {"name": "B"}]}}),
-        )
-        .await
-        .unwrap();
-    let saved = repo.save_patch(p).await.unwrap();
-
-    assert_eq!(saved.title, "o");
-    assert_eq!(
-        items_of(&db, saved.id).await,
-        [("A".to_string(), 1), ("B".to_string(), 2)]
-    );
-}
-
-#[tokio::test]
-async fn patch_returns_first_stage_errors_of_child_rows_at_their_place() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-
-    let res = ctx
-        .repo::<OrdersRepo>()
-        .patch(
-            None,
-            &json!({"data": {"customer_id": c.id, "title": "o",
-                             "items": [{"name": "A"}, {}]}}),
-        )
-        .await;
-
-    match res {
-        Err(PatchError::Invalid(errors)) => {
-            let codes: Vec<&str> = errors.0["items.1.name"].iter().map(|e| e.code).collect();
-            assert_eq!(codes, ["required"], "{errors:?}");
-        }
-        other => panic!("expected Invalid: {:?}", other.err()),
-    }
-}
-
 #[tokio::test]
 async fn patch_rejects_a_body_whose_data_is_not_an_object() {
     let db = db().await;
     let ctx = context(&db, identity(ALL), orders_registry());
 
     let res = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .patch(None, &json!({"data": 1}))
         .await;
 
@@ -148,7 +84,7 @@ async fn patch_rejects_a_body_whose_data_is_not_an_object() {
 }
 
 #[tokio::test]
-async fn save_patch_returns_the_current_row_with_default_contain_on_conflict() {
+async fn save_patch_if_returns_the_current_row_with_default_contain_on_conflict() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let o = insert_order(&db, c.id, "now").await;
@@ -162,20 +98,19 @@ async fn save_patch_returns_the_current_row_with_default_contain_on_conflict() {
         modified: Set(past()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
 
     let stale = past() - chrono::Duration::seconds(1);
     let p = repo
-        .patch(
-            Some(o.id),
-            &json!({"data": {"title": "x"}, "modified": stale.to_rfc3339()}),
-        )
+        .patch(Some(o.id), &json!({"data": {"title": "x"}}))
         .await
         .unwrap();
-    let res = repo.save_patch(p).await;
+    let res = repo
+        .save_patch_if(p, orders::Column::Modified.eq(stale))
+        .await;
 
     match res {
         Err(PatchError::Conflict { current }) => {
@@ -190,32 +125,11 @@ async fn save_patch_returns_the_current_row_with_default_contain_on_conflict() {
 }
 
 #[tokio::test]
-async fn patch_with_an_unregistered_association_is_a_code_error() {
-    let db = db().await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-
-    let res = ctx
-        .repo::<OrdersRepo>()
-        .patch_with(
-            None,
-            &json!({"data": {"title": "o"}}),
-            PatchOptions::default().associated(["nothing"]),
-        )
-        .await;
-
-    assert!(
-        matches!(res, Err(PatchError::Repo(RepoError::Db(_)))),
-        "{:?}",
-        res.err()
-    );
-}
-
-#[tokio::test]
 async fn decimal_is_saved_and_read_back() {
-    type Prices = DefaultRepo<prices::Entity>;
+    type Prices = DefaultDome<prices::Entity>;
     let db = db().await;
     let mut r = registry();
-    r.add(Prices::new());
+    r.add(Prices::new()).conventions();
     let ctx = context(&db, identity(&["entity.prices.*"]), r);
     let repo = ctx.repo::<Prices>();
 
@@ -244,10 +158,10 @@ async fn decimal_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn double_is_saved_and_read_back() {
-    type Measures = DefaultRepo<measures::Entity>;
+    type Measures = DefaultDome<measures::Entity>;
     let db = db().await;
     let mut r = registry();
-    r.add(Measures::new());
+    r.add(Measures::new()).conventions();
     let ctx = context(&db, identity(&["entity.measures.*"]), r);
     let repo = ctx.repo::<Measures>();
 
@@ -269,10 +183,10 @@ async fn double_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn json_is_saved_and_read_back() {
-    type Configs = DefaultRepo<configs::Entity>;
+    type Configs = DefaultDome<configs::Entity>;
     let db = db().await;
     let mut r = registry();
-    r.add(Configs::new());
+    r.add(Configs::new()).conventions();
     let ctx = context(&db, identity(&["entity.configs.*"]), r);
     let repo = ctx.repo::<Configs>();
     let data = json!({"tags": ["a", "b"], "limit": 3, "nested": {"on": true}});
@@ -296,10 +210,11 @@ async fn json_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn messages_on_the_registry_replace_validation_and_warning_texts() {
-    type Customers = DefaultRepo<customers::Entity>;
+    type Customers = DefaultDome<customers::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Customers::new())
+        .conventions()
         .warn_duplicate([customers::Column::Name]);
     r.set_messages(&[
         ("required", "必須です"),
@@ -347,71 +262,16 @@ async fn messages_on_the_registry_replace_validation_and_warning_texts() {
     }
 }
 
-/// Customers whose saves from request data skip the optimistic lock.
-struct UnlockedCustomers;
+type Logs = DefaultDome<logs::Entity>;
 
-impl Repo for UnlockedCustomers {
-    type Entity = customers::Entity;
-
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.optimistic_lock(false)
-    }
-}
-
-impl cakedome::policy::TablePolicy for UnlockedCustomers {}
-impl cakedome::policy::EntityPolicy for UnlockedCustomers {}
-
-type Logs = DefaultRepo<logs::Entity>;
-
-async fn patch_and_save<R: GuardedRepo>(
+async fn patch_and_save<D: Dome>(
     ctx: &Context,
-    id: Key<R>,
+    id: Key<D>,
     body: Value,
-) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
-    let repo = ctx.repo::<R>();
+) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+    let repo = ctx.repo::<D>();
     let patch = repo.patch(Some(id), &body).await?;
     repo.save_patch(patch).await
-}
-
-#[tokio::test]
-async fn an_update_without_modified_is_a_bad_request_while_the_lock_is_on() {
-    let db = db().await;
-    let c = insert_customer(&db, "a", true).await;
-    let mut r = registry();
-    r.add(Customers::new());
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
-
-    let saved = patch_and_save::<Customers>(&ctx, c.id, json!({"data": {"name": "b"}})).await;
-
-    assert!(
-        matches!(saved, Err(PatchError::BadRequest(_))),
-        "{:?}",
-        saved.err()
-    );
-}
-
-#[tokio::test]
-async fn optimistic_lock_false_updates_without_modified_and_ignores_a_stale_one() {
-    let db = db().await;
-    let c = insert_customer(&db, "a", true).await;
-    let mut r = registry();
-    r.add(UnlockedCustomers);
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
-
-    let first = patch_and_save::<UnlockedCustomers>(&ctx, c.id, json!({"data": {"name": "b"}}))
-        .await
-        .unwrap();
-    let stale = (past() - chrono::Duration::days(1)).to_rfc3339();
-    let second = patch_and_save::<UnlockedCustomers>(
-        &ctx,
-        c.id,
-        json!({"data": {"name": "c"}, "modified": stale}),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(first.name, "b");
-    assert_eq!(second.name, "c");
 }
 
 #[tokio::test]
@@ -421,11 +281,11 @@ async fn a_table_without_a_modified_column_is_updated_without_the_lock() {
         message: Set("a".to_string()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let mut r = registry();
-    r.add(Logs::new());
+    r.add(Logs::new()).conventions();
     let ctx = context(&db, identity(&["entity.logs.*"]), r);
 
     let saved = patch_and_save::<Logs>(&ctx, log.id, json!({"data": {"message": "b"}}))
@@ -442,11 +302,11 @@ async fn a_table_without_a_modified_column_ignores_modified_in_the_body() {
         message: Set("a".to_string()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let mut r = registry();
-    r.add(Logs::new());
+    r.add(Logs::new()).conventions();
     let ctx = context(&db, identity(&["entity.logs.*"]), r);
     let stale = (past() - chrono::Duration::days(1)).to_rfc3339();
 
@@ -459,15 +319,4 @@ async fn a_table_without_a_modified_column_ignores_modified_in_the_body() {
     .unwrap();
 
     assert_eq!(saved.message, "b");
-}
-
-#[test]
-fn the_lock_setting_is_on_the_entity_meta() {
-    let mut locked = registry();
-    locked.add(Customers::new());
-    let mut unlocked = registry();
-    unlocked.add(UnlockedCustomers);
-
-    assert!(locked.meta("customers").unwrap().optimistic_lock);
-    assert!(!unlocked.meta("customers").unwrap().optimistic_lock);
 }

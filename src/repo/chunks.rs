@@ -2,8 +2,9 @@
 
 use sea_orm::{ColumnTrait, DbErr, ModelTrait, Value};
 
-use super::{FindWith, GuardedRepo, Loaded, RepoError};
+use super::{FindWith, Loaded, RepoError};
 use crate::association::{ModelOf, primary_column};
+use crate::dome::Dome;
 
 /// Pages of rows in ascending primary key order (keyset paging), created by
 /// `FindWith::chunk_by_id` or `Find::chunk_by_id`.
@@ -12,21 +13,21 @@ use crate::association::{ModelOf, primary_column};
 /// and aggregates. The order `before_find` adds is not used.
 ///
 /// ```text
-/// let mut chunks = ctx.repo::<OrdersRepo>().find().chunk_by_id(100)?;
+/// let mut chunks = ctx.repo::<OrdersDome>().find().chunk_by_id(100)?;
 /// while let Some(page) = chunks.next_page().await? {
 ///     // ...
 /// }
 /// ```
-pub struct Chunks<'c, R: GuardedRepo> {
-    query: FindWith<'c, R>,
+pub struct Chunks<'c, D: Dome> {
+    query: FindWith<'c, D>,
     size: u64,
     /// Primary key of the last row read.
     last: Option<Value>,
     done: bool,
 }
 
-impl<'c, R: GuardedRepo> Chunks<'c, R> {
-    pub(super) fn new(mut query: FindWith<'c, R>, size: u64) -> Result<Self, RepoError> {
+impl<'c, D: Dome> Chunks<'c, D> {
+    pub(super) fn new(mut query: FindWith<'c, D>, size: u64) -> Result<Self, RepoError> {
         if size == 0 {
             return Err(invalid("the page size must be greater than 0"));
         }
@@ -49,11 +50,11 @@ impl<'c, R: GuardedRepo> Chunks<'c, R> {
 
     /// Reads the next page. Returns `None` once a page has no rows, and from then on without
     /// reading.
-    pub async fn next_page(&mut self) -> Result<Option<Vec<Loaded<ModelOf<R>>>>, RepoError> {
+    pub async fn next_page(&mut self) -> Result<Option<Vec<Loaded<ModelOf<D>>>>, RepoError> {
         if self.done {
             return Ok(None);
         }
-        let key = primary_column::<R>();
+        let key = primary_column::<D>();
         let mut page = self.query.duplicate();
         if let Some(last) = &self.last {
             page.find = page.find.filter(key.gt(last.clone()));

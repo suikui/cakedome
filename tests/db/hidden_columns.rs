@@ -1,12 +1,14 @@
 //! Hidden and unreadable columns stay out of the schema and of what associations reveal: a display
 //! field nobody may read, and a belongsTo whose foreign key is hidden.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::BelongsToOf;
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::layer;
-use cakedome::policy::{ColumnAccess, EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::policy::ColumnAccess;
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
@@ -15,42 +17,36 @@ use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 /// Orders shown by a title that is hidden from everyone.
 struct HiddenTitleOrders;
 
-impl Repo for HiddenTitleOrders {
+impl Dome for HiddenTitleOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.display_field(orders::Column::Title)
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions()
+            .display_field(orders::Column::Title)
             .hidden(orders::Column::Title)
     }
 }
 
-impl TablePolicy for HiddenTitleOrders {}
-impl EntityPolicy for HiddenTitleOrders {}
-
-/// Orders shown by a title that the column Policy does not let anyone read.
+/// Orders shown by a title that `column_access` does not let anyone read.
 struct UnreadableTitleOrders;
 
-impl Repo for UnreadableTitleOrders {
+#[async_trait]
+impl Dome for UnreadableTitleOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.display_field(orders::Column::Title)
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().display_field(orders::Column::Title)
     }
-}
 
-#[async_trait]
-impl TablePolicy for UnreadableTitleOrders {
-    async fn columns(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+    async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         Ok(ColumnAccess::all().hide(orders::Column::Title))
     }
 }
-
-impl EntityPolicy for UnreadableTitleOrders {}
 
 /// Items whose tag is a belongsTo through a hidden foreign key, contained by default.
 struct HiddenTagItems;
@@ -59,18 +55,16 @@ impl HiddenTagItems {
     const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
 }
 
-impl Repo for HiddenTagItems {
+impl Dome for HiddenTagItems {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.hidden(order_items::Column::TagId)
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
+        e.conventions()
+            .hidden(order_items::Column::TagId)
             .association(Self::TAG)
             .default_contain(["tag"])
     }
 }
-
-impl TablePolicy for HiddenTagItems {}
-impl EntityPolicy for HiddenTagItems {}
 
 /// Items whose tag is a belongsTo through a foreign key readable only on rows named "public".
 struct RowHiddenTagItems;
@@ -79,25 +73,26 @@ impl RowHiddenTagItems {
     const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
 }
 
-impl Repo for RowHiddenTagItems {
+#[async_trait]
+impl Dome for RowHiddenTagItems {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::TAG).default_contain(["tag"])
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
+        e.conventions()
+            .association(Self::TAG)
+            .default_contain(["tag"])
     }
-}
 
-#[async_trait]
-impl TablePolicy for RowHiddenTagItems {
-    async fn columns(&self, _: &Context) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        _: &Context,
+    ) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
         Ok(ColumnAccess::all().read_where(
             order_items::Column::TagId,
             Condition::all().add(order_items::Column::Name.eq("public")),
         ))
     }
 }
-
-impl EntityPolicy for RowHiddenTagItems {}
 
 const ALL: &[&str] = &["*"];
 
@@ -146,7 +141,7 @@ async fn an_unreadable_display_field_is_replaced_by_the_primary_key() {
 
 fn hidden_tag_context(db: &DatabaseConnection) -> Context {
     context_with(db, |r| {
-        r.add(Tags::new());
+        r.add(Tags::new()).conventions();
         r.add(HiddenTagItems);
     })
 }
@@ -228,7 +223,7 @@ async fn a_belongs_to_through_a_foreign_key_hidden_on_some_rows_is_not_used() {
     let db = db().await;
     item_with_tag(&db).await;
     let ctx = context_with(&db, |r| {
-        r.add(Tags::new());
+        r.add(Tags::new()).conventions();
         r.add(RowHiddenTagItems);
     });
     let repo = ctx.repo::<RowHiddenTagItems>();

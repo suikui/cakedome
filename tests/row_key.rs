@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
+use cakedome::dome::DefaultDome;
 use cakedome::key::{Key, KeyKind, RowId, RowKey};
-use cakedome::repo::DefaultRepo;
 use serde_json::json;
 
 mod widgets {
@@ -29,8 +29,8 @@ fn i64_kind_is_big_integer() {
 }
 
 #[test]
-fn repo_key_type_is_the_entity_primary_key_type() {
-    let id: Key<DefaultRepo<widgets::Entity>> = 5_i64;
+fn dome_key_type_is_the_entity_primary_key_type() {
+    let id: Key<DefaultDome<widgets::Entity>> = 5_i64;
     assert_eq!(id, 5);
 }
 
@@ -73,10 +73,49 @@ fn i64_does_not_generate_values() {
 fn i64_round_trips_through_row_id() {
     assert_eq!(12_i64.into_row_id(), RowId::Int(12));
     assert_eq!(i64::from_row_id(&RowId::Int(5)), Some(5));
-    assert_eq!(i64::from_row_id(&RowId::Str("5".to_string())), None);
     assert_eq!(
         i64::from_row_id(&RowId::Uuid(uuid::Uuid::from_u128(5))),
         None
+    );
+}
+
+#[test]
+fn string_kind_and_json() {
+    assert_eq!(<String as RowKey>::KIND, KeyKind::String);
+    assert_eq!(KeyKind::String.as_str(), "string");
+    assert_eq!("JP".to_string().to_json(), json!("JP"));
+}
+
+#[test]
+fn string_reads_only_non_empty_strings_unchanged() {
+    for s in ["JP", "jp", " JP ", "001", "\u{e9}", "e\u{301}"] {
+        assert_eq!(String::from_json(&json!(s)), Some(s.to_string()));
+        assert_eq!(String::parse(s), Some(s.to_string()));
+    }
+    for value in [json!(""), json!(12), json!(null)] {
+        assert_eq!(String::from_json(&value), None, "{value}");
+    }
+    assert_eq!(String::parse(""), None);
+}
+
+#[test]
+fn string_does_not_generate_values() {
+    assert_eq!(<String as RowKey>::generate(), None);
+}
+
+#[test]
+fn string_round_trips_through_row_id() {
+    assert_eq!("JP".to_string().into_row_id(), RowId::Str("JP".to_string()));
+    assert_eq!(
+        String::from_row_id(&RowId::Str("JP".to_string())),
+        Some("JP".to_string())
+    );
+    assert_eq!(String::from_row_id(&RowId::Int(1)), None);
+    assert_eq!(i64::from_row_id(&RowId::Str("5".to_string())), None);
+    assert_eq!(RowId::from("JP".to_string()), RowId::Str("JP".to_string()));
+    assert_eq!(
+        sea_orm::Value::from(&RowId::Str("JP".to_string())),
+        sea_orm::Value::from("JP".to_string())
     );
 }
 
@@ -89,7 +128,7 @@ fn row_id_is_built_from_i64() {
 fn row_id_to_string() {
     // Used in change history and logs: UUIDs are lowercase and hyphenated.
     assert_eq!(RowId::Int(12).to_string(), "12");
-    assert_eq!(RowId::Str("JP".to_string()).to_string(), "JP");
+    assert_eq!(RowId::Str("JP ".to_string()).to_string(), "JP ");
     let uuid = uuid::Uuid::parse_str("0192F5C4-7A1B-7C3D-8E4F-0123456789AB").unwrap();
     assert_eq!(
         RowId::Uuid(uuid).to_string(),
@@ -100,7 +139,7 @@ fn row_id_to_string() {
 #[test]
 fn row_id_to_json() {
     assert_eq!(RowId::Int(12).to_json(), json!(12));
-    assert_eq!(RowId::Str("JP".to_string()).to_json(), json!("JP"));
+    assert_eq!(RowId::Str("12".to_string()).to_json(), json!("12"));
     let uuid = uuid::Uuid::from_u128(1);
     assert_eq!(
         RowId::Uuid(uuid).to_json(),
@@ -110,8 +149,14 @@ fn row_id_to_json() {
 
 #[test]
 fn row_id_works_as_a_set_key() {
-    let ids: HashSet<RowId> = [RowId::Int(1), RowId::Int(1), RowId::Str("1".to_string())]
-        .into_iter()
-        .collect();
-    assert_eq!(ids.len(), 2);
+    let ids: HashSet<RowId> = [
+        RowId::Int(1),
+        RowId::Int(1),
+        RowId::Uuid(uuid::Uuid::from_u128(1)),
+        RowId::Str("1".to_string()),
+        RowId::Str("1 ".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(ids.len(), 4);
 }

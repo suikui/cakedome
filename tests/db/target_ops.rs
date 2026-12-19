@@ -1,6 +1,7 @@
 //! The operations on the target of an association (`layer::TargetOps`): taken from the
-//! declaration, they run with the target Repo type, without looking the target up by name.
+//! declaration, they run with the target Dome type, without looking the target up by name.
 
+use crate::common::Conventions;
 use std::any::Any;
 use std::collections::HashMap;
 
@@ -9,11 +10,12 @@ use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, ManyToManyOf,
     RelationInfo,
 };
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::key::RowId;
 use cakedome::layer::{ContainTree, NamedColumns, ops_of, target_ops, trace};
-use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
-use cakedome::registry::{EntityMeta, Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError, typed_contain};
+use cakedome::policy::{Action, ColumnAccess};
+use cakedome::registry::{EntityMeta, Registry};
+use cakedome::repo::{RepoError, typed_contain};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::{Expr, LikeExpr};
 use sea_orm::{
@@ -30,47 +32,47 @@ use crate::support::{context, db, identity, insert_customer, past};
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
 
-type Billings = DefaultRepo<customer_billings::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
-type OrderTags = DefaultRepo<setting_order_tags::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
+type Billings = DefaultDome<customer_billings::Entity>;
+type Items = DefaultDome<order_items::Entity>;
+type OrderTags = DefaultDome<setting_order_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
-/// Hides `email`, makes `name` read-only, and leaves rows named `hidden…` out of scope.
-struct CustomersRepo;
+/// Hides `email`, makes `name` read-only, and leaves rows named `hidden…` outside `row_access`.
+struct CustomersDome;
 
-impl CustomersRepo {
+impl CustomersDome {
     const BILLING: HasOneOf<Self, Billings> =
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
-impl Repo for CustomersRepo {
+#[async_trait]
+impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.display_field(customers::Column::Name)
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.conventions()
+            .display_field(customers::Column::Name)
             .association(Self::BILLING)
     }
-}
 
-#[async_trait]
-impl TablePolicy for CustomersRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customers::Column::Name.not_like("hidden%")))
     }
 
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
         Ok(ColumnAccess::all()
             .hide(customers::Column::Email)
             .read_only(customers::Column::Name))
     }
 }
 
-impl EntityPolicy for CustomersRepo {}
+struct OrdersDome;
 
-struct OrdersRepo;
-
-impl OrdersRepo {
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
     const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
     const TAGS: ManyToManyOf<Self, OrderTags, Tags> = ManyToManyOf::new(
@@ -80,24 +82,22 @@ impl OrdersRepo {
     );
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
     }
 }
 
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
-
 /// An association kind of the app's own, wrapping the customer of an order. With `typed`, its
 /// typed contain is built with `repo::typed_contain`; without, it has none.
 #[derive(Debug)]
 struct OwnKind {
-    inner: BelongsToOf<OrdersRepo, CustomersRepo>,
+    inner: BelongsToOf<OrdersDome, CustomersDome>,
     typed: bool,
 }
 
@@ -144,7 +144,7 @@ impl Association for OwnKind {
 
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
         if self.typed {
-            typed_contain::<OrdersRepo, _>(self.inner)
+            typed_contain::<OrdersDome, _>(self.inner)
         } else {
             Box::new(())
         }
@@ -157,13 +157,14 @@ impl Association for OwnKind {
 
 fn build() -> Registry {
     let mut r = registry();
-    r.add(CustomersRepo);
+    r.add(CustomersDome);
     r.add(Billings::new())
+        .conventions()
         .display_field(customer_billings::Column::BillingName);
-    r.add(Items::new());
-    r.add(OrderTags::new());
-    r.add(Tags::new());
-    r.add(OrdersRepo);
+    r.add(Items::new()).conventions();
+    r.add(OrderTags::new()).conventions();
+    r.add(Tags::new()).conventions();
+    r.add(OrdersDome);
     r.verify();
     r
 }
@@ -241,16 +242,16 @@ fn row(rows: &HashMap<RowId, Map<String, Value>>, id: i64) -> &Map<String, Value
 #[test]
 fn each_kind_of_declaration_gives_the_operations_of_its_target() {
     let cases: [(&dyn Association, &str); 3] = [
-        (&OrdersRepo::CUSTOMER, "customers"),
-        (&OrdersRepo::ITEMS, "order_items"),
-        (&OrdersRepo::TAGS, "master_tags"),
+        (&OrdersDome::CUSTOMER, "customers"),
+        (&OrdersDome::ITEMS, "order_items"),
+        (&OrdersDome::TAGS, "master_tags"),
     ];
     for (relation, target) in cases {
-        let ops = target_ops::<OrdersRepo>(relation)
+        let ops = target_ops::<OrdersDome>(relation)
             .unwrap_or_else(|| panic!("{} gives no operations", relation.name()));
         assert_eq!(ops.name(), target);
     }
-    let billing = target_ops::<CustomersRepo>(&CustomersRepo::BILLING).unwrap();
+    let billing = target_ops::<CustomersDome>(&CustomersDome::BILLING).unwrap();
     assert_eq!(billing.name(), "customer_billings");
 }
 
@@ -260,56 +261,56 @@ fn the_registered_associations_give_the_operations_of_their_targets() {
     let meta = r.meta("orders").unwrap();
     assert_eq!(meta.relations.len(), 3);
     for relation in &meta.relations {
-        let ops = target_ops::<OrdersRepo>(relation.as_ref()).unwrap();
+        let ops = target_ops::<OrdersDome>(relation.as_ref()).unwrap();
         assert_eq!(ops.name(), relation.target());
     }
 }
 
 #[test]
 fn another_owner_type_gives_no_operations() {
-    assert!(target_ops::<CustomersRepo>(&OrdersRepo::CUSTOMER).is_none());
-    assert!(target_ops::<OrdersRepo>(&CustomersRepo::BILLING).is_none());
+    assert!(target_ops::<CustomersDome>(&OrdersDome::CUSTOMER).is_none());
+    assert!(target_ops::<OrdersDome>(&CustomersDome::BILLING).is_none());
 }
 
 #[test]
 fn only_many_to_many_gives_the_join_table() {
-    let join = OrdersRepo::TAGS.join_ops().unwrap();
+    let join = OrdersDome::TAGS.join_ops().unwrap();
     assert_eq!(join.name(), "setting_order_tags");
-    assert!(OrdersRepo::CUSTOMER.join_ops().is_none());
-    assert!(OrdersRepo::ITEMS.join_ops().is_none());
-    assert!(CustomersRepo::BILLING.join_ops().is_none());
+    assert!(OrdersDome::CUSTOMER.join_ops().is_none());
+    assert!(OrdersDome::ITEMS.join_ops().is_none());
+    assert!(CustomersDome::BILLING.join_ops().is_none());
 }
 
 #[test]
-fn ops_of_a_repo_type_is_named_after_its_table() {
+fn ops_of_a_dome_type_is_named_after_its_table() {
     assert_eq!(ops_of::<Tags>().name(), "master_tags");
-    assert_eq!(ops_of::<OrdersRepo>().name(), "orders");
+    assert_eq!(ops_of::<OrdersDome>().name(), "orders");
 }
 
 #[tokio::test]
-async fn can_follows_the_policy_of_the_target() {
+async fn can_follows_the_permissions_of_the_target() {
     let db = db().await;
     let ctx = ctx_with(&db, &["entity.customers.view"]);
-    let customers = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
+    let customers = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
     assert!(customers.can(&ctx, Action::View).await.unwrap());
     assert!(!customers.can(&ctx, Action::Add).await.unwrap());
     assert!(!customers.can(&ctx, Action::Delete).await.unwrap());
 
-    let join = OrdersRepo::TAGS.join_ops().unwrap();
+    let join = OrdersDome::TAGS.join_ops().unwrap();
     assert!(!join.can(&ctx, Action::View).await.unwrap());
     let ctx = ctx_with(&db, &["entity.setting_order_tags.view"]);
     assert!(join.can(&ctx, Action::View).await.unwrap());
 }
 
 #[tokio::test]
-async fn columns_follow_the_columns_policy_of_the_target() {
+async fn column_access_follows_the_target() {
     let db = db().await;
     let ctx = ctx_with(&db, ALL);
     let meta = ctx.registry().meta("customers").unwrap();
     let field = |name: &str| meta.fields.iter().find(|f| f.name == name).unwrap();
 
-    let ops = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
-    let columns = ops.columns(&ctx).await.unwrap();
+    let ops = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
+    let columns = ops.column_access(&ctx).await.unwrap();
     assert!(!columns.table_readable(field("email")));
     assert!(!columns.table_writable(field("email")));
     assert!(columns.table_readable(field("name")));
@@ -318,8 +319,8 @@ async fn columns_follow_the_columns_policy_of_the_target() {
 
     let items_meta = ctx.registry().meta("order_items").unwrap();
     let name = items_meta.fields.iter().find(|f| f.name == "name").unwrap();
-    let items = target_ops::<OrdersRepo>(&OrdersRepo::ITEMS).unwrap();
-    let columns = items.columns(&ctx).await.unwrap();
+    let items = target_ops::<OrdersDome>(&OrdersDome::ITEMS).unwrap();
+    let columns = items.column_access(&ctx).await.unwrap();
     assert!(columns.table_readable(name));
     assert!(columns.table_writable(name));
 }
@@ -333,7 +334,7 @@ async fn rows_json_reads_the_rows_by_id_with_labels_and_the_tree() {
     let billing = insert_billing(&db, with.id, "請求先A").await;
     let tree = customer_tree(&ctx, &["billing"]).await;
 
-    let ops = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
+    let ops = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
     let rows = ops
         .rows_json(&ctx, &[RowId::Int(with.id), RowId::Int(without.id)], &tree)
         .await
@@ -343,7 +344,7 @@ async fn rows_json_reads_the_rows_by_id_with_labels_and_the_tree() {
     assert_eq!(
         Value::Object(row(&rows, with.id).clone()),
         json!({
-            "id": with.id, "name": "顧客A", "created": TS, "modified": TS,
+            "id": with.id, "name": "顧客A", "account_no": null, "created": TS, "modified": TS,
             "_label": "顧客A",
             "billing": {
                 "id": billing.id, "billing_name": "請求先A", "address": null,
@@ -364,7 +365,7 @@ async fn rows_json_without_a_tree_has_no_associations() {
     let c = insert_customer(&db, "顧客A", true).await;
     insert_billing(&db, c.id, "請求先A").await;
 
-    let ops = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
+    let ops = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
     let rows = ops
         .rows_json(&ctx, &[RowId::Int(c.id)], &ContainTree::default())
         .await
@@ -373,14 +374,14 @@ async fn rows_json_without_a_tree_has_no_associations() {
 }
 
 #[tokio::test]
-async fn rows_json_leaves_out_rows_outside_the_scope_soft_deleted_or_missing() {
+async fn rows_json_leaves_out_rows_outside_row_access_soft_deleted_or_missing() {
     let db = db().await;
     let ctx = ctx_with(&db, ALL);
     let shown = insert_customer(&db, "顧客A", true).await;
     let out_of_scope = insert_customer(&db, "hidden 顧客", true).await;
     let deleted = insert_customer(&db, "削除済み", false).await;
 
-    let ops = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
+    let ops = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
     let rows = ops
         .rows_json(
             &ctx,
@@ -403,11 +404,11 @@ async fn rows_json_skips_ids_of_another_key_type_and_reads_nothing_for_none() {
     let ctx = ctx_with(&db, ALL);
     let c = insert_customer(&db, "顧客A", true).await;
 
-    let ops = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
+    let ops = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
     let rows = ops
         .rows_json(
             &ctx,
-            &[RowId::Str(c.id.to_string())],
+            &[RowId::Uuid(uuid::Uuid::from_u128(c.id.try_into().unwrap()))],
             &ContainTree::default(),
         )
         .await
@@ -429,7 +430,7 @@ async fn rows_json_needs_the_view_permission_of_the_target() {
     let ctx = ctx_with(&db, &["entity.orders.*"]);
     let c = insert_customer(&db, "顧客A", true).await;
 
-    let ops = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
+    let ops = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
     let err = ops
         .rows_json(&ctx, &[RowId::Int(c.id)], &ContainTree::default())
         .await
@@ -438,10 +439,10 @@ async fn rows_json_needs_the_view_permission_of_the_target() {
 }
 
 #[tokio::test]
-async fn rows_json_of_an_unregistered_repo_is_not_registered() {
+async fn rows_json_of_an_unregistered_dome_is_not_registered() {
     let db = db().await;
     let ctx = ctx_with(&db, ALL);
-    let err = ops_of::<DefaultRepo<logs::Entity>>()
+    let err = ops_of::<DefaultDome<logs::Entity>>()
         .rows_json(&ctx, &[RowId::Int(1)], &ContainTree::default())
         .await
         .unwrap_err();
@@ -450,15 +451,15 @@ async fn rows_json_of_an_unregistered_repo_is_not_registered() {
 
 #[test]
 fn target_of_gives_the_target_of_an_association_of_the_target() {
-    let customers = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
-    let billing = customers.target_of(&CustomersRepo::BILLING).unwrap();
+    let customers = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
+    let billing = customers.target_of(&CustomersDome::BILLING).unwrap();
     assert_eq!(billing.name(), "customer_billings");
 
-    // An association of another Repo is not one of the target's.
-    assert!(customers.target_of(&OrdersRepo::ITEMS).is_none());
+    // An association of another Dome is not one of the target's.
+    assert!(customers.target_of(&OrdersDome::ITEMS).is_none());
     assert!(
-        ops_of::<OrdersRepo>()
-            .target_of(&CustomersRepo::BILLING)
+        ops_of::<OrdersDome>()
+            .target_of(&CustomersDome::BILLING)
             .is_none()
     );
 }
@@ -473,7 +474,7 @@ fn target_of_follows_the_registered_associations_of_the_target() {
         .iter()
         .find(|relation| relation.name() == "customer")
         .unwrap();
-    let customers = ops_of::<OrdersRepo>().target_of(customer.as_ref()).unwrap();
+    let customers = ops_of::<OrdersDome>().target_of(customer.as_ref()).unwrap();
     assert_eq!(customers.name(), "customers");
 
     let relations = &r.meta("customers").unwrap().relations;
@@ -486,7 +487,7 @@ fn target_of_follows_the_registered_associations_of_the_target() {
 
 #[test]
 fn column_builds_the_same_sql_as_the_typed_column() {
-    let ops = ops_of::<CustomersRepo>();
+    let ops = ops_of::<CustomersDome>();
     let id = ops.column("id").unwrap();
     let name = ops.column("name").unwrap();
     let email = ops.column("email").unwrap();
@@ -528,8 +529,8 @@ fn column_builds_the_same_sql_as_the_typed_column() {
 
 #[test]
 fn column_of_a_missing_name_is_none() {
-    assert!(ops_of::<CustomersRepo>().column("missing").is_none());
-    assert!(ops_of::<CustomersRepo>().column("billing").is_none());
+    assert!(ops_of::<CustomersDome>().column("missing").is_none());
+    assert!(ops_of::<CustomersDome>().column("billing").is_none());
 }
 
 #[test]
@@ -561,22 +562,22 @@ async fn column_target_of_and_matching_condition_filter_through_two_associations
     insert_order(&db, b.id, "注文B1").await;
     insert_order(&db, b.id, "注文B2").await;
 
-    let customers = target_ops::<OrdersRepo>(&OrdersRepo::CUSTOMER).unwrap();
-    let billings = customers.target_of(&CustomersRepo::BILLING).unwrap();
+    let customers = target_ops::<OrdersDome>(&OrdersDome::CUSTOMER).unwrap();
+    let billings = customers.target_of(&CustomersDome::BILLING).unwrap();
     let billing_name = billings.column("billing_name").unwrap();
     let on_billing =
         Condition::all().add(billing_name.expr().eq(billing_name.value("請求先B".into())));
-    let on_customer = CustomersRepo::BILLING
+    let on_customer = CustomersDome::BILLING
         .matching_condition(&ctx, on_billing)
         .await
         .unwrap();
-    let on_order = OrdersRepo::CUSTOMER
+    let on_order = OrdersDome::CUSTOMER
         .matching_condition(&ctx, on_customer)
         .await
         .unwrap();
 
     let mut titles: Vec<String> = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(on_order)
         .all()
@@ -592,22 +593,22 @@ async fn column_target_of_and_matching_condition_filter_through_two_associations
 #[test]
 fn an_own_association_kind_gives_the_operations_of_its_target() {
     let typed = OwnKind {
-        inner: OrdersRepo::CUSTOMER,
+        inner: OrdersDome::CUSTOMER,
         typed: true,
     };
-    let ops = target_ops::<OrdersRepo>(&typed).unwrap();
+    let ops = target_ops::<OrdersDome>(&typed).unwrap();
     assert_eq!(ops.name(), "customers");
     assert_eq!(
-        ops.target_of(&CustomersRepo::BILLING).unwrap().name(),
+        ops.target_of(&CustomersDome::BILLING).unwrap().name(),
         "customer_billings"
     );
-    assert!(ops_of::<OrdersRepo>().target_of(&typed).is_some());
+    assert!(ops_of::<OrdersDome>().target_of(&typed).is_some());
     assert!(typed.join_ops().is_none());
 
     let untyped = OwnKind {
-        inner: OrdersRepo::CUSTOMER,
+        inner: OrdersDome::CUSTOMER,
         typed: false,
     };
-    assert!(target_ops::<OrdersRepo>(&untyped).is_none());
-    assert!(ops_of::<OrdersRepo>().target_of(&untyped).is_none());
+    assert!(target_ops::<OrdersDome>(&untyped).is_none());
+    assert!(ops_of::<OrdersDome>().target_of(&untyped).is_none());
 }
