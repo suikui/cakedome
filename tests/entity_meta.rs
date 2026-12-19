@@ -5,7 +5,6 @@ mod common;
 use cakedome::DefaultRepo;
 use cakedome::association::{BelongsToOf, HasManyOf, RelationKind};
 use cakedome::meta::Lifecycle;
-use cakedome::registry::SaveStrategy;
 
 mod master_colors {
     use sea_orm::entity::prelude::*;
@@ -74,10 +73,10 @@ fn meta_collects_the_static_information_of_an_entity() {
     r.add(DefaultRepo::<master_colors::Entity>::new())
         .label("色")
         .display_field(master_colors::Column::Name)
-        .association(
-            HasManyOf::<Colors, Items>::new("items", items::Column::ColorId)
-                .save(SaveStrategy::Replace),
-        )
+        .association(HasManyOf::<Colors, Items>::new(
+            "items",
+            items::Column::ColorId,
+        ))
         .default_contain(["items"]);
     r.add(DefaultRepo::<items::Entity>::new())
         .label("品目")

@@ -1,3 +1,4 @@
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
@@ -15,6 +16,58 @@ use crate::entities::{
 };
 
 pub use crate::backend::db;
+
+/// A test's connection. On drop it also drops the test's own PostgreSQL schema or MySQL database,
+/// so that a run does not fill the test server's disk.
+pub struct TestDb {
+    db: DatabaseConnection,
+    name: Option<String>,
+}
+
+impl TestDb {
+    pub fn new(db: DatabaseConnection, name: Option<String>) -> Self {
+        Self { db, name }
+    }
+
+    /// The schema (PostgreSQL) or database (MySQL) the test owns; `None` on in-memory SQLite.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+impl Deref for TestDb {
+    type Target = DatabaseConnection;
+
+    fn deref(&self) -> &DatabaseConnection {
+        &self.db
+    }
+}
+
+impl DerefMut for TestDb {
+    fn deref_mut(&mut self) -> &mut DatabaseConnection {
+        &mut self.db
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let Some(name) = self.name.take() else {
+            return;
+        };
+        // Drop runs inside the test's runtime, which cannot be blocked on, so the drop runs on a
+        // runtime of its own. Errors are ignored; the next run's sweep drops what is left.
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(crate::backend::drop_test_db(&name));
+        })
+        .join();
+    }
+}
 
 const TEST_DB_PREFIX: &str = "cakedome_test_";
 
@@ -64,6 +117,18 @@ fn the_creation_time_is_read_from_a_test_db_name() {
         test_db_created_at_ms(&format!("{TEST_DB_PREFIX}{}", "z".repeat(32))),
         None
     );
+}
+
+#[tokio::test]
+async fn a_test_db_is_dropped_with_its_handle() {
+    let db = db().await;
+    // An in-memory SQLite DB has no name and goes away with its connection.
+    let Some(name) = db.name().map(str::to_string) else {
+        return;
+    };
+    assert!(crate::backend::test_db_exists(&name).await, "{name}");
+    drop(db);
+    assert!(!crate::backend::test_db_exists(&name).await, "{name}");
 }
 
 pub async fn connect(options: ConnectOptions) -> DatabaseConnection {

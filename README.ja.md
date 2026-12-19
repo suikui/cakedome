@@ -4,7 +4,7 @@
 
 [SeaORM](https://www.sea-ql.org/SeaORM/) の上の ORM の層です。Entity の読み書きを、すべて Policy を持つ Repo に通します。
 
-[CakePHP](https://cakephp.org/) の ORM に着想を得ています。関連を持つテーブルのクラス、`contain` での関連の読み込み、リクエストの値を検証しながら Entity にすること、入れ子の保存を、型付きの宣言で Rust に書き直しました。
+[CakePHP](https://cakephp.org/) の ORM に着想を得ています。関連を持つテーブルのクラス、`contain` での関連の読み込み、リクエストの値を検証しながら Entity にすることを、型付きの宣言で Rust に書き直しました。
 
 状態: 0.x。マイナーバージョンの間で API が変わることがあります。
 
@@ -14,7 +14,7 @@
 
 - **読み書きは、必ず Policy を通ります。** `TablePolicy` は、操作をしてよいか（`can`）、どの行を見たり変えたりできるか（`scope`）、どの列を読み書きできるか（`columns`）を決めます。`EntityPolicy` は、行の値を見て、その行を追加・変更・削除してよいかを決めます。`ctx.repo::<R>()` で行う読み書きは、Policy を省けません。省けるのは、`unchecked()` と明示して作ったハンドル（シードやバッチ用）だけです。
 - **キー。** 主キーは `i64`・`Uuid`・`String` のどれかの1列です。外部キーとその参照先（`binding_key` を含む）には同じ型を使います。文字列のキーは完全一致で比べるので、`Registry::verify_keys` で、キーの列が同じ比べ方をするかを接続ごとに検査します（MySQL では、照合順序が `utf8mb4_0900_bin` の `VARCHAR`）。SQLite で文字列キーを使う場合は、cakedome の `sqlite` feature を有効にし、列と主キー・一意索引の該当列に組み込みの `BINARY` を使います。
-- **型付きの関連。** `BelongsToOf`・`HasManyOf`・`HasOneOf`・`ManyToManyOf` を、型付きの列で定数として宣言します。外部キーを間違えるとコンパイルが通りません。関連ごとに `IN` の1回のクエリで読み（`load`・`contain`）、関連をまたいで絞り込み、入れ子の行を保存します（`save_with`・`link`・`unlink`）。
+- **型付きの関連。** `BelongsToOf`・`HasManyOf`・`HasOneOf`・`ManyToManyOf` を、型付きの列で定数として宣言します。外部キーを間違えるとコンパイルが通りません。関連ごとに `IN` の1回のクエリで読み（`load`・`contain`）、関連をまたいで絞り込みます。行を保存しても関連には書き込みません。関連の操作は、アプリが1つずつ呼びます（`has_many(..).append`・`belongs_to_many(..).sync`、まとめるときは `edit_relations`）。
 - **テーブルの扱い方。** 論理削除・有効フラグを持つマスタ・物理削除を、アプリのテーブルの規則で決めます。作成日時と更新日時は cakedome が入れます。
 - **JSON の入出力。** リクエストの値を ActiveModel にし、検証のエラーをコードと値（`required`、`max_length {max}` など）で返します。行は、Policy で読める列だけの JSON にします。既定の文言は英語で、表を渡せば訳せます。
 - **フックと observer。** `before_find`・`before_save`・`after_save`・確定の後のフックと、すべての変更で呼ぶ observer。
@@ -27,7 +27,7 @@ cakedome がすること:
 
 - すべての読み書きで Policy を呼びます。`TablePolicy` の答えは、1つの `Context` の中で使い回します。
 - SeaORM で行を読み書きします。論理削除、作成・更新日時、楽観ロック、トランザクション（入れ子は savepoint）、確定の後のフックを扱います。
-- 関連を読み、関連をまたいで絞り込み、保存します。入れ子の保存と、親を消したときの子の削除も含みます。
+- 関連を読み、関連をまたいで絞り込みます。アプリが選んだ関連の操作を、所属・権限・競合を確かめながら行います。子や中間行が残る親の削除は `Restricted` で断ります。先に外すには `begin_delete` を使います。
 - リクエストの値を ActiveModel にし（型・長さの確かめ、一意・参照先の確かめ）、行を JSON にします。
 - 起動のときに登録を確かめます。列と Rust の型、関連のキー、既定の `contain` の道のり。
 

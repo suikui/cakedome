@@ -9,7 +9,7 @@ use cakedome::defaults::{DynamicDefault, RefBy};
 use cakedome::layer::{self, ContainTree, JsonFor};
 use cakedome::patch::Patching;
 use cakedome::policy::{Action, BasicIdentity, EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig, SaveStrategy};
+use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
@@ -251,8 +251,7 @@ impl OrdersRepo {
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
-    )
-    .save(SaveStrategy::Replace);
+    );
 }
 
 impl Repo for OrdersRepo {

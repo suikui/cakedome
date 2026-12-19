@@ -3,9 +3,7 @@
 
 pub use sea_orm::prelude::async_trait::async_trait;
 
-pub use crate::association::{
-    BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, SaveStrategy, SortOrder,
-};
+pub use crate::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, SortOrder};
 pub use crate::context::{Context, Transaction};
 pub use crate::key::{Key, RowId};
 pub use crate::marshal::FieldErrors;

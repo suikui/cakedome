@@ -1,4 +1,5 @@
-//! What `unchecked`, `before_save` and `cascade_callbacks(false)` skip, and what they keep.
+//! What `unchecked` and `before_save` skip, and what they keep; and that deleting the children with
+//! their parent goes through the child Repo.
 
 use cakedome::Context;
 use cakedome::association::HasManyOf;
@@ -288,8 +289,7 @@ impl EntityPolicy for Items {
 struct OrdersRepo;
 
 impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, Items> =
-        HasManyOf::new("items", order_items::Column::OrderId).dependent(true);
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
 impl Repo for OrdersRepo {
@@ -302,25 +302,6 @@ impl Repo for OrdersRepo {
 
 impl TablePolicy for OrdersRepo {}
 impl EntityPolicy for OrdersRepo {}
-
-struct BulkOrdersRepo;
-
-impl BulkOrdersRepo {
-    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId)
-        .dependent(true)
-        .cascade_callbacks(false);
-}
-
-impl Repo for BulkOrdersRepo {
-    type Entity = orders::Entity;
-
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
-    }
-}
-
-impl TablePolicy for BulkOrdersRepo {}
-impl EntityPolicy for BulkOrdersRepo {}
 
 /// Logs the table of every change it sees.
 struct Tables {
@@ -425,35 +406,14 @@ async fn active(db: &DatabaseConnection, order: i64, items: &[i64]) -> (bool, Ve
     (order, out)
 }
 
-#[tokio::test]
-async fn bulk_dependent_deletes_skip_the_child_policy_hooks_and_observers() {
-    for (names, refuse_can) in [
-        (&["a", "b"][..], true),
-        (&["a", "hidden"][..], false),
-        (&["a", "locked"][..], false),
-    ] {
-        let db = db().await;
-        let (order, items) = insert_order(&db, names).await;
-        let s = setup(&db, BulkOrdersRepo, refuse_can);
-
-        s.ctx
-            .repo::<BulkOrdersRepo>()
-            .delete(order.id)
-            .await
-            .unwrap_or_else(|e| panic!("{names:?}: {e:?}"));
-
-        assert_eq!(
-            active(&db, order.id, &items).await,
-            (false, vec![false, false]),
-            "{names:?}"
-        );
-        assert!(s.hooks.take().is_empty(), "{names:?}: no child hooks");
-        assert_eq!(s.changes.take(), ["orders:delete"], "{names:?}");
-    }
+async fn delete_with_items(ctx: &Context, order: i64) -> Result<(), RepoError> {
+    let mut deletion = ctx.repo::<OrdersRepo>().begin_delete(order).await?;
+    deletion.has_many(OrdersRepo::ITEMS).delete_all().await?;
+    deletion.finish().await
 }
 
 #[tokio::test]
-async fn row_by_row_dependent_deletes_stop_at_the_child_policy() {
+async fn deleting_the_children_with_the_parent_stops_at_the_child_policy() {
     for (names, refuse_can) in [
         (&["a", "b"][..], true),
         (&["a", "hidden"][..], false),
@@ -463,7 +423,7 @@ async fn row_by_row_dependent_deletes_stop_at_the_child_policy() {
         let (order, items) = insert_order(&db, names).await;
         let s = setup(&db, OrdersRepo, refuse_can);
 
-        let deleted = s.ctx.repo::<OrdersRepo>().delete(order.id).await;
+        let deleted = delete_with_items(&s.ctx, order.id).await;
 
         assert!(deleted.is_err(), "{names:?}: {deleted:?}");
         assert_eq!(
@@ -475,12 +435,12 @@ async fn row_by_row_dependent_deletes_stop_at_the_child_policy() {
 }
 
 #[tokio::test]
-async fn row_by_row_dependent_deletes_run_the_child_hooks_and_observers() {
+async fn deleting_the_children_with_the_parent_runs_the_child_hooks_and_observers() {
     let db = db().await;
     let (order, items) = insert_order(&db, &["a", "b"]).await;
     let s = setup(&db, OrdersRepo, false);
 
-    s.ctx.repo::<OrdersRepo>().delete(order.id).await.unwrap();
+    delete_with_items(&s.ctx, order.id).await.unwrap();
 
     assert_eq!(
         active(&db, order.id, &items).await,

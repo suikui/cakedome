@@ -1,30 +1,23 @@
+use super::primary_column;
 use crate::repo::GuardedRepo;
 use std::any::Any;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::sea_query::ValueType;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic, ModelTrait, Order,
-};
-use serde_json::Value as Json;
+use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
 
 use super::reference::{selectable, selectable_by};
 use super::typed::{order_names, require_id_key};
 use super::util::{can_contain, can_view, own_column, target_subquery_of};
-use super::util::{handle_of, primary_column};
 use super::{
-    Association, AssociationType, BelongsToOf, Cardinality, NestedScope, PreparedChildren,
-    PreparedParent, RelationInfo, RelationInput, RelationKind, check_binding_key_type,
-    check_key_type, prepare_parent_fn, require_target,
+    Association, AssociationType, BelongsToOf, Cardinality, RelationInfo, RelationKind,
+    check_binding_key_type, check_key_type, require_target,
 };
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
-use crate::marshal::FieldErrors;
 use crate::meta::column_named;
-use crate::patch::{PatchError, prepare_parent};
 use crate::policy::resolve;
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoEntity, RepoError, SaveSource, typed_contain};
+use crate::repo::{Repo, RepoError, typed_contain};
 
 /// Whether the viewer may read the foreign key column of `S` in every row: it exists, is not
 /// `hidden`, the column Policy lets it be read and sets no `read_where` on it.
@@ -87,12 +80,9 @@ where
             binding_key: Association::binding_key(self),
             target_binding_key: None,
             label: None,
-            save: None,
             filtered: false,
             finder: self.finder.is_some(),
             sort: Vec::new(),
-            dependent: false,
-            cascade_callbacks: true,
         }
     }
 
@@ -136,35 +126,6 @@ where
 
     fn as_any(&self) -> &dyn Any {
         self
-    }
-
-    fn read_input(
-        &self,
-        _ctx: &Context,
-        value: &Json,
-        _errors: &mut FieldErrors,
-        scope: &NestedScope,
-    ) -> Result<RelationInput, PatchError> {
-        if !self.save {
-            return Ok(RelationInput::Ignored);
-        }
-        if value.is_null() {
-            return Ok(RelationInput::ReadOnly);
-        }
-        let row = value
-            .as_object()
-            .cloned()
-            .ok_or_else(|| PatchError::BadRequest(format!("{} is not an object", self.name)))?;
-        let (name, column) = (self.name, self.foreign_key.as_str());
-        let binding = Association::binding_key(self);
-        let scope = scope.clone();
-        Ok(RelationInput::WriteParent(prepare_parent_fn(
-            move |ctx: &Context| {
-                Box::pin(async move {
-                    prepare_parent::<T>(ctx, name, column, binding, &row, scope).await
-                })
-            },
-        )))
     }
 
     async fn check_exists(&self, ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
@@ -211,64 +172,4 @@ async fn matching<S: GuardedRepo, T: GuardedRepo, K: RowKey>(
     let sub = target_subquery_of::<T>(ctx, unchecked, column, condition).await?;
     let foreign_key = own_column::<S>(association.foreign_key.as_str())?;
     Ok(Condition::all().add(foreign_key.in_subquery(sub)))
-}
-
-pub(crate) struct ParentRow<T: GuardedRepo> {
-    pub(crate) source: SaveSource,
-    pub(crate) name: &'static str,
-    pub(crate) foreign_key: &'static str,
-    pub(crate) binding_key: Option<&'static str>,
-    pub(crate) am: <T::Entity as EntityTrait>::ActiveModel,
-    pub(crate) parents: Vec<Box<dyn PreparedParent>>,
-    /// Written after the target row.
-    pub(crate) prepared: Vec<Box<dyn PreparedChildren>>,
-}
-
-#[async_trait]
-impl<T, E> PreparedParent for ParentRow<T>
-where
-    T: GuardedRepo<Entity = E>,
-    E: RepoEntity,
-{
-    fn foreign_key(&self) -> &'static str {
-        self.foreign_key
-    }
-
-    async fn write(
-        self: Box<Self>,
-        ctx: &Context,
-        unchecked: bool,
-        errors: &mut FieldErrors,
-    ) -> Result<Option<sea_orm::Value>, RepoError> {
-        let ParentRow {
-            source,
-            name,
-            binding_key,
-            am,
-            parents,
-            prepared,
-            ..
-        } = *self;
-        let adding = matches!(am.get(primary_column::<T>()), sea_orm::ActiveValue::NotSet);
-        match handle_of::<T>(ctx, unchecked)
-            .save_associated(am, None, parents, prepared, adding, source)
-            .await
-        {
-            Ok(model) => {
-                if let Some(binding) = binding_key {
-                    let column = column_named::<E>(binding)
-                        .ok_or_else(|| DbErr::Custom(format!("column {binding} does not exist")))?;
-                    return Ok(Some(model.get(column)));
-                }
-                let key = <Key<T> as ValueType>::try_from(model.get(primary_column::<T>()))
-                    .map_err(|_| DbErr::Custom("cannot read the primary key".to_string()))?;
-                Ok(Some(sea_orm::Value::from(&key.into_row_id())))
-            }
-            Err(RepoError::Validation(e)) => {
-                errors.merge_prefixed(name, e);
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
-    }
 }

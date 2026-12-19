@@ -3,13 +3,11 @@
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
 use cakedome::key::Key;
-use cakedome::patch::{PatchError, PatchOptions, Patching};
-use cakedome::registry::{Registry, RepoConfig, SaveStrategy};
-use cakedome::repo::{DefaultRepo, GuardedRepo, Repo, RepoError};
+use cakedome::patch::{PatchError, Patching};
+use cakedome::registry::{Registry, RepoConfig};
+use cakedome::repo::{DefaultRepo, GuardedRepo, Repo};
 use sea_orm::prelude::Decimal;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
-};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{Value, json};
 
 use crate::common::registry;
@@ -24,8 +22,7 @@ struct OrdersRepo;
 impl OrdersRepo {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const ITEMS: HasManyOf<Self, Items> =
-        HasManyOf::new("items", order_items::Column::OrderId).save(SaveStrategy::Replace);
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
 impl Repo for OrdersRepo {
@@ -70,66 +67,6 @@ async fn insert_order(db: &DatabaseConnection, customer_id: i64, title: &str) ->
     .unwrap()
 }
 
-async fn items_of(db: &DatabaseConnection, order_id: i64) -> Vec<(String, i32)> {
-    order_items::Entity::find()
-        .filter(order_items::Column::OrderId.eq(order_id))
-        .order_by_asc(order_items::Column::Id)
-        .all(db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|i| (i.name, i.seq))
-        .collect()
-}
-
-#[tokio::test]
-async fn patch_and_save_patch_write_the_parent_and_its_children() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let repo = ctx.repo::<OrdersRepo>();
-
-    let p = repo
-        .patch(
-            None,
-            &json!({"data": {"customer_id": c.id, "title": "o",
-                             "items": [{"name": "A"}, {"name": "B"}]}}),
-        )
-        .await
-        .unwrap();
-    let saved = repo.save_patch(p).await.unwrap();
-
-    assert_eq!(saved.title, "o");
-    assert_eq!(
-        items_of(&db, saved.id).await,
-        [("A".to_string(), 1), ("B".to_string(), 2)]
-    );
-}
-
-#[tokio::test]
-async fn patch_returns_first_stage_errors_of_child_rows_at_their_place() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-
-    let res = ctx
-        .repo::<OrdersRepo>()
-        .patch(
-            None,
-            &json!({"data": {"customer_id": c.id, "title": "o",
-                             "items": [{"name": "A"}, {}]}}),
-        )
-        .await;
-
-    match res {
-        Err(PatchError::Invalid(errors)) => {
-            let codes: Vec<&str> = errors.0["items.1.name"].iter().map(|e| e.code).collect();
-            assert_eq!(codes, ["required"], "{errors:?}");
-        }
-        other => panic!("expected Invalid: {:?}", other.err()),
-    }
-}
-
 #[tokio::test]
 async fn patch_rejects_a_body_whose_data_is_not_an_object() {
     let db = db().await;
@@ -162,7 +99,7 @@ async fn save_patch_returns_the_current_row_with_default_contain_on_conflict() {
         modified: Set(past()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let repo = ctx.repo::<OrdersRepo>();
@@ -187,27 +124,6 @@ async fn save_patch_returns_the_current_row_with_default_contain_on_conflict() {
         }
         other => panic!("expected Conflict: {:?}", other.err()),
     }
-}
-
-#[tokio::test]
-async fn patch_with_an_unregistered_association_is_a_code_error() {
-    let db = db().await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-
-    let res = ctx
-        .repo::<OrdersRepo>()
-        .patch_with(
-            None,
-            &json!({"data": {"title": "o"}}),
-            PatchOptions::default().associated(["nothing"]),
-        )
-        .await;
-
-    assert!(
-        matches!(res, Err(PatchError::Repo(RepoError::Db(_)))),
-        "{:?}",
-        res.err()
-    );
 }
 
 #[tokio::test]
@@ -421,7 +337,7 @@ async fn a_table_without_a_modified_column_is_updated_without_the_lock() {
         message: Set("a".to_string()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let mut r = registry();
@@ -442,7 +358,7 @@ async fn a_table_without_a_modified_column_ignores_modified_in_the_body() {
         message: Set("a".to_string()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let mut r = registry();

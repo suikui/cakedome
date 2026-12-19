@@ -6,8 +6,8 @@ use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{Action, EntityPolicy, TablePolicy};
-use cakedome::registry::{RepoConfig, SaveStrategy};
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::registry::RepoConfig;
+use cakedome::repo::{Child, DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Values;
@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past, raw_customer};
+use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
 
 /// Hides customers named `hidden_*`, recording each operation. `OnlyName` narrows to that name.
 struct Hiding {
@@ -231,8 +231,7 @@ struct BfOrders;
 impl BfOrders {
     const CUSTOMER: BelongsToOf<Self, BfCustomers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const ITEMS: HasManyOf<Self, BfItems> =
-        HasManyOf::new("items", order_items::Column::OrderId).dependent(true);
+    const ITEMS: HasManyOf<Self, BfItems> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
 impl Repo for BfOrders {
@@ -569,47 +568,23 @@ async fn the_unique_check_ignores_before_find() {
     }
 }
 
-#[tokio::test]
-async fn dependent_delete_ignores_the_child_before_find() {
-    let db = db().await;
-    let c = insert_customer(&db, "a", true).await;
-    let o = bf_order(&db, c.id, "1").await;
-    let shown = bf_item(&db, o.id, "a").await;
-    let hidden = bf_item(&db, o.id, "x_hidden").await;
-    let (ctx, _) = bf_context(&db);
-
-    let deleted = ctx.repo::<BfOrders>().delete(o.id).await;
-
-    assert!(deleted.is_ok(), "{deleted:?}");
-    for id in [shown.id, hidden.id] {
-        let row = order_items::Entity::find_by_id(id)
-            .one(&db)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!row.is_active, "item {id} is deleted too");
-    }
-}
-
 // ---- options on the handle that writes with associations ----
 
 /// Passed by the caller to narrow orders to one title.
 struct OnlyTitle(&'static str);
 
-type OptLinks = DefaultRepo<setting_order_tags::Entity>;
+type OptLinks = crate::relation_edit::OrderTags;
 type OptTags = DefaultRepo<master_tags::Entity>;
 
 struct OptOrders;
 
 impl OptOrders {
-    const ITEMS: HasManyOf<Self, OptItems> =
-        HasManyOf::new("items", order_items::Column::OrderId).save(SaveStrategy::Replace);
+    const ITEMS: HasManyOf<Self, OptItems> = HasManyOf::new("items", order_items::Column::OrderId);
     const TAGS: ManyToManyOf<Self, OptLinks, OptTags> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
-    )
-    .save(SaveStrategy::Replace);
+    );
 }
 
 #[async_trait]
@@ -665,7 +640,7 @@ fn opt_context(db: &DatabaseConnection) -> Context {
     let mut r = registry();
     r.add(OptOrders);
     r.add(OptItems);
-    r.add(OptLinks::new());
+    r.add(crate::relation_edit::OrderTags);
     r.add(OptTags::new());
     r.verify();
     context(
@@ -718,82 +693,6 @@ fn new_opt_item(name: &str) -> order_items::ActiveModel {
 }
 
 #[tokio::test]
-async fn save_with_reads_the_parent_with_the_handle_options() {
-    let db = db().await;
-    let apple = insert_customer(&db, "apple", true).await;
-    let (ctx, _) = hiding(&db);
-    let rename = |name: &str| customers::ActiveModel {
-        id: Unchanged(apple.id),
-        name: Set(name.to_string()),
-        ..Default::default()
-    };
-
-    let refused = ctx
-        .repo::<Hiding>()
-        .option(OnlyName("banana"))
-        .save_with(rename("x"))
-        .save()
-        .await;
-    let kept = raw_customer(&db, apple.id).await.unwrap().name;
-    let saved = ctx
-        .repo::<Hiding>()
-        .option(OnlyName("apple"))
-        .save_with(rename("y"))
-        .save()
-        .await;
-
-    assert!(matches!(refused, Err(RepoError::NotFound)), "{refused:?}");
-    assert_eq!(kept, "apple");
-    assert_eq!(saved.unwrap().name, "y");
-}
-
-#[tokio::test]
-async fn link_unlink_and_replace_read_the_parent_with_the_handle_options() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let o = bf_order(&db, c.id, "mine").await;
-    let a = bf_item(&db, o.id, "a").await;
-    let tag = insert_tag(&db, "t", true).await;
-    let ctx = opt_context(&db);
-    let other = ctx.repo::<OptOrders>().option(OnlyTitle("other"));
-    let mine = ctx.repo::<OptOrders>().option(OnlyTitle("mine"));
-
-    let refused = [
-        other
-            .link(OptOrders::ITEMS, &o, vec![new_opt_item("b")])
-            .await,
-        other.unlink(OptOrders::ITEMS, &o, vec![a.id]).await,
-        other.replace(OptOrders::ITEMS, &o, vec![]).await,
-        other.replace_links(OptOrders::TAGS, &o, vec![tag.id]).await,
-    ];
-    let untouched = (
-        active_item_names(&db, o.id).await,
-        link_count(&db, o.id).await,
-    );
-
-    mine.link(OptOrders::ITEMS, &o, vec![new_opt_item("b")])
-        .await
-        .unwrap();
-    let linked = active_item_names(&db, o.id).await;
-    mine.unlink(OptOrders::ITEMS, &o, vec![a.id]).await.unwrap();
-    let unlinked = active_item_names(&db, o.id).await;
-    mine.replace(OptOrders::ITEMS, &o, vec![]).await.unwrap();
-    let replaced = active_item_names(&db, o.id).await;
-    mine.replace_links(OptOrders::TAGS, &o, vec![tag.id])
-        .await
-        .unwrap();
-
-    for res in &refused {
-        assert!(matches!(res, Err(RepoError::NotFound)), "{refused:?}");
-    }
-    assert_eq!(untouched, (vec!["a".to_string()], 0));
-    assert_eq!(linked, ["a", "b"]);
-    assert_eq!(unlinked, ["b"]);
-    assert!(replaced.is_empty(), "{replaced:?}");
-    assert_eq!(link_count(&db, o.id).await, 1);
-}
-
-#[tokio::test]
 async fn save_patch_reads_the_row_with_the_handle_options() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
@@ -820,45 +719,123 @@ async fn save_patch_reads_the_row_with_the_handle_options() {
 
 // The original title matches before the update. Adding an item must not cause
 // a second lookup of the renamed order with the old title filter.
-#[tokio::test]
-async fn save_with_can_change_the_filtered_title_and_add_an_item() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let o = bf_order(&db, c.id, "mine").await;
-    let ctx = opt_context(&db);
 
-    let saved = ctx
-        .repo::<OptOrders>()
-        .option(OnlyTitle("mine"))
-        .save_with(orders::ActiveModel {
-            id: Unchanged(o.id),
-            title: Set("renamed".to_string()),
-            ..Default::default()
-        })
-        .replace(OptOrders::ITEMS, vec![new_opt_item("new")])
-        .save()
+#[tokio::test]
+async fn a_direct_delete_is_restricted_and_deleting_the_children_stops_at_a_hidden_one() {
+    let db = db().await;
+    let c = insert_customer(&db, "a", true).await;
+    let o = bf_order(&db, c.id, "1").await;
+    let shown = bf_item(&db, o.id, "a").await;
+    let hidden = bf_item(&db, o.id, "x_hidden").await;
+    let plain = bf_order(&db, c.id, "2").await;
+    let only_shown = bf_item(&db, plain.id, "b").await;
+    let (ctx, _) = bf_context(&db);
+    let is_active = async |id: i64| {
+        order_items::Entity::find_by_id(id)
+            .one(&*db)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_active
+    };
+    let orders = ctx.repo::<BfOrders>();
+
+    let deleted = orders.delete(o.id).await;
+    let mut deletion = orders.begin_delete(o.id).await.unwrap();
+    let cleared = deletion.has_many(BfOrders::ITEMS).delete_all().await;
+    drop(deletion);
+
+    assert!(
+        matches!(&deleted, Err(RepoError::Restricted(name)) if name == "items"),
+        "{deleted:?}"
+    );
+    assert!(matches!(cleared, Err(RepoError::Forbidden)), "{cleared:?}");
+    for id in [shown.id, hidden.id] {
+        assert!(is_active(id).await, "item {id} is kept");
+    }
+
+    let mut deletion = orders.begin_delete(plain.id).await.unwrap();
+    deletion
+        .has_many(BfOrders::ITEMS)
+        .delete_all()
         .await
         .unwrap();
-
-    assert_eq!(saved.title, "renamed");
-    assert_eq!(order_title(&db, o.id).await, "renamed");
-    assert_eq!(active_item_names(&db, o.id).await, ["new"]);
+    deletion.finish().await.unwrap();
+    assert!(!is_active(only_shown.id).await);
 }
 
 #[tokio::test]
-async fn save_patch_can_change_the_filtered_title_and_add_an_item() {
+async fn association_operations_read_the_parent_with_the_handle_options() {
+    let db = db().await;
+    let c = insert_customer(&db, "c", true).await;
+    let o = bf_order(&db, c.id, "mine").await;
+    let a = bf_item(&db, o.id, "a").await;
+    let tag = insert_tag(&db, "t", true).await;
+    let ctx = opt_context(&db);
+    let other = ctx.repo::<OptOrders>().option(OnlyTitle("other"));
+    let mine = ctx.repo::<OptOrders>().option(OnlyTitle("mine"));
+
+    let refused = [
+        other
+            .has_many(OptOrders::ITEMS, o.id)
+            .insert(new_opt_item("b"))
+            .await
+            .map(|_| ()),
+        other.has_many(OptOrders::ITEMS, o.id).delete(a.id).await,
+        other.has_many(OptOrders::ITEMS, o.id).delete_all().await,
+        other
+            .belongs_to_many(OptOrders::TAGS, o.id)
+            .sync(vec![tag.id])
+            .await,
+        other.edit_relations(o.id, None).await.map(|_| ()),
+    ];
+    let untouched = (
+        active_item_names(&db, o.id).await,
+        link_count(&db, o.id).await,
+    );
+
+    let items = mine.has_many(OptOrders::ITEMS, o.id);
+    items.insert(new_opt_item("b")).await.unwrap();
+    let inserted = active_item_names(&db, o.id).await;
+    items.delete(a.id).await.unwrap();
+    let deleted = active_item_names(&db, o.id).await;
+    items.delete_all().await.unwrap();
+    let emptied = active_item_names(&db, o.id).await;
+    mine.belongs_to_many(OptOrders::TAGS, o.id)
+        .sync(vec![tag.id])
+        .await
+        .unwrap();
+
+    for res in &refused {
+        assert!(matches!(res, Err(RepoError::NotFound)), "{refused:?}");
+    }
+    assert_eq!(untouched, (vec!["a".to_string()], 0));
+    assert_eq!(inserted, ["a", "b"]);
+    assert_eq!(deleted, ["b"]);
+    assert!(emptied.is_empty(), "{emptied:?}");
+    assert_eq!(link_count(&db, o.id).await, 1);
+}
+
+#[tokio::test]
+async fn an_edit_can_change_the_filtered_title_and_then_add_an_item() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let o = bf_order(&db, c.id, "mine").await;
     let ctx = opt_context(&db);
     let repo = ctx.repo::<OptOrders>().option(OnlyTitle("mine"));
-    let body = json!({
-        "data": {"title": "renamed", "items": [{"name": "new"}]},
-        "modified": o.modified.to_rfc3339(),
-    });
 
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
+    let mut edit = repo.edit_relations(o.id, None).await.unwrap();
+    edit.update(orders::ActiveModel {
+        title: Set("renamed".to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    edit.has_many(OptOrders::ITEMS)
+        .insert(new_opt_item("new"))
+        .await
+        .unwrap();
+    let saved = edit.finish().await.unwrap();
 
     assert_eq!(saved.title, "renamed");
     assert_eq!(order_title(&db, o.id).await, "renamed");
@@ -873,27 +850,22 @@ async fn the_parent_options_do_not_reach_the_children() {
     let a = bf_item(&db, o.id, "a").await;
     let ctx = opt_context(&db);
 
-    let saved = ctx
+    let appended = ctx
         .repo::<OptOrders>()
         .option(OnlyTitle("mine"))
-        .save_with(orders::ActiveModel {
-            id: Unchanged(o.id),
-            ..Default::default()
-        })
-        .replace(
-            OptOrders::ITEMS,
-            vec![
+        .has_many(OptOrders::ITEMS, o.id)
+        .append(vec![
+            Child::Update(
+                a.id,
                 order_items::ActiveModel {
-                    id: Unchanged(a.id),
                     name: Set("a2".to_string()),
                     ..Default::default()
                 },
-                new_opt_item("b"),
-            ],
-        )
-        .save()
+            ),
+            Child::Insert(new_opt_item("b")),
+        ])
         .await;
 
-    assert!(saved.is_ok(), "{saved:?}");
+    assert!(appended.is_ok(), "{appended:?}");
     assert_eq!(active_item_names(&db, o.id).await, ["a2", "b"]);
 }

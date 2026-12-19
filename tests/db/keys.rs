@@ -39,6 +39,34 @@ async fn uuid_key_is_made_as_v7_and_read_back() {
 }
 
 #[tokio::test]
+async fn update_finds_a_uuid_key_and_rejects_another() {
+    let db = db().await;
+    let ctx = context(&db, identity(ALL), keys_registry());
+    let repo = ctx.repo::<Documents>();
+    let title = |t: &str| documents::ActiveModel {
+        title: Set(t.to_string()),
+        ..Default::default()
+    };
+    let saved = repo.save(title("before")).await.unwrap();
+
+    let updated = repo.update(saved.id, title("after")).await.unwrap();
+    assert_eq!((updated.id, updated.title.as_str()), (saved.id, "after"));
+    assert!(matches!(
+        repo.update(uuid::Uuid::now_v7(), title("missing")).await,
+        Err(RepoError::NotFound)
+    ));
+    let other = documents::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        ..title("other")
+    };
+    assert!(matches!(
+        repo.update(saved.id, other).await,
+        Err(RepoError::ManagedColumn(c)) if c == "id"
+    ));
+    assert_eq!(repo.get(saved.id).await.unwrap(), updated);
+}
+
+#[tokio::test]
 async fn assigned_key_is_inserted_and_a_second_insert_is_unique_error() {
     let db = db().await;
     let ctx = context(&db, identity(ALL), keys_registry());

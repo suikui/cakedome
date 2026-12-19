@@ -55,7 +55,7 @@ columns into a `TableSpec`:
 | `lifecycle` | `SoftDelete` (delete sets the active flag to false), `Activatable` (rows are deactivated, never deleted) or `HardDelete` |
 | `active_column` | The active flag; required unless `HardDelete` |
 | `created_column`, `modified_column` | Timestamps cakedome sets; `modified` is also used by optimistic locking |
-| `order_column` | An `i32` column that keeps the order of children and join rows |
+| `order_column` | An `i32` column that keeps the order of children and join rows, written by `reorder` |
 | `defaults` | Defaults for omitted columns on an add |
 | `uniques` | Column groups checked for uniqueness before saving |
 | `warn_duplicates` | Column groups that raise a Warning when duplicated |
@@ -98,7 +98,6 @@ Each entity has a Repo: configuration, validation and hooks (`impl Repo`) and ac
 ```rust
 type CustomersRepo = DefaultRepo<customers::Entity>;
 type OrderItemsRepo = DefaultRepo<order_items::Entity>;
-type OrderTagsRepo = DefaultRepo<setting_order_tags::Entity>;
 type TagsRepo = DefaultRepo<master_tags::Entity>;
 
 pub struct OrdersRepo;
@@ -107,15 +106,12 @@ impl OrdersRepo {
     pub const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
     pub const ITEMS: HasManyOf<Self, OrderItemsRepo> =
-        HasManyOf::new("items", order_items::Column::OrderId)
-            .save(SaveStrategy::Replace)
-            .dependent(true);
+        HasManyOf::new("items", order_items::Column::OrderId);
     pub const TAGS: ManyToManyOf<Self, OrderTagsRepo, TagsRepo> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
-    )
-    .save(SaveStrategy::Replace);
+    );
 }
 
 #[async_trait]
@@ -150,24 +146,49 @@ impl Repo for OrdersRepo {
         Ok(())
     }
 }
+
+pub struct OrderTagsRepo;
+
+#[async_trait]
+impl Repo for OrderTagsRepo {
+    type Entity = setting_order_tags::Entity;
+
+    // `attach` and `sync` set only the two foreign keys; a new pair goes last until `reorder`.
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        am: &mut setting_order_tags::ActiveModel,
+        mode: WriteMode,
+        _before: Option<&setting_order_tags::Model>,
+    ) -> Result<(), RepoError> {
+        if mode == WriteMode::Add && am.seq.is_not_set() {
+            am.seq = Set(i32::MAX);
+        }
+        Ok(())
+    }
+}
+
+impl TablePolicy for OrderTagsRepo {}
+impl EntityPolicy for OrderTagsRepo {}
 ```
 
 Associations are constants on the Repo, so foreign keys are typed columns:
 
 | Declaration | The foreign key is on | Options |
 |---|---|---|
-| `BelongsToOf<S, T>` | `S` (this entity) | `binding_key`, `save`, `finder` |
-| `HasManyOf<S, T>` | `T` (the children) | `save(strategy)`, `dependent`, `cascade_callbacks`, `filter`, `sort`, `label`, `binding_key`, `finder` |
-| `HasOneOf<S, T>` | `T` (the child) | `save()`, `dependent`, `cascade_callbacks`, `filter`, `label`, `binding_key`, `finder` |
-| `ManyToManyOf<S, J, T>` | `J` (the join table) | `save(strategy)`, `dependent`, `cascade_callbacks`, `filter`, `sort`, `label`, `binding_key`, `finder` |
+| `BelongsToOf<S, T>` | `S` (this entity) | `binding_key`, `finder` |
+| `HasManyOf<S, T>` | `T` (the children) | `filter`, `sort`, `label`, `binding_key`, `finder` |
+| `HasOneOf<S, T>` | `T` (the child) | `filter`, `label`, `binding_key`, `finder` |
+| `ManyToManyOf<S, J, T>` | `J` (the join table) | `filter`, `sort`, `label`, `binding_key`, `target_binding_key`, `finder` |
 
-`SaveStrategy::Replace` makes the sent children the full set (others are dropped and the order
-column, if any, is renumbered); `Append` only adds and updates. `dependent(true)` deletes the children with
-the parent.
+A declaration says how the tables are joined and how the rows are read; it holds no save or delete
+setting. Saving a row never writes its associations: the application calls each association
+operation explicitly ([section 7](#7-writing)).
 
-`Replace` drops the missing children before it saves the sent ones. If children of one list refer
-to each other with a foreign key, first save the list without the reference to the child you want
-to drop, then save it without that child.
+`filter` and `finder` narrow the rows read and make a hasMany, hasOne or many-to-many declaration
+read-only: an operation through it returns a `Db` error before writing. To write, use a
+declaration without them, such as `items` next to a filtered `bulk_items`. `sort` and `label` do
+not restrict writes, and `sort` never writes the order column.
 
 Other settings in `initialize`:
 
@@ -260,7 +281,7 @@ Build the registry once at startup:
 let mut registry = Registry::new(AppRules, &[("orders", "Order")], &[("title", "Title")]);
 registry.add(CustomersRepo::new());
 registry.add(OrderItemsRepo::new());
-registry.add(OrderTagsRepo::new());
+registry.add(OrderTagsRepo);
 registry.add(TagsRepo::new());
 registry.add(OrdersRepo);
 registry.add(NotesRepo);
@@ -346,19 +367,60 @@ Use `insert(am)` for a new row, including one with a caller-supplied key. Use
 supply the same key. A different key returns `ManagedColumn`. A missing or out-of-scope
 row returns `NotFound`.
 
-Children and links in one call:
+Associations: `save` writes only the row itself. Children, join rows and the parent's belongsTo
+foreign key are written by operations the application calls, one at a time or several in one
+edit:
 
 ```rust
-let item = order_items::ActiveModel { name: Set("Pen".into()), ..Default::default() };
-let order = orders
-    .save_with(order.into_active_model())
-    .replace(OrdersRepo::ITEMS, vec![item])
-    .replace_links(OrdersRepo::TAGS, vec![tag.id])
-    .save()
+use cakedome::repo::Child;
+
+let item = order_items::ActiveModel {
+    name: Set("Pen".into()),
+    seq: Set(1),
+    ..Default::default()
+};
+let mut edit = orders.edit_relations(order.id, Some(order.modified)).await?;
+let ids = edit
+    .has_many(OrdersRepo::ITEMS)
+    .append(vec![Child::Insert(item)])
     .await?;
-orders.link(OrdersRepo::TAGS, &order, vec![tag.id]).await?;
-orders.unlink(OrdersRepo::TAGS, &order, vec![tag.id]).await?;
+edit.belongs_to_many(OrdersRepo::TAGS).sync(vec![tag.id]).await?;
+edit.has_many(OrdersRepo::ITEMS).reorder(ids).await?;
+let order = edit.finish().await?;
+
+let tags = orders.belongs_to_many(OrdersRepo::TAGS, order.id);
+tags.detach(vec![tag.id]).await?;
+tags.attach(vec![tag.id]).await?;
 ```
+
+| Kind | Handle | Operations |
+|---|---|---|
+| belongsTo | `belongs_to(A, id)` | `select(target)`, `clear()` |
+| hasOne | `has_one(A, id)` | `current()`, `insert(am)`, `update(changes)`, `set(am)`, `delete()`, `nullify()` |
+| hasMany | `has_many(A, id)` | `insert(am)`, `update(id, changes)`, `append(rows)` (`Child::Insert`, `Child::Update`), `delete(id)`, `delete_all()`, `nullify(id)`, `reorder(ids)` |
+| many-to-many | `belongs_to_many(A, id)` | `attach(ids)`, `detach(ids)`, `sync(ids)`, `update_join(target, changes)`, `reorder(targets)` |
+
+- Rows an operation does not name are kept. `append(vec![])` changes nothing, and a child is
+  deleted only by `delete` or `delete_all`. `sync` deletes join rows only; the tags themselves are
+  kept.
+- cakedome sets the child's foreign key and the join row's two keys from the parent; setting them
+  yourself is `ManagedColumn`. A child of another parent is `NotFound`, and a target that cannot be
+  selected is `invalid_ref`.
+- Each child and join row is written through its own Repo, with its Policy, column permissions,
+  validation, hooks and observers. Editing the parent's associations needs Edit on the parent.
+- `nullify` keeps the child and sets its foreign key to NULL. If the column is not nullable, it is
+  a `required` error; the child is not deleted instead.
+- `delete_all`, `sync` and `reorder` need every row of the parent to be visible to the user
+  (`Forbidden` otherwise). `reorder` takes every id exactly once (`duplicate`, `not_found`,
+  `incomplete`) and numbers the order column from 1.
+- A handle such as `orders.has_many(..)` runs each operation in its own transaction;
+  `.if_unmodified(modified)` adds the optimistic lock.
+- `edit_relations(id, Some(modified))` locks the parent and checks `modified` once (`Conflict`).
+  `edit.update(changes)` changes the parent's own columns. `finish` advances the parent's
+  `modified` once when only children or links changed, and commits. If an operation failed,
+  `finish` rolls the whole edit back, and so does dropping the edit without `finish`.
+- `insert_relations(am)` inserts a new parent and returns an edit that adds its first children and
+  links without Edit on the new row.
 
 Transactions and optimistic locking:
 
@@ -413,8 +475,28 @@ Deleting:
 | `delete(id)` | sets the active flag to false | `NotDeletable` | deletes the row |
 | `purge(id)` | deletes the row (also when already deactivated) | deletes the row | deletes the row |
 
-Both check `can(Delete)`, the `scope` and `can_delete`, run the delete hooks, and delete
-`dependent` children (`purge` deletes them physically too).
+Both check `can(Delete)`, the `scope`, `before_find` and `can_delete`, and run the delete hooks.
+They never change children or join rows: while a row of a registered hasMany, hasOne or
+many-to-many still refers to the parent, they fail with `RepoError::Restricted(name)`. A soft
+delete counts the rows that are not soft-deleted, deactivated `Activatable` rows included; a hard
+delete and `purge` count soft-deleted rows too. Rows the user cannot see and rows outside a
+`filter` or `finder` count as well.
+
+To delete a parent with its children, release them first:
+
+```rust
+let mut deletion = orders.begin_delete(order.id).await?;
+deletion.has_many(OrdersRepo::ITEMS).delete_all().await?;
+deletion.belongs_to_many(OrdersRepo::TAGS).detach_all().await?;
+deletion.finish().await?;
+```
+
+`begin_delete` checks the parent's Delete permission (Edit is not needed), locks it and runs its
+`before_delete` once. A deletion can only delete children, set their foreign key to NULL
+(`nullify`) and detach every join row (`detach_all`, also those whose target is soft-deleted or
+missing), each with the permissions of the child or join Repo. `finish` checks the references
+again and deletes the parent. If anything fails, or the deletion is dropped without `finish`, the
+changes to the children are rolled back too. The tags themselves are kept.
 
 ## 8. Saving request data
 
@@ -423,9 +505,8 @@ saves it in one transaction:
 
 ```rust
 let body = json!({
-    "data": {"title": "Third", "items": [{"name": "Ink"}]},
+    "data": {"title": "Third"},
     "modified": current_modified.to_rfc3339(),
-    "associated": ["items"],
 });
 let patch = orders.patch(Some(order.id), &body).await?;
 let saved = orders.save_patch(patch).await?;
@@ -433,28 +514,29 @@ let saved = orders.save_patch(patch).await?;
 
 | Key | Meaning |
 |---|---|
-| `data` | Column values, and association values by name |
+| `data` | Column values of the one row |
 | `modified` | The `modified` value read before editing; required on updates while the optimistic lock is on |
-| `associated` | Association paths to save (`"items"`, `"orders.items"`); defaults to one level |
 | `acceptWarnings` | Warning keys the user has accepted |
+
+`patch` converts one row. An association name in `data` is an `unknown` field error, and a body
+with `associated` is a `BadRequest`. Save the associations with the operations of
+[section 7](#7-writing), after the row or in the same `edit_relations`.
 
 On updates, `save_patch` checks the optimistic lock and permissions, then drops input
 values equal to the current row before running the rules. If the form sends only unchanged
-values and no associations, the rules still run, but there is no UPDATE, change to
-`modified`, or observer notification. If it also sends items, the usual association
-hooks still run. In code, `save` and `save_with` honor an explicit `Set` on the parent
-even when the value is unchanged.
+values, the rules still run, but there is no UPDATE, change to `modified`, or observer
+notification. In code, `save` honors an explicit `Set` even when the value is unchanged.
 
 `PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict { current }`,
 `Warnings(..)`, `BadRequest(..)` or `Repo(RepoError)`. `FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
-**When to reload the parent.** Neither `save_patch` nor `save_with(…).save()` automatically
-reloads the parent after all hooks have run. For example, if an item's `after_save` updates
-the order total in a separate write, the returned order can still carry the old total and
-`modified`. Using that timestamp for the next edit can cause a conflict even without another
-user editing the order.
+**When to reload the parent.** The row returned by `save_patch`, `edit.update` or `finish` is not
+read again after every hook has run. For example, if an item's `after_save` updates the order
+total in a separate write after `edit.update`, the order returned by `finish` can still carry the
+old total and `modified`. Using that timestamp for the next edit can cause a conflict even without
+another user editing the order.
 
 If the application needs the latest values, reload the order after saving with
 `let current = orders.get(saved.id).await?;`. This read uses the usual view permissions and
@@ -473,18 +555,15 @@ If the application needs the latest values, reload the order after saving with
 | `after_save_commit`, `after_delete_commit` | After the outermost transaction commits |
 | `before_delete`, `after_delete` | Around a delete or purge |
 
-**Saving with associations.** In `save_with(…).save()` and `save_patch`, the parent's
-`before_save` runs, then its children are saved (nested rows in the same order), then the
-parent's `after_save`, which can read the saved children in the same transaction. belongsTo
-targets are saved before the parent's `before_save` (CakePHP saves them after the parent's
-`beforeSave`). Changing only associations still runs the parent's `before_save` and `after_save`;
-operations on associations alone, such as `link`, `unlink`, `replace` and `replace_links` on the
-Repo handle, do not.
+**Hooks and association operations.** Saving a row runs only its own hooks. An association
+operation runs the hooks and observers of each child or join row it writes, not the parent's
+`before_save` and `after_save`. When only children or links changed, `finish` advances the
+parent's `modified` like `touch`, without the parent's save hooks and observers. `edit.update`
+and the belongsTo operations write the parent itself and run its hooks. `begin_delete` runs the
+parent's `before_delete` at the start and its `after_delete` at `finish`.
 
-When only associations change, the parent row is written only if its `before_rules` or
-`before_save` sets a column to a value different from the current row; setting the same value
-writes nothing. An update without associations and without a column to write (only the primary
-key) is not written, even if `before_rules` sets a value.
+An update without a column to write (only the primary key) is not written, even if
+`before_rules` sets a value.
 
 Observers run for every entity's saves and deletes, inside the transaction:
 

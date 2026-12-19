@@ -3,10 +3,10 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use sea_orm::sea_query::{IntoCondition, SelectStatement};
+use sea_orm::sea_query::{IntoCondition, LockType, SelectStatement};
 use sea_orm::{
-    ColumnTrait, Condition, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait, Select,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, Order, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Select,
 };
 
 use super::before_find::run_before_find;
@@ -80,6 +80,36 @@ pub struct Find<'c, R: GuardedRepo> {
     pub(super) relation_error: Option<RepoError>,
     /// Set by `Chunks`, whose pages follow the primary key only.
     pub(super) drop_found_orders: bool,
+    pub(super) lock: Option<RowLock>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RowLock {
+    // `SELECT … FOR UPDATE` (SeaORM adds nothing on SQLite).
+    Exclusive,
+    // `shared_lock` of the connection's database.
+    Shared,
+}
+
+impl RowLock {
+    fn on(self, backend: DbBackend) -> Option<LockType> {
+        match self {
+            Self::Exclusive => Some(LockType::Update),
+            Self::Shared => shared_lock(backend),
+        }
+    }
+}
+
+/// The shared row lock for reading a row that another row is about to refer to: as strong as the
+/// database's own foreign key check takes. PostgreSQL's `FOR KEY SHARE` lets updates of the other
+/// columns go on; MySQL has only `FOR SHARE` (sea-query would write `FOR KEY SHARE` there too,
+/// which MySQL does not parse); SQLite has no row lock.
+pub(crate) fn shared_lock(backend: DbBackend) -> Option<LockType> {
+    match backend {
+        DbBackend::Postgres => Some(LockType::KeyShare),
+        DbBackend::MySql => Some(LockType::Share),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -129,6 +159,16 @@ where
     /// Marks this as a read of an association target, so `before_find` gets `primary = false`.
     pub fn for_association(mut self) -> Self {
         self.primary = false;
+        self
+    }
+
+    pub(crate) fn lock_exclusive(mut self) -> Self {
+        self.lock = Some(RowLock::Exclusive);
+        self
+    }
+
+    pub(crate) fn lock_shared(mut self) -> Self {
+        self.lock = Some(RowLock::Shared);
         self
     }
 
@@ -193,7 +233,7 @@ where
     /// Returns the matching rows. Fails with `Forbidden` or `Unauthenticated` without `can(View)`.
     pub async fn all(self) -> Result<Vec<E::Model>, RepoError> {
         let ctx = self.ctx;
-        let (limit, offset) = (self.limit, self.offset);
+        let (limit, offset, lock) = (self.limit, self.offset, self.lock);
         let (mut select, orders) = self.select().await?;
         for (column, order) in orders {
             select = select.order_by(column, order);
@@ -204,7 +244,11 @@ where
         if let Some(offset) = offset {
             select = select.offset(offset);
         }
-        Ok(select.all(ctx.repo_conn().await?.db()).await?)
+        let conn = ctx.repo_conn().await?;
+        if let Some(lock) = lock.and_then(|lock| lock.on(conn.db().get_database_backend())) {
+            select = select.lock(lock);
+        }
+        Ok(select.all(conn.db()).await?)
     }
 
     /// Reads with `association` contained. Set conditions, ordering and limits before this.
@@ -239,6 +283,7 @@ where
             aggregated: self.aggregated.clone(),
             relation_error: None,
             drop_found_orders: self.drop_found_orders,
+            lock: self.lock,
         }
     }
 

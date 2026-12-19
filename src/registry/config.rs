@@ -328,11 +328,11 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     }
 
     /// Registers an association from a typed declaration (`BelongsToOf` / `HasManyOf` /
-    /// `ManyToManyOf`).
+    /// `HasOneOf` / `ManyToManyOf`).
     ///
     /// A declaration of another entity than `E` fails to compile. Panics, naming the association,
-    /// if the target primary key is not a single `id`, the name is reserved (`_label`) or equals a
-    /// column or registered association, or a many-to-many `save` is not `Replace`.
+    /// if the target primary key is not a single `id`, or the name is reserved (`_label`) or equals
+    /// a column or registered association.
     /// `Registry::verify` checks that targets and join tables are registered and that foreign key
     /// columns exist.
     ///

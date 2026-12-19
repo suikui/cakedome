@@ -18,13 +18,11 @@ const ALL: &[&str] = &["entity.orders.*", "entity.order_items.*"];
 
 type Items = DefaultRepo<order_items::Entity>;
 
-/// Deletes its items in one statement, without their hooks.
+/// Deletes its items with it.
 struct OrdersRepo;
 
 impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId)
-        .dependent(true)
-        .cascade_callbacks(false);
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
 impl Repo for OrdersRepo {
@@ -126,7 +124,7 @@ async fn a_delete_stops_and_keeps_the_row() {
 }
 
 #[tokio::test]
-async fn a_bulk_dependent_delete_stops_and_rolls_the_parent_back() {
+async fn a_cascade_delete_stops_and_rolls_the_parent_back() {
     let db = db().await;
     let (order, _) = insert_rows(&db).await;
     let ctx = context(&db, identity(ALL), misconfigured());
@@ -134,7 +132,7 @@ async fn a_bulk_dependent_delete_stops_and_rolls_the_parent_back() {
     let deleted = ctx.repo::<OrdersRepo>().delete(order.id).await;
 
     let stored = orders::Entity::find_by_id(order.id)
-        .one(&db)
+        .one(&*db)
         .await
         .unwrap()
         .unwrap();

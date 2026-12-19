@@ -89,7 +89,7 @@ async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
         modified: Set(past()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let item = order_items::ActiveModel {
@@ -100,7 +100,7 @@ async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
         modified: Set(past()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let interrupt: Interrupt = Arc::new(Mutex::new(Some((db.clone(), item.id))));

@@ -6,7 +6,6 @@ mod config;
 mod entity_meta;
 mod string_keys;
 
-pub use crate::association::SaveStrategy;
 use crate::messages::Messages;
 pub use config::{FieldConfig, RepoConfig};
 pub use entity_meta::EntityMeta;
@@ -261,6 +260,17 @@ impl Registry {
         self.order
             .iter()
             .filter_map(|id| self.entries.get(id).map(|e| &e.meta))
+    }
+
+    /// Returns the static information of every entity on this physical table (the schema name is
+    /// not compared), in registration order. One table can be served by several Repos; use `meta`
+    /// to look one up by its Repo name.
+    pub fn metas_for_table(&self, table: &str) -> impl Iterator<Item = &EntityMeta> {
+        self.order
+            .iter()
+            .filter_map(|id| self.entries.get(id))
+            .filter(move |e| e.table_name == table)
+            .map(|e| &e.meta)
     }
 
     /// Returns the display name of `E`, or `None` if unregistered.

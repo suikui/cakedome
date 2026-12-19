@@ -51,14 +51,13 @@ impl MarshalOptions {
         self.mode
     }
 
-    /// Returns the id of the row being edited (the URL id for a parent, the body row's id for a
-    /// child).
+    /// Returns the id of the row being edited (the URL id), or `None` on an add.
     pub fn id(&self) -> Option<&RowId> {
         self.id.as_ref()
     }
 
-    /// Returns the association name from the parent (`"items"`) for a child row; `None` for a
-    /// parent.
+    /// Returns the association name (`"items"`) when the row is converted as a row of that
+    /// association. `patch` converts only the row itself, so there it is `None`.
     pub fn association(&self) -> Option<&'static str> {
         self.association
     }

@@ -105,7 +105,7 @@ async fn update_uses_the_supplied_key_and_never_inserts() {
         repo.update(row.id + 1, new_customer("missing")).await,
         Err(RepoError::NotFound)
     ));
-    assert_eq!(customers::Entity::find().all(&db).await.unwrap(), [saved]);
+    assert_eq!(customers::Entity::find().all(&*db).await.unwrap(), [saved]);
 }
 
 #[tokio::test]
@@ -152,7 +152,7 @@ async fn managed_columns_cannot_be_set() {
         "{res:?}"
     );
 
-    assert_eq!(customers::Entity::find().all(&db).await.unwrap(), [row]);
+    assert_eq!(customers::Entity::find().all(&*db).await.unwrap(), [row]);
 }
 
 #[tokio::test]
@@ -177,7 +177,7 @@ async fn delete_of_hard_delete_table_removes_the_row() {
         message: Set("hello".to_string()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let ctx = context(&db, identity(ALL), full_registry());
@@ -185,7 +185,7 @@ async fn delete_of_hard_delete_table_removes_the_row() {
     ctx.repo::<Logs>().delete(row.id).await.unwrap();
 
     assert_eq!(
-        logs::Entity::find_by_id(row.id).one(&db).await.unwrap(),
+        logs::Entity::find_by_id(row.id).one(&*db).await.unwrap(),
         None
     );
 }
@@ -201,7 +201,7 @@ async fn rows_of_activatable_table_cannot_be_deleted() {
     assert!(matches!(res, Err(RepoError::NotDeletable)), "{res:?}");
     assert_eq!(
         master_tags::Entity::find_by_id(tag.id)
-            .one(&db)
+            .one(&*db)
             .await
             .unwrap(),
         Some(tag)
@@ -228,7 +228,10 @@ async fn unique_columns_are_checked_before_writing() {
         Err(RepoError::Validation(errors)) => assert_eq!(codes(&errors, "code"), ["unique"]),
         other => panic!("expected unique: {other:?}"),
     }
-    assert_eq!(master_tags::Entity::find().all(&db).await.unwrap().len(), 1);
+    assert_eq!(
+        master_tags::Entity::find().all(&*db).await.unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -304,7 +307,7 @@ async fn a_table_without_modified_is_added_and_updated() {
 
     assert_eq!(updated.message, "b");
     assert_eq!(
-        logs::Entity::find_by_id(added.id).one(&db).await.unwrap(),
+        logs::Entity::find_by_id(added.id).one(&*db).await.unwrap(),
         Some(updated)
     );
 }
@@ -331,7 +334,7 @@ async fn save_if_unmodified_needs_a_modified_column() {
         "{res:?}"
     );
     assert_eq!(
-        logs::Entity::find_by_id(row.id).one(&db).await.unwrap(),
+        logs::Entity::find_by_id(row.id).one(&*db).await.unwrap(),
         Some(row)
     );
 }

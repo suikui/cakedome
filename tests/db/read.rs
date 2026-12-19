@@ -152,7 +152,7 @@ async fn all_count_and_subquery_select_the_same_rows() {
     let sub = find().subquery(customers::Column::Id).await.unwrap();
     let mut by_subquery: Vec<i64> = customers::Entity::find()
         .filter(customers::Column::Id.in_subquery(sub))
-        .all(&db)
+        .all(&*db)
         .await
         .unwrap()
         .iter()

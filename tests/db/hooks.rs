@@ -248,6 +248,33 @@ async fn edit_runs_the_same_hooks() {
 }
 
 #[tokio::test]
+async fn update_runs_the_edit_hooks_of_save() {
+    let db = db().await;
+    let row = insert_customer(&db, "before", true).await;
+    let (ctx, log) = hooked(&db);
+
+    let saved = ctx
+        .repo::<Hooked>()
+        .update(row.id, new_customer("after"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        log.take(),
+        [
+            "before_rules:edit:after",
+            "validate:edit:after",
+            "after_rules:edit:after",
+            "before_save:edit:after",
+            "after_save:edit:after",
+            "commit:edit:after:true",
+        ]
+    );
+    assert_eq!(saved.id, row.id);
+    assert_eq!(saved.email.as_deref(), Some("after@hook"));
+}
+
+#[tokio::test]
 async fn an_unchanged_edit_runs_the_rules_but_not_the_save_hooks() {
     let db = db().await;
     let row = insert_customer(&db, "same", true).await;
@@ -387,6 +414,8 @@ async fn an_after_save_error_outside_a_transaction_leaves_no_change() {
         repo.save(new_customer("after_ng")).await,
         repo.insert(new_customer("after_ng")).await,
         repo.save(rename()).await,
+        repo.update(row.id, rename()).await,
+        repo.update(row.id, new_customer("after_ng")).await,
         repo.save_if_unmodified(rename(), row.modified).await,
     ];
 

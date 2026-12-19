@@ -8,7 +8,7 @@ use cakedome::association::{
 };
 use cakedome::meta::{FieldKind, default_order};
 use cakedome::policy::{BasicIdentity, PermissionSet, TablePolicy};
-use cakedome::registry::{Registry, SaveStrategy};
+use cakedome::registry::Registry;
 use cakedome::repo::Repo;
 use sea_orm::{IdenStatic, Order};
 use serde_json::json;
@@ -237,12 +237,9 @@ fn belongs_to_reads_column_and_target_from_relation() {
                 binding_key: None,
                 target_binding_key: None,
                 label: None,
-                save: None,
                 filtered: false,
                 finder: false,
                 sort: Vec::new(),
-                dependent: false,
-                cascade_callbacks: true,
             },
             RelationInfo {
                 name: "alt_color",
@@ -254,12 +251,9 @@ fn belongs_to_reads_column_and_target_from_relation() {
                 binding_key: None,
                 target_binding_key: None,
                 label: None,
-                save: None,
                 filtered: false,
                 finder: false,
                 sort: Vec::new(),
-                dependent: false,
-                cascade_callbacks: true,
             },
         ]
     );
@@ -359,7 +353,7 @@ async fn can_contain_defaults_to_true() {
 fn has_many_reads_child_column_and_table_from_child_relation() {
     let mut r = common::registry();
     r.add(DefaultRepo::<master_colors::Entity>::new())
-        .association(ITEMS.label("品目").save(SaveStrategy::Replace))
+        .association(ITEMS.label("品目"))
         .association(HasManyOf::<Colors, Items>::new(
             "alt_items",
             items::Column::AltColorId,
@@ -380,12 +374,9 @@ fn has_many_reads_child_column_and_table_from_child_relation() {
                 binding_key: None,
                 target_binding_key: None,
                 label: Some("品目"),
-                save: Some(SaveStrategy::Replace),
                 filtered: false,
                 finder: false,
                 sort: Vec::new(),
-                dependent: false,
-                cascade_callbacks: true,
             },
             RelationInfo {
                 name: "alt_items",
@@ -397,12 +388,9 @@ fn has_many_reads_child_column_and_table_from_child_relation() {
                 binding_key: None,
                 target_binding_key: None,
                 label: None,
-                save: None,
                 filtered: false,
                 finder: false,
                 sort: Vec::new(),
-                dependent: false,
-                cascade_callbacks: true,
             },
         ]
     );
@@ -449,7 +437,7 @@ fn verify_panics_when_has_many_child_is_not_registered() {
 fn many_to_many_reads_columns_and_tables_from_both_relations() {
     let mut r = common::registry();
     r.add(DefaultRepo::<items::Entity>::new())
-        .association(COLORS.label("色").save(SaveStrategy::Replace))
+        .association(COLORS.label("色"))
         .default_contain(["colors"]);
     r.add(DefaultRepo::<master_colors::Entity>::new());
     r.add(DefaultRepo::<setting_item_colors::Entity>::new());
@@ -466,26 +454,11 @@ fn many_to_many_reads_columns_and_tables_from_both_relations() {
             binding_key: None,
             target_binding_key: None,
             label: Some("色"),
-            save: Some(SaveStrategy::Replace),
             filtered: false,
             finder: false,
             sort: Vec::new(),
-            dependent: true,
-            cascade_callbacks: true,
         }]
     );
-    r.verify();
-}
-
-/// Many-to-many allows Replace and Append; `verify` rejects AppendWithDelete.
-#[test]
-#[should_panic(expected = "AppendWithDelete")]
-fn many_to_many_rejects_append_with_delete() {
-    let mut r = common::registry();
-    r.add(DefaultRepo::<items::Entity>::new())
-        .association(COLORS.save(SaveStrategy::AppendWithDelete));
-    r.add(DefaultRepo::<master_colors::Entity>::new());
-    r.add(DefaultRepo::<setting_item_colors::Entity>::new());
     r.verify();
 }
 
@@ -608,10 +581,9 @@ fn default_contain_with_empty_segment_panics() {
 // Associations are declared as constants carrying all relation info. Type mismatches are
 // compile errors; these tests cover the runtime checks (target table name, save strategy).
 
-const COLOR_ITEMS: HasManyOf<Colors, Items> = HasManyOf::new("items", items::Column::ColorId)
-    .label("品目")
-    .save(SaveStrategy::Replace);
-const ITEM_COLORS: ManyToManyOf<Items, ItemColors, Colors> = COLORS.save(SaveStrategy::Replace);
+const COLOR_ITEMS: HasManyOf<Colors, Items> =
+    HasManyOf::new("items", items::Column::ColorId).label("品目");
+const ITEM_COLORS: ManyToManyOf<Items, ItemColors, Colors> = COLORS;
 
 #[test]
 fn belongs_to_is_registered_from_a_typed_declaration() {
@@ -630,12 +602,9 @@ fn belongs_to_is_registered_from_a_typed_declaration() {
             binding_key: None,
             target_binding_key: None,
             label: None,
-            save: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),
-            dependent: false,
-            cascade_callbacks: true,
         }],
         "same as registering by string name"
     );
@@ -658,12 +627,9 @@ fn has_many_is_registered_from_a_typed_declaration_with_its_settings() {
             binding_key: None,
             target_binding_key: None,
             label: Some("品目"),
-            save: Some(SaveStrategy::Replace),
             filtered: false,
             finder: false,
             sort: Vec::new(),
-            dependent: false,
-            cascade_callbacks: true,
         }],
         "includes the declared label and save strategy"
     );
@@ -686,12 +652,9 @@ fn many_to_many_is_registered_from_a_typed_declaration() {
             binding_key: None,
             target_binding_key: None,
             label: None,
-            save: Some(SaveStrategy::Replace),
             filtered: false,
             finder: false,
             sort: Vec::new(),
-            dependent: true,
-            cascade_callbacks: true,
         }]
     );
 }

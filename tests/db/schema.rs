@@ -7,7 +7,7 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::layer::{self, ContainTree, SchemaUsage};
 use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess, EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig, SaveStrategy};
+use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use cakedome::schema::Schema;
 use sea_orm::DatabaseConnection;
@@ -32,9 +32,7 @@ impl CustomersRepo {
     const ORDERS: HasManyOf<Self, OrdersRepo> =
         HasManyOf::new("orders", orders::Column::CustomerId);
     const BILLING: HasOneOf<Self, Billings> =
-        HasOneOf::new("billing", customer_billings::Column::CustomerId)
-            .label("請求先")
-            .save();
+        HasOneOf::new("billing", customer_billings::Column::CustomerId).label("請求先");
 }
 
 impl Repo for CustomersRepo {
@@ -53,14 +51,12 @@ struct OrdersRepo;
 impl OrdersRepo {
     const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const ITEMS: HasManyOf<Self, ItemsRepo> =
-        HasManyOf::new("items", order_items::Column::OrderId).save(SaveStrategy::Replace);
+    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
     const TAGS: ManyToManyOf<Self, OrderTags, Tags> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
-    )
-    .save(SaveStrategy::Replace);
+    );
 }
 
 impl Repo for OrdersRepo {
@@ -255,8 +251,7 @@ async fn the_schema_of_existing_rows_as_json() {
                 {"kind": "belongs_to", "name": "customer", "label": "顧客",
                  "field": "customer_id", "ref": {"entity": "customers"}},
                 {"kind": "has_many", "name": "items", "label": "明細", "foreignKey": "order_id",
-                 "ref": {"entity": "order_items"}, "save": "replace", "orderBy": "seq",
-                 "reorderable": true,
+                 "ref": {"entity": "order_items"}, "orderBy": "seq",
                  "schema": {
                      "entity": {"name": "order_items", "label": "明細"},
                      "fields": [
@@ -274,7 +269,6 @@ async fn the_schema_of_existing_rows_as_json() {
                  }},
                 {"kind": "many_to_many", "name": "tags", "label": "master_tags",
                  "ref": {"entity": "master_tags", "through": "setting_order_tags"},
-                 "save": "replace",
                  "joinSchema": {
                      "entity": {"name": "setting_order_tags", "label": "setting_order_tags"},
                      "fields": [
@@ -293,7 +287,7 @@ async fn the_schema_of_existing_rows_as_json() {
 }
 
 #[tokio::test]
-async fn has_one_and_a_has_many_without_save() {
+async fn a_has_one_and_a_has_many() {
     let db = db().await;
     let ctx = context(&db, ALL);
 
@@ -310,7 +304,7 @@ async fn has_one_and_a_has_many_without_save() {
     assert_eq!(
         json["relations"][0],
         json!({"kind": "has_one", "name": "billing", "label": "請求先",
-        "foreignKey": "customer_id", "ref": {"entity": "customer_billings"}, "save": true,
+        "foreignKey": "customer_id", "ref": {"entity": "customer_billings"},
         "schema": {
             "entity": {"name": "customer_billings", "label": "customer_billings"},
             "fields": [
@@ -330,9 +324,7 @@ async fn has_one_and_a_has_many_without_save() {
     let orders = &json["relations"][1];
     assert_eq!(orders["kind"], "has_many");
     assert_eq!(orders["label"], "注文");
-    assert_eq!(orders["save"], Value::Null);
     assert_eq!(orders["orderBy"], "id");
-    assert_eq!(orders["reorderable"], false);
     let names: Vec<&str> = orders["schema"]["fields"]
         .as_array()
         .unwrap()
