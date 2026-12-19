@@ -141,6 +141,21 @@ async fn check_not_aborted(tx: &DatabaseTransaction) -> Result<(), DbErr> {
     Ok(())
 }
 
+/// Whether SQLite no longer holds the transaction of `tx`. sqlx (from 0.9.1) reports a savepoint
+/// rollback as done once the transaction has ended. SQL cannot ask SQLite directly, but `BEGIN`
+/// fails only inside a transaction; a `BEGIN` that succeeds is rolled back at once.
+async fn sqlite_transaction_ended(tx: &DatabaseTransaction) -> bool {
+    if tx.get_database_backend() != DbBackend::Sqlite
+        || tx.execute_unprepared("BEGIN").await.is_err()
+    {
+        return false;
+    }
+    if let Err(error) = tx.execute_unprepared("ROLLBACK").await {
+        tracing::error!(%error, "rollback of a probe transaction failed");
+    }
+    true
+}
+
 /// Holds the identity, connection, authz mark and registry that Repo operations need.
 ///
 /// Create one per request, then get a handle with `repo::<R>()`.
@@ -536,9 +551,10 @@ impl Transaction {
         let Conn::Tx { tx, lost, .. } = self.ctx.conn else {
             unreachable!("a Transaction always holds a transaction connection")
         };
+        let ended = self.parent.is_some() && sqlite_transaction_ended(&tx).await;
         let result = tx.rollback().await;
         // The savepoint is gone because the database ended the whole transaction.
-        if result.is_err() && self.parent.is_some() {
+        if (result.is_err() || ended) && self.parent.is_some() {
             lost.store(true, Ordering::SeqCst);
         }
         result
