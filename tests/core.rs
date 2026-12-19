@@ -3,10 +3,10 @@
 mod common;
 
 use crate::common::Conventions;
+use cakedome::dome::{DefaultDome, Dome};
 use cakedome::marshal::WriteMode;
 use cakedome::meta::column_named;
 use cakedome::policy::{Action, AuthzMark, BasicIdentity, PermissionSet, entity_permission};
-use cakedome::repo::{DefaultRepo, Repo};
 
 mod widgets {
     use sea_orm::entity::prelude::*;
@@ -78,24 +78,24 @@ fn action_names_and_permission_strings() {
     assert_eq!(Action::Edit.as_str(), "edit");
     assert_eq!(Action::Delete.as_str(), "delete");
     assert_eq!(
-        entity_permission::<DefaultRepo<widgets::Entity>>(Action::View),
+        entity_permission::<DefaultDome<widgets::Entity>>(Action::View),
         "entity.widgets.view"
     );
     assert_eq!(
-        entity_permission::<DefaultRepo<links::Entity>>(Action::Delete),
+        entity_permission::<DefaultDome<links::Entity>>(Action::Delete),
         "entity.setting_links.delete"
     );
 }
 
 #[tokio::test]
 async fn default_can_checks_the_entity_permission() {
-    let p = DefaultRepo::<widgets::Entity>::new();
+    let p = DefaultDome::<widgets::Entity>::new();
     let viewer = common::context(identity(&["entity.widgets.view"]));
 
     assert!(p.can(&viewer, Action::View).await.unwrap());
     assert!(!p.can(&viewer, Action::Edit).await.unwrap());
-    let links_repo = DefaultRepo::<links::Entity>::new();
-    assert!(!links_repo.can(&viewer, Action::View).await.unwrap());
+    let links_dome = DefaultDome::<links::Entity>::new();
+    assert!(!links_dome.can(&viewer, Action::View).await.unwrap());
 
     let all = common::context(identity(&["entity.widgets.*"]));
     for a in [Action::View, Action::Add, Action::Edit, Action::Delete] {
@@ -107,7 +107,7 @@ async fn default_can_checks_the_entity_permission() {
 
 #[tokio::test]
 async fn default_row_access_and_column_access_allow_everything() {
-    let p = DefaultRepo::<widgets::Entity>::new();
+    let p = DefaultDome::<widgets::Entity>::new();
     let ctx = common::context(identity(&[]));
     let rows = p.row_access(&ctx, Action::View).await.unwrap();
     assert!(rows.is_empty(), "default row_access adds no condition");
@@ -120,7 +120,7 @@ async fn default_row_access_and_column_access_allow_everything() {
 #[tokio::test]
 async fn default_hooks_allow_every_row() {
     use sea_orm::ActiveValue::NotSet;
-    let p = DefaultRepo::<widgets::Entity>::new();
+    let p = DefaultDome::<widgets::Entity>::new();
     let ctx = common::context(identity(&[]));
     let now = cakedome::clock::now();
     let model = widgets::Model {
@@ -149,7 +149,7 @@ async fn default_hooks_allow_every_row() {
 #[test]
 fn registry_knows_registered_entities_by_table_name() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<widgets::Entity>::new()).conventions();
+    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
 
     assert!(r.contains::<widgets::Entity>());
     assert!(!r.contains::<links::Entity>());
@@ -161,8 +161,8 @@ fn registry_knows_registered_entities_by_table_name() {
 #[should_panic(expected = "widgets")]
 fn registering_the_same_entity_twice_panics() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<widgets::Entity>::new()).conventions();
-    r.add(DefaultRepo::<widgets::Entity>::new()).conventions();
+    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
+    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
 }
 
 #[test]
@@ -184,18 +184,18 @@ fn clock_is_truncated_to_microseconds() {
     }
 }
 
-struct WidgetsRepo;
+struct WidgetsDome;
 
-impl cakedome::repo::Repo for WidgetsRepo {
+impl cakedome::dome::Dome for WidgetsDome {
     type Entity = widgets::Entity;
 }
 
 #[test]
 #[should_panic(expected = "widgets")]
-fn registering_two_repos_for_the_same_entity_panics() {
-    // Registering the same Entity twice panics even with a different Repo type.
+fn registering_two_domes_for_the_same_entity_panics() {
+    // Registering the same Entity twice panics even with a different Dome type.
     let mut r = common::registry();
-    r.add(cakedome::repo::DefaultRepo::<widgets::Entity>::new())
+    r.add(cakedome::dome::DefaultDome::<widgets::Entity>::new())
         .conventions();
-    r.add(WidgetsRepo).conventions();
+    r.add(WidgetsDome).conventions();
 }

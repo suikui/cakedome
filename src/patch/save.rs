@@ -1,6 +1,6 @@
 //! The save stages: read the body, convert the input, persist.
 
-use crate::repo::Repo;
+use crate::dome::Dome;
 use sea_orm::{ActiveModelTrait, Condition};
 use serde_json::{Map, Value as Json};
 
@@ -20,16 +20,16 @@ pub(super) struct SaveBody {
     accepted: Vec<String>,
 }
 
-impl<R, E> Marshaller<R>
+impl<D, E> Marshaller<D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     pub(super) async fn read_body(
         &self,
         ctx: &Context,
         meta: &EntityMeta,
-        id: Option<&Key<R>>,
+        id: Option<&Key<D>>,
         body: &Json,
     ) -> Result<SaveBody, PatchError> {
         if body.get("associated").is_some() {
@@ -55,7 +55,7 @@ where
         } else {
             WriteMode::Add
         };
-        ctx.repo::<R>()
+        ctx.repo::<D>()
             .check(match mode {
                 WriteMode::Edit => Action::Edit,
                 WriteMode::Add => Action::Add,
@@ -83,16 +83,16 @@ where
         &self,
         ctx: &Context,
         meta: &EntityMeta,
-        id: Option<&Key<R>>,
+        id: Option<&Key<D>>,
         body: SaveBody,
-    ) -> Result<Patch<R>, PatchError> {
+    ) -> Result<Patch<D>, PatchError> {
         let SaveBody { data, accepted } = body;
         let mode = if id.is_some() {
             WriteMode::Edit
         } else {
             WriteMode::Add
         };
-        let access = resolve::column_access(ctx, &*self.repo).await?;
+        let access = resolve::column_access(ctx, &*self.dome).await?;
         let mut input_fields = meta.fields.clone();
         for f in &mut input_fields {
             if !policy::table_readable::<E>(&access, f) {
@@ -119,7 +119,7 @@ where
         )?;
         let mut am = parsed.map_err(PatchError::Invalid)?;
         if let Some(id) = id {
-            am.try_set(primary_column::<R>(), id.clone().into())?;
+            am.try_set(primary_column::<D>(), id.clone().into())?;
         }
         Ok(Patch {
             am,
@@ -133,14 +133,14 @@ where
         ctx: &Context,
         meta: &EntityMeta,
         options: &FindOptions,
-        patch: Patch<R>,
+        patch: Patch<D>,
         condition: Option<Condition>,
     ) -> Result<E::Model, PatchError> {
         let Patch { am, id, accepted } = patch;
         let conditional = condition.is_some();
         let tx = ctx.begin_write().await?;
         let written = tx
-            .repo::<R>()
+            .repo::<D>()
             .with_find_options(options.clone())
             .accepting_warnings(accepted)
             .save_patch_row(am, condition, id.is_none())
@@ -159,14 +159,14 @@ where
         ctx: &Context,
         meta: &EntityMeta,
         options: &FindOptions,
-        id: Key<R>,
+        id: Key<D>,
     ) -> PatchError {
         let tree = match default_contain_tree(ctx, meta).await {
             Ok(tree) => tree,
             Err(e) => return e.into(),
         };
         let current = match ctx
-            .repo::<R>()
+            .repo::<D>()
             .with_find_options(options.clone())
             .get(id)
             .await
@@ -174,8 +174,8 @@ where
             Ok(current) => current,
             Err(e) => return e.into(),
         };
-        let json = JsonFor::<R> {
-            repo: self.repo.clone(),
+        let json = JsonFor::<D> {
+            dome: self.dome.clone(),
         };
         let readability = match json
             .row_readability(ctx, meta, std::slice::from_ref(&current))
@@ -185,7 +185,7 @@ where
             Err(e) => return e.into(),
         };
         let mut data = json.data_json(meta, &current, &readability);
-        if let Err(e) = JsonFor::<R>::attach_typed(
+        if let Err(e) = JsonFor::<D>::attach_typed(
             ctx,
             vec![current.clone()],
             std::slice::from_mut(&mut data),

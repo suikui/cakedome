@@ -5,10 +5,10 @@ use crate::common::Conventions;
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::policy::Action;
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
@@ -20,9 +20,9 @@ use crate::common::registry;
 use crate::entities::{master_tags, order_items, order_tag_links, orders};
 use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
 
-type Items = DefaultRepo<order_items::Entity>;
-type OrderTags = DefaultRepo<order_tag_links::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
+type Items = DefaultDome<order_items::Entity>;
+type OrderTags = DefaultDome<order_tag_links::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 /// Leaves out orders titled "hidden" from View and refuses to delete one titled "locked". The
 /// save and delete hooks are logged.
@@ -41,10 +41,10 @@ impl Orders {
 }
 
 #[async_trait]
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(t: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions()
             .association(Self::ITEMS)
             .association(Self::TAGS)

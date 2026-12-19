@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -20,7 +20,7 @@ use crate::entities::{customer_notes, customers, master_tags, orders, setting_or
 use crate::relation_edit::insert_order;
 use crate::support::{context, identity, insert_customer, insert_tag, raw_customer};
 
-type Customers = DefaultRepo<customers::Entity>;
+type Customers = DefaultDome<customers::Entity>;
 
 const ALL: &[&str] = &["entity.customers.*"];
 
@@ -120,7 +120,7 @@ async fn a_row_read_with_lock_exclusive_holds_back_a_save_until_commit() {
 struct Racing(Arc<AtomicUsize>);
 
 #[async_trait]
-impl Repo for Racing {
+impl Dome for Racing {
     type Entity = customers::Entity;
 
     async fn before_save(
@@ -181,7 +181,7 @@ async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
 
 // ---- association operations ----
 
-type Notes = DefaultRepo<customer_notes::Entity>;
+type Notes = DefaultDome<customer_notes::Entity>;
 
 struct NotedCustomers;
 
@@ -190,10 +190,10 @@ impl NotedCustomers {
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
 }
 
-impl Repo for NotedCustomers {
+impl Dome for NotedCustomers {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::NOTES)
     }
 }
@@ -270,12 +270,12 @@ async fn operations_on_one_parent_run_one_after_the_other() {
     assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
 }
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 /// A new pair gets the position 0 unless one is sent.
 struct OrderTags;
 
 #[async_trait]
-impl Repo for OrderTags {
+impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
 
     async fn before_save(
@@ -302,10 +302,10 @@ impl TagOrders {
     );
 }
 
-impl Repo for TagOrders {
+impl Dome for TagOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::TAGS)
     }
 }

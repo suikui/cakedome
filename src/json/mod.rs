@@ -1,4 +1,4 @@
-//! Turns rows into JSON that follows column permissions. Used by `RepoHandle::to_json`, `RefBy` and
+//! Turns rows into JSON that follows column permissions. Used by `Repo::to_json`, `RefBy` and
 //! reference checks before saving. Output columns are those `ColumnAccess::can_read` allows, and
 //! columns with `read_where` only for matching rows (`id` and `modified` are always shown).
 
@@ -15,12 +15,13 @@ use serde_json::{Map, Value as Json};
 
 use crate::association::{Association, Cardinality, primary_column, row_key};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::to_json;
 use crate::meta::{self, FieldKind, column_named, default_order};
 use crate::policy::{Action, ColumnAccess, resolve};
 use crate::registry::EntityMeta;
-use crate::repo::{JoinJson, Loaded, Repo, RepoEntity, RepoError, typed_decl_of};
+use crate::repo::{JoinJson, Loaded, RepoEntity, RepoError, typed_decl_of};
 
 /// The key of the display field string on target rows of an association. Not usable as a column or
 /// association name.
@@ -62,14 +63,14 @@ pub(crate) trait JsonTarget: Send + Sync {
 /// Columns without `read_where` are absent and readable in every row. The conditions are SQL, so
 /// one query per such column runs for all displayed ids (no N+1), and none for entities without
 /// `read_where`. Columns not readable at table level are not queried.
-pub struct Readability<R: Repo> {
-    access: Arc<ColumnAccess<R::Entity>>,
-    scoped: HashMap<&'static str, HashSet<Key<R>>>,
+pub struct Readability<D: Dome> {
+    access: Arc<ColumnAccess<D::Entity>>,
+    scoped: HashMap<&'static str, HashSet<Key<D>>>,
 }
 
-impl<R: Repo> Readability<R> {
+impl<D: Dome> Readability<D> {
     /// Whether the column is readable in row `id`, by the row-level condition only.
-    fn row_readable(&self, column: &str, id: &Key<R>) -> bool {
+    fn row_readable(&self, column: &str, id: &Key<D>) -> bool {
         self.scoped.get(column).is_none_or(|ids| ids.contains(id))
     }
 
@@ -78,9 +79,9 @@ impl<R: Repo> Readability<R> {
     }
 }
 
-/// The JSON conversion for Repo `R`, used from outside only as `dyn JsonTarget`.
-pub struct JsonFor<R: Repo> {
-    pub(crate) repo: Arc<R>,
+/// The JSON conversion for Dome `D`, used from outside only as `dyn JsonTarget`.
+pub struct JsonFor<D: Dome> {
+    pub(crate) dome: Arc<D>,
 }
 
 fn label_string(value: &Json) -> String {
@@ -91,31 +92,31 @@ fn label_string(value: &Json) -> String {
     }
 }
 
-impl<R, E> JsonFor<R>
+impl<D, E> JsonFor<D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
-    /// Creates one from the Repo `R` held by the registry.
-    pub fn new(repo: Arc<R>) -> Self {
-        Self { repo }
+    /// Creates one from the Dome `D` held by the registry.
+    pub fn new(dome: Arc<D>) -> Self {
+        Self { dome }
     }
 
     pub(crate) fn of(ctx: &Context) -> Result<Self, RepoError> {
-        let repo = ctx
+        let dome = ctx
             .registry()
-            .repo::<R>()
-            .ok_or_else(|| RepoError::NotRegistered(<R as Repo>::repo_name().to_string()))?;
-        Ok(Self { repo })
+            .dome::<D>()
+            .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))?;
+        Ok(Self { dome })
     }
 
     pub(crate) fn meta<'a>(&self, ctx: &'a Context) -> Result<&'a EntityMeta, RepoError> {
         ctx.registry()
             .meta_of::<E>()
-            .ok_or_else(|| RepoError::NotRegistered(<R as Repo>::repo_name().to_string()))
+            .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))
     }
 
-    /// Resolves column access (`Repo::column_access`) for `models` and reads, per column with
+    /// Resolves column access (`Dome::column_access`) for `models` and reads, per column with
     /// `read_where`, the ids of the rows that can read it.
     ///
     /// One query `primary key IN (ids) AND read_where` runs per column, without permissions as the
@@ -125,8 +126,8 @@ where
         ctx: &Context,
         meta: &EntityMeta,
         models: &[E::Model],
-    ) -> Result<Readability<R>, RepoError> {
-        let ids: Vec<Key<R>> = models.iter().filter_map(row_key::<R>).collect();
+    ) -> Result<Readability<D>, RepoError> {
+        let ids: Vec<Key<D>> = models.iter().filter_map(row_key::<D>).collect();
         self.row_readability_of(ctx, meta, ids).await
     }
 
@@ -134,9 +135,9 @@ where
         &self,
         ctx: &Context,
         meta: &EntityMeta,
-        ids: Vec<Key<R>>,
-    ) -> Result<Readability<R>, RepoError> {
-        let access = resolve::column_access(ctx, &*self.repo).await?;
+        ids: Vec<Key<D>>,
+    ) -> Result<Readability<D>, RepoError> {
+        let access = resolve::column_access(ctx, &*self.dome).await?;
         let mut scoped: Vec<(&'static str, Condition)> = Vec::new();
         for f in &meta.fields {
             if !access.can_read_named(f.name) {
@@ -146,15 +147,15 @@ where
                 scoped.push((f.name, condition));
             }
         }
-        let mut readable: HashMap<&'static str, HashSet<Key<R>>> = HashMap::new();
+        let mut readable: HashMap<&'static str, HashSet<Key<D>>> = HashMap::new();
         if !scoped.is_empty() && !ids.is_empty() {
             for (name, condition) in scoped {
                 let rows = E::find()
-                    .filter(primary_column::<R>().is_in(ids.iter().cloned()))
+                    .filter(primary_column::<D>().is_in(ids.iter().cloned()))
                     .filter(condition)
                     .all(ctx.repo_conn().await?.db())
                     .await?;
-                readable.insert(name, rows.iter().filter_map(row_key::<R>).collect());
+                readable.insert(name, rows.iter().filter_map(row_key::<D>).collect());
             }
         }
         Ok(Readability {
@@ -169,8 +170,8 @@ where
         &self,
         meta: &EntityMeta,
         model: &E::Model,
-        id: &Key<R>,
-        readability: &Readability<R>,
+        id: &Key<D>,
+        readability: &Readability<D>,
     ) -> String {
         if column_named::<E>(meta.display_field).is_none() {
             return id.clone().into_row_id().to_string();
@@ -192,9 +193,9 @@ where
         &self,
         meta: &EntityMeta,
         model: &E::Model,
-        readability: &Readability<R>,
+        readability: &Readability<D>,
     ) -> Map<String, Json> {
-        let id = row_key::<R>(model);
+        let id = row_key::<D>(model);
         to_json::<E>(&meta.fields, model, |f| {
             if f.primary_key || meta.modified_column == Some(f.name) {
                 return true;
@@ -240,9 +241,9 @@ where
         drop_column: Option<&str>,
         tree: &ContainTree,
     ) -> Result<Vec<Map<String, Json>>, RepoError> {
-        let ids: Vec<Key<R>> = rows
+        let ids: Vec<Key<D>> = rows
             .iter()
-            .filter_map(|r| row_key::<R>(r.model()))
+            .filter_map(|r| row_key::<D>(r.model()))
             .collect();
         let readability = self.row_readability_of(ctx, meta, ids).await?;
         let mut datas: Vec<Map<String, Json>> = rows
@@ -253,7 +254,7 @@ where
                 if let Some(column) = drop_column {
                     data.remove(column);
                 }
-                let label = row_key::<R>(m)
+                let label = row_key::<D>(m)
                     .map(|id| self.row_label(meta, m, &id, &readability))
                     .unwrap_or_default();
                 data.insert(LABEL_KEY.to_string(), Json::String(label));
@@ -266,7 +267,7 @@ where
         Ok(datas)
     }
 
-    /// Attaches the join table row of each many-to-many target as `_joinData`, in the join Repo's
+    /// Attaches the join table row of each many-to-many target as `_joinData`, in the join Dome's
     /// `data_json` shape (its `column_access` applies). Rows read without a join are skipped.
     async fn attach_join_data(
         ctx: &Context,
@@ -306,7 +307,7 @@ where
             if values.is_empty() {
                 continue;
             }
-            let children = match typed_decl_of::<R>(relation.as_ref())
+            let children = match typed_decl_of::<D>(relation.as_ref())
                 .and_then(|decl| decl.target_json(ctx).ok())
             {
                 Some(target) => target.loaded_tree(ctx, relation.as_ref(), &values)?,
@@ -328,9 +329,9 @@ where
     ) -> Result<Vec<Json>, RepoError> {
         let meta = self.meta(ctx)?;
         let refs: Vec<&Loaded<E::Model>> = rows.iter().collect();
-        let ids: Vec<Key<R>> = rows
+        let ids: Vec<Key<D>> = rows
             .iter()
-            .filter_map(|r| row_key::<R>(r.model()))
+            .filter_map(|r| row_key::<D>(r.model()))
             .collect();
         let readability = self.row_readability_of(ctx, meta, ids).await?;
         let mut datas: Vec<Map<String, Json>> = rows
@@ -369,9 +370,9 @@ pub(crate) fn lookup_value(kind: &FieldKind, value: &Json) -> Option<Value> {
 }
 
 #[async_trait]
-impl<R, E> JsonTarget for JsonFor<R>
+impl<D, E> JsonTarget for JsonFor<D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     async fn related_json(
@@ -384,7 +385,7 @@ where
         let mismatch = || {
             RepoError::from(DbErr::Custom(format!(
                 "{}: the loaded value of association {} has an unexpected type",
-                <R as Repo>::repo_name(),
+                <D as Dome>::dome_name(),
                 relation.name()
             )))
         };
@@ -424,7 +425,7 @@ where
         let (flat, _) = self.flatten(relation, values).ok_or_else(|| {
             RepoError::from(DbErr::Custom(format!(
                 "{}: the loaded value of association {} has an unexpected type",
-                <R as Repo>::repo_name(),
+                <D as Dome>::dome_name(),
                 relation.name()
             )))
         })?;
@@ -432,9 +433,9 @@ where
     }
 }
 
-impl<R, E> JsonFor<R>
+impl<D, E> JsonFor<D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     pub(crate) async fn models_json(
@@ -449,11 +450,11 @@ where
             .ok_or_else(|| {
                 RepoError::from(DbErr::Custom(format!(
                     "{}: the row has an unexpected type",
-                    <R as Repo>::repo_name()
+                    <D as Dome>::dome_name()
                 )))
             })?;
         let meta = self.meta(ctx)?;
-        let ids: Vec<Key<R>> = rows.iter().filter_map(|m| row_key::<R>(m)).collect();
+        let ids: Vec<Key<D>> = rows.iter().filter_map(|m| row_key::<D>(m)).collect();
         let readability = self.row_readability_of(ctx, meta, ids).await?;
         Ok(rows
             .into_iter()
@@ -464,7 +465,7 @@ where
     /// Returns the id of the first row whose `column` equals `value`, used by `RefBy`.
     ///
     /// `None` if `can(View)` is false, the column is missing or the value does not fit the column
-    /// type. Goes through `RepoHandle::find()`, so `row_access` and soft delete apply, and only
+    /// type. Goes through `Repo::find()`, so `row_access` and soft delete apply, and only
     /// active rows for Activatable, in `default_order`.
     pub(crate) async fn lookup_id(
         &self,
@@ -472,7 +473,7 @@ where
         column: &str,
         value: &Json,
     ) -> Result<Option<RowId>, RepoError> {
-        if !resolve::can(ctx, &*self.repo, Action::View).await? {
+        if !resolve::can(ctx, &*self.dome, Action::View).await? {
             return Ok(None);
         }
         let meta = self.meta(ctx)?;
@@ -486,7 +487,7 @@ where
             return Ok(None);
         };
         let mut find = ctx
-            .repo::<R>()
+            .repo::<D>()
             .find()
             .for_association()
             .filter(col.eq(sql_value));
@@ -497,11 +498,11 @@ where
             find = find.order_by(column, order);
         }
         let rows = find.limit(1).all().await?;
-        Ok(rows.first().and_then(row_key::<R>).map(RowKey::into_row_id))
+        Ok(rows.first().and_then(row_key::<D>).map(RowKey::into_row_id))
     }
 }
 
-pub(crate) fn json_join_of<'a, J: Repo>(
+pub(crate) fn json_join_of<'a, J: Dome>(
     ctx: &'a Context,
     models: &'a [&'a (dyn Any + Send + Sync)],
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Json>, RepoError>> + Send + 'a>>

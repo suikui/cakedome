@@ -27,8 +27,8 @@ impl fmt::Debug for Extensions {
 
 /// Static information of an entity, built at registration and independent of Identity.
 ///
-/// `RepoConfig` sets it during registration (`Repo::initialize`); it is read-only afterwards.
-/// Applications attach per-entity data by type (`RepoConfig::extension`,
+/// `DomeConfig` sets it during registration (`Dome::initialize`); it is read-only afterwards.
+/// Applications attach per-entity data by type (`DomeConfig::extension`,
 /// `Registry::set_extension`) and can read it by name (`Registry::extension::<T>("orders")`,
 /// `EntityMeta::extension`).
 #[derive(Debug, Clone)]
@@ -40,32 +40,32 @@ pub struct EntityMeta {
     pub label: String,
     /// The kind of the primary key.
     pub key: KeyKind,
-    /// How rows are deleted (`RepoConfig::hard_delete`, `soft_delete`, `activatable`); defaults to
+    /// How rows are deleted (`DomeConfig::hard_delete`, `soft_delete`, `activatable`); defaults to
     /// `HardDelete`.
     pub lifecycle: Lifecycle,
-    /// The creation time column, filled by the Repo (`RepoConfig::created_column`).
+    /// The creation time column, filled by the Repo (`DomeConfig::created_column`).
     pub created_column: Option<&'static str>,
-    /// The update time column, filled by the Repo (`RepoConfig::modified_column`).
+    /// The update time column, filled by the Repo (`DomeConfig::modified_column`).
     pub modified_column: Option<&'static str>,
-    /// The order column, first in the default order (`RepoConfig::order_column`).
+    /// The order column, first in the default order (`DomeConfig::order_column`).
     pub order_column: Option<&'static str>,
     /// Groups of columns that must be unique, checked before saving like DB UNIQUE indexes
-    /// (`RepoConfig::unique`). A string primary key is one.
+    /// (`DomeConfig::unique`). A string primary key is one.
     pub uniques: Vec<Vec<&'static str>>,
     /// Groups of columns that raise a warning on a duplicate row, without blocking the save
-    /// (`RepoConfig::warn_duplicate`).
+    /// (`DomeConfig::warn_duplicate`).
     pub warn_duplicates: Vec<Vec<&'static str>>,
-    /// The fields, built from column definitions and adjusted by `RepoConfig`.
+    /// The fields, built from column definitions and adjusted by `DomeConfig`.
     pub fields: Vec<FieldMeta>,
     /// The registered associations, in registration order.
     pub relations: Vec<Arc<dyn Association>>,
     /// The association names a get includes by default.
     pub default_contain: Vec<&'static str>,
     /// The column used for the `label` of choices and associations; defaults to the primary key.
-    /// `RepoConfig::display_field` sets it.
+    /// `DomeConfig::display_field` sets it.
     pub display_field: &'static str,
     /// Whether the entity is exposed to generic layers (such as a JSON API); false for tables
-    /// registered only for associations. Set with `RepoConfig::api`.
+    /// registered only for associations. Set with `DomeConfig::api`.
     pub api: bool,
     /// Writable during registration only.
     extensions: Extensions,

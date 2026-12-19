@@ -1,7 +1,7 @@
-//! Reuses the results of the permission methods of `Repo` within one `Context`.
+//! Reuses the results of the permission methods of `Dome` within one `Context`.
 //!
-//! Every call of `Repo::can`, `row_access` and `column_access` in cakedome goes through these
-//! functions. The key is the Repo type, the method and its argument. The cache lives in `Context`
+//! Every call of `Dome::can`, `row_access` and `column_access` in cakedome goes through these
+//! functions. The key is the Dome type, the method and its argument. The cache lives in `Context`
 //! and is shared with transactions begun from it. No lock is held across a call, and `Err` is not
 //! cached.
 
@@ -14,7 +14,8 @@ use sea_orm::Condition;
 
 use super::{Action, ColumnAccess};
 use crate::context::Context;
-use crate::repo::{Repo, RepoError};
+use crate::dome::Dome;
+use crate::repo::RepoError;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum What {
@@ -25,7 +26,7 @@ enum What {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    repo: TypeId,
+    dome: TypeId,
     what: What,
 }
 
@@ -52,14 +53,14 @@ impl PolicyCache {
     }
 }
 
-async fn cached<R, T, F>(ctx: &Context, what: What, compute: F) -> Result<T, RepoError>
+async fn cached<D, T, F>(ctx: &Context, what: What, compute: F) -> Result<T, RepoError>
 where
-    R: 'static,
+    D: 'static,
     T: Clone + Send + Sync + 'static,
     F: Future<Output = Result<T, RepoError>>,
 {
     let key = CacheKey {
-        repo: TypeId::of::<R>(),
+        dome: TypeId::of::<D>(),
         what,
     };
     if let Some(hit) = ctx.policy_cache().get::<T>(&key) {
@@ -70,28 +71,28 @@ where
     Ok(value)
 }
 
-pub(crate) async fn can<R: Repo>(
+pub(crate) async fn can<D: Dome>(
     ctx: &Context,
-    repo: &R,
+    dome: &D,
     action: Action,
 ) -> Result<bool, RepoError> {
-    cached::<R, _, _>(ctx, What::Can(action), repo.can(ctx, action)).await
+    cached::<D, _, _>(ctx, What::Can(action), dome.can(ctx, action)).await
 }
 
-pub(crate) async fn row_access<R: Repo>(
+pub(crate) async fn row_access<D: Dome>(
     ctx: &Context,
-    repo: &R,
+    dome: &D,
     action: Action,
 ) -> Result<Condition, RepoError> {
-    cached::<R, _, _>(ctx, What::RowAccess(action), repo.row_access(ctx, action)).await
+    cached::<D, _, _>(ctx, What::RowAccess(action), dome.row_access(ctx, action)).await
 }
 
-pub(crate) async fn column_access<R: Repo>(
+pub(crate) async fn column_access<D: Dome>(
     ctx: &Context,
-    repo: &R,
-) -> Result<Arc<ColumnAccess<R::Entity>>, RepoError> {
-    cached::<R, _, _>(ctx, What::ColumnAccess, async {
-        Ok(Arc::new(repo.column_access(ctx).await?))
+    dome: &D,
+) -> Result<Arc<ColumnAccess<D::Entity>>, RepoError> {
+    cached::<D, _, _>(ctx, What::ColumnAccess, async {
+        Ok(Arc::new(dome.column_access(ctx).await?))
     })
     .await
 }

@@ -8,9 +8,10 @@ use super::util::{can_view, target_subquery};
 use super::{Association, AssociationType, Cardinality, HasOf, RelationInfo, RelationKind};
 use super::{check_binding_key_type, check_key_type, require_target};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{RowId, RowKey};
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoError, typed_contain};
+use crate::repo::{RepoError, typed_contain};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
 
@@ -139,7 +140,7 @@ impl Arity for One {
 }
 
 #[async_trait]
-impl<S: Repo, T: Repo, K: RowKey, C: Arity> Association for HasOf<S, T, K, C>
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Association for HasOf<S, T, K, C>
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -148,7 +149,7 @@ where
     }
 
     fn target(&self) -> &'static str {
-        <T as Repo>::repo_name()
+        <T as Dome>::dome_name()
     }
 
     fn label(&self) -> Option<&'static str> {
@@ -185,8 +186,8 @@ where
     }
 
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
-        registry.check_declared_repo::<S>(&owner.name, self.name, "own");
-        registry.check_declared_repo::<T>(&owner.name, self.name, "target");
+        registry.check_declared_dome::<S>(&owner.name, self.name, "own");
+        registry.check_declared_dome::<T>(&owner.name, self.name, "target");
         require_id_key::<S>(&owner.name, self.name, "parent");
         let target = require_target(self, owner, registry);
         let foreign_key = self.foreign_key.as_str();
@@ -250,7 +251,7 @@ where
     }
 }
 
-async fn matching<S: Repo, T: Repo, K: RowKey, C: Arity>(
+async fn matching<S: Dome, T: Dome, K: RowKey, C: Arity>(
     association: &HasOf<S, T, K, C>,
     ctx: &Context,
     target: Condition,

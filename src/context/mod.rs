@@ -14,10 +14,11 @@ use sea_orm::{DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbErr};
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+use crate::dome::Dome;
 use crate::policy::resolve::PolicyCache;
 use crate::policy::{AuthzMark, Identity};
 use crate::registry::{Registry, StringKeys};
-use crate::repo::{Repo, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoError};
 
 /// The connection of a `Context`: a plain `DatabaseConnection`, or one that
 /// `Registry::verify_keys` has checked.
@@ -84,7 +85,7 @@ impl RepoConnection<'_> {
 
 /// Holds the identity, connection, authz mark and registry that Repo operations need.
 ///
-/// Create one per request, then get a handle with `repo::<R>()`.
+/// Create one per request, then get a `Repo` with `repo::<D>()`.
 pub struct Context {
     identity: Arc<dyn Identity>,
     conn: Conn,
@@ -235,17 +236,17 @@ impl Context {
         &self.policy_cache
     }
 
-    /// Returns a handle for Repo `R`, the entry point to read and write entities.
+    /// Returns the `Repo` of Dome `D`, the entry point to read and write entities.
     ///
-    /// Every handle operation passes the permission checks before touching the DB, and uses the
-    /// transaction connection when called on a `Transaction`. Creating a handle never fails; the
-    /// registry is checked by each operation, which returns `NotRegistered` if `R` is not
+    /// Every `Repo` operation passes the permission checks before touching the DB, and uses the
+    /// transaction connection when called on a `Transaction`. Creating a `Repo` never fails; the
+    /// registry is checked by each operation, which returns `NotRegistered` if `D` is not
     /// registered.
     ///
     /// ```text
-    /// let c = ctx.repo::<CustomersRepo>().get(id).await?;
+    /// let c = ctx.repo::<CustomersDome>().get(id).await?;
     /// ```
-    pub fn repo<R: Repo>(&self) -> RepoHandle<'_, R> {
-        RepoHandle::new(self)
+    pub fn repo<D: Dome>(&self) -> Repo<'_, D> {
+        Repo::new(self)
     }
 }

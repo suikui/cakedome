@@ -12,11 +12,12 @@ use super::{
     check_binding_key_type, check_key_type, require_target,
 };
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::column_named;
 use crate::policy::resolve;
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoError, typed_contain};
+use crate::repo::{RepoError, typed_contain};
 
 /// Whether the viewer may read the foreign key column of `S` in every row: it exists, is not
 /// `hidden`, `column_access` lets it be read and sets no `read_where` on it.
@@ -24,11 +25,11 @@ use crate::repo::{Repo, RepoError, typed_contain};
 /// The target's primary key (or binding key) is the foreign key value, so reading the target in a
 /// row where the foreign key is hidden would reveal it. A foreign key readable only in some rows therefore makes
 /// the association unusable, as one hidden at table level does.
-pub(crate) async fn foreign_key_readable<S: Repo>(
+pub(crate) async fn foreign_key_readable<S: Dome>(
     ctx: &Context,
     foreign_key: &str,
 ) -> Result<bool, RepoError> {
-    let Some(source) = ctx.registry().repo::<S>() else {
+    let Some(source) = ctx.registry().dome::<S>() else {
         return Ok(false);
     };
     let access = resolve::column_access(ctx, &*source).await?;
@@ -44,7 +45,7 @@ pub(crate) async fn foreign_key_readable<S: Repo>(
 }
 
 #[async_trait]
-impl<S: Repo, T: Repo, K: RowKey> Association for BelongsToOf<S, T, K>
+impl<S: Dome, T: Dome, K: RowKey> Association for BelongsToOf<S, T, K>
 where
     <S::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -53,7 +54,7 @@ where
     }
 
     fn target(&self) -> &'static str {
-        <T as Repo>::repo_name()
+        <T as Dome>::dome_name()
     }
 
     fn cardinality(&self) -> Cardinality {
@@ -93,8 +94,8 @@ where
     }
 
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
-        registry.check_declared_repo::<S>(&owner.name, self.name, "own");
-        registry.check_declared_repo::<T>(&owner.name, self.name, "target");
+        registry.check_declared_dome::<S>(&owner.name, self.name, "own");
+        registry.check_declared_dome::<T>(&owner.name, self.name, "target");
         require_id_key::<T>(&owner.name, self.name, "target");
         let target = require_target(self, owner, registry);
         match self.binding_key {
@@ -147,7 +148,7 @@ where
     }
 }
 
-async fn matching<S: Repo, T: Repo, K: RowKey>(
+async fn matching<S: Dome, T: Dome, K: RowKey>(
     association: &BelongsToOf<S, T, K>,
     ctx: &Context,
     target: Condition,

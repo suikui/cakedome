@@ -6,12 +6,13 @@ use crate::common::Conventions;
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::ColumnAccess;
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use cakedome::validate::{ValidationInput, Warning};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -33,10 +34,10 @@ struct Stamped {
 }
 
 #[async_trait]
-impl Repo for Stamped {
+impl Dome for Stamped {
     type Entity = customers::Entity;
 
-    fn initialize(t: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions().unique([customers::Column::Email])
     }
 
@@ -333,15 +334,15 @@ async fn an_update_that_writes_nothing_runs_no_hook_or_validation() {
 struct Retargeting;
 
 impl Retargeting {
-    const CUSTOMER: BelongsToOf<Self, DefaultRepo<customers::Entity>> =
+    const CUSTOMER: BelongsToOf<Self, DefaultDome<customers::Entity>> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
 #[async_trait]
-impl Repo for Retargeting {
+impl Dome for Retargeting {
     type Entity = orders::Entity;
 
-    fn initialize(t: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions().association(Self::CUSTOMER)
     }
 
@@ -366,7 +367,7 @@ async fn a_reference_set_by_before_save_is_checked() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
-    r.add(DefaultRepo::<customers::Entity>::new()).conventions();
+    r.add(DefaultDome::<customers::Entity>::new()).conventions();
     r.add(Retargeting);
     let ctx = context(&db, identity(ALL), r);
     let order = |title: String| orders::ActiveModel {
@@ -395,15 +396,15 @@ struct Guarded {
 }
 
 impl Guarded {
-    const ITEMS: HasManyOf<Self, DefaultRepo<order_items::Entity>> =
+    const ITEMS: HasManyOf<Self, DefaultDome<order_items::Entity>> =
         HasManyOf::new("items", order_items::Column::OrderId);
 }
 
 #[async_trait]
-impl Repo for Guarded {
+impl Dome for Guarded {
     type Entity = orders::Entity;
 
-    fn initialize(t: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions().association(Self::ITEMS)
     }
 
@@ -452,7 +453,7 @@ async fn before_delete_comes_before_the_reference_check() {
     let log = Log::default();
     let mut r: Registry = registry();
     r.add(Guarded { log: log.clone() });
-    r.add(DefaultRepo::<order_items::Entity>::new())
+    r.add(DefaultDome::<order_items::Entity>::new())
         .conventions();
     let ctx = context(&db, identity(ALL), r);
     let repo = ctx.repo::<Guarded>();

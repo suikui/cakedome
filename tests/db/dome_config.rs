@@ -1,9 +1,10 @@
-//! Table settings come only from the Repo: nothing is guessed from table or column names, the last
-//! setting of a role wins, and an unregistered Repo cannot read or write.
+//! Table settings come only from the Dome: nothing is guessed from table or column names, the last
+//! setting of a role wins, and an unregistered Dome cannot read or write.
 
+use cakedome::dome::{DefaultDome, DomeConfig};
 use cakedome::meta::Lifecycle;
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::{EntityTrait, PaginatorTrait};
 use serde_json::json;
@@ -11,14 +12,14 @@ use serde_json::json;
 use crate::entities::{customers, master_tags};
 use crate::support::{context, db, identity, insert_customer, insert_tag, system_context};
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 fn bare() -> Registry {
     Registry::new(&[], &[])
 }
 
 fn tags_with(
-    f: impl FnOnce(RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity>,
+    f: impl FnOnce(DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity>,
 ) -> Registry {
     let mut r = bare();
     f(r.add(Tags::new()));
@@ -27,7 +28,7 @@ fn tags_with(
 }
 
 fn lifecycle(
-    f: impl FnOnce(RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity>,
+    f: impl FnOnce(DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity>,
 ) -> Lifecycle {
     tags_with(f)
         .meta_of::<master_tags::Entity>()
@@ -45,11 +46,11 @@ fn new_tag(code: &str) -> master_tags::ActiveModel {
 }
 
 #[tokio::test]
-async fn a_repo_without_settings_manages_no_column_by_its_name() {
+async fn a_dome_without_settings_manages_no_column_by_its_name() {
     let db = db().await;
     let mut r = bare();
     r.add(Tags::new());
-    r.add(DefaultRepo::<customers::Entity>::new());
+    r.add(DefaultDome::<customers::Entity>::new());
     r.verify();
     let tags = r.meta_of::<master_tags::Entity>().unwrap();
     assert_eq!(tags.lifecycle, Lifecycle::HardDelete);
@@ -64,7 +65,7 @@ async fn a_repo_without_settings_manages_no_column_by_its_name() {
 
     let customer = insert_customer(&db, "顧客", true).await;
     let saved = ctx
-        .repo::<DefaultRepo<customers::Entity>>()
+        .repo::<DefaultDome<customers::Entity>>()
         .save(customers::ActiveModel {
             id: Unchanged(customer.id),
             name: Set("改名".to_string()),
@@ -185,11 +186,11 @@ fn an_order_column_that_is_not_an_integer_is_refused() {
 }
 
 #[tokio::test]
-async fn an_unregistered_repo_cannot_read_or_write_even_for_the_system() {
+async fn an_unregistered_dome_cannot_read_or_write_even_for_the_system() {
     let db = db().await;
     let customers_only = || {
         let mut r = bare();
-        r.add(DefaultRepo::<customers::Entity>::new());
+        r.add(DefaultDome::<customers::Entity>::new());
         r.verify();
         r
     };

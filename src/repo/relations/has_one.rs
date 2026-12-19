@@ -6,13 +6,14 @@ use super::has_many::Children;
 use super::validation;
 use crate::association::util::{ModelOf, strip_same_values};
 use crate::association::{HasOneOf, row_key};
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
-use crate::repo::{Repo, RepoEntity, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoEntity, RepoError};
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     /// Returns the hasOne operations of `association` on the row `parent_id`.
@@ -20,11 +21,11 @@ where
     /// Each operation checks and locks the parent like those of `has_many`, in its own transaction
     /// (a savepoint inside one): the parent needs only `can(View)` and `row_access(View)`, and is
     /// not written.
-    pub fn has_one<C: Repo, K: RowKey>(
+    pub fn has_one<C: Dome, K: RowKey>(
         &self,
-        association: HasOneOf<R, C, K>,
-        parent_id: Key<R>,
-    ) -> HasOneHandle<'c, R, C, K> {
+        association: HasOneOf<D, C, K>,
+        parent_id: Key<D>,
+    ) -> HasOneHandle<'c, D, C, K> {
         HasOneHandle {
             handle: self.with_context(self.context()),
             association,
@@ -33,30 +34,30 @@ where
     }
 }
 
-/// The hasOne operations of one association on one parent row, from `RepoHandle::has_one`.
+/// The hasOne operations of one association on one parent row, from `Repo::has_one`.
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
 /// declaration is read-only, and every operation returns a `Db` error before writing. The
 /// association must be `usable` (`Forbidden`). The row is read and written through the child
-/// Repo, so its permissions, validation, hooks and observers apply; the foreign key is set from
+/// Dome, so its permissions, validation, hooks and observers apply; the foreign key is set from
 /// the parent and a `Set` one is a `ManagedColumn`. Validation errors of the row are under
 /// `name`.
 ///
 /// Every operation first tells the current row: the row with the parent's value in the foreign
 /// key that is not soft-deleted, read from the table itself. More than one such row is a `Db`
-/// error. A row hidden by the child Repo's `row_access(View)` or `before_find` makes the operation
+/// error. A row hidden by the child Dome's `row_access(View)` or `before_find` makes the operation
 /// `Forbidden`.
-pub struct HasOneHandle<'c, R: Repo, C: Repo, K: RowKey> {
-    handle: RepoHandle<'c, R>,
-    association: HasOneOf<R, C, K>,
-    parent_id: Key<R>,
+pub struct HasOneHandle<'c, D: Dome, C: Dome, K: RowKey> {
+    handle: Repo<'c, D>,
+    association: HasOneOf<D, C, K>,
+    parent_id: Key<D>,
 }
 
-impl<'c, R, E, C, K> HasOneHandle<'c, R, C, K>
+impl<'c, D, E, C, K> HasOneHandle<'c, D, C, K>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
-    C: Repo,
+    C: Dome,
     K: RowKey,
 {
     /// Inserts the row with the parent's value in the foreign key and returns it.
@@ -98,8 +99,8 @@ where
         tx.finish(result).await
     }
 
-    /// Deletes the current row like the child Repo's `delete`, soft or hard as its lifecycle says.
-    /// Without a current row it is `NotFound`.
+    /// Deletes the current row like the child Dome's `Repo::delete`, soft or hard as its lifecycle
+    /// says. Without a current row it is `NotFound`.
     pub async fn delete(&self) -> Result<(), RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
         let result = async {
@@ -114,9 +115,9 @@ where
         tx.finish(result).await
     }
 
-    /// Sets the foreign key of the current row to NULL through the child Repo's update and keeps
-    /// the row, so its Edit permission and column permissions apply. Without a current row it is
-    /// `NotFound`.
+    /// Sets the foreign key of the current row to NULL through the child Dome's `Repo::update` and
+    /// keeps the row, so its Edit permission and column permissions apply. Without a current row
+    /// it is `NotFound`.
     ///
     /// A foreign key that is not nullable is `required` under `name`; the row is not deleted
     /// instead. If a hook keeps the foreign key, it is a `Db` error.
@@ -132,7 +133,7 @@ where
     }
 }
 
-impl<C: Repo> Children<'_, C> {
+impl<C: Dome> Children<'_, C> {
     // The one current row of a hasOne. It must be every row the association has, so a hidden row
     // is `Forbidden` without telling whether one is hidden.
     async fn the_one(&self, parent: &RowId) -> Result<Option<ModelOf<C>>, RepoError> {
@@ -140,7 +141,7 @@ impl<C: Repo> Children<'_, C> {
         if all.len() > 1 {
             return Err(RepoError::Db(DbErr::Custom(format!(
                 "{}: association {} has more than one row for the parent",
-                self.repo, self.name
+                self.dome, self.name
             ))));
         }
         let current = self.current(parent, None).await?;

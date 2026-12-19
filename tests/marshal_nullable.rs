@@ -3,7 +3,7 @@
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::marshal::{FieldErrors, WriteMode, from_json};
 use cakedome::meta::{FieldKind, FieldMeta};
 use cakedome::registry::Registry;
@@ -36,7 +36,7 @@ mod value_rows {
 
 fn fields() -> Vec<FieldMeta> {
     let mut r: Registry = common::registry();
-    r.add(DefaultRepo::<value_rows::Entity>::new())
+    r.add(DefaultDome::<value_rows::Entity>::new())
         .conventions();
     r.fields_of::<value_rows::Entity>()
         .expect("registered")

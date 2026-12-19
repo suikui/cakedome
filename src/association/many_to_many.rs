@@ -8,10 +8,11 @@ use super::{
     check_binding_key_type, check_key_type, require_target,
 };
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::json::{TargetOps, ops_of};
 use crate::key::{RowId, RowKey};
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoError, typed_contain};
+use crate::repo::{RepoError, typed_contain};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::{Alias, Expr};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic, Order};
@@ -20,7 +21,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic, Order}
 /// keys (`foreign_key` to this entity, `target_foreign_key` to the target). Viewing the
 /// association needs view permission on the target and on `through`.
 #[async_trait]
-impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Association for ManyToManyOf<S, J, T, K, TK>
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Association for ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -29,7 +30,7 @@ where
     }
 
     fn target(&self) -> &'static str {
-        <T as Repo>::repo_name()
+        <T as Dome>::dome_name()
     }
 
     fn label(&self) -> Option<&'static str> {
@@ -62,9 +63,9 @@ where
     }
 
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
-        registry.check_declared_repo::<S>(&owner.name, self.name, "own");
-        registry.check_declared_repo::<T>(&owner.name, self.name, "target");
-        registry.check_declared_repo::<J>(&owner.name, self.name, "join table");
+        registry.check_declared_dome::<S>(&owner.name, self.name, "own");
+        registry.check_declared_dome::<T>(&owner.name, self.name, "target");
+        registry.check_declared_dome::<J>(&owner.name, self.name, "join table");
         require_id_key::<S>(&owner.name, self.name, "parent");
         require_id_key::<T>(&owner.name, self.name, "target");
         let target = require_target(self, owner, registry);
@@ -151,7 +152,7 @@ where
     }
 }
 
-async fn matching<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey>(
+async fn matching<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey>(
     association: &ManyToManyOf<S, J, T, K, TK>,
     ctx: &Context,
     target: Condition,

@@ -3,10 +3,10 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo};
+use cakedome::registry::Registry;
 use sea_orm::prelude::Decimal;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{Value, json};
@@ -15,21 +15,21 @@ use crate::common::registry;
 use crate::entities::{configs, customers, logs, measures, order_items, orders, prices};
 use crate::support::{context, db, identity, insert_customer, past};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Items = DefaultDome<order_items::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
     const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -41,7 +41,7 @@ fn orders_registry() -> Registry {
     let mut r = registry();
     r.add(Customers::new()).conventions();
     r.add(Items::new()).conventions();
-    r.add(OrdersRepo);
+    r.add(OrdersDome);
     r.verify();
     r
 }
@@ -72,7 +72,7 @@ async fn patch_rejects_a_body_whose_data_is_not_an_object() {
     let ctx = context(&db, identity(ALL), orders_registry());
 
     let res = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .patch(None, &json!({"data": 1}))
         .await;
 
@@ -101,7 +101,7 @@ async fn save_patch_if_returns_the_current_row_with_default_contain_on_conflict(
     .insert(&*db)
     .await
     .unwrap();
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
 
     let stale = past() - chrono::Duration::seconds(1);
     let p = repo
@@ -126,7 +126,7 @@ async fn save_patch_if_returns_the_current_row_with_default_contain_on_conflict(
 
 #[tokio::test]
 async fn decimal_is_saved_and_read_back() {
-    type Prices = DefaultRepo<prices::Entity>;
+    type Prices = DefaultDome<prices::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Prices::new()).conventions();
@@ -158,7 +158,7 @@ async fn decimal_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn double_is_saved_and_read_back() {
-    type Measures = DefaultRepo<measures::Entity>;
+    type Measures = DefaultDome<measures::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Measures::new()).conventions();
@@ -183,7 +183,7 @@ async fn double_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn json_is_saved_and_read_back() {
-    type Configs = DefaultRepo<configs::Entity>;
+    type Configs = DefaultDome<configs::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Configs::new()).conventions();
@@ -210,7 +210,7 @@ async fn json_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn messages_on_the_registry_replace_validation_and_warning_texts() {
-    type Customers = DefaultRepo<customers::Entity>;
+    type Customers = DefaultDome<customers::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Customers::new())
@@ -262,14 +262,14 @@ async fn messages_on_the_registry_replace_validation_and_warning_texts() {
     }
 }
 
-type Logs = DefaultRepo<logs::Entity>;
+type Logs = DefaultDome<logs::Entity>;
 
-async fn patch_and_save<R: Repo>(
+async fn patch_and_save<D: Dome>(
     ctx: &Context,
-    id: Key<R>,
+    id: Key<D>,
     body: Value,
-) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
-    let repo = ctx.repo::<R>();
+) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+    let repo = ctx.repo::<D>();
     let patch = repo.patch(Some(id), &body).await?;
     repo.save_patch(patch).await
 }

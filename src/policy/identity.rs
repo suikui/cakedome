@@ -66,8 +66,8 @@ impl BasicIdentity {
     ///
     /// Only trusted code builds a Context with it, never from values sent by a user. It is treated
     /// as logged in, `can` is always true and `is_system()` is true, so the default permissions
-    /// (`entity.<repo name>.<action>`) and permission methods written with `ctx.identity().can(..)`
-    /// allow it. The Repo's own `can`, `row_access` and `column_access`, its hooks and the
+    /// (`entity.<dome name>.<action>`) and permission methods written with `ctx.identity().can(..)`
+    /// allow it. The Dome's own `can`, `row_access` and `column_access`, its hooks and the
     /// validation still apply. `user_id` is `None`, so a `CurrentUserId` default is null;
     /// permission methods using `user_id()` must handle the system (`None`), and check
     /// `is_system()` to treat it apart. Do not pass what a system Context reads straight to a

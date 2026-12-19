@@ -2,8 +2,9 @@
 
 use crate::common::Conventions;
 use cakedome::Context;
+use cakedome::dome::Dome;
 use cakedome::policy::Action;
-use cakedome::repo::{Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 
@@ -21,7 +22,7 @@ struct Locale(&'static str);
 struct Customers;
 
 #[async_trait]
-impl Repo for Customers {
+impl Dome for Customers {
     type Entity = customers::Entity;
 
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {

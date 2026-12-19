@@ -17,14 +17,15 @@ use crate::association::util::{
 };
 use crate::association::{ManyToManyOf, primary_column, row_key};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::meta::soft_delete_column;
-use crate::repo::{Repo, RepoEntity, RepoError, RepoHandle, shared_lock};
+use crate::repo::{Repo, RepoEntity, RepoError, shared_lock};
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     /// Returns the many-to-many operations of `association` on the row `parent_id`.
@@ -37,17 +38,17 @@ where
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
-    /// let orders = tx.repo::<OrdersRepo>();
-    /// orders.has_many(OrdersRepo::ITEMS, 42).delete_all().await?;
-    /// orders.belongs_to_many(OrdersRepo::TAGS, 42).detach_all().await?;
+    /// let orders = tx.repo::<OrdersDome>();
+    /// orders.has_many(OrdersDome::ITEMS, 42).delete_all().await?;
+    /// orders.belongs_to_many(OrdersDome::TAGS, 42).detach_all().await?;
     /// orders.delete(42).await?;
     /// tx.commit().await?;
     /// ```
-    pub fn belongs_to_many<J: Repo, T: Repo, K: RowKey, TK: RowKey>(
+    pub fn belongs_to_many<J: Dome, T: Dome, K: RowKey, TK: RowKey>(
         &self,
-        association: ManyToManyOf<R, J, T, K, TK>,
-        parent_id: Key<R>,
-    ) -> ManyToManyHandle<'c, R, J, T, K, TK> {
+        association: ManyToManyOf<D, J, T, K, TK>,
+        parent_id: Key<D>,
+    ) -> ManyToManyHandle<'c, D, J, T, K, TK> {
         ManyToManyHandle {
             handle: self.with_context(self.context()),
             association,
@@ -57,29 +58,29 @@ where
 }
 
 /// The many-to-many operations of one association on one parent row, from
-/// `RepoHandle::belongs_to_many`.
+/// `Repo::belongs_to_many`.
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
 /// declaration is read-only, and every operation returns a `Db` error before writing. The
 /// association must be `usable` (`Forbidden`). Join rows are read and written through the join
-/// table's Repo, so its permissions, validation, hooks and observers apply; target rows are never
+/// table's Dome, so its permissions, validation, hooks and observers apply; target rows are never
 /// changed.
 ///
-/// Current pairs are the join rows of the parent within the join Repo's `row_access(View)` and
-/// `before_find` whose target is within the target Repo's `row_access(View)` and `before_find`. A
+/// Current pairs are the join rows of the parent within the join Dome's `row_access(View)` and
+/// `before_find` whose target is within the target Dome's `row_access(View)` and `before_find`. A
 /// pair whose target is missing or soft-deleted is not a pair of the association.
-pub struct ManyToManyHandle<'c, R: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> {
-    handle: RepoHandle<'c, R>,
-    association: ManyToManyOf<R, J, T, K, TK>,
-    parent_id: Key<R>,
+pub struct ManyToManyHandle<'c, D: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> {
+    handle: Repo<'c, D>,
+    association: ManyToManyOf<D, J, T, K, TK>,
+    parent_id: Key<D>,
 }
 
-impl<'c, R, E, J, T, K, TK> ManyToManyHandle<'c, R, J, T, K, TK>
+impl<'c, D, E, J, T, K, TK> ManyToManyHandle<'c, D, J, T, K, TK>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
-    J: Repo,
-    T: Repo,
+    J: Dome,
+    T: Dome,
     K: RowKey,
     TK: RowKey,
 {
@@ -89,9 +90,9 @@ where
     /// Before writing: a NULL parent `binding_key` value is `invalid` under `name`, a repeated id
     /// is `duplicate` under `name.index`, and a new target that is not `selectable` is
     /// `invalid_ref` under `name.index`. A new join row gets only the two key columns before its
-    /// Repo's hooks run; its validation errors are under `name.index._joinData`.
+    /// Dome's hooks run; its validation errors are under `name.index._joinData`.
     ///
-    /// A pair hidden by the join Repo's `row_access(View)` or `before_find` is not a current pair,
+    /// A pair hidden by the join Dome's `row_access(View)` or `before_find` is not a current pair,
     /// so its target gets a second pair. If join rows can be hidden, a unique index on the parent
     /// and target columns refuses that.
     pub async fn attach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
@@ -107,7 +108,7 @@ where
     }
 
     /// Unlinks the parent from the targets `ids` by deleting their current pairs in order,
-    /// through the join Repo's `delete`. A target without a current pair is left as it is.
+    /// through the join Dome's `Repo::delete`. A target without a current pair is left as it is.
     ///
     /// Before writing: a NULL parent `binding_key` value is `invalid` under `name`, and a repeated
     /// id is `duplicate` under `name.index`. If a hook moves a pair away from the parent or its
@@ -124,10 +125,10 @@ where
         tx.finish(result).await
     }
 
-    /// Deletes every join row of the parent through the join Repo's `delete`, in primary key
-    /// order, also those whose target is missing or soft-deleted.
+    /// Deletes every join row of the parent through the join Dome's `Repo::delete`, in primary
+    /// key order, also those whose target is missing or soft-deleted.
     ///
-    /// A join row hidden by the join Repo's `row_access(View)` or `before_find` makes it
+    /// A join row hidden by the join Dome's `row_access(View)` or `before_find` makes it
     /// `Forbidden` before anything is deleted. If a hook moves a join row away before it is
     /// deleted, it is a `Db` error.
     pub async fn detach_all(&self) -> Result<(), RepoError> {
@@ -143,11 +144,11 @@ where
     }
 
     /// Makes `ids` the targets of the parent. It first deletes the current pairs of other targets,
-    /// in primary key order, through the join Repo's `delete`, then adds the missing pairs in
-    /// order like `attach`. Kept pairs are left as they are, attributes and order included.
+    /// in primary key order, through the join Dome's `Repo::delete`, then adds the missing pairs
+    /// in order like `attach`. Kept pairs are left as they are, attributes and order included.
     ///
     /// It needs every pair of the parent to be a current pair: a pair or a target hidden by the
-    /// `row_access(View)` or `before_find` of its Repo makes it `Forbidden`. A pair whose target
+    /// `row_access(View)` or `before_find` of its Dome makes it `Forbidden`. A pair whose target
     /// is missing or soft-deleted is not one of its pairs and is kept, so `sync(vec![])` does not
     /// release every join row; `detach_all` does. The ids are checked like `attach`. If hooks
     /// move a pair away before it is deleted, or add or remove pairs, it is a `Db` error.
@@ -191,9 +192,9 @@ fn row_ids<K: RowKey>(ids: Vec<K>) -> Vec<RowId> {
 }
 
 // The registered declaration of a many-to-many, with the parent's value of its binding column.
-struct Links<'a, J: Repo, T: Repo, TK: RowKey> {
+struct Links<'a, J: Dome, T: Dome, TK: RowKey> {
     ctx: &'a Context,
-    repo: &'static str,
+    dome: &'static str,
     name: &'static str,
     binding_key: Option<&'static str>,
     parent_column: ColumnOf<J>,
@@ -204,17 +205,17 @@ struct Links<'a, J: Repo, T: Repo, TK: RowKey> {
     _key: PhantomData<fn() -> TK>,
 }
 
-impl<'a, J: Repo, T: Repo, TK: RowKey> Links<'a, J, T, TK> {
-    async fn open<R: Repo, K: RowKey>(
+impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
+    async fn open<D: Dome, K: RowKey>(
         ctx: &'a Context,
-        association: ManyToManyOf<R, J, T, K, TK>,
-        parent: &ModelOf<R>,
+        association: ManyToManyOf<D, J, T, K, TK>,
+        parent: &ModelOf<D>,
     ) -> Result<Self, RepoError> {
         let name = association.name();
-        let (registered, info) = writable::<R, ManyToManyOf<R, J, T, K, TK>>(ctx, name).await?;
+        let (registered, info) = writable::<D, ManyToManyOf<D, J, T, K, TK>>(ctx, name).await?;
         Ok(Self {
             ctx,
-            repo: <R as Repo>::repo_name(),
+            dome: <D as Dome>::dome_name(),
             name,
             binding_key: info.binding_key,
             parent_column: registered.foreign_key(),
@@ -226,7 +227,7 @@ impl<'a, J: Repo, T: Repo, TK: RowKey> Links<'a, J, T, TK> {
         })
     }
 
-    fn join(&self) -> RepoHandle<'a, J> {
+    fn join(&self) -> Repo<'a, J> {
         self.ctx.repo::<J>()
     }
 
@@ -318,7 +319,7 @@ impl<'a, J: Repo, T: Repo, TK: RowKey> Links<'a, J, T, TK> {
                 .await?
                 .is_none()
             {
-                return Err(left_the_association(self.repo, self.name));
+                return Err(left_the_association(self.dome, self.name));
             }
             join.remove_without_transaction(id, false).await?;
         }
@@ -364,7 +365,7 @@ impl<'a, J: Repo, T: Repo, TK: RowKey> Links<'a, J, T, TK> {
             .collect();
         if now != wanted {
             return Err(set_changed(
-                self.repo,
+                self.dome,
                 self.name,
                 "the pairs changed while being synced",
             ));
@@ -473,7 +474,7 @@ impl<'a, J: Repo, T: Repo, TK: RowKey> Links<'a, J, T, TK> {
         Ok(ids.iter().map(|id| found.get(id).cloned()).collect())
     }
 
-    // The join rows of the parent within the join Repo's `row_access(View)` and `before_find`,
+    // The join rows of the parent within the join Dome's `row_access(View)` and `before_find`,
     // locked so that MySQL does not read them from an older snapshot. `only` narrows them to the
     // given target values.
     async fn pairs(
@@ -493,7 +494,7 @@ impl<'a, J: Repo, T: Repo, TK: RowKey> Links<'a, J, T, TK> {
         find.all().await
     }
 
-    // The pairs whose target is within the target Repo's `row_access(View)` and `before_find`. The
+    // The pairs whose target is within the target Dome's `row_access(View)` and `before_find`. The
     // targets are read with a shared lock, so that MySQL does not take them from an older snapshot.
     async fn current(
         &self,
@@ -528,7 +529,7 @@ impl<'a, J: Repo, T: Repo, TK: RowKey> Links<'a, J, T, TK> {
             .collect())
     }
 
-    // Every pair of the parent, read from the join table itself so that neither Repo's `row_access`
+    // Every pair of the parent, read from the join table itself so that neither Dome's `row_access`
     // nor `before_find` leaves one out, with a target that exists and is not soft-deleted. Locked
     // like `pairs`.
     async fn all(&self, parent: &RowId) -> Result<Vec<ModelOf<J>>, RepoError> {
@@ -561,13 +562,13 @@ impl<'a, J: Repo, T: Repo, TK: RowKey> Links<'a, J, T, TK> {
             .one(self.ctx.repo_conn().await?.db())
             .await?;
         if found.is_none() {
-            return Err(left_the_association(self.repo, self.name));
+            return Err(left_the_association(self.dome, self.name));
         }
         Ok(())
     }
 
     // The `values` whose target exists and is not soft-deleted, read from the target table itself
-    // without its Repo's `row_access` or `before_find`, with a shared lock like `current`.
+    // without its Dome's `row_access` or `before_find`, with a shared lock like `current`.
     async fn alive_targets(&self, values: &[RowId]) -> Result<HashSet<RowId>, RepoError> {
         let mut keys: Vec<TK> = values.iter().filter_map(TK::from_row_id).collect();
         if keys.is_empty() {

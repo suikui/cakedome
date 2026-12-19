@@ -1,4 +1,4 @@
-//! Registration checks without a DB: binding key types, `RepoConfig`
+//! Registration checks without a DB: binding key types, `DomeConfig`
 //! settings, association labels, `default_contain` of later levels and the small `layer` functions.
 
 mod common;
@@ -6,16 +6,17 @@ mod common;
 use crate::common::Conventions;
 use std::any::Any;
 
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, ManyToManyOf,
     RelationInfo, RelationKind, SortOrder,
 };
 use cakedome::defaults::DynamicDefault;
+use cakedome::dome::DomeConfig;
 use cakedome::messages::Messages;
 use cakedome::meta::FieldKind;
 use cakedome::policy::{BasicIdentity, PermissionSet};
-use cakedome::registry::{Registry, RepoConfig};
+use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use cakedome::{Context, layer};
 use sea_orm::prelude::async_trait::async_trait;
@@ -228,14 +229,14 @@ mod post_groups {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Lines = DefaultRepo<lines::Entity>;
-type Products = DefaultRepo<products::Entity>;
-type Accounts = DefaultRepo<accounts::Entity>;
-type Posts = DefaultRepo<posts::Entity>;
-type Groups = DefaultRepo<groups::Entity>;
-type AccountGroups = DefaultRepo<account_groups::Entity>;
-type Comments = DefaultRepo<comments::Entity>;
-type PostGroups = DefaultRepo<post_groups::Entity>;
+type Lines = DefaultDome<lines::Entity>;
+type Products = DefaultDome<products::Entity>;
+type Accounts = DefaultDome<accounts::Entity>;
+type Posts = DefaultDome<posts::Entity>;
+type Groups = DefaultDome<groups::Entity>;
+type AccountGroups = DefaultDome<account_groups::Entity>;
+type Comments = DefaultDome<comments::Entity>;
+type PostGroups = DefaultDome<post_groups::Entity>;
 
 #[test]
 fn text_columns_keep_their_field_kind() {
@@ -315,8 +316,8 @@ fn some_comments() -> Condition {
 }
 
 fn managed(
-    posts: impl FnOnce(RepoConfig<'_, posts::Entity>),
-    accounts: impl FnOnce(RepoConfig<'_, accounts::Entity>),
+    posts: impl FnOnce(DomeConfig<'_, posts::Entity>),
+    accounts: impl FnOnce(DomeConfig<'_, accounts::Entity>),
 ) -> Registry {
     let mut r = common::registry();
     accounts(r.add(Accounts::new()).conventions());
@@ -591,7 +592,7 @@ fn a_text_binding_key_is_rejected() {
     r.verify();
 }
 
-// ---- RepoConfig settings ----
+// ---- DomeConfig settings ----
 
 #[derive(Debug, PartialEq)]
 struct Tag(&'static str);
@@ -891,11 +892,11 @@ async fn dynamic_defaults_are_returned_in_registration_order() {
 }
 
 #[test]
-fn repo_of_returns_the_arc_that_add_holds() {
+fn dome_of_returns_the_arc_that_add_holds() {
     let mut r = common::registry();
     let config = r.add(Products::new()).conventions();
-    let from_config = layer::repo_of::<Products>(&config);
-    let registered = r.repo::<Products>().unwrap();
+    let from_config = layer::dome_of::<Products>(&config);
+    let registered = r.dome::<Products>().unwrap();
     assert!(std::sync::Arc::ptr_eq(&from_config, &registered));
 }
 
@@ -934,18 +935,18 @@ mod coded_refs {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-macro_rules! other_repo {
+macro_rules! other_dome {
     ($name:ident, $entity:ty) => {
         struct $name;
-        impl cakedome::repo::Repo for $name {
+        impl cakedome::dome::Dome for $name {
             type Entity = $entity;
         }
     };
 }
 
-other_repo!(OtherPosts, posts::Entity);
-other_repo!(OtherAccounts, accounts::Entity);
-other_repo!(OtherAccountGroups, account_groups::Entity);
+other_dome!(OtherPosts, posts::Entity);
+other_dome!(OtherAccounts, accounts::Entity);
+other_dome!(OtherAccountGroups, account_groups::Entity);
 
 #[test]
 fn a_matching_declaration_added_with_add_association_passes_verify() {
@@ -1005,13 +1006,13 @@ fn many_to_many_with_another_join_table_type_added_with_add_association_panics()
 #[test]
 #[should_panic(expected = "must have a single id column")]
 fn a_target_whose_primary_key_is_not_id_added_with_add_association_panics() {
-    const BAD: BelongsToOf<DefaultRepo<coded_refs::Entity>, DefaultRepo<coded_targets::Entity>> =
+    const BAD: BelongsToOf<DefaultDome<coded_refs::Entity>, DefaultDome<coded_targets::Entity>> =
         BelongsToOf::new("bad", coded_refs::Column::TargetKey);
     let mut r = common::registry();
-    r.add(DefaultRepo::<coded_refs::Entity>::new())
+    r.add(DefaultDome::<coded_refs::Entity>::new())
         .conventions()
         .add_association(BAD);
-    r.add(DefaultRepo::<coded_targets::Entity>::new())
+    r.add(DefaultDome::<coded_targets::Entity>::new())
         .conventions();
     r.verify();
 }

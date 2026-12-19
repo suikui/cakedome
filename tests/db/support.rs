@@ -186,7 +186,7 @@ pub fn system_context(db: &DatabaseConnection, registry: Registry) -> Context {
     context(db, BasicIdentity::system(), registry)
 }
 
-/// created / modified for directly inserted rows; always differs from the Repo's current time.
+/// created / modified for directly inserted rows; always differs from the time a Repo writes.
 pub fn past() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap()
 }

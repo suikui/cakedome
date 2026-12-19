@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::{Action, BasicIdentity};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{FindOptions, FindQuery, Loaded, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::{FindOptions, FindQuery, Loaded, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -33,13 +34,13 @@ type Reassign = Arc<Mutex<Option<(i64, i64)>>>;
 
 /// Items named "secret" are hidden by `row_access`; `before_find` drops those named "bf_hidden",
 /// logs `primary` and, when reading for an association, applies `reassign`.
-struct ItemsRepo {
+struct ItemsDome {
     log: Log,
     reassign: Reassign,
 }
 
 #[async_trait]
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
     async fn before_find(
@@ -71,32 +72,32 @@ fn not_done() -> Condition {
     Condition::all().add(order_items::Column::Name.ne("done"))
 }
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
-    const PENDING: HasManyOf<Self, ItemsRepo> =
+impl OrdersDome {
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId);
+    const PENDING: HasManyOf<Self, ItemsDome> =
         HasManyOf::new("pending", order_items::Column::OrderId).filter(not_done);
-    const FIRST_ITEM: HasOneOf<Self, ItemsRepo> =
+    const FIRST_ITEM: HasOneOf<Self, ItemsDome> =
         HasOneOf::new("first_item", order_items::Column::OrderId);
     /// Items whose order id matches the customer number.
-    const CUSTOMER_ITEMS: HasManyOf<Self, ItemsRepo> =
+    const CUSTOMER_ITEMS: HasManyOf<Self, ItemsDome> =
         HasManyOf::new("customer_items", order_items::Column::OrderId)
             .binding_key(orders::Column::CustomerId);
-    const SAME_CUSTOMER: HasManyOf<Self, OrdersRepo> =
+    const SAME_CUSTOMER: HasManyOf<Self, OrdersDome> =
         HasManyOf::new("same_customer", orders::Column::CustomerId)
             .binding_key(orders::Column::CustomerId);
     /// Not registered: the name of `ITEMS` with other types.
-    const ITEMS_AS_NOTES: HasManyOf<Self, NotesRepo> =
+    const ITEMS_AS_NOTES: HasManyOf<Self, NotesDome> =
         HasManyOf::new("items", customer_notes::Column::CustomerId);
-    const ITEMS_AS_ONE: HasOneOf<Self, ItemsRepo> =
+    const ITEMS_AS_ONE: HasOneOf<Self, ItemsDome> =
         HasOneOf::new("items", order_items::Column::OrderId);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::PENDING)
@@ -106,26 +107,26 @@ impl Repo for OrdersRepo {
     }
 }
 
-struct NotesRepo;
+struct NotesDome;
 
-impl Repo for NotesRepo {
+impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 }
 
-struct CustomersRepo;
+struct CustomersDome;
 
-impl CustomersRepo {
-    const NOTES: HasManyOf<Self, NotesRepo> =
+impl CustomersDome {
+    const NOTES: HasManyOf<Self, NotesDome> =
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
-    const ACCOUNT_NOTES: HasManyOf<Self, NotesRepo> =
+    const ACCOUNT_NOTES: HasManyOf<Self, NotesDome> =
         HasManyOf::new("account_notes", customer_notes::Column::CustomerId)
             .binding_key(customers::Column::AccountNo);
 }
 
-impl Repo for CustomersRepo {
+impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::NOTES)
             .association(Self::ACCOUNT_NOTES)
@@ -133,35 +134,35 @@ impl Repo for CustomersRepo {
 }
 
 /// An integer primary key: countries in the same region.
-struct CountriesRepo;
+struct CountriesDome;
 
-impl CountriesRepo {
-    const SAME_REGION: HasManyOf<Self, CountriesRepo> =
+impl CountriesDome {
+    const SAME_REGION: HasManyOf<Self, CountriesDome> =
         HasManyOf::new("same_region", countries::Column::RegionId)
             .binding_key(countries::Column::RegionId);
 }
 
-impl Repo for CountriesRepo {
+impl Dome for CountriesDome {
     type Entity = countries::Entity;
 
-    fn initialize(e: RepoConfig<'_, countries::Entity>) -> RepoConfig<'_, countries::Entity> {
+    fn initialize(e: DomeConfig<'_, countries::Entity>) -> DomeConfig<'_, countries::Entity> {
         e.conventions().association(Self::SAME_REGION)
     }
 }
 
 /// A UUID primary key with a different UUID as the binding key.
-struct DocumentsRepo;
+struct DocumentsDome;
 
-impl DocumentsRepo {
-    const SAME_FOLDER: HasManyOf<Self, DocumentsRepo> =
+impl DocumentsDome {
+    const SAME_FOLDER: HasManyOf<Self, DocumentsDome> =
         HasManyOf::new("same_folder", documents::Column::FolderId)
             .binding_key(documents::Column::FolderId);
 }
 
-impl Repo for DocumentsRepo {
+impl Dome for DocumentsDome {
     type Entity = documents::Entity;
 
-    fn initialize(e: RepoConfig<'_, documents::Entity>) -> RepoConfig<'_, documents::Entity> {
+    fn initialize(e: DomeConfig<'_, documents::Entity>) -> DomeConfig<'_, documents::Entity> {
         e.conventions().association(Self::SAME_FOLDER)
     }
 }
@@ -180,16 +181,16 @@ fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
     let log = Log::default();
     let reassign = Reassign::default();
     let mut r: Registry = registry();
-    r.add(ItemsRepo {
+    r.add(ItemsDome {
         log: log.clone(),
         reassign: reassign.clone(),
     })
     .conventions();
-    r.add(OrdersRepo);
-    r.add(NotesRepo).conventions();
-    r.add(CustomersRepo);
-    r.add(CountriesRepo);
-    r.add(DocumentsRepo);
+    r.add(OrdersDome);
+    r.add(NotesDome).conventions();
+    r.add(CustomersDome);
+    r.add(CountriesDome);
+    r.add(DocumentsDome);
     r.verify();
     Setup {
         ctx: context(db, identity, r),
@@ -296,18 +297,18 @@ async fn with_count_and_with_exists_follow_the_permission_table() {
 
     let rows = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .with_count(OrdersRepo::PENDING)
-        .with_exists(OrdersRepo::PENDING)
+        .with_count(OrdersDome::PENDING)
+        .with_exists(OrdersDome::PENDING)
         .all()
         .await
         .unwrap();
 
     let got = by_title(&rows, |r| {
         (
-            r.count(OrdersRepo::PENDING).unwrap(),
-            r.exists(OrdersRepo::PENDING).unwrap(),
+            r.count(OrdersDome::PENDING).unwrap(),
+            r.exists(OrdersDome::PENDING).unwrap(),
         )
     });
     assert_eq!(
@@ -327,19 +328,19 @@ async fn the_aggregates_agree_with_contain_and_has() {
     let db = db().await;
     insert_table(&db).await;
     let s = setup(&db, ALL);
-    let repo = || s.ctx.repo::<OrdersRepo>();
+    let repo = || s.ctx.repo::<OrdersDome>();
 
     let rows = repo()
         .find()
-        .contain(OrdersRepo::PENDING)
-        .with_count(OrdersRepo::PENDING)
-        .with_exists(OrdersRepo::PENDING)
+        .contain(OrdersDome::PENDING)
+        .with_count(OrdersDome::PENDING)
+        .with_exists(OrdersDome::PENDING)
         .all()
         .await
         .unwrap();
     let mut with_children: Vec<String> = repo()
         .find()
-        .has(OrdersRepo::PENDING)
+        .has(OrdersDome::PENDING)
         .all()
         .await
         .unwrap()
@@ -349,15 +350,15 @@ async fn the_aggregates_agree_with_contain_and_has() {
     with_children.sort();
 
     for row in &rows {
-        let read = row.related(OrdersRepo::PENDING).unwrap().len() as u64;
+        let read = row.related(OrdersDome::PENDING).unwrap().len() as u64;
         assert_eq!(
-            row.count(OrdersRepo::PENDING).unwrap(),
+            row.count(OrdersDome::PENDING).unwrap(),
             read,
             "{}",
             row.title
         );
         assert_eq!(
-            row.exists(OrdersRepo::PENDING).unwrap(),
+            row.exists(OrdersDome::PENDING).unwrap(),
             with_children.contains(&row.title),
             "{}",
             row.title
@@ -370,13 +371,13 @@ async fn the_aggregates_agree_with_contain_and_has() {
 async fn an_unusable_association_is_forbidden_even_without_parents() {
     let db = db().await;
     let s = setup(&db, &["entity.orders.*"]);
-    let repo = || s.ctx.repo::<OrdersRepo>();
+    let repo = || s.ctx.repo::<OrdersDome>();
 
-    let count = repo().find().with_count(OrdersRepo::PENDING).all().await;
+    let count = repo().find().with_count(OrdersDome::PENDING).all().await;
     let exists = repo()
         .find()
         .contain_default()
-        .with_exists(OrdersRepo::FIRST_ITEM)
+        .with_exists(OrdersDome::FIRST_ITEM)
         .all()
         .await;
 
@@ -388,16 +389,16 @@ async fn an_unusable_association_is_forbidden_even_without_parents() {
 async fn an_anonymous_caller_is_unauthenticated_before_the_association_is_checked() {
     let db = db().await;
     let s = setup_as(&db, BasicIdentity::anonymous());
-    let repo = || s.ctx.repo::<OrdersRepo>();
+    let repo = || s.ctx.repo::<OrdersDome>();
 
-    let count = repo().find().with_count(OrdersRepo::ITEMS).all().await;
+    let count = repo().find().with_count(OrdersDome::ITEMS).all().await;
     let exists = repo()
         .find()
-        .contain(OrdersRepo::ITEMS)
-        .with_exists(OrdersRepo::FIRST_ITEM)
+        .contain(OrdersDome::ITEMS)
+        .with_exists(OrdersDome::FIRST_ITEM)
         .all()
         .await;
-    let has = repo().find().has(OrdersRepo::ITEMS).count().await;
+    let has = repo().find().has(OrdersDome::ITEMS).count().await;
 
     assert!(
         matches!(count, Err(RepoError::Unauthenticated)),
@@ -418,21 +419,21 @@ async fn only_the_requested_aggregates_are_loaded() {
 
     let rows = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .with_count(OrdersRepo::ITEMS)
-        .with_exists(OrdersRepo::FIRST_ITEM)
+        .with_count(OrdersDome::ITEMS)
+        .with_exists(OrdersDome::FIRST_ITEM)
         .all()
         .await
         .unwrap();
 
     let row = &rows[0];
-    assert!(row.count(OrdersRepo::ITEMS).is_ok());
-    assert!(row.exists(OrdersRepo::FIRST_ITEM).is_ok());
-    assert!(row.count(OrdersRepo::PENDING).is_err());
-    assert!(row.exists(OrdersRepo::ITEMS).is_err(), "only counted");
-    assert!(row.exists(OrdersRepo::PENDING).is_err());
-    assert!(row.related(OrdersRepo::ITEMS).is_err(), "not contained");
+    assert!(row.count(OrdersDome::ITEMS).is_ok());
+    assert!(row.exists(OrdersDome::FIRST_ITEM).is_ok());
+    assert!(row.count(OrdersDome::PENDING).is_err());
+    assert!(row.exists(OrdersDome::ITEMS).is_err(), "only counted");
+    assert!(row.exists(OrdersDome::PENDING).is_err());
+    assert!(row.related(OrdersDome::ITEMS).is_err(), "not contained");
 }
 
 #[tokio::test]
@@ -449,18 +450,18 @@ async fn has_one_exists_agrees_with_contain() {
 
     let rows = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .contain(OrdersRepo::FIRST_ITEM)
-        .with_exists(OrdersRepo::FIRST_ITEM)
+        .contain(OrdersDome::FIRST_ITEM)
+        .with_exists(OrdersDome::FIRST_ITEM)
         .all()
         .await
         .unwrap();
 
     let got = by_title(&rows, |r| {
         (
-            r.related(OrdersRepo::FIRST_ITEM).unwrap().is_some(),
-            r.exists(OrdersRepo::FIRST_ITEM).unwrap(),
+            r.related(OrdersDome::FIRST_ITEM).unwrap().is_some(),
+            r.exists(OrdersDome::FIRST_ITEM).unwrap(),
         )
     });
     assert_eq!(
@@ -488,12 +489,12 @@ async fn one_statement_per_association_whatever_the_number_of_parents() {
         let ids = ids[..n].to_vec();
         let ctx = &s.ctx;
         async move {
-            ctx.repo::<OrdersRepo>()
+            ctx.repo::<OrdersDome>()
                 .find()
                 .filter(orders::Column::Id.is_in(ids))
-                .with_count(OrdersRepo::ITEMS)
-                .with_exists(OrdersRepo::ITEMS)
-                .with_count(OrdersRepo::PENDING)
+                .with_count(OrdersDome::ITEMS)
+                .with_exists(OrdersDome::ITEMS)
+                .with_count(OrdersDome::PENDING)
                 .all()
                 .await
                 .unwrap()
@@ -515,7 +516,7 @@ async fn one_statement_per_association_whatever_the_number_of_parents() {
     assert!(
         twelve
             .iter()
-            .all(|r| r.count(OrdersRepo::ITEMS).unwrap() == 1)
+            .all(|r| r.count(OrdersDome::ITEMS).unwrap() == 1)
     );
 }
 
@@ -527,9 +528,9 @@ async fn no_aggregate_statement_runs_without_parents() {
 
     let rows = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .with_count(OrdersRepo::ITEMS)
+        .with_count(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
@@ -557,14 +558,14 @@ async fn the_system_counts_children_within_row_access_and_the_other_conditions()
 
     let rows = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .with_count(OrdersRepo::PENDING)
+        .with_count(OrdersDome::PENDING)
         .all()
         .await
         .unwrap();
 
-    assert_eq!(rows[0].count(OrdersRepo::PENDING).unwrap(), 1, "a");
+    assert_eq!(rows[0].count(OrdersDome::PENDING).unwrap(), 1, "a");
     assert_eq!(s.log.take(), ["items:false"]);
 }
 
@@ -606,10 +607,10 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
 
     let rows = s
         .ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .find()
-        .with_count(CustomersRepo::NOTES)
-        .with_count(CustomersRepo::ACCOUNT_NOTES)
+        .with_count(CustomersDome::NOTES)
+        .with_count(CustomersDome::ACCOUNT_NOTES)
         .all()
         .await
         .unwrap();
@@ -619,8 +620,8 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
         .map(|r| {
             (
                 r.name.clone(),
-                r.count(CustomersRepo::NOTES).unwrap(),
-                r.count(CustomersRepo::ACCOUNT_NOTES).unwrap(),
+                r.count(CustomersDome::NOTES).unwrap(),
+                r.count(CustomersDome::ACCOUNT_NOTES).unwrap(),
             )
         })
         .collect();
@@ -642,31 +643,31 @@ async fn a_page_counts_only_its_own_parents_and_has_still_filters() {
 
     let page = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .order_by_asc(orders::Column::Title)
         .limit(2)
         .offset(3)
-        .with_count(OrdersRepo::ITEMS)
+        .with_count(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
     let filtered = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .with_count(OrdersRepo::ITEMS)
-        .has(OrdersRepo::PENDING)
+        .with_count(OrdersDome::ITEMS)
+        .has(OrdersDome::PENDING)
         .all()
         .await
         .unwrap();
 
     assert_eq!(
-        by_title(&page, |r| r.count(OrdersRepo::ITEMS).unwrap()),
+        by_title(&page, |r| r.count(OrdersDome::ITEMS).unwrap()),
         pairs(&[("secret_only", 0), ("two_visible", 2)])
     );
     assert_eq!(
-        by_title(&filtered, |r| r.count(OrdersRepo::ITEMS).unwrap()),
+        by_title(&filtered, |r| r.count(OrdersDome::ITEMS).unwrap()),
         pairs(&[("two_visible", 2)])
     );
 }
@@ -680,7 +681,7 @@ async fn a_transaction_counts_its_own_uncommitted_children() {
     let s = setup(&db, ALL);
 
     let tx = s.ctx.begin().await.unwrap();
-    tx.repo::<ItemsRepo>()
+    tx.repo::<ItemsDome>()
         .save(order_items::ActiveModel {
             order_id: Set(o.id),
             name: Set("b".to_string()),
@@ -689,24 +690,24 @@ async fn a_transaction_counts_its_own_uncommitted_children() {
         .await
         .unwrap();
     let inside = tx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .with_count(OrdersRepo::ITEMS)
+        .with_count(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
     tx.rollback().await.unwrap();
     let after = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .with_count(OrdersRepo::ITEMS)
+        .with_count(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
 
-    assert_eq!(inside[0].count(OrdersRepo::ITEMS).unwrap(), 2);
-    assert_eq!(after[0].count(OrdersRepo::ITEMS).unwrap(), 1);
+    assert_eq!(inside[0].count(OrdersDome::ITEMS).unwrap(), 2);
+    assert_eq!(after[0].count(OrdersDome::ITEMS).unwrap(), 1);
 }
 
 #[tokio::test]
@@ -719,7 +720,7 @@ async fn begin_with_inside_a_transaction_is_an_error_and_the_outer_one_goes_on()
     let nested = outer.begin_with(IsolationLevel::RepeatableRead).await;
     assert!(nested.is_err());
     outer
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .save(orders::ActiveModel {
             customer_id: Set(c.id),
             title: Set("kept".to_string()),
@@ -733,7 +734,7 @@ async fn begin_with_inside_a_transaction_is_an_error_and_the_outer_one_goes_on()
 
     let titles: Vec<String> = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .all()
         .await
@@ -755,20 +756,20 @@ async fn shared_binding_keys_agree_across_count_has_and_contain() {
         insert_item(&db, id, "item", true).await;
     }
     let s = setup(&db, ALL);
-    let repo = || s.ctx.repo::<OrdersRepo>();
+    let repo = || s.ctx.repo::<OrdersDome>();
 
     let rows = repo()
         .find()
         .order_by_asc(orders::Column::Id)
-        .with_count(OrdersRepo::CUSTOMER_ITEMS)
-        .with_exists(OrdersRepo::CUSTOMER_ITEMS)
-        .with_count(OrdersRepo::SAME_CUSTOMER)
+        .with_count(OrdersDome::CUSTOMER_ITEMS)
+        .with_exists(OrdersDome::CUSTOMER_ITEMS)
+        .with_count(OrdersDome::SAME_CUSTOMER)
         .all()
         .await
         .unwrap();
     let with_items: Vec<i64> = repo()
         .find()
-        .has(OrdersRepo::CUSTOMER_ITEMS)
+        .has(OrdersDome::CUSTOMER_ITEMS)
         .order_by_asc(orders::Column::Id)
         .all()
         .await
@@ -782,9 +783,9 @@ async fn shared_binding_keys_agree_across_count_has_and_contain() {
         .map(|o| {
             (
                 o.id,
-                o.count(OrdersRepo::CUSTOMER_ITEMS).unwrap(),
-                o.exists(OrdersRepo::CUSTOMER_ITEMS).unwrap(),
-                o.count(OrdersRepo::SAME_CUSTOMER).unwrap(),
+                o.count(OrdersDome::CUSTOMER_ITEMS).unwrap(),
+                o.exists(OrdersDome::CUSTOMER_ITEMS).unwrap(),
+                o.count(OrdersDome::SAME_CUSTOMER).unwrap(),
             )
         })
         .collect();
@@ -804,19 +805,19 @@ async fn shared_binding_keys_agree_across_count_has_and_contain() {
     let contained = repo()
         .find()
         .order_by_asc(orders::Column::Id)
-        .contain(OrdersRepo::CUSTOMER_ITEMS)
-        .contain(OrdersRepo::SAME_CUSTOMER)
+        .contain(OrdersDome::CUSTOMER_ITEMS)
+        .contain(OrdersDome::SAME_CUSTOMER)
         .all()
         .await
         .unwrap();
     for row in contained {
         let &(_, count, _, peers) = expected.iter().find(|(id, ..)| *id == row.id).unwrap();
         assert_eq!(
-            u64::try_from(row.related(OrdersRepo::CUSTOMER_ITEMS).unwrap().len()).unwrap(),
+            u64::try_from(row.related(OrdersDome::CUSTOMER_ITEMS).unwrap().len()).unwrap(),
             count
         );
         assert_eq!(
-            u64::try_from(row.related(OrdersRepo::SAME_CUSTOMER).unwrap().len()).unwrap(),
+            u64::try_from(row.related(OrdersDome::SAME_CUSTOMER).unwrap().len()).unwrap(),
             peers
         );
     }
@@ -833,11 +834,11 @@ async fn a_declaration_of_another_type_or_name_reads_no_aggregate() {
 
     let rows = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .order_by_asc(orders::Column::Id)
-        .with_count(OrdersRepo::ITEMS)
-        .with_exists(OrdersRepo::ITEMS)
+        .with_count(OrdersDome::ITEMS)
+        .with_exists(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
@@ -846,15 +847,15 @@ async fn a_declaration_of_another_type_or_name_reads_no_aggregate() {
         rows.iter().map(|o| o.id).collect::<Vec<_>>(),
         [order.id, empty.id]
     );
-    assert_eq!(rows[0].count(OrdersRepo::ITEMS), Ok(1));
-    assert_eq!(rows[0].exists(OrdersRepo::ITEMS), Ok(true));
-    assert_eq!(rows[1].count(OrdersRepo::ITEMS), Ok(0));
-    assert_eq!(rows[1].exists(OrdersRepo::ITEMS), Ok(false));
+    assert_eq!(rows[0].count(OrdersDome::ITEMS), Ok(1));
+    assert_eq!(rows[0].exists(OrdersDome::ITEMS), Ok(true));
+    assert_eq!(rows[1].count(OrdersDome::ITEMS), Ok(0));
+    assert_eq!(rows[1].exists(OrdersDome::ITEMS), Ok(false));
     for row in &rows {
-        assert!(row.count(OrdersRepo::ITEMS_AS_NOTES).is_err());
-        assert!(row.exists(OrdersRepo::ITEMS_AS_ONE).is_err());
-        assert!(row.count(OrdersRepo::PENDING).is_err());
-        assert!(row.exists(OrdersRepo::PENDING).is_err());
+        assert!(row.count(OrdersDome::ITEMS_AS_NOTES).is_err());
+        assert!(row.exists(OrdersDome::ITEMS_AS_ONE).is_err());
+        assert!(row.count(OrdersDome::PENDING).is_err());
+        assert!(row.exists(OrdersDome::PENDING).is_err());
     }
 }
 
@@ -888,27 +889,27 @@ async fn integer_and_uuid_primary_keys_carry_the_counts_back_to_their_rows() {
 
     let countries: Vec<(i64, u64)> = s
         .ctx
-        .repo::<CountriesRepo>()
+        .repo::<CountriesDome>()
         .find()
         .order_by_asc(countries::Column::Id)
-        .with_count(CountriesRepo::SAME_REGION)
+        .with_count(CountriesDome::SAME_REGION)
         .all()
         .await
         .unwrap()
         .iter()
-        .map(|c| (c.id, c.count(CountriesRepo::SAME_REGION).unwrap()))
+        .map(|c| (c.id, c.count(CountriesDome::SAME_REGION).unwrap()))
         .collect();
     let read = s
         .ctx
-        .repo::<DocumentsRepo>()
+        .repo::<DocumentsDome>()
         .find()
-        .with_count(DocumentsRepo::SAME_FOLDER)
+        .with_count(DocumentsDome::SAME_FOLDER)
         .all()
         .await
         .unwrap();
     let by_id: std::collections::HashMap<uuid::Uuid, u64> = read
         .iter()
-        .map(|d| (d.id, d.count(DocumentsRepo::SAME_FOLDER).unwrap()))
+        .map(|d| (d.id, d.count(DocumentsDome::SAME_FOLDER).unwrap()))
         .collect();
     let documents: Vec<u64> = documents.iter().map(|id| by_id[id]).collect();
 
@@ -927,19 +928,19 @@ async fn a_binding_key_changed_after_the_rows_are_read_is_counted_with_its_new_v
 
     let rows = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(order.id))
-        .with_count(OrdersRepo::CUSTOMER_ITEMS)
-        .with_exists(OrdersRepo::CUSTOMER_ITEMS)
+        .with_count(OrdersDome::CUSTOMER_ITEMS)
+        .with_exists(OrdersDome::CUSTOMER_ITEMS)
         .all()
         .await
         .unwrap();
 
     assert!(s.reassign.lock().unwrap().is_none());
     assert_eq!(rows[0].customer_id, c.id);
-    assert_eq!(rows[0].count(OrdersRepo::CUSTOMER_ITEMS), Ok(1));
-    assert_eq!(rows[0].exists(OrdersRepo::CUSTOMER_ITEMS), Ok(true));
+    assert_eq!(rows[0].count(OrdersDome::CUSTOMER_ITEMS), Ok(1));
+    assert_eq!(rows[0].exists(OrdersDome::CUSTOMER_ITEMS), Ok(true));
 }
 
 #[tokio::test]
@@ -960,10 +961,10 @@ async fn the_aggregate_binds_each_parent_once() {
         async move {
             binds.lock().unwrap().clear();
             let rows = ctx
-                .repo::<OrdersRepo>()
+                .repo::<OrdersDome>()
                 .find()
                 .filter(orders::Column::Id.is_in(ids))
-                .with_count(OrdersRepo::ITEMS)
+                .with_count(OrdersDome::ITEMS)
                 .all()
                 .await
                 .unwrap();

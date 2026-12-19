@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::HasManyOf;
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::FieldErrors;
 use cakedome::policy::{Action, BasicIdentity};
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
@@ -31,10 +31,10 @@ impl Orders {
     const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::ITEMS)
     }
 }
@@ -53,7 +53,7 @@ struct Items {
 }
 
 #[async_trait]
-impl Repo for Items {
+impl Dome for Items {
     type Entity = order_items::Entity;
 
     fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
@@ -101,7 +101,7 @@ impl Repo for Items {
     }
 }
 
-type Notes = DefaultRepo<customer_notes::Entity>;
+type Notes = DefaultDome<customer_notes::Entity>;
 
 /// Customers and their notes (hard delete, nullable foreign key).
 struct Customers;
@@ -111,10 +111,10 @@ impl Customers {
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
 }
 
-impl Repo for Customers {
+impl Dome for Customers {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::NOTES)
     }
 }

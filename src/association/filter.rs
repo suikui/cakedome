@@ -11,7 +11,8 @@ use sea_orm::{Condition, Order};
 use super::load::LoadQuery;
 use super::typed::Finder;
 use crate::context::Context;
-use crate::repo::{Repo, RepoError};
+use crate::dome::Dome;
+use crate::repo::RepoError;
 
 type ConditionFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Condition>, RepoError>> + Send + 'a>>;
@@ -20,9 +21,9 @@ trait ErasedFinder: Send + Sync {
     fn run<'a>(&'a self, ctx: &'a Context) -> ConditionFuture<'a>;
 }
 
-struct FinderCall<T: Repo>(Finder<T>);
+struct FinderCall<T: Dome>(Finder<T>);
 
-impl<T: Repo> ErasedFinder for FinderCall<T> {
+impl<T: Dome> ErasedFinder for FinderCall<T> {
     fn run<'a>(&'a self, ctx: &'a Context) -> ConditionFuture<'a> {
         Box::pin(async move {
             let (condition, _) = (self.0)(ctx, LoadQuery::<T>::new()).await?.into_parts();
@@ -41,7 +42,7 @@ pub struct RelationCondition {
 }
 
 impl RelationCondition {
-    pub(crate) fn of<T: Repo>(
+    pub(crate) fn of<T: Dome>(
         filter: Option<fn() -> Condition>,
         finder: Option<Finder<T>>,
     ) -> Self {

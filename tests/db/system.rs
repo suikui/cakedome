@@ -1,4 +1,4 @@
-//! The system identity passes the default permissions, while the Repo's own permission methods,
+//! The system identity passes the default permissions, while the Dome's own permission methods,
 //! hooks and checks still apply to it.
 
 use crate::common::Conventions;
@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use cakedome::Context;
 use cakedome::association::BelongsToOf;
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::policy::{Action, AuthzMark, BasicIdentity, ColumnAccess, entity_permission};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, DatabaseConnection};
@@ -35,7 +36,7 @@ struct Customers {
 }
 
 #[async_trait]
-impl Repo for Customers {
+impl Dome for Customers {
     type Entity = customers::Entity;
 
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
@@ -86,10 +87,10 @@ impl Orders {
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(t: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions().association(Self::CUSTOMER)
     }
 }
@@ -126,9 +127,9 @@ async fn the_system_passes_the_default_permissions() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
-    r.add(DefaultRepo::<customers::Entity>::new()).conventions();
+    r.add(DefaultDome::<customers::Entity>::new()).conventions();
     let ctx = system(&db, r);
-    let repo = ctx.repo::<DefaultRepo<customers::Entity>>();
+    let repo = ctx.repo::<DefaultDome<customers::Entity>>();
 
     assert!(ctx.identity().is_system());
     assert_eq!(ctx.identity().user_id(), None);
@@ -140,7 +141,7 @@ async fn the_system_passes_the_default_permissions() {
 }
 
 #[tokio::test]
-async fn the_system_meets_the_repos_own_refusals() {
+async fn the_system_meets_the_domes_own_refusals() {
     let db = db().await;
     let shown = insert_customer(&db, "a", true).await;
     let hidden = insert_customer(&db, "x_hidden", true).await;

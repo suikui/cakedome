@@ -5,42 +5,43 @@ use sea_orm::{
     Value,
 };
 
-use super::RepoHandle;
+use super::Repo;
 use crate::association::{AssociationType, row_id_of_value};
 use crate::clock;
 
+use crate::dome::Dome;
 use crate::key::{Key, RowKey};
 use crate::meta::{Lifecycle, column_named, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::guard::{authorize, scoped_condition};
-use crate::repo::{Repo, RepoEntity, RepoError};
+use crate::repo::{RepoEntity, RepoError};
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     // `delete` or `purge` for callers that already hold a transaction, so no savepoint is added.
     pub(crate) async fn remove_without_transaction(
         &self,
-        id: Key<R>,
+        id: Key<D>,
         purge: bool,
     ) -> Result<(), RepoError> {
         let parent = self.lock_for_delete(id, purge).await?;
         self.finish_delete(parent, purge).await
     }
 
-    async fn lock_for_delete(&self, id: Key<R>, purge: bool) -> Result<E::Model, RepoError> {
+    async fn lock_for_delete(&self, id: Key<D>, purge: bool) -> Result<E::Model, RepoError> {
         let ctx = self.ctx;
-        let lifecycle = ctx.registry().registered_meta::<R>()?.lifecycle;
+        let lifecycle = ctx.registry().registered_meta::<D>()?.lifecycle;
         if !purge && matches!(lifecycle, Lifecycle::Activatable(_)) {
             return Err(RepoError::NotDeletable);
         }
-        let guard = authorize::<R>(ctx, Action::Delete).await?;
+        let guard = authorize::<D>(ctx, Action::Delete).await?;
         let condition = scoped_condition(ctx, &guard, Action::Delete, !purge).await?;
         let found = self
-            .before_find_condition(ctx, &guard.repo, Action::Delete)
+            .before_find_condition(ctx, &guard.dome, Action::Delete)
             .await?;
         // Locked before the rows the associations manage are read, so that an association
         // operation adding a child to this row commits first and its child is seen.
@@ -51,14 +52,14 @@ where
             .one(ctx.repo_conn().await?.db())
             .await?
             .ok_or(RepoError::NotFound)?;
-        guard.repo.before_delete(ctx, &model).await?;
+        guard.dome.before_delete(ctx, &model).await?;
 
         Ok(model)
     }
 
     async fn finish_delete(&self, model: E::Model, purge: bool) -> Result<(), RepoError> {
         let ctx = self.ctx;
-        let meta = ctx.registry().registered_meta::<R>()?;
+        let meta = ctx.registry().registered_meta::<D>()?;
         let physical = purge || meta.lifecycle == Lifecycle::HardDelete;
         // An explicit purge deletes physically and does not need the flag.
         let soft = if purge {
@@ -67,8 +68,8 @@ where
             soft_delete_column::<E>(meta)?
         };
         let modified = meta.modified_column.and_then(column_named::<E>);
-        let repo = super::registered::<R>(ctx)?;
-        let id = crate::association::row_key::<R>(&model)
+        let dome = super::registered::<D>(ctx)?;
+        let id = crate::association::row_key::<D>(&model)
             .ok_or_else(|| DbErr::Custom("the parent row has no id".into()))?;
         self.check_references(&id, &model, physical).await?;
         match soft {
@@ -86,7 +87,7 @@ where
                     .await?;
             }
         }
-        repo.after_delete(ctx, &model).await?;
+        dome.after_delete(ctx, &model).await?;
         self.notify(ctx, ChangeKind::Delete, id, Some(&model), None)
             .await
     }
@@ -94,14 +95,14 @@ where
     // Aliases of the same edge share a single check. A null binding value has no children.
     async fn check_references(
         &self,
-        id: &Key<R>,
+        id: &Key<D>,
         model: &E::Model,
         physical: bool,
     ) -> Result<(), RepoError> {
         let ctx = self.ctx;
         let relations = ctx.registry().relations_of::<E>().unwrap_or_default();
         let mut seen = std::collections::HashSet::new();
-        let primary = crate::association::primary_column::<R>();
+        let primary = crate::association::primary_column::<D>();
         for relation in relations {
             if relation.association_type() == AssociationType::ManyToOne {
                 continue;

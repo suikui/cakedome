@@ -9,15 +9,16 @@ use sea_orm::DbErr;
 use serde_json::Value as Json;
 
 use super::contain::{Containable, ErasedContain, Slot, With, load_all, validate_all};
-use super::{Loaded, Repo, RepoError};
+use super::{Loaded, RepoError};
 use crate::association::Association;
 use crate::association::{LoadQuery, Loadable, ModelOf};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::json::{JsonFor, JsonTarget, TargetOps, default_contain_tree, ops_of};
 use crate::key::{Key, RowId, RowKey};
 use crate::registry::Registry;
 
-pub(crate) trait TypedDecl<S: Repo>: Send + Sync {
+pub(crate) trait TypedDecl<S: Dome>: Send + Sync {
     fn build(
         &self,
         registry: &Registry,
@@ -31,7 +32,7 @@ pub(crate) trait TypedDecl<S: Repo>: Send + Sync {
     fn target_ops(&self) -> Arc<dyn TargetOps>;
 }
 
-pub(crate) fn typed_decl_of<S: Repo>(relation: &dyn Association) -> Option<Arc<dyn TypedDecl<S>>> {
+pub(crate) fn typed_decl_of<S: Dome>(relation: &dyn Association) -> Option<Arc<dyn TypedDecl<S>>> {
     relation
         .typed_contain()
         .downcast_ref::<Arc<dyn TypedDecl<S>>>()
@@ -41,21 +42,21 @@ pub(crate) fn typed_decl_of<S: Repo>(relation: &dyn Association) -> Option<Arc<d
 struct Decl<A, T>(A, PhantomData<fn() -> T>);
 
 /// Boxes a typed declaration for `Association::typed_contain`.
-pub fn typed_contain<S: Repo, A>(declaration: A) -> Box<dyn Any + Send + Sync>
+pub fn typed_contain<S: Dome, A>(declaration: A) -> Box<dyn Any + Send + Sync>
 where
     A: Containable<S> + Loadable<S>,
 {
     Box::new(typed_decl::<S, <A as Loadable<S>>::Target, A>(declaration))
 }
 
-pub(crate) fn typed_decl<S: Repo, T: Repo, A>(declaration: A) -> Arc<dyn TypedDecl<S>>
+pub(crate) fn typed_decl<S: Dome, T: Dome, A>(declaration: A) -> Arc<dyn TypedDecl<S>>
 where
     A: Containable<S> + Loadable<S, Target = T>,
 {
     Arc::new(Decl(declaration, PhantomData::<fn() -> T>))
 }
 
-impl<S: Repo, T: Repo, A> TypedDecl<S> for Decl<A, T>
+impl<S: Dome, T: Dome, A> TypedDecl<S> for Decl<A, T>
 where
     A: Containable<S> + Loadable<S, Target = T>,
 {
@@ -75,7 +76,7 @@ where
         for (name, sub) in &tree.nodes {
             let child = registry.typed_decl::<T>(name).ok_or_else(|| {
                 RepoError::Db(DbErr::Custom(format!(
-                    "cannot look up the typed declaration of association {name} (the registered Repo type differs from the declaration)"
+                    "cannot look up the typed declaration of association {name} (the registered Dome type differs from the declaration)"
                 )))
             })?;
             with.children.push(child.build(registry, sub)?);
@@ -103,29 +104,29 @@ pub struct NameTree {
     pub(crate) nodes: Vec<(String, NameTree)>,
 }
 
-pub(super) async fn default_contains<R: Repo>(
+pub(super) async fn default_contains<D: Dome>(
     ctx: &Context,
-) -> Result<Vec<Arc<dyn ErasedContain<R>>>, RepoError> {
+) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
     let registry = ctx.registry();
-    let Some(meta) = registry.meta_of::<R::Entity>() else {
+    let Some(meta) = registry.meta_of::<D::Entity>() else {
         return Err(RepoError::NotRegistered(
-            <R as Repo>::repo_name().to_string(),
+            <D as Dome>::dome_name().to_string(),
         ));
     };
     let tree = default_contain_tree(ctx, meta).await?;
-    build_contains::<R>(registry, &tree.names())
+    build_contains::<D>(registry, &tree.names())
 }
 
-fn build_contains<R: Repo>(
+fn build_contains<D: Dome>(
     registry: &Registry,
     tree: &NameTree,
-) -> Result<Vec<Arc<dyn ErasedContain<R>>>, RepoError> {
+) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
     tree.nodes
         .iter()
         .map(|(name, sub)| {
-            let decl = registry.typed_decl::<R>(name).ok_or_else(|| {
+            let decl = registry.typed_decl::<D>(name).ok_or_else(|| {
                 RepoError::Db(DbErr::Custom(format!(
-                    "cannot look up the typed declaration of association {name} (the registered Repo type differs from the declaration)"
+                    "cannot look up the typed declaration of association {name} (the registered Dome type differs from the declaration)"
                 )))
             })?;
             decl.build(registry, sub)
@@ -137,14 +138,14 @@ fn build_contains<R: Repo>(
 /// ORM (such as a JSON API).
 ///
 /// Never skips checks; the caller must pass a tree already limited to usable levels.
-pub async fn load_related<R: Repo>(
+pub async fn load_related<D: Dome>(
     ctx: &Context,
     tree: &NameTree,
-    rows: Vec<ModelOf<R>>,
-) -> Result<Vec<Loaded<ModelOf<R>>>, RepoError> {
-    let contains = build_contains::<R>(ctx.registry(), tree)?;
+    rows: Vec<ModelOf<D>>,
+) -> Result<Vec<Loaded<ModelOf<D>>>, RepoError> {
+    let contains = build_contains::<D>(ctx.registry(), tree)?;
     validate_all(&contains)?;
-    let handle = ctx.repo::<R>();
+    let handle = ctx.repo::<D>();
     load_all(
         &handle,
         &contains,

@@ -1,12 +1,13 @@
-//! Uniqueness checks before a write (`unique`, with column groups) and duplicate / Repo warnings,
+//! Uniqueness checks before a write (`unique`, with column groups) and duplicate / Dome warnings,
 //! on integer and UUID primary keys.
 
 use crate::common::Conventions;
 use cakedome::Context;
+use cakedome::dome::{DefaultDome, Dome};
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::registry::Registry;
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::RepoError;
 use cakedome::validate::{ValidationInput, Warning};
 use sea_orm::ActiveValue::{self, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -19,11 +20,11 @@ use crate::common::registry;
 use crate::entities::{countries, customers, documents, master_tags, order_items};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past, system_context};
 
-type Tags = DefaultRepo<master_tags::Entity>;
-type Customers = DefaultRepo<customers::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
-type Documents = DefaultRepo<documents::Entity>;
-type Countries = DefaultRepo<countries::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Items = DefaultDome<order_items::Entity>;
+type Documents = DefaultDome<documents::Entity>;
+type Countries = DefaultDome<countries::Entity>;
 
 const ALL: &[&str] = &[
     "entity.master_tags.*",
@@ -255,12 +256,12 @@ async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others
 
 // ---- warnings ----
 
-async fn patch_save<R: Repo>(
+async fn patch_save<D: Dome>(
     ctx: &Context,
-    id: Option<Key<R>>,
+    id: Option<Key<D>>,
     body: Value,
-) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
-    let repo = ctx.repo::<R>();
+) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+    let repo = ctx.repo::<D>();
     let patch = repo.patch(id, &body).await?;
     repo.save_patch(patch).await
 }
@@ -432,7 +433,7 @@ async fn duplicate_warnings_ignore_soft_deleted_rows_but_not_inactive_masters() 
 struct WarnCustomers;
 
 #[async_trait]
-impl Repo for WarnCustomers {
+impl Dome for WarnCustomers {
     type Entity = customers::Entity;
 
     async fn warnings(
@@ -451,7 +452,7 @@ impl Repo for WarnCustomers {
 }
 
 #[tokio::test]
-async fn repo_warnings_stop_until_accepted() {
+async fn dome_warnings_stop_until_accepted() {
     let db = db().await;
     let mut r = registry();
     r.add(WarnCustomers).conventions();

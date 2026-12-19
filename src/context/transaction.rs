@@ -68,8 +68,8 @@ impl Context {
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
-    /// tx.repo::<OrdersRepo>().save(order).await?;
-    /// tx.repo::<OrderItemsRepo>().save(item).await?;
+    /// tx.repo::<OrdersDome>().save(order).await?;
+    /// tx.repo::<OrderItemsDome>().save(item).await?;
     /// tx.commit().await?;
     /// ```
     pub async fn begin(&self) -> Result<Transaction, DbErr> {
@@ -104,7 +104,7 @@ impl Context {
     ///
     /// ```text
     /// let tx = ctx.begin_with(IsolationLevel::RepeatableRead).await?;
-    /// let rows = tx.repo::<OrdersRepo>().find().with_count(OrdersRepo::ITEMS).all().await?;
+    /// let rows = tx.repo::<OrdersDome>().find().with_count(OrdersDome::ITEMS).all().await?;
     /// tx.commit().await?;
     /// ```
     pub async fn begin_with(&self, isolation: IsolationLevel) -> Result<Transaction, DbErr> {
@@ -147,7 +147,7 @@ impl Context {
     }
 }
 
-/// A Context for an open transaction, usable as a `Context` through `Deref` (`tx.repo::<R>()`).
+/// A Context for an open transaction, usable as a `Context` through `Deref` (`tx.repo::<D>()`).
 ///
 /// `commit` commits and `rollback` cancels; dropping it rolls back. Inside a transaction they
 /// release or roll back the savepoint.
@@ -200,7 +200,7 @@ impl Transaction {
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
-    /// let result = tx.repo::<OrdersRepo>().save(order).await;
+    /// let result = tx.repo::<OrdersDome>().save(order).await;
     /// tx.finish(result).await
     /// ```
     pub async fn finish<T, E: From<DbErr>>(self, result: Result<T, E>) -> Result<T, E> {

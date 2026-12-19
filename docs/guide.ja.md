@@ -12,11 +12,11 @@
 | `master_tags` | `id`・`code`・`name`・`is_active` | マスタ（無効にするだけで、消さない） |
 | `setting_order_tags` | `id`・`order_id`・`tag_id`・`seq` | 注文とタグの中間テーブル |
 
-Entity は、ふつうの SeaORM の Entity（`DeriveEntityModel`。`Relation` は空）です。関連は、Entity ではなく Repo に宣言します。
+Entity は、ふつうの SeaORM の Entity（`DeriveEntityModel`。`Relation` は空）です。関連は、Entity ではなく Dome に宣言します。
 
 1. [準備](#1-準備)
 2. [テーブルの設定](#2-テーブルの設定)
-3. [Repo](#3-repo)
+3. [Dome](#3-dome)
 4. [権限](#4-権限)
 5. [Registry と Context](#5-registry-と-context)
 6. [読む](#6-読む)
@@ -44,7 +44,7 @@ use sea_orm::entity::prelude::*;
 
 ## 2. テーブルの設定
 
-cakedome は、表や列の名前から何も推測しません。各 Repo が、管理する列を `Repo::initialize` か、`Registry::add` が返す `RepoConfig` で指定します。何も指定しない表には管理する列が無く、`delete` は行を消します。
+cakedome は、表や列の名前から何も推測しません。各 Dome が、管理する列を `Dome::initialize` か、`Registry::add` が返す `DomeConfig` で指定します。何も指定しない表には管理する列が無く、`delete` は行を消します。
 
 | 設定 | 意味 |
 |---|---|
@@ -56,15 +56,15 @@ cakedome は、表や列の名前から何も推測しません。各 Repo が�
 
 `soft_delete`・`activatable`・`hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime、並び順の列は `Integer` です。
 
-共通の決まりは関数にして、各 Repo の最初で呼びます。Repo 自身の設定がその後に来るようにするためです。
+共通の決まりは関数にして、各 Dome の最初で呼びます。Dome 自身の設定がその後に来るようにするためです。
 
 ```rust
 fn tracked<E: EntityTrait>(
-    e: RepoConfig<'_, E>,
+    e: DomeConfig<'_, E>,
     flag: E::Column,
     created: E::Column,
     modified: E::Column,
-) -> RepoConfig<'_, E> {
+) -> DomeConfig<'_, E> {
     e.soft_delete(flag)
         .created_column(created)
         .modified_column(modified)
@@ -73,23 +73,23 @@ fn tracked<E: EntityTrait>(
 
 並び順の列の名前は自由です（`seq` はこの例の決まりです）。並び順の列の無い中間テーブルは並び順を持たず、組は主キーの順に読みます。
 
-## 3. Repo
+## 3. Dome
 
-Entity ごとに Repo（`impl Repo`）を書きます。設定・権限・検証・フックをまとめて書きます。どのメソッドにも既定があるので、何も要らない Repo は Entity を指定するだけです。`DefaultRepo<E>` は、すべてが既定の Repo です。
+Entity ごとに Dome（`impl Dome`）を書きます。設定・権限・検証・フックをまとめて書きます。どのメソッドにも既定があるので、何も要らない Dome は Entity を指定するだけです。`DefaultDome<E>` は、すべてが既定の Dome です。Entity の行は、`ctx.repo::<D>()` が返す `Repo` を通して読み書きします（[6章](#6-読む)）。
 
 ```rust
-type CustomersRepo = DefaultRepo<customers::Entity>;
-type OrderItemsRepo = DefaultRepo<order_items::Entity>;
-type TagsRepo = DefaultRepo<master_tags::Entity>;
+type CustomersDome = DefaultDome<customers::Entity>;
+type OrderItemsDome = DefaultDome<order_items::Entity>;
+type TagsDome = DefaultDome<master_tags::Entity>;
 
-pub struct OrdersRepo;
+pub struct OrdersDome;
 
-impl OrdersRepo {
-    pub const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    pub const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    pub const ITEMS: HasManyOf<Self, OrderItemsRepo> =
+    pub const ITEMS: HasManyOf<Self, OrderItemsDome> =
         HasManyOf::new("items", order_items::Column::OrderId);
-    pub const TAGS: ManyToManyOf<Self, OrderTagsRepo, TagsRepo> = ManyToManyOf::new(
+    pub const TAGS: ManyToManyOf<Self, OrderTagsDome, TagsDome> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
@@ -97,10 +97,10 @@ impl OrdersRepo {
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         use orders::Column::{Created, IsActive, Modified};
         tracked(e, IsActive, Created, Modified)
             .label("Order")
@@ -131,10 +131,10 @@ impl Repo for OrdersRepo {
     }
 }
 
-pub struct OrderTagsRepo;
+pub struct OrderTagsDome;
 
 #[async_trait]
-impl Repo for OrderTagsRepo {
+impl Dome for OrderTagsDome {
     type Entity = setting_order_tags::Entity;
 
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
@@ -153,7 +153,7 @@ impl Repo for OrderTagsRepo {
 }
 ```
 
-関連は Repo の定数として宣言するので、外部キーは型付きの列になります。
+関連は Dome の定数として宣言するので、外部キーは型付きの列になります。
 
 | 宣言 | 外部キーがある表 | 設定 |
 |---|---|---|
@@ -180,14 +180,14 @@ impl Repo for OrderTagsRepo {
 | `extension(値)` | アプリの値を付ける（`Registry::extension` で読む） |
 
 ```rust
-struct NotesRepo;
+struct NotesDome;
 
-impl Repo for NotesRepo {
+impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 
     fn initialize(
-        e: RepoConfig<'_, customer_notes::Entity>,
-    ) -> RepoConfig<'_, customer_notes::Entity> {
+        e: DomeConfig<'_, customer_notes::Entity>,
+    ) -> DomeConfig<'_, customer_notes::Entity> {
         e.created_column(customer_notes::Column::Created)
             .modified_column(customer_notes::Column::Modified)
             .default(customer_notes::Column::Body, json!("(empty)"))
@@ -198,7 +198,7 @@ impl Repo for NotesRepo {
 
 ## 4. 権限
 
-利用者が何をしてよいかは、`Repo` の3つのメソッドで決めます。どれも `&Context` を受け取る非同期のメソッドなので、DB を読めます。
+利用者が何をしてよいかは、`Dome` の3つのメソッドで決めます。どれも `&Context` を受け取る非同期のメソッドなので、DB を読めます。
 
 | メソッド | 既定 | 決めること |
 |---|---|---|
@@ -206,7 +206,7 @@ impl Repo for NotesRepo {
 | `row_access(ctx, action)` | すべての行 | 見る・変える・削除する既存の行（SQL の条件） |
 | `column_access(ctx)` | すべての列 | 読める列・書ける列と、行ごとに隠す列 |
 
-これらは、3章と同じ `impl Repo for OrdersRepo` の中に書きます。
+これらは、3章と同じ `impl Dome for OrdersDome` の中に書きます。
 
 ```rust
     async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
@@ -239,13 +239,13 @@ impl Repo for NotesRepo {
 - `can` が偽なら、ログイン中は `Forbidden`、未ログインは `Unauthenticated` になります。`row_access` の外の行は `NotFound` です。`can` を上書きすると既定の判定を置き換えます。権限の文字列も求めるときは、`ctx.identity().can(&entity_permission::<Self>(action))` と組み合わせます。
 - 一覧・件数・1件・関連・集計は、同じ View の条件を使います。追加には既存の行が無いので、`row_access` を使いません。
 - 1行ごとの判定は `before_save`・`before_delete` に書き、`Err(RepoError::Forbidden)` を返します（[9章](#9-フックと-observer)）。
-- 関連は相手の Repo に従います。相手（多対多なら中間テーブルも）を閲覧でき、belongsTo なら外部キーの列を読めるとき、その関連を使えます。
+- 関連は相手の Dome に従います。相手（多対多なら中間テーブルも）を閲覧でき、belongsTo なら外部キーの列を読めるとき、その関連を使えます。
 - `can`・`row_access`・`column_access` の答えは、1つの `Context` と、そこから始めたトランザクションの中で使い回します。`with_extension` で作り直します。フックは行ごとに呼びます。
-- `ctx.repo::<R>().can(action)` と `.column_access()` で、操作をせずに答えだけを読めます（ボタンを出すかどうか、など）。照会だけでは認可の印を付けません。`can(Edit)` は、特定の行を変えられるかまでは答えません。
+- `ctx.repo::<D>().can(action)` と `.column_access()` で、操作をせずに答えだけを読めます（ボタンを出すかどうか、など）。照会だけでは認可の印を付けません。`can(Edit)` は、特定の行を変えられるかまでは答えません。
 
 Identity: アプリのユーザーの型に `Identity`（`user_id`・`has_permission`）を実装するか、`BasicIdentity::user(id, role, PermissionSet::new(["entity.orders.*"]))`・`anonymous()`・`system()` を使います。`identity.can(..)` は、システムなら常に true、未ログインなら常に false です。
 
-シード・バッチ・ログイン前の照会は、`BasicIdentity::system()` で専用の `Context` を作って行います。権限のメソッドを飛ばす方法はありません。システムは既定の `can` を通りますが、Repo の独自の `can`・`row_access`・`column_access`・フック・検査は効きます。`user_id()` は `None` なので、利用者の ID で決める判定では、`is_system()` でシステムを扱います。利用者から届いた値でシステムに切り替えず、システムが読んだ結果をそのまま利用者に返さないでください。
+シード・バッチ・ログイン前の照会は、`BasicIdentity::system()` で専用の `Context` を作って行います。権限のメソッドを飛ばす方法はありません。システムは既定の `can` を通りますが、Dome の独自の `can`・`row_access`・`column_access`・フック・検査は効きます。`user_id()` は `None` なので、利用者の ID で決める判定では、`is_system()` でシステムを扱います。利用者から届いた値でシステムに切り替えず、システムが読んだ結果をそのまま利用者に返さないでください。
 
 ## 5. Registry と Context
 
@@ -254,26 +254,26 @@ Registry は、起動のときに1回作ります。
 ```rust
 let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
 tracked(
-    registry.add(CustomersRepo::new()),
+    registry.add(CustomersDome::new()),
     customers::Column::IsActive,
     customers::Column::Created,
     customers::Column::Modified,
 );
 tracked(
-    registry.add(OrderItemsRepo::new()),
+    registry.add(OrderItemsDome::new()),
     order_items::Column::IsActive,
     order_items::Column::Created,
     order_items::Column::Modified,
 )
 .order_column(order_items::Column::Seq);
 registry
-    .add(OrderTagsRepo)
+    .add(OrderTagsDome)
     .order_column(setting_order_tags::Column::Seq);
 registry
-    .add(TagsRepo::new())
+    .add(TagsDome::new())
     .activatable(master_tags::Column::IsActive);
-registry.add(OrdersRepo);
-registry.add(NotesRepo);
+registry.add(OrdersDome);
+registry.add(NotesDome);
 registry.observe(AuditLog);
 registry.set_messages(&[("required", "必須です"), ("max_length", "{max} 文字以内")]);
 registry.verify();
@@ -291,12 +291,12 @@ let ctx = Context::new(identity, db.clone(), AuthzMark::default(), registry.clon
 
 `AuthzMark` は、どれかの操作が認可を通ったことの印です。リクエストの処理の側で `ctx.authz().is_marked()` を見れば、何も確かめなかった処理を断れます。
 
-登録した Repo 名で関連を調べるには `registry.associations("orders")`、名前で一つ選ぶには `registry.association("orders", "items")` を使います。`registry.associations_between("orders", "order_items")` はこの向きの関連を列挙します。`registry.incoming_associations("orders")` は参照元のメタデータと関連の組を返します。これらは登録情報です。外部への公開時には別途権限を確認してください。
+登録した Dome 名で関連を調べるには `registry.associations("orders")`、名前で一つ選ぶには `registry.association("orders", "items")` を使います。`registry.associations_between("orders", "order_items")` はこの向きの関連を列挙します。`registry.incoming_associations("orders")` は参照元のメタデータと関連の組を返します。これらは登録情報です。外部への公開時には別途権限を確認してください。
 
 ## 6. 読む
 
 ```rust
-let orders = ctx.repo::<OrdersRepo>();
+let orders = ctx.repo::<OrdersDome>();
 let one = orders.get(order.id).await?;
 let recent = orders
     .find()
@@ -313,19 +313,19 @@ let n = orders.find().count().await?;
 ```rust
 let rows = orders
     .find()
-    .contain(OrdersRepo::CUSTOMER)
-    .contain(OrdersRepo::ITEMS)
+    .contain(OrdersDome::CUSTOMER)
+    .contain(OrdersDome::ITEMS)
     .all()
     .await?;
 for row in &rows {
-    let customer = row.related(OrdersRepo::CUSTOMER).expect("contained"); // Option<&Loaded<..>>
-    let items = row.related(OrdersRepo::ITEMS).expect("contained"); // &[Loaded<..>]
+    let customer = row.related(OrdersDome::CUSTOMER).expect("contained"); // Option<&Loaded<..>>
+    let items = row.related(OrdersDome::ITEMS).expect("contained"); // &[Loaded<..>]
 }
 let json = orders.to_json(&rows).await?;
-let items = orders.load(&recent, OrdersRepo::ITEMS).await?; // order id -> Vec<order_items::Model>
+let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<order_items::Model>
 ```
 
-- 論理削除した行は読みません。関連の相手も、相手の Repo の権限の判定を通ります。
+- 論理削除した行は読みません。関連の相手も、相手の Dome の権限の判定を通ります。
 - `to_json` は、この Identity が読める列だけを出します。
 - `get_detail(id)` は、`default_contain` の関連を付けて1件を読みます。
 
@@ -354,15 +354,15 @@ let item = order_items::ActiveModel {
     ..Default::default()
 };
 let tx = ctx.begin().await?;
-let in_tx = tx.repo::<OrdersRepo>();
-in_tx.has_many(OrdersRepo::ITEMS, order.id).insert(item).await?;
+let in_tx = tx.repo::<OrdersDome>();
+in_tx.has_many(OrdersDome::ITEMS, order.id).insert(item).await?;
 in_tx
-    .belongs_to_many(OrdersRepo::TAGS, order.id)
+    .belongs_to_many(OrdersDome::TAGS, order.id)
     .sync(vec![tag.id])
     .await?;
 tx.commit().await?;
 
-let tags = orders.belongs_to_many(OrdersRepo::TAGS, order.id);
+let tags = orders.belongs_to_many(OrdersDome::TAGS, order.id);
 tags.detach(vec![tag.id]).await?;
 tags.attach(vec![tag.id]).await?;
 ```
@@ -378,9 +378,9 @@ tags.attach(vec![tag.id]).await?;
 
 - 操作で指定しなかった行は、そのまま残ります。子を削除するのは `delete` と `delete_all` だけです。`sync` が消すのは中間テーブルの行だけで、タグ自体は残ります。
 - 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。操作の間は親をロックしますが、親は書きません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`save_if`・`touch` を呼びます。
-- 「確定した注文には明細を足せない」のような決まりはアプリが書きます。親のフックは呼ばれないので、明細の Repo の `before_save` かサービスで注文を確かめます。
+- 「確定した注文には明細を足せない」のような決まりはアプリが書きます。親のフックは呼ばれないので、明細の Dome の `before_save` かサービスで注文を確かめます。
 - 子の外部キーと、中間テーブルの行の2つのキーは、cakedome が親から入れます。自分で入れると `ManagedColumn` です。別の親の子は `NotFound`、選べない相手は `invalid_ref` になります。
-- 子と中間テーブルの行は、それぞれの Repo を通して書きます。その権限・列の権限・検証・フック・observer が働きます。
+- 子と中間テーブルの行は、それぞれの Repo を通して書きます。その Dome の権限・列の権限・検証・フック・observer が働きます。
 - belongsTo の `select`・`clear` は、`update` と同じく、外部キーを持つ行をその行の Edit の権限と列の権限で更新します。相手の行は変えません。
 - `nullify` は子を残し、外部キーを NULL にします。NULL を許さない列なら `required` のエラーで、代わりに子を削除することはしません。
 - `delete_all`・`detach_all`・`sync` は、親のすべての行が利用者に見えるときだけ動きます（見えなければ、何も変える前に `Forbidden`）。`detach_all` は、相手が論理削除済みや存在しない中間テーブルの行も外します。
@@ -390,10 +390,10 @@ tags.attach(vec![tag.id]).await?;
 
 ```rust
 let tx = ctx.begin().await?;
-let current = tx.repo::<OrdersRepo>().get(order.id).await?;
+let current = tx.repo::<OrdersDome>().get(order.id).await?;
 let mut am = current.clone().into_active_model();
 am.title = Set("Second".into());
-tx.repo::<OrdersRepo>()
+tx.repo::<OrdersDome>()
     .save_if(am, orders::Column::Modified.eq(current.modified))
     .await?; // Conflict if someone saved in between
 tx.commit().await?;
@@ -440,17 +440,17 @@ SQLite では、保存・削除の読み取りと書き込みの間に別の接�
 
 ```rust
 let tx = ctx.begin().await?;
-let in_tx = tx.repo::<OrdersRepo>();
-in_tx.has_many(OrdersRepo::ITEMS, order.id).delete_all().await?;
+let in_tx = tx.repo::<OrdersDome>();
+in_tx.has_many(OrdersDome::ITEMS, order.id).delete_all().await?;
 in_tx
-    .belongs_to_many(OrdersRepo::TAGS, order.id)
+    .belongs_to_many(OrdersDome::TAGS, order.id)
     .detach_all()
     .await?;
 in_tx.delete(order.id).await?;
 tx.commit().await?;
 ```
 
-子と中間テーブルの行は、それぞれの Repo の権限とフックで削除します。親の Delete の権限と `before_delete` は、子を外した後の `in_tx.delete` で確かめます。断られたら、トランザクションを捨てると子の変更も取り消されます。タグ自体は残ります。
+子と中間テーブルの行は、それぞれの Dome の権限とフックで削除します。親の Delete の権限と `before_delete` は、子を外した後の `in_tx.delete` で確かめます。断られたら、トランザクションを捨てると子の変更も取り消されます。タグ自体は残ります。
 
 ## 8. リクエストの値を保存する
 
@@ -577,4 +577,4 @@ let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 
 ## 12. 層を作る
 
-`cakedome::layer` には、登録したすべての Entity を扱う汎用の層（名前で Repo を引く JSON の API など）を作るための部品があります。`JsonFor`・contain の木・`load_related`・`read_in`・値の変換などです。0.x の間は変わることがあります。業務コードでは使いません。
+`cakedome::layer` には、登録したすべての Entity を扱う汎用の層（名前で Dome を引く JSON の API など）を作るための部品があります。`JsonFor`・contain の木・`load_related`・`read_in`・値の変換などです。0.x の間は変わることがあります。業務コードでは使いません。

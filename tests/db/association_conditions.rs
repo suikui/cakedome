@@ -9,10 +9,11 @@ use cakedome::Context;
 use cakedome::association::{
     Association, BelongsToOf, FinderFuture, HasManyOf, HasOneOf, LoadQuery, ManyToManyOf, SortOrder,
 };
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Loaded, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::{Loaded, RepoError};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
@@ -24,10 +25,10 @@ use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past, system_context};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
-type Links = DefaultRepo<setting_order_tags::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Items = DefaultDome<order_items::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Links = DefaultDome<setting_order_tags::Entity>;
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -87,9 +88,9 @@ fn broken(_ctx: &Context, _q: LoadQuery<Items>) -> FinderFuture<'_, Items> {
     Box::pin(async move { Err(RepoError::Forbidden) })
 }
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
     const USABLE_CUSTOMER: BelongsToOf<Self, Customers> =
@@ -136,10 +137,10 @@ impl OrdersRepo {
             .sort(&[(order_items::Column::Seq, SortOrder::Desc)]);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::USABLE_CUSTOMER)
@@ -162,7 +163,7 @@ fn build_registry() -> Registry {
     r.add(Links::new()).conventions();
     r.add(Items::new()).conventions();
     r.add(Customers::new()).conventions();
-    r.add(OrdersRepo);
+    r.add(OrdersDome);
     r.verify();
     r
 }
@@ -308,12 +309,12 @@ fn edit(data: Value) -> Value {
     json!({"data": data})
 }
 
-async fn run<R: Repo>(
+async fn run<D: Dome>(
     ctx: &Context,
-    id: Option<Key<R>>,
+    id: Option<Key<D>>,
     body: &Value,
-) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
-    let repo = ctx.repo::<R>();
+) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+    let repo = ctx.repo::<D>();
     let patch = repo.patch(id, body).await?;
     repo.save_patch(patch).await
 }
@@ -338,7 +339,7 @@ fn pairs(list: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
 }
 
 async fn order_ids(ctx: &Context, condition: Condition) -> Vec<i64> {
-    ctx.repo::<OrdersRepo>()
+    ctx.repo::<OrdersDome>()
         .find()
         .filter(condition)
         .order_by_asc(orders::Column::Id)
@@ -359,16 +360,16 @@ async fn contain_applies_the_has_many_filter_and_sort() {
     let ctx = ctx(&db);
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::BIG_ITEMS)
+        .contain(OrdersDome::BIG_ITEMS)
         .all()
         .await
         .unwrap();
 
     assert_eq!(
-        loaded_item_names(rows[0].related(OrdersRepo::BIG_ITEMS).unwrap()),
+        loaded_item_names(rows[0].related(OrdersDome::BIG_ITEMS).unwrap()),
         ["ten", "five"]
     );
 }
@@ -380,8 +381,8 @@ async fn load_applies_the_has_many_filter_and_sort() {
     let ctx = ctx(&db);
 
     let items: HashMap<i64, Vec<order_items::Model>> = ctx
-        .repo::<OrdersRepo>()
-        .load(std::slice::from_ref(&o), OrdersRepo::BIG_ITEMS)
+        .repo::<OrdersDome>()
+        .load(std::slice::from_ref(&o), OrdersDome::BIG_ITEMS)
         .await
         .unwrap();
 
@@ -393,16 +394,16 @@ async fn load_where_adds_to_the_has_many_filter_and_sorts_first() {
     let db = db().await;
     let o = order_with_items(&db, "注文").await;
     let ctx = ctx(&db);
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
 
     let narrowed = repo
-        .load_where(std::slice::from_ref(&o), OrdersRepo::BIG_ITEMS, |q| {
+        .load_where(std::slice::from_ref(&o), OrdersDome::BIG_ITEMS, |q| {
             q.filter(order_items::Column::Seq.lte(7))
         })
         .await
         .unwrap();
     let reordered = repo
-        .load_where(std::slice::from_ref(&o), OrdersRepo::BIG_ITEMS, |q| {
+        .load_where(std::slice::from_ref(&o), OrdersDome::BIG_ITEMS, |q| {
             q.order_by_asc(order_items::Column::Seq)
         })
         .await
@@ -419,17 +420,17 @@ async fn contain_applies_the_many_to_many_filter_and_sort() {
     let ctx = ctx(&db);
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::ACTIVE_TAGS)
+        .contain(OrdersDome::ACTIVE_TAGS)
         .all()
         .await
         .unwrap();
 
     // Not the join table's seq order (a, c).
     assert_eq!(
-        loaded_tag_codes(rows[0].related(OrdersRepo::ACTIVE_TAGS).unwrap()),
+        loaded_tag_codes(rows[0].related(OrdersDome::ACTIVE_TAGS).unwrap()),
         ["c", "a"]
     );
 }
@@ -441,8 +442,8 @@ async fn load_applies_the_many_to_many_filter_and_sort() {
     let ctx = ctx(&db);
 
     let tags = ctx
-        .repo::<OrdersRepo>()
-        .load(std::slice::from_ref(&o), OrdersRepo::ACTIVE_TAGS)
+        .repo::<OrdersDome>()
+        .load(std::slice::from_ref(&o), OrdersDome::ACTIVE_TAGS)
         .await
         .unwrap();
 
@@ -460,22 +461,22 @@ async fn associations_without_a_filter_are_unchanged() {
     let ctx = ctx(&db);
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::TAGS)
-        .contain(OrdersRepo::ITEMS)
+        .contain(OrdersDome::TAGS)
+        .contain(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
 
     // Inactive tags are read too, in the join table's seq order.
     assert_eq!(
-        loaded_tag_codes(rows[0].related(OrdersRepo::TAGS).unwrap()),
+        loaded_tag_codes(rows[0].related(OrdersDome::TAGS).unwrap()),
         ["a", "b", "c"]
     );
     assert_eq!(
-        loaded_item_names(rows[0].related(OrdersRepo::ITEMS).unwrap()),
+        loaded_item_names(rows[0].related(OrdersDome::ITEMS).unwrap()),
         ["one", "five", "ten"]
     );
 }
@@ -494,7 +495,7 @@ async fn a_declaration_with_a_filter_or_a_finder_cannot_be_written() {
     let ten = item_id(&db, o.id, "ten").await;
     let d = insert_tag(&db, "d", true).await;
     let ctx = ctx(&db);
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
     let system = system_context(&db, build_registry());
     let new_item = || order_items::ActiveModel {
         name: Set("new".to_string()),
@@ -502,29 +503,29 @@ async fn a_declaration_with_a_filter_or_a_finder_cannot_be_written() {
     };
 
     let refused = [
-        repo.has_many(OrdersRepo::BIG_ITEMS, o.id)
+        repo.has_many(OrdersDome::BIG_ITEMS, o.id)
             .delete_all()
             .await,
         system
-            .repo::<OrdersRepo>()
-            .has_many(OrdersRepo::BIG_ITEMS, o.id)
+            .repo::<OrdersDome>()
+            .has_many(OrdersDome::BIG_ITEMS, o.id)
             .delete_all()
             .await,
-        repo.has_many(OrdersRepo::BIG_ITEMS, o.id)
+        repo.has_many(OrdersDome::BIG_ITEMS, o.id)
             .insert(new_item())
             .await
             .map(|_| ()),
-        repo.has_many(OrdersRepo::FINDER_ITEMS, o.id)
+        repo.has_many(OrdersDome::FINDER_ITEMS, o.id)
             .delete(ten)
             .await,
-        repo.has_many(OrdersRepo::BOTH_ITEMS, o.id)
+        repo.has_many(OrdersDome::BOTH_ITEMS, o.id)
             .delete(ten)
             .await,
-        repo.has_one(OrdersRepo::HUGE_ITEM, o.id).delete().await,
-        repo.belongs_to_many(OrdersRepo::ACTIVE_TAGS, t.id)
+        repo.has_one(OrdersDome::HUGE_ITEM, o.id).delete().await,
+        repo.belongs_to_many(OrdersDome::ACTIVE_TAGS, t.id)
             .sync(vec![])
             .await,
-        repo.belongs_to_many(OrdersRepo::NOT_B_TAGS, t.id)
+        repo.belongs_to_many(OrdersDome::NOT_B_TAGS, t.id)
             .attach(vec![d.id])
             .await,
     ];
@@ -538,7 +539,7 @@ async fn a_declaration_with_a_filter_or_a_finder_cannot_be_written() {
     );
     assert_eq!(linked_codes(&db, t.id).await, ["a", "b", "c"]);
 
-    repo.has_many(OrdersRepo::SORTED_ITEMS, o.id)
+    repo.has_many(OrdersDome::SORTED_ITEMS, o.id)
         .delete(ten)
         .await
         .unwrap();
@@ -557,20 +558,20 @@ async fn contain_and_load_apply_the_finder_with_the_context() {
     let ctx = ctx(&db);
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::FINDER_ITEMS)
+        .contain(OrdersDome::FINDER_ITEMS)
         .all()
         .await
         .unwrap();
     assert_eq!(
-        loaded_item_names(rows[0].related(OrdersRepo::FINDER_ITEMS).unwrap()),
+        loaded_item_names(rows[0].related(OrdersDome::FINDER_ITEMS).unwrap()),
         ["ten", "five"]
     );
     let items = ctx
-        .repo::<OrdersRepo>()
-        .load(std::slice::from_ref(&o), OrdersRepo::FINDER_ITEMS)
+        .repo::<OrdersDome>()
+        .load(std::slice::from_ref(&o), OrdersDome::FINDER_ITEMS)
         .await
         .unwrap();
     assert_eq!(item_names(&items[&o.id]), ["ten", "five"]);
@@ -578,15 +579,15 @@ async fn contain_and_load_apply_the_finder_with_the_context() {
     // The condition depends on who looks.
     let ctx = ctx_all_items(&db);
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::FINDER_ITEMS)
+        .contain(OrdersDome::FINDER_ITEMS)
         .all()
         .await
         .unwrap();
     assert_eq!(
-        loaded_item_names(rows[0].related(OrdersRepo::FINDER_ITEMS).unwrap()),
+        loaded_item_names(rows[0].related(OrdersDome::FINDER_ITEMS).unwrap()),
         ["ten", "five", "one"]
     );
 }
@@ -596,16 +597,16 @@ async fn load_where_sorts_before_the_finder_and_ands_the_condition() {
     let db = db().await;
     let o = order_with_items(&db, "注文").await;
     let ctx = ctx(&db);
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
 
     let reordered = repo
-        .load_where(std::slice::from_ref(&o), OrdersRepo::FINDER_ITEMS, |q| {
+        .load_where(std::slice::from_ref(&o), OrdersDome::FINDER_ITEMS, |q| {
             q.order_by_asc(order_items::Column::Seq)
         })
         .await
         .unwrap();
     let narrowed = repo
-        .load_where(std::slice::from_ref(&o), OrdersRepo::FINDER_ITEMS, |q| {
+        .load_where(std::slice::from_ref(&o), OrdersDome::FINDER_ITEMS, |q| {
             q.filter(order_items::Column::Seq.lte(7))
         })
         .await
@@ -622,8 +623,8 @@ async fn the_finder_applies_to_the_system_with_its_identity() {
     let system = system_context(&db, build_registry());
 
     let items = system
-        .repo::<OrdersRepo>()
-        .load(std::slice::from_ref(&o), OrdersRepo::FINDER_ITEMS)
+        .repo::<OrdersDome>()
+        .load(std::slice::from_ref(&o), OrdersDome::FINDER_ITEMS)
         .await
         .unwrap();
 
@@ -641,34 +642,34 @@ async fn has_one_and_many_to_many_apply_the_finder() {
     let ctx = ctx(&db);
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.is_in([o.id, small.id]))
         .order_by_asc(orders::Column::Id)
-        .contain(OrdersRepo::HUGE_ITEM)
+        .contain(OrdersDome::HUGE_ITEM)
         .all()
         .await
         .unwrap();
     assert_eq!(
         rows[0]
-            .related(OrdersRepo::HUGE_ITEM)
+            .related(OrdersDome::HUGE_ITEM)
             .unwrap()
             .unwrap()
             .name,
         "ten"
     );
-    assert!(rows[1].related(OrdersRepo::HUGE_ITEM).unwrap().is_none());
+    assert!(rows[1].related(OrdersDome::HUGE_ITEM).unwrap().is_none());
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(tagged.id))
-        .contain(OrdersRepo::NOT_B_TAGS)
+        .contain(OrdersDome::NOT_B_TAGS)
         .all()
         .await
         .unwrap();
     assert_eq!(
-        loaded_tag_codes(rows[0].related(OrdersRepo::NOT_B_TAGS).unwrap()),
+        loaded_tag_codes(rows[0].related(OrdersDome::NOT_B_TAGS).unwrap()),
         ["c", "a"],
         "the tag coded b is outside, and the order is the finder's"
     );
@@ -685,23 +686,23 @@ async fn belongs_to_contain_applies_the_finder() {
     let ctx = ctx(&db);
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::USABLE_CUSTOMER)
-        .contain(OrdersRepo::CUSTOMER)
+        .contain(OrdersDome::USABLE_CUSTOMER)
+        .contain(OrdersDome::CUSTOMER)
         .all()
         .await
         .unwrap();
 
     assert!(
         rows[0]
-            .related(OrdersRepo::USABLE_CUSTOMER)
+            .related(OrdersDome::USABLE_CUSTOMER)
             .unwrap()
             .is_none()
     );
     assert_eq!(
-        rows[0].related(OrdersRepo::CUSTOMER).unwrap().unwrap().name,
+        rows[0].related(OrdersDome::CUSTOMER).unwrap().unwrap().name,
         "ng"
     );
 }
@@ -714,7 +715,7 @@ async fn path_conditions_apply_the_finder() {
     let by_item = |name: &'static str| {
         let ctx = &ctx;
         async move {
-            let condition = OrdersRepo::FINDER_ITEMS
+            let condition = OrdersDome::FINDER_ITEMS
                 .matching_condition(
                     ctx,
                     Condition::all().add(order_items::Column::Name.eq(name)),
@@ -739,8 +740,8 @@ async fn a_failing_finder_fails_the_read() {
     let ctx = ctx(&db);
 
     let res = ctx
-        .repo::<OrdersRepo>()
-        .load(std::slice::from_ref(&o), OrdersRepo::BROKEN_ITEMS)
+        .repo::<OrdersDome>()
+        .load(std::slice::from_ref(&o), OrdersDome::BROKEN_ITEMS)
         .await;
 
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
@@ -754,11 +755,11 @@ async fn belongs_to_reference_check_applies_the_finder() {
     let ok = insert_customer(&db, "ok", true).await;
     let ctx = ctx(&db);
 
-    let res = run::<OrdersRepo>(&ctx, Some(o.id), &edit(json!({"customer_id": ng.id}))).await;
+    let res = run::<OrdersDome>(&ctx, Some(o.id), &edit(json!({"customer_id": ng.id}))).await;
     assert_eq!(invalid(res), pairs(&[("customer_id", "invalid_ref")]));
 
     // The plain belongsTo on the same column does not reject it, so the other one is the finder's.
-    let res = run::<OrdersRepo>(&ctx, Some(o.id), &edit(json!({"customer_id": ok.id}))).await;
+    let res = run::<OrdersDome>(&ctx, Some(o.id), &edit(json!({"customer_id": ok.id}))).await;
     assert!(res.is_ok(), "{:?}", res.err());
 }
 
@@ -775,16 +776,16 @@ async fn a_filter_and_a_finder_both_narrow_reads() {
     let ctx = ctx(&db);
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::BOTH_ITEMS)
+        .contain(OrdersDome::BOTH_ITEMS)
         .all()
         .await
         .unwrap();
 
     assert_eq!(
-        loaded_item_names(rows[0].related(OrdersRepo::BOTH_ITEMS).unwrap()),
+        loaded_item_names(rows[0].related(OrdersDome::BOTH_ITEMS).unwrap()),
         ["a", "b"]
     );
 }

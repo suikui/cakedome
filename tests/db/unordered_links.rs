@@ -2,8 +2,8 @@
 
 use crate::common::Conventions;
 use cakedome::association::ManyToManyOf;
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::registry::Registry;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
 };
@@ -12,13 +12,13 @@ use crate::common::registry;
 use crate::entities::{customers, master_tags, order_tag_links, orders};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Links = DefaultRepo<order_tag_links::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Links = DefaultDome<order_tag_links::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const TAGS: ManyToManyOf<Self, Links, Tags> = ManyToManyOf::new(
         "tags",
         order_tag_links::Column::OrderId,
@@ -26,10 +26,10 @@ impl OrdersRepo {
     );
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::TAGS)
     }
 }
@@ -39,7 +39,7 @@ fn links_registry() -> Registry {
     r.add(Customers::new()).conventions();
     r.add(Links::new()).conventions();
     r.add(Tags::new()).conventions();
-    r.add(OrdersRepo);
+    r.add(OrdersDome);
     r.verify();
     r
 }
@@ -87,8 +87,8 @@ async fn sync_works_without_an_order_column() {
     let b = insert_tag(&db, "b", true).await;
     let ctx = context(&db, identity(ALL), links_registry());
     let tags = ctx
-        .repo::<OrdersRepo>()
-        .belongs_to_many(OrdersRepo::TAGS, order.id);
+        .repo::<OrdersDome>()
+        .belongs_to_many(OrdersDome::TAGS, order.id);
 
     tags.sync(vec![b.id, a.id]).await.unwrap();
     assert_eq!(linked_tags(&db, order.id).await, [b.id, a.id]);
@@ -105,8 +105,8 @@ async fn attach_and_detach_work_without_an_order_column() {
     let b = insert_tag(&db, "b", true).await;
     let ctx = context(&db, identity(ALL), links_registry());
     let tags = ctx
-        .repo::<OrdersRepo>()
-        .belongs_to_many(OrdersRepo::TAGS, order.id);
+        .repo::<OrdersDome>()
+        .belongs_to_many(OrdersDome::TAGS, order.id);
 
     tags.attach(vec![a.id]).await.unwrap();
     tags.attach(vec![b.id, a.id]).await.unwrap();
@@ -123,14 +123,14 @@ async fn targets_are_read_in_the_join_table_key_order() {
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
     let ctx = context(&db, identity(ALL), links_registry());
-    let repo = ctx.repo::<OrdersRepo>();
-    repo.belongs_to_many(OrdersRepo::TAGS, order.id)
+    let repo = ctx.repo::<OrdersDome>();
+    repo.belongs_to_many(OrdersDome::TAGS, order.id)
         .attach(vec![b.id, a.id])
         .await
         .unwrap();
 
     let tags = repo
-        .load(std::slice::from_ref(&order), OrdersRepo::TAGS)
+        .load(std::slice::from_ref(&order), OrdersDome::TAGS)
         .await
         .unwrap();
 

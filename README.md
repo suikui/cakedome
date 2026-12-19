@@ -3,7 +3,10 @@
 [日本語](README.ja.md)
 
 An ORM layer on [SeaORM](https://www.sea-ql.org/SeaORM/) that puts every read and write of an
-entity through a Repo that checks permissions.
+entity through its permissions.
+
+A `Dome` covers one Entity: its configuration, permissions, validation and hooks. Every read and
+write of the Entity's rows goes through it, by way of the `Repo` that `ctx.repo::<D>()` returns.
 
 Inspired by the [CakePHP](https://cakephp.org/) ORM: table classes with associations, `contain`
 for eager loading, and request data marshalled into entities with validation. The same ideas are
@@ -16,12 +19,12 @@ Claude) under the maintainer's direction.
 
 ## Features
 
-- **Every read and write goes through the Repo's permissions.** `can` decides whether an action
+- **Every read and write goes through the Dome's permissions.** `can` decides whether an action
   is allowed, `row_access` which rows can be seen or changed and `column_access` which columns can
-  be read or written. A Repo that overrides none of them still requires `entity.<name>.<action>`.
+  be read or written. A Dome that overrides none of them still requires `entity.<name>.<action>`.
   `before_save` and `before_delete` refuse single rows. Nothing skips these checks: seeds and
   batches use a `Context` with `BasicIdentity::system()`, which holds every permission string but
-  still meets the Repo's own rules.
+  still meets the Dome's own rules.
 - **Keys.** Each entity has one `i64`, `Uuid` or `String` primary key. Foreign keys and alternate
   binding keys use the same type as the column they reference. String keys match exactly, so
   `Registry::verify_keys` checks on each connection that the key columns compare that way (on
@@ -34,7 +37,7 @@ Claude) under the maintainer's direction.
   never writes its associations: the application calls each operation explicitly
   (`has_many(..).insert`, `belongs_to_many(..).sync`), in a transaction for several at once.
   An operation on children needs only the parent's View and never writes the parent.
-- **Table lifecycles.** Each Repo names its soft-delete or activatable flag and its timestamp
+- **Table lifecycles.** Each Dome names its soft-delete or activatable flag and its timestamp
   columns, which cakedome then manages; nothing is guessed from column names.
 - **JSON in and out.** Request data becomes an ActiveModel with validation errors as codes and
   parameters (`required`, `max_length {max}`, …); rows become JSON with only the columns the identity may read.
@@ -65,9 +68,9 @@ cakedome does:
 You write:
 
 - SeaORM entities and the database schema (migrations). cakedome does not create tables.
-- A Repo per entity (`impl Repo`), or `DefaultRepo` when the defaults are enough: lifecycle,
+- A Dome per entity (`impl Dome`), or `DefaultDome` when the defaults are enough: lifecycle,
   managed columns, labels, defaults, unique groups, associations, permissions, validation and
-  hooks. Share your conventions with a function each Repo calls.
+  hooks. Share your conventions with a function each Dome calls.
 - Your user type (`impl Identity`), or `BasicIdentity` with permission strings.
 - Startup: build the `Registry`, optionally add translated messages (`set_messages`) and
   observers, then call `verify()`.
@@ -88,21 +91,21 @@ use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-type CustomersRepo = DefaultRepo<customers::Entity>;
+type CustomersDome = DefaultDome<customers::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    // Each Repo names its lifecycle and managed columns.
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.soft_delete(orders::Column::IsActive)
             .created_column(orders::Column::Created)
             .modified_column(orders::Column::Modified)
@@ -118,11 +121,11 @@ impl Repo for OrdersRepo {
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let mut registry = Registry::new(&[], &[]);
     registry
-        .add(CustomersRepo::new())
+        .add(CustomersDome::new())
         .soft_delete(customers::Column::IsActive)
         .created_column(customers::Column::Created)
         .modified_column(customers::Column::Modified);
-    registry.add(OrdersRepo);
+    registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
@@ -131,13 +134,13 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let ctx = Context::new(identity, db, AuthzMark::default(), registry);
 
     let customer = ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .save(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
-    let orders = ctx.repo::<OrdersRepo>();
+    let orders = ctx.repo::<OrdersDome>();
     orders
         .save(orders::ActiveModel {
             customer_id: Set(customer.id),
@@ -146,7 +149,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
         })
         .await?;
 
-    let rows = orders.find().contain(OrdersRepo::CUSTOMER).all().await?;
+    let rows = orders.find().contain(OrdersDome::CUSTOMER).all().await?;
     let json = orders.to_json(&rows).await?; // [{"id": 1, "title": …, "customer": {…}}]
     println!("{}", serde_json::to_string_pretty(&json).unwrap());
     Ok(())
@@ -156,16 +159,17 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 `customers` and `orders` are ordinary SeaORM entities with `is_active`, `created` and `modified`
 columns; [`examples/basic.rs`](examples/basic.rs) is the complete program.
 
-See the [guide](docs/guide.md) for every step: table settings, Repos, permissions, reading,
+See the [guide](docs/guide.md) for every step: table settings, Domes, permissions, reading,
 writing, saving request data, hooks and messages.
 
 ## Concepts
 
 | | |
 |---|---|
-| `Repo` | Per-entity configuration, permissions (`can`, `row_access`, `column_access`), validation and hooks |
-| `Registry` | All Repos, built once at startup and checked with `verify()` |
-| `Context` | The identity, connection and your values of one request; `ctx.repo::<R>()` returns a `RepoHandle` |
+| `Dome` | Per-entity configuration, permissions (`can`, `row_access`, `column_access`), validation and hooks |
+| `Repo` | Reads and writes the rows of a Dome's entity through its permissions; returned by `ctx.repo::<D>()` |
+| `Registry` | All Domes, built once at startup and checked with `verify()` |
+| `Context` | The identity, connection and your values of one request; `ctx.repo::<D>()` returns a `Repo` |
 | `Identity` | Your user type; `BasicIdentity` checks permission strings like `entity.orders.edit` |
 | `AuthzMark` | Records that an operation passed authorization, so a request handler can verify it |
 | `layer` | Building blocks for layers on top of the ORM, such as a JSON API |

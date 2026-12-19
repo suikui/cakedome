@@ -7,10 +7,11 @@ use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
     Loadable, ManyToManyOf, RelationInfo,
 };
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::{Action, BasicIdentity};
-use cakedome::registry::{EntityMeta, Registry, RepoConfig};
-use cakedome::repo::{FindOptions, FindQuery, Repo, RepoError};
-use cakedome::{Context, RepoHandle};
+use cakedome::registry::{EntityMeta, Registry};
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
+use cakedome::{Context, Repo};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, Set};
 
@@ -31,19 +32,19 @@ const ALL: &[&str] = &[
 
 /// Items named "secret" are hidden by `row_access`; `before_find` drops those named "bf_hidden" and
 /// logs `primary`.
-struct ItemsRepo {
+struct ItemsDome {
     log: Log,
 }
 
-impl ItemsRepo {
-    const TAG: BelongsToOf<Self, TagsRepo> = BelongsToOf::new("tag", order_items::Column::TagId);
+impl ItemsDome {
+    const TAG: BelongsToOf<Self, TagsDome> = BelongsToOf::new("tag", order_items::Column::TagId);
 }
 
 #[async_trait]
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions().association(Self::TAG)
     }
 
@@ -65,10 +66,10 @@ impl Repo for ItemsRepo {
 }
 
 /// Tags with code "hidden" are hidden by `row_access`.
-struct TagsRepo;
+struct TagsDome;
 
 #[async_trait]
-impl Repo for TagsRepo {
+impl Dome for TagsDome {
     type Entity = master_tags::Entity;
 
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
@@ -77,12 +78,12 @@ impl Repo for TagsRepo {
 }
 
 /// Links with seq 9 are hidden by `row_access`; `before_find` logs `primary`.
-struct LinksRepo {
+struct LinksDome {
     log: Log,
 }
 
 #[async_trait]
-impl Repo for LinksRepo {
+impl Dome for LinksDome {
     type Entity = setting_order_tags::Entity;
 
     async fn before_find(
@@ -102,10 +103,10 @@ impl Repo for LinksRepo {
 }
 
 /// Notes with body "secret" are hidden by `row_access`.
-struct NotesRepo;
+struct NotesDome;
 
 #[async_trait]
-impl Repo for NotesRepo {
+impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
@@ -113,21 +114,21 @@ impl Repo for NotesRepo {
     }
 }
 
-struct CustomersRepo;
+struct CustomersDome;
 
-impl CustomersRepo {
-    const NOTES: HasManyOf<Self, NotesRepo> =
+impl CustomersDome {
+    const NOTES: HasManyOf<Self, NotesDome> =
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
     // Joined on a nullable, non-key column: notes with the customer's account number.
-    const ACCOUNT_NOTES: HasManyOf<Self, NotesRepo> =
+    const ACCOUNT_NOTES: HasManyOf<Self, NotesDome> =
         HasManyOf::new("account_notes", customer_notes::Column::CustomerId)
             .binding_key(customers::Column::AccountNo);
 }
 
-impl Repo for CustomersRepo {
+impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::NOTES)
             .association(Self::ACCOUNT_NOTES)
@@ -138,38 +139,38 @@ fn not_done() -> Condition {
     Condition::all().add(order_items::Column::Name.ne("done"))
 }
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
+impl OrdersDome {
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId);
     // The same target as ITEMS under another name: items not named "done".
-    const PENDING: HasManyOf<Self, ItemsRepo> =
+    const PENDING: HasManyOf<Self, ItemsDome> =
         HasManyOf::new("pending", order_items::Column::OrderId).filter(not_done);
-    const FIRST_ITEM: HasOneOf<Self, ItemsRepo> =
+    const FIRST_ITEM: HasOneOf<Self, ItemsDome> =
         HasOneOf::new("first_item", order_items::Column::OrderId);
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const TAGS: ManyToManyOf<Self, LinksRepo, TagsRepo> = ManyToManyOf::new(
+    const TAGS: ManyToManyOf<Self, LinksDome, TagsDome> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
     );
 
     // Not registered.
-    const UNREGISTERED: HasManyOf<Self, ItemsRepo> =
+    const UNREGISTERED: HasManyOf<Self, ItemsDome> =
         HasManyOf::new("unregistered", order_items::Column::OrderId);
     // Registered as hasMany, declared here as hasOne.
-    const PENDING_AS_ONE: HasOneOf<Self, ItemsRepo> =
+    const PENDING_AS_ONE: HasOneOf<Self, ItemsDome> =
         HasOneOf::new("pending", order_items::Column::OrderId);
     // Same name and type as PENDING, without its filter.
-    const PENDING_BARE: HasManyOf<Self, ItemsRepo> =
+    const PENDING_BARE: HasManyOf<Self, ItemsDome> =
         HasManyOf::new("pending", order_items::Column::OrderId);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::PENDING)
@@ -182,7 +183,7 @@ impl Repo for OrdersRepo {
 
 /// An association kind of the application's own: it delegates to a hasMany.
 #[derive(Clone, Copy, Debug)]
-struct CustomItems(HasManyOf<OrdersRepo, ItemsRepo>);
+struct CustomItems(HasManyOf<OrdersDome, ItemsDome>);
 
 #[async_trait]
 impl Association for CustomItems {
@@ -230,15 +231,15 @@ impl Association for CustomItems {
 }
 
 #[async_trait]
-impl Loadable<OrdersRepo> for CustomItems {
+impl Loadable<OrdersDome> for CustomItems {
     type Output = ();
-    type Target = ItemsRepo;
+    type Target = ItemsDome;
 
     async fn load(
         self,
-        _handle: &RepoHandle<'_, OrdersRepo>,
+        _handle: &Repo<'_, OrdersDome>,
         _rows: &[orders::Model],
-        _query: LoadQuery<ItemsRepo>,
+        _query: LoadQuery<ItemsDome>,
     ) -> Result<(), RepoError> {
         Ok(())
     }
@@ -256,12 +257,12 @@ fn setup(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
 fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
     let log = Log::default();
     let mut r: Registry = registry();
-    r.add(TagsRepo).conventions();
-    r.add(LinksRepo { log: log.clone() }).conventions();
-    r.add(ItemsRepo { log: log.clone() });
-    r.add(NotesRepo).conventions();
-    r.add(CustomersRepo);
-    r.add(OrdersRepo);
+    r.add(TagsDome).conventions();
+    r.add(LinksDome { log: log.clone() }).conventions();
+    r.add(ItemsDome { log: log.clone() });
+    r.add(NotesDome).conventions();
+    r.add(CustomersDome);
+    r.add(OrdersDome);
     r.verify();
     Setup {
         ctx: context(db, identity, r),
@@ -375,8 +376,8 @@ fn titles(rows: &[orders::Model]) -> Vec<String> {
 }
 
 async fn orders_matching(
-    repo: RepoHandle<'_, OrdersRepo>,
-    f: impl FnOnce(cakedome::repo::Find<'_, OrdersRepo>) -> cakedome::repo::Find<'_, OrdersRepo>,
+    repo: Repo<'_, OrdersDome>,
+    f: impl FnOnce(cakedome::repo::Find<'_, OrdersDome>) -> cakedome::repo::Find<'_, OrdersDome>,
 ) -> Result<Vec<String>, RepoError> {
     Ok(titles(&f(repo.find()).all().await?))
 }
@@ -389,13 +390,13 @@ async fn has_and_doesnt_have_follow_the_permission_table() {
 
     let has = s
         .ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
-        .has(OrdersRepo::PENDING)
+        .has(OrdersDome::PENDING)
         .all()
         .await
         .unwrap();
-    let missing = orders_matching(s.ctx.repo(), |f| f.doesnt_have(OrdersRepo::PENDING))
+    let missing = orders_matching(s.ctx.repo(), |f| f.doesnt_have(OrdersDome::PENDING))
         .await
         .unwrap();
 
@@ -415,13 +416,13 @@ async fn an_unusable_association_is_forbidden_even_without_parents() {
     let db = db().await;
     let without_items = ["entity.orders.*"];
     let s = setup(&db, &without_items);
-    let repo = || s.ctx.repo::<OrdersRepo>();
+    let repo = || s.ctx.repo::<OrdersDome>();
 
-    let has = repo().find().has(OrdersRepo::PENDING).all().await;
-    let missing = repo().find().doesnt_have(OrdersRepo::PENDING).all().await;
+    let has = repo().find().has(OrdersDome::PENDING).all().await;
+    let missing = repo().find().doesnt_have(OrdersDome::PENDING).all().await;
     let has_where = repo()
         .find()
-        .has_where(OrdersRepo::ITEMS, order_items::Column::Name.eq("a"))
+        .has_where(OrdersDome::ITEMS, order_items::Column::Name.eq("a"))
         .count()
         .await;
     let plain = repo().find().all().await.unwrap();
@@ -443,22 +444,22 @@ async fn has_where_adds_to_the_registered_conditions() {
     let named = |n: &'static str| order_items::Column::Name.eq(n);
 
     let pending_done = orders_matching(s.ctx.repo(), |f| {
-        f.has_where(OrdersRepo::PENDING, named("done"))
+        f.has_where(OrdersDome::PENDING, named("done"))
     })
     .await
     .unwrap();
     let items_done = orders_matching(s.ctx.repo(), |f| {
-        f.has_where(OrdersRepo::ITEMS, named("done"))
+        f.has_where(OrdersDome::ITEMS, named("done"))
     })
     .await
     .unwrap();
     let pending_a = orders_matching(s.ctx.repo(), |f| {
-        f.has_where(OrdersRepo::PENDING, named("a"))
+        f.has_where(OrdersDome::PENDING, named("a"))
     })
     .await
     .unwrap();
     let hidden = orders_matching(s.ctx.repo(), |f| {
-        f.has_where(OrdersRepo::ITEMS, named("secret"))
+        f.has_where(OrdersDome::ITEMS, named("secret"))
     })
     .await
     .unwrap();
@@ -477,15 +478,15 @@ async fn the_registered_declaration_is_looked_up_by_name_and_type() {
     let db = db().await;
     insert_table(&db).await;
     let s = setup(&db, ALL);
-    let repo = || s.ctx.repo::<OrdersRepo>();
+    let repo = || s.ctx.repo::<OrdersDome>();
 
-    let unregistered = repo().find().has(OrdersRepo::UNREGISTERED).all().await;
+    let unregistered = repo().find().has(OrdersDome::UNREGISTERED).all().await;
     let other_kind = repo()
         .find()
-        .doesnt_have(OrdersRepo::PENDING_AS_ONE)
+        .doesnt_have(OrdersDome::PENDING_AS_ONE)
         .count()
         .await;
-    let bare = orders_matching(repo(), |f| f.has(OrdersRepo::PENDING_BARE))
+    let bare = orders_matching(repo(), |f| f.has(OrdersDome::PENDING_BARE))
         .await
         .unwrap();
 
@@ -534,7 +535,7 @@ const KIND_ORDERS: [&str; 5] = [
 
 async fn split<A>(s: &Setup, association: A) -> (Vec<String>, Vec<String>)
 where
-    A: Loadable<OrdersRepo> + Association + Copy,
+    A: Loadable<OrdersDome> + Association + Copy,
 {
     let has = orders_matching(s.ctx.repo(), |f| f.has(association))
         .await
@@ -559,11 +560,11 @@ async fn every_kind_splits_the_parents_into_has_and_doesnt_have() {
     insert_kinds(&db).await;
     let s = setup(&db, ALL);
 
-    assert_eq!(split(&s, OrdersRepo::ITEMS).await.0, ["full"]);
-    assert_eq!(split(&s, OrdersRepo::FIRST_ITEM).await.0, ["full"]);
-    assert_eq!(split(&s, OrdersRepo::CUSTOMER).await.1, ["gone_customer"]);
-    assert_eq!(split(&s, OrdersRepo::TAGS).await.0, ["full"]);
-    assert_eq!(split(&s, CustomItems(OrdersRepo::ITEMS)).await.0, ["full"]);
+    assert_eq!(split(&s, OrdersDome::ITEMS).await.0, ["full"]);
+    assert_eq!(split(&s, OrdersDome::FIRST_ITEM).await.0, ["full"]);
+    assert_eq!(split(&s, OrdersDome::CUSTOMER).await.1, ["gone_customer"]);
+    assert_eq!(split(&s, OrdersDome::TAGS).await.0, ["full"]);
+    assert_eq!(split(&s, CustomItems(OrdersDome::ITEMS)).await.0, ["full"]);
 }
 
 #[tokio::test]
@@ -574,12 +575,12 @@ async fn doesnt_have_keeps_parents_when_a_child_has_a_null_foreign_key() {
     insert_note(&db, Some(with.id), "n").await;
     insert_note(&db, None, "orphan").await;
     let s = setup(&db, ALL);
-    let repo = || s.ctx.repo::<CustomersRepo>();
+    let repo = || s.ctx.repo::<CustomersDome>();
 
-    let has = repo().find().has(CustomersRepo::NOTES).all().await.unwrap();
+    let has = repo().find().has(CustomersDome::NOTES).all().await.unwrap();
     let missing = repo()
         .find()
-        .doesnt_have(CustomersRepo::NOTES)
+        .doesnt_have(CustomersDome::NOTES)
         .all()
         .await
         .unwrap();
@@ -609,33 +610,33 @@ async fn doesnt_have_keeps_parents_whose_own_column_is_null() {
 
     let tagged = s
         .ctx
-        .repo::<ItemsRepo>()
+        .repo::<ItemsDome>()
         .find()
-        .has(ItemsRepo::TAG)
+        .has(ItemsDome::TAG)
         .all()
         .await
         .unwrap();
     let untagged = s
         .ctx
-        .repo::<ItemsRepo>()
+        .repo::<ItemsDome>()
         .find()
-        .doesnt_have(ItemsRepo::TAG)
+        .doesnt_have(ItemsDome::TAG)
         .all()
         .await
         .unwrap();
     let with_account_note = s
         .ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .find()
-        .has(CustomersRepo::ACCOUNT_NOTES)
+        .has(CustomersDome::ACCOUNT_NOTES)
         .all()
         .await
         .unwrap();
     let without_account_note = s
         .ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .find()
-        .doesnt_have(CustomersRepo::ACCOUNT_NOTES)
+        .doesnt_have(CustomersDome::ACCOUNT_NOTES)
         .all()
         .await
         .unwrap();
@@ -654,23 +655,23 @@ async fn count_subquery_and_contain_apply_the_conditions() {
     let db = db().await;
     insert_table(&db).await;
     let s = setup(&db, ALL);
-    let repo = || s.ctx.repo::<OrdersRepo>();
+    let repo = || s.ctx.repo::<OrdersDome>();
 
     let has = repo()
         .find()
-        .has(OrdersRepo::PENDING)
+        .has(OrdersDome::PENDING)
         .count()
         .await
         .unwrap();
     let missing = repo()
         .find()
-        .doesnt_have(OrdersRepo::PENDING)
+        .doesnt_have(OrdersDome::PENDING)
         .count()
         .await
         .unwrap();
     let sub = repo()
         .find()
-        .has(OrdersRepo::PENDING)
+        .has(OrdersDome::PENDING)
         .subquery(orders::Column::Id)
         .await
         .unwrap();
@@ -679,16 +680,16 @@ async fn count_subquery_and_contain_apply_the_conditions() {
         .unwrap();
     let before_contain = repo()
         .find()
-        .has(OrdersRepo::PENDING)
-        .contain(OrdersRepo::ITEMS)
+        .has(OrdersDome::PENDING)
+        .contain(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
     let after_contain = repo()
         .find()
-        .contain(OrdersRepo::ITEMS)
-        .doesnt_have(OrdersRepo::PENDING)
-        .has_where(OrdersRepo::ITEMS, order_items::Column::Name.eq("done"))
+        .contain(OrdersDome::ITEMS)
+        .doesnt_have(OrdersDome::PENDING)
+        .has_where(OrdersDome::ITEMS, order_items::Column::Name.eq("done"))
         .all()
         .await
         .unwrap();
@@ -697,7 +698,7 @@ async fn count_subquery_and_contain_apply_the_conditions() {
     assert_eq!(by_subquery, ["two_visible"]);
     assert_eq!(before_contain.len(), 1);
     let items: Vec<&str> = before_contain[0]
-        .related(OrdersRepo::ITEMS)
+        .related(OrdersDome::ITEMS)
         .unwrap()
         .iter()
         .map(|i| i.name.as_str())
@@ -712,10 +713,10 @@ async fn an_empty_table_gives_no_rows() {
     let db = db().await;
     let s = setup(&db, ALL);
 
-    let has = orders_matching(s.ctx.repo(), |f| f.has(OrdersRepo::TAGS))
+    let has = orders_matching(s.ctx.repo(), |f| f.has(OrdersDome::TAGS))
         .await
         .unwrap();
-    let missing = orders_matching(s.ctx.repo(), |f| f.doesnt_have(OrdersRepo::TAGS))
+    let missing = orders_matching(s.ctx.repo(), |f| f.doesnt_have(OrdersDome::TAGS))
         .await
         .unwrap();
 
@@ -735,12 +736,12 @@ async fn the_system_reads_children_within_row_access_and_the_other_conditions() 
     let done = insert_order(&db, c.id, "done_only").await;
     insert_item(&db, done.id, "done", true, None).await;
     let s = setup_as(&db, BasicIdentity::system());
-    let repo = || s.ctx.repo::<OrdersRepo>();
+    let repo = || s.ctx.repo::<OrdersDome>();
 
-    let has = orders_matching(repo(), |f| f.has(OrdersRepo::PENDING))
+    let has = orders_matching(repo(), |f| f.has(OrdersDome::PENDING))
         .await
         .unwrap();
-    let missing = orders_matching(repo(), |f| f.doesnt_have(OrdersRepo::PENDING))
+    let missing = orders_matching(repo(), |f| f.doesnt_have(OrdersDome::PENDING))
         .await
         .unwrap();
 
@@ -764,12 +765,12 @@ async fn the_system_gets_the_users_result_with_every_default_permission() {
     insert_item(&db, empty.id, "gone", false, None).await;
     let s = setup(&db, ALL);
     let sys = setup_as(&db, BasicIdentity::system());
-    let user = || s.ctx.repo::<OrdersRepo>();
-    let system = || sys.ctx.repo::<OrdersRepo>();
+    let user = || s.ctx.repo::<OrdersDome>();
+    let system = || sys.ctx.repo::<OrdersDome>();
 
-    async fn compare<A: Loadable<OrdersRepo> + Association + Copy>(
-        user: RepoHandle<'_, OrdersRepo>,
-        system: RepoHandle<'_, OrdersRepo>,
+    async fn compare<A: Loadable<OrdersDome> + Association + Copy>(
+        user: Repo<'_, OrdersDome>,
+        system: Repo<'_, OrdersDome>,
         association: A,
         condition: Condition,
     ) {
@@ -792,12 +793,12 @@ async fn the_system_gets_the_users_result_with_every_default_permission() {
     }
 
     let item_a = Condition::all().add(order_items::Column::Name.eq("a"));
-    compare(user(), system(), OrdersRepo::ITEMS, item_a.clone()).await;
-    compare(user(), system(), OrdersRepo::FIRST_ITEM, item_a).await;
+    compare(user(), system(), OrdersDome::ITEMS, item_a.clone()).await;
+    compare(user(), system(), OrdersDome::FIRST_ITEM, item_a).await;
     compare(
         user(),
         system(),
-        OrdersRepo::CUSTOMER,
+        OrdersDome::CUSTOMER,
         Condition::all().add(customers::Column::Name.eq("alive")),
     )
     .await;
@@ -805,7 +806,7 @@ async fn the_system_gets_the_users_result_with_every_default_permission() {
     compare(
         user(),
         system(),
-        OrdersRepo::TAGS,
+        OrdersDome::TAGS,
         Condition::all().add(master_tags::Column::Code.eq("t1")),
     )
     .await;
@@ -816,7 +817,7 @@ async fn the_system_gets_the_users_result_with_every_default_permission() {
         log.iter().all(|l| l == "links:false"),
         "the join table is read as an association target: {log:?}"
     );
-    system().find().has(OrdersRepo::ITEMS).all().await.unwrap();
+    system().find().has(OrdersDome::ITEMS).all().await.unwrap();
     assert_eq!(sys.log.take(), ["items:false"]);
 }
 
@@ -827,14 +828,14 @@ async fn an_association_kind_of_the_app_matches_for_the_system_too() {
     let s = setup(&db, ALL);
     let sys = setup_as(&db, BasicIdentity::system());
 
-    let user = orders_matching(s.ctx.repo(), |f| f.has(CustomItems(OrdersRepo::ITEMS)))
+    let user = orders_matching(s.ctx.repo(), |f| f.has(CustomItems(OrdersDome::ITEMS)))
         .await
         .unwrap();
-    let system = orders_matching(sys.ctx.repo(), |f| f.has(CustomItems(OrdersRepo::ITEMS)))
+    let system = orders_matching(sys.ctx.repo(), |f| f.has(CustomItems(OrdersDome::ITEMS)))
         .await
         .unwrap();
     let missing = orders_matching(sys.ctx.repo(), |f| {
-        f.doesnt_have(CustomItems(OrdersRepo::ITEMS))
+        f.doesnt_have(CustomItems(OrdersDome::ITEMS))
     })
     .await
     .unwrap();

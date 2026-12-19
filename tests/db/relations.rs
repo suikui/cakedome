@@ -8,8 +8,8 @@ use cakedome::Context;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf,
 };
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::registry::Registry;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
 
@@ -17,14 +17,14 @@ use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
-type OrderTags = DefaultRepo<setting_order_tags::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Items = DefaultDome<order_items::Entity>;
+type OrderTags = DefaultDome<setting_order_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
     const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
@@ -35,10 +35,10 @@ impl OrdersRepo {
     );
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -52,7 +52,7 @@ fn orders_registry() -> Registry {
     r.add(Items::new()).conventions();
     r.add(OrderTags::new()).conventions();
     r.add(Tags::new()).conventions();
-    r.add(OrdersRepo);
+    r.add(OrdersDome);
     r.verify();
     r
 }
@@ -137,12 +137,12 @@ async fn contain_reads_each_relation_with_one_query() {
     let ctx = context(&counted, identity(ALL), orders_registry());
 
     let rows = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .order_by_asc(orders::Column::Id)
-        .contain(OrdersRepo::CUSTOMER)
-        .contain(OrdersRepo::ITEMS)
-        .contain(OrdersRepo::TAGS)
+        .contain(OrdersDome::CUSTOMER)
+        .contain(OrdersDome::ITEMS)
+        .contain(OrdersDome::TAGS)
         .all()
         .await
         .unwrap();
@@ -155,20 +155,20 @@ async fn contain_reads_each_relation_with_one_query() {
     );
     let customer = |i: usize| {
         rows[i]
-            .related(OrdersRepo::CUSTOMER)
+            .related(OrdersDome::CUSTOMER)
             .unwrap()
             .map(|c| c.name.clone())
     };
     let items = |i: usize| -> Vec<String> {
         rows[i]
-            .related(OrdersRepo::ITEMS)
+            .related(OrdersDome::ITEMS)
             .unwrap()
             .iter()
             .map(|it| it.name.clone())
             .collect()
     };
     let tags: Vec<String> = rows[0]
-        .related(OrdersRepo::TAGS)
+        .related(OrdersDome::TAGS)
         .unwrap()
         .iter()
         .map(|t| t.code.clone())
@@ -183,26 +183,26 @@ async fn contain_reads_each_relation_with_one_query() {
 
 #[test]
 fn association_type_tells_how_each_relation_connects() {
-    const LATEST: HasOneOf<OrdersRepo, Items> =
+    const LATEST: HasOneOf<OrdersDome, Items> =
         HasOneOf::new("latest", order_items::Column::OrderId);
 
     assert_eq!(
-        OrdersRepo::CUSTOMER.association_type(),
+        OrdersDome::CUSTOMER.association_type(),
         AssociationType::ManyToOne
     );
     assert_eq!(
-        OrdersRepo::ITEMS.association_type(),
+        OrdersDome::ITEMS.association_type(),
         AssociationType::OneToMany
     );
     assert_eq!(LATEST.association_type(), AssociationType::OneToOne);
     assert_eq!(
-        OrdersRepo::TAGS.association_type(),
+        OrdersDome::TAGS.association_type(),
         AssociationType::ManyToMany
     );
 }
 
 async fn order_ids(ctx: &Context, condition: Condition) -> Vec<i64> {
-    ctx.repo::<OrdersRepo>()
+    ctx.repo::<OrdersDome>()
         .find()
         .filter(condition)
         .order_by_asc(orders::Column::Id)
@@ -229,21 +229,21 @@ async fn matching_condition_selects_parents_by_conditions_on_related_rows() {
     insert_link(&db, o2.id, t1.id, 1).await;
     let ctx = context(&db, identity(ALL), orders_registry());
 
-    let by_customer = OrdersRepo::CUSTOMER
+    let by_customer = OrdersDome::CUSTOMER
         .matching_condition(
             &ctx,
             Condition::all().add(customers::Column::Name.is_in(["c1", "gone"])),
         )
         .await
         .unwrap();
-    let by_item = OrdersRepo::ITEMS
+    let by_item = OrdersDome::ITEMS
         .matching_condition(
             &ctx,
             Condition::all().add(order_items::Column::Name.eq("A")),
         )
         .await
         .unwrap();
-    let by_tag = OrdersRepo::TAGS
+    let by_tag = OrdersDome::TAGS
         .matching_condition(
             &ctx,
             Condition::all().add(master_tags::Column::Code.eq("t1")),
@@ -273,11 +273,11 @@ async fn load_groups_children_by_parent() {
     insert_item(&db, o1.id, "b", 2, true).await;
     insert_item(&db, o1.id, "a", 1, true).await;
     let ctx = context(&db, identity(ALL), orders_registry());
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
 
     let orders = repo.find().all().await.unwrap();
     let items: HashMap<i64, Vec<order_items::Model>> =
-        repo.load(&orders, OrdersRepo::ITEMS).await.unwrap();
+        repo.load(&orders, OrdersDome::ITEMS).await.unwrap();
 
     let names: Vec<&str> = items[&o1.id].iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, ["a", "b"], "default line order (seq)");

@@ -6,7 +6,7 @@ mod common;
 use crate::common::Conventions;
 use std::any::Any;
 
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
     ManyToManyOf, RelationCondition, RelationInfo, RelationKind,
@@ -56,8 +56,8 @@ mod owners {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Wides = DefaultRepo<wide::Entity>;
-type Owners = DefaultRepo<owners::Entity>;
+type Wides = DefaultDome<wide::Entity>;
+type Owners = DefaultDome<owners::Entity>;
 
 fn context() -> Context {
     common::context(BasicIdentity::user(

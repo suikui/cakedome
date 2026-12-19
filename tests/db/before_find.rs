@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::Action;
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Values;
@@ -32,7 +33,7 @@ struct Hiding {
 struct OnlyName(&'static str);
 
 #[async_trait]
-impl Repo for Hiding {
+impl Dome for Hiding {
     type Entity = customers::Entity;
 
     async fn before_find(
@@ -59,7 +60,7 @@ impl Repo for Hiding {
 struct Looping;
 
 #[async_trait]
-impl Repo for Looping {
+impl Dome for Looping {
     type Entity = customers::Entity;
 
     async fn before_find(
@@ -179,7 +180,7 @@ struct BfCustomers {
 }
 
 #[async_trait]
-impl Repo for BfCustomers {
+impl Dome for BfCustomers {
     type Entity = customers::Entity;
 
     async fn before_find(
@@ -191,7 +192,7 @@ impl Repo for BfCustomers {
     ) -> Result<(), RepoError> {
         self.calls.lock().unwrap().push((query.action(), primary));
         let off = ctx
-            .repo::<DefaultRepo<master_tags::Entity>>()
+            .repo::<DefaultDome<master_tags::Entity>>()
             .find()
             .filter(master_tags::Column::Code.eq("off"))
             .count()
@@ -210,7 +211,7 @@ impl Repo for BfCustomers {
 struct BfItems;
 
 #[async_trait]
-impl Repo for BfItems {
+impl Dome for BfItems {
     type Entity = order_items::Entity;
 
     async fn before_find(
@@ -233,10 +234,10 @@ impl BfOrders {
     const ITEMS: HasManyOf<Self, BfItems> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
-impl Repo for BfOrders {
+impl Dome for BfOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -247,7 +248,7 @@ impl Repo for BfOrders {
 struct BfTags;
 
 #[async_trait]
-impl Repo for BfTags {
+impl Dome for BfTags {
     type Entity = master_tags::Entity;
 
     async fn before_find(
@@ -266,7 +267,7 @@ impl Repo for BfTags {
 struct FieldOrdered;
 
 #[async_trait]
-impl Repo for FieldOrdered {
+impl Dome for FieldOrdered {
     type Entity = customers::Entity;
 
     async fn before_find(
@@ -297,7 +298,7 @@ fn bf_context(db: &DatabaseConnection) -> (Context, Calls) {
     .conventions();
     r.add(BfOrders);
     r.add(BfItems).conventions();
-    r.add(DefaultRepo::<master_tags::Entity>::new())
+    r.add(DefaultDome::<master_tags::Entity>::new())
         .conventions();
     r.verify();
     (context(db, identity(BF_ALL), r), calls)
@@ -568,7 +569,7 @@ async fn the_unique_check_ignores_before_find() {
 struct OnlyTitle(&'static str);
 
 type OptLinks = crate::relation_edit::OrderTags;
-type OptTags = DefaultRepo<master_tags::Entity>;
+type OptTags = DefaultDome<master_tags::Entity>;
 
 struct OptOrders;
 
@@ -582,10 +583,10 @@ impl OptOrders {
 }
 
 #[async_trait]
-impl Repo for OptOrders {
+impl Dome for OptOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -609,7 +610,7 @@ impl Repo for OptOrders {
 struct OptItems;
 
 #[async_trait]
-impl Repo for OptItems {
+impl Dome for OptItems {
     type Entity = order_items::Entity;
 
     async fn before_find(

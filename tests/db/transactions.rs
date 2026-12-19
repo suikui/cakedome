@@ -6,8 +6,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use cakedome::Context;
+use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
-use cakedome::repo::{FindOptions, FindQuery, Repo, RepoError};
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryOrder};
@@ -27,7 +28,7 @@ struct SavesOnFind;
 struct Customers;
 
 #[async_trait]
-impl Repo for Customers {
+impl Dome for Customers {
     type Entity = customers::Entity;
 
     async fn before_find(

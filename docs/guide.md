@@ -13,11 +13,11 @@ This guide walks through using cakedome in an application. The examples use five
 | `setting_order_tags` | `id`, `order_id`, `tag_id`, `seq` | join table of orders and tags |
 
 Each entity is an ordinary SeaORM entity (`DeriveEntityModel`, with an empty `Relation`).
-Associations are declared on the Repos instead.
+Associations are declared on the Domes instead.
 
 1. [Setup](#1-setup)
 2. [Table settings](#2-table-settings)
-3. [Repos](#3-repos)
+3. [Domes](#3-domes)
 4. [Permissions](#4-permissions)
 5. [Registry and Context](#5-registry-and-context)
 6. [Reading](#6-reading)
@@ -47,8 +47,8 @@ use sea_orm::entity::prelude::*;
 
 ## 2. Table settings
 
-cakedome guesses nothing from table or column names. Each Repo names its managed columns in
-`Repo::initialize`, or on the `RepoConfig` that `Registry::add` returns. A table without settings
+cakedome guesses nothing from table or column names. Each Dome names its managed columns in
+`Dome::initialize`, or on the `DomeConfig` that `Registry::add` returns. A table without settings
 has no managed column, and `delete` removes its rows.
 
 | Setting | Meaning |
@@ -64,16 +64,16 @@ each managed column; a flag set before `hard_delete` is no longer managed. Regis
 a column does not fit its role: the flag must be Boolean, the time columns DateTime and the order
 column `Integer`.
 
-Share your conventions with a function that each Repo calls first, so that the Repo's own
+Share your conventions with a function that each Dome calls first, so that the Dome's own
 settings come after it:
 
 ```rust
 fn tracked<E: EntityTrait>(
-    e: RepoConfig<'_, E>,
+    e: DomeConfig<'_, E>,
     flag: E::Column,
     created: E::Column,
     modified: E::Column,
-) -> RepoConfig<'_, E> {
+) -> DomeConfig<'_, E> {
     e.soft_delete(flag)
         .created_column(created)
         .modified_column(modified)
@@ -83,25 +83,26 @@ fn tracked<E: EntityTrait>(
 The order column can have any name (`seq` is only this example's convention). A join table without
 one keeps no order, and its links are read in key order.
 
-## 3. Repos
+## 3. Domes
 
-Each entity has a Repo (`impl Repo`): configuration, permissions, validation and hooks. Every
-method has a default, so a Repo that needs nothing names only its entity. `DefaultRepo<E>` is a
-Repo with every default.
+Each entity has a Dome (`impl Dome`): configuration, permissions, validation and hooks. Every
+method has a default, so a Dome that needs nothing names only its entity. `DefaultDome<E>` is a
+Dome with every default. The rows of the entity are read and written through the `Repo` that
+`ctx.repo::<D>()` returns ([section 6](#6-reading)).
 
 ```rust
-type CustomersRepo = DefaultRepo<customers::Entity>;
-type OrderItemsRepo = DefaultRepo<order_items::Entity>;
-type TagsRepo = DefaultRepo<master_tags::Entity>;
+type CustomersDome = DefaultDome<customers::Entity>;
+type OrderItemsDome = DefaultDome<order_items::Entity>;
+type TagsDome = DefaultDome<master_tags::Entity>;
 
-pub struct OrdersRepo;
+pub struct OrdersDome;
 
-impl OrdersRepo {
-    pub const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    pub const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    pub const ITEMS: HasManyOf<Self, OrderItemsRepo> =
+    pub const ITEMS: HasManyOf<Self, OrderItemsDome> =
         HasManyOf::new("items", order_items::Column::OrderId);
-    pub const TAGS: ManyToManyOf<Self, OrderTagsRepo, TagsRepo> = ManyToManyOf::new(
+    pub const TAGS: ManyToManyOf<Self, OrderTagsDome, TagsDome> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
@@ -109,10 +110,10 @@ impl OrdersRepo {
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         use orders::Column::{Created, IsActive, Modified};
         tracked(e, IsActive, Created, Modified)
             .label("Order")
@@ -143,10 +144,10 @@ impl Repo for OrdersRepo {
     }
 }
 
-pub struct OrderTagsRepo;
+pub struct OrderTagsDome;
 
 #[async_trait]
-impl Repo for OrderTagsRepo {
+impl Dome for OrderTagsDome {
     type Entity = setting_order_tags::Entity;
 
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
@@ -165,7 +166,7 @@ impl Repo for OrderTagsRepo {
 }
 ```
 
-Associations are constants on the Repo, so foreign keys are typed columns:
+Associations are constants on the Dome, so foreign keys are typed columns:
 
 | Declaration | The foreign key is on | Options |
 |---|---|---|
@@ -197,14 +198,14 @@ Other settings in `initialize`:
 | `extension(value)` | Attach your own value, read with `Registry::extension` |
 
 ```rust
-struct NotesRepo;
+struct NotesDome;
 
-impl Repo for NotesRepo {
+impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 
     fn initialize(
-        e: RepoConfig<'_, customer_notes::Entity>,
-    ) -> RepoConfig<'_, customer_notes::Entity> {
+        e: DomeConfig<'_, customer_notes::Entity>,
+    ) -> DomeConfig<'_, customer_notes::Entity> {
         e.created_column(customer_notes::Column::Created)
             .modified_column(customer_notes::Column::Modified)
             .default(customer_notes::Column::Body, json!("(empty)"))
@@ -215,7 +216,7 @@ impl Repo for NotesRepo {
 
 ## 4. Permissions
 
-Three methods of `Repo` decide what an identity may do. Each takes `&Context` and is async, so it
+Three methods of `Dome` decide what an identity may do. Each takes `&Context` and is async, so it
 may read the DB.
 
 | Method | Default | Decides |
@@ -224,7 +225,7 @@ may read the DB.
 | `row_access(ctx, action)` | all rows | which existing rows can be seen, edited or deleted (a SQL condition) |
 | `column_access(ctx)` | all columns | readable and writable columns, and columns hidden per row |
 
-These methods go in the same `impl Repo for OrdersRepo` as section 3:
+These methods go in the same `impl Dome for OrdersDome` as section 3:
 
 ```rust
     async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
@@ -261,11 +262,11 @@ These methods go in the same `impl Repo for OrdersRepo` as section 3:
   seen one way and hidden another. `Add` has no existing row, so `row_access` is not used for it.
 - A decision on one row goes in `before_save` or `before_delete`: return `Err(RepoError::Forbidden)`
   ([section 9](#9-hooks-and-observers)).
-- Associations follow the target's Repo: an association is usable when the target (and the join
+- Associations follow the target's Dome: an association is usable when the target (and the join
   table) may be viewed and, for belongsTo, the foreign key column is readable.
 - The answers of `can`, `row_access` and `column_access` are reused within one `Context` and the
   transactions begun from it. `with_extension` starts over. Hooks run for every row.
-- `ctx.repo::<R>().can(action)` and `.column_access()` read the answers without acting, for
+- `ctx.repo::<D>().can(action)` and `.column_access()` read the answers without acting, for
   example to show or hide buttons. They do not mark the request as authorized, and `can(Edit)`
   does not say whether one particular row may be edited.
 
@@ -275,7 +276,7 @@ Identities: implement `Identity` on your user type (`user_id`, `has_permission`)
 
 Seeds, batches and lookups before login use a `Context` of their own with
 `BasicIdentity::system()`. Nothing skips the permission methods: the system passes the default
-`can`, but the Repo's own `can`, `row_access`, `column_access`, hooks and checks still apply. Its
+`can`, but the Dome's own `can`, `row_access`, `column_access`, hooks and checks still apply. Its
 `user_id()` is `None`, so a rule on the user id must handle the system with `is_system()`. Do not
 switch to the system because of a value sent by a user, and do not pass what the system read
 straight to a user.
@@ -287,26 +288,26 @@ Build the registry once at startup:
 ```rust
 let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
 tracked(
-    registry.add(CustomersRepo::new()),
+    registry.add(CustomersDome::new()),
     customers::Column::IsActive,
     customers::Column::Created,
     customers::Column::Modified,
 );
 tracked(
-    registry.add(OrderItemsRepo::new()),
+    registry.add(OrderItemsDome::new()),
     order_items::Column::IsActive,
     order_items::Column::Created,
     order_items::Column::Modified,
 )
 .order_column(order_items::Column::Seq);
 registry
-    .add(OrderTagsRepo)
+    .add(OrderTagsDome)
     .order_column(setting_order_tags::Column::Seq);
 registry
-    .add(TagsRepo::new())
+    .add(TagsDome::new())
     .activatable(master_tags::Column::IsActive);
-registry.add(OrdersRepo);
-registry.add(NotesRepo);
+registry.add(OrdersDome);
+registry.add(NotesDome);
 registry.observe(AuditLog);
 registry.set_messages(&[("required", "必須です"), ("max_length", "{max} 文字以内")]);
 registry.verify();
@@ -326,7 +327,7 @@ let ctx = Context::new(identity, db.clone(), AuthzMark::default(), registry.clon
 `AuthzMark` records that some operation passed authorization; a request handler can check
 `ctx.authz().is_marked()` and reject handlers that never checked anything.
 
-Look up associations by registered Repo name with `registry.associations("orders")`, or
+Look up associations by registered Dome name with `registry.associations("orders")`, or
 one by name with `registry.association("orders", "items")`. Use
 `registry.associations_between("orders", "order_items")` to iterate over all declarations
 in that direction. `registry.incoming_associations("orders")` yields pairs of source metadata
@@ -335,7 +336,7 @@ and association. These are registration details. Check permissions before exposi
 ## 6. Reading
 
 ```rust
-let orders = ctx.repo::<OrdersRepo>();
+let orders = ctx.repo::<OrdersDome>();
 let one = orders.get(order.id).await?;
 let recent = orders
     .find()
@@ -352,19 +353,19 @@ Load associations with `contain` (one `IN` query per association) and read them 
 ```rust
 let rows = orders
     .find()
-    .contain(OrdersRepo::CUSTOMER)
-    .contain(OrdersRepo::ITEMS)
+    .contain(OrdersDome::CUSTOMER)
+    .contain(OrdersDome::ITEMS)
     .all()
     .await?;
 for row in &rows {
-    let customer = row.related(OrdersRepo::CUSTOMER).expect("contained"); // Option<&Loaded<..>>
-    let items = row.related(OrdersRepo::ITEMS).expect("contained"); // &[Loaded<..>]
+    let customer = row.related(OrdersDome::CUSTOMER).expect("contained"); // Option<&Loaded<..>>
+    let items = row.related(OrdersDome::ITEMS).expect("contained"); // &[Loaded<..>]
 }
 let json = orders.to_json(&rows).await?;
-let items = orders.load(&recent, OrdersRepo::ITEMS).await?; // order id -> Vec<order_items::Model>
+let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<order_items::Model>
 ```
 
-- Soft-deleted rows are never read. Targets of associations go through their own Repo's
+- Soft-deleted rows are never read. Targets of associations go through their own Dome's
   permissions.
 - `to_json` returns only the columns `column_access` lets this identity read.
 - `get_detail(id)` reads one row with the `default_contain` associations.
@@ -402,15 +403,15 @@ let item = order_items::ActiveModel {
     ..Default::default()
 };
 let tx = ctx.begin().await?;
-let in_tx = tx.repo::<OrdersRepo>();
-in_tx.has_many(OrdersRepo::ITEMS, order.id).insert(item).await?;
+let in_tx = tx.repo::<OrdersDome>();
+in_tx.has_many(OrdersDome::ITEMS, order.id).insert(item).await?;
 in_tx
-    .belongs_to_many(OrdersRepo::TAGS, order.id)
+    .belongs_to_many(OrdersDome::TAGS, order.id)
     .sync(vec![tag.id])
     .await?;
 tx.commit().await?;
 
-let tags = orders.belongs_to_many(OrdersRepo::TAGS, order.id);
+let tags = orders.belongs_to_many(OrdersDome::TAGS, order.id);
 tags.detach(vec![tag.id]).await?;
 tags.attach(vec![tag.id]).await?;
 ```
@@ -432,12 +433,12 @@ you catch an error and go on, decide yourself whether to commit what came before
   operation but never written: its Edit, its save hooks and its `modified` are not involved. To
   change the parent as well, call `update`, `save_if` or `touch` on it in the same transaction.
 - A rule such as "no items on a confirmed order" belongs to the application: check the order in
-  the item Repo's `before_save`, or in your service, since the order's hooks do not run.
+  the item Dome's `before_save`, or in your service, since the order's hooks do not run.
 - cakedome sets the child's foreign key and the join row's two keys from the parent; setting them
   yourself is `ManagedColumn`. A child of another parent is `NotFound`, and a target that cannot be
   selected is `invalid_ref`.
-- Each child and join row is written through its own Repo, with its permissions, column access,
-  validation, hooks and observers.
+- Each child and join row is written through its own Repo, with the permissions, column access,
+  validation, hooks and observers of its Dome.
 - belongsTo `select` and `clear` update the row holding the foreign key, with its Edit permission
   and column access, like `update`. The target row is not changed.
 - `nullify` keeps the child and sets its foreign key to NULL. If the column is not nullable, it is
@@ -452,10 +453,10 @@ Transactions and conditional saves:
 
 ```rust
 let tx = ctx.begin().await?;
-let current = tx.repo::<OrdersRepo>().get(order.id).await?;
+let current = tx.repo::<OrdersDome>().get(order.id).await?;
 let mut am = current.clone().into_active_model();
 am.title = Set("Second".into());
-tx.repo::<OrdersRepo>()
+tx.repo::<OrdersDome>()
     .save_if(am, orders::Column::Modified.eq(current.modified))
     .await?; // Conflict if someone saved in between
 tx.commit().await?;
@@ -524,17 +525,17 @@ To delete a parent with its children, release them first in the same transaction
 
 ```rust
 let tx = ctx.begin().await?;
-let in_tx = tx.repo::<OrdersRepo>();
-in_tx.has_many(OrdersRepo::ITEMS, order.id).delete_all().await?;
+let in_tx = tx.repo::<OrdersDome>();
+in_tx.has_many(OrdersDome::ITEMS, order.id).delete_all().await?;
 in_tx
-    .belongs_to_many(OrdersRepo::TAGS, order.id)
+    .belongs_to_many(OrdersDome::TAGS, order.id)
     .detach_all()
     .await?;
 in_tx.delete(order.id).await?;
 tx.commit().await?;
 ```
 
-Each child and join row is deleted with the permissions and hooks of its own Repo. The parent's
+Each child and join row is deleted with the permissions and hooks of its own Dome. The parent's
 Delete permission and `before_delete` are checked at `in_tx.delete`, after the children are gone;
 if it is refused, dropping the transaction rolls the children back too. The tags themselves are
 kept.
@@ -701,5 +702,5 @@ Values are inherited by transactions. Set them when you create the Context.
 ## 12. Building layers
 
 `cakedome::layer` has the building blocks for a generic layer over all registered entities, such
-as a JSON API that finds Repos by name: `JsonFor`, contain trees, `load_related`, `read_in` and
+as a JSON API that finds Domes by name: `JsonFor`, contain trees, `load_related`, `read_in` and
 the value conversions. They may change during 0.x. Business code does not need them.

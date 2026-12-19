@@ -8,7 +8,7 @@
 //!  "permissions": {view, add, edit, delete}}
 //! ```
 //!
-//! `RepoHandle::schema` and `new_schema` build it for typed code, `layer::schema_for_response`
+//! `Repo::schema` and `new_schema` build it for typed code, `layer::schema_for_response`
 //! for a layer's response, and `field_schemas` builds the field part alone.
 
 mod field;
@@ -27,11 +27,12 @@ use self::permission::permissions_of;
 use self::relation::relation_schema;
 use crate::association::{Association, Loadable, registered};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::json::{default_contain_tree, ops_of};
 use crate::policy::Action;
 use crate::policy::columns::{table_readable, table_writable};
 use crate::registry::EntityMeta;
-use crate::repo::{Repo, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoError};
 
 /// Whether this Identity may do each action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -169,21 +170,21 @@ pub struct NestedEntityInfo {
 
 type Lookup = fn(&Context, &str) -> Result<Arc<dyn Association>, RepoError>;
 
-/// Builds the schema of `R`, returned by `RepoHandle::schema` and `new_schema`.
-pub struct SchemaBuilder<'c, R: Repo> {
+/// Builds the schema of `D`, returned by `Repo::schema` and `new_schema`.
+pub struct SchemaBuilder<'c, D: Dome> {
     ctx: &'c Context,
     adding: bool,
     // `None` until `contain` is called; then the associations are looked up by `build`.
     contains: Option<Vec<(&'static str, Lookup)>>,
-    _repo: PhantomData<fn() -> R>,
+    _dome: PhantomData<fn() -> D>,
 }
 
-impl<'c, R: Repo> RepoHandle<'c, R> {
+impl<'c, D: Dome> Repo<'c, D> {
     /// Starts the schema of existing rows and lists; `build` checks `can(View)`.
     ///
     /// The fields, permissions and associations follow the Identity. Building a schema reads no
     /// rows (a permission method may still read the DB).
-    pub fn schema(&self) -> SchemaBuilder<'c, R> {
+    pub fn schema(&self) -> SchemaBuilder<'c, D> {
         self.schema_builder(false)
     }
 
@@ -191,28 +192,28 @@ impl<'c, R: Repo> RepoHandle<'c, R> {
     /// enterable.
     ///
     /// Follows the Identity like `schema`.
-    pub fn new_schema(&self) -> SchemaBuilder<'c, R> {
+    pub fn new_schema(&self) -> SchemaBuilder<'c, D> {
         self.schema_builder(true)
     }
 
-    fn schema_builder(&self, adding: bool) -> SchemaBuilder<'c, R> {
+    fn schema_builder(&self, adding: bool) -> SchemaBuilder<'c, D> {
         SchemaBuilder {
             ctx: self.context(),
             adding,
             contains: None,
-            _repo: PhantomData,
+            _dome: PhantomData,
         }
     }
 }
 
-impl<'c, R: Repo> SchemaBuilder<'c, R> {
+impl<'c, D: Dome> SchemaBuilder<'c, D> {
     /// Adds an association to `relations`, in call order; a repeated name is dropped.
     ///
     /// Without `contain`, the top level of `default_contain` is used, up to the levels the
     /// Identity can use. `build` fails with `RepoError::Db` if the association is not the
     /// registered one, and with `Forbidden` if it is not usable.
-    pub fn contain<A: Loadable<R> + Association>(mut self, association: A) -> Self {
-        let lookup: Lookup = registered::<R, A>;
+    pub fn contain<A: Loadable<D> + Association>(mut self, association: A) -> Self {
+        let lookup: Lookup = registered::<D, A>;
         self.contains
             .get_or_insert_with(Vec::new)
             .push((association.name(), lookup));
@@ -230,13 +231,13 @@ impl<'c, R: Repo> SchemaBuilder<'c, R> {
         } else {
             Action::View
         };
-        ctx.repo::<R>().check(action).await?;
+        ctx.repo::<D>().check(action).await?;
         let relations = match self.contains {
             None => {
                 let meta = ctx
                     .registry()
-                    .meta_of::<R::Entity>()
-                    .ok_or_else(not_registered::<R>)?;
+                    .meta_of::<D::Entity>()
+                    .ok_or_else(not_registered::<D>)?;
                 default_contain_tree(ctx, meta).await?.top_relations()
             }
             Some(contains) => {
@@ -254,7 +255,7 @@ impl<'c, R: Repo> SchemaBuilder<'c, R> {
                 relations
             }
         };
-        build_schema::<R>(ctx, self.adding, &relations).await
+        build_schema::<D>(ctx, self.adding, &relations).await
     }
 }
 
@@ -265,30 +266,30 @@ fn primary_key_name(meta: &EntityMeta) -> &'static str {
         .map_or("", |f| f.name)
 }
 
-fn not_registered<R: Repo>() -> RepoError {
-    RepoError::NotRegistered(<R as Repo>::repo_name().to_string())
+fn not_registered<D: Dome>() -> RepoError {
+    RepoError::NotRegistered(<D as Dome>::dome_name().to_string())
 }
 
-/// Builds the schema of `R` with `relations` as its associations; no action is checked here.
+/// Builds the schema of `D` with `relations` as its associations; no action is checked here.
 ///
-/// Field access and `permissions` follow `Repo::can` and `Repo::column_access`. A foreign key field
+/// Field access and `permissions` follow `Dome::can` and `Dome::column_access`. A foreign key field
 /// gets `ref` when its association is usable, whether contained or not. `adding` makes a string
 /// primary key enterable.
-pub(crate) async fn build_schema<R: Repo>(
+pub(crate) async fn build_schema<D: Dome>(
     ctx: &Context,
     adding: bool,
     relations: &[Arc<dyn Association>],
 ) -> Result<Schema, RepoError> {
     let meta = ctx
         .registry()
-        .meta_of::<R::Entity>()
-        .ok_or_else(not_registered::<R>)?;
-    let access = ctx.repo::<R>().column_access().await?;
+        .meta_of::<D::Entity>()
+        .ok_or_else(not_registered::<D>)?;
+    let access = ctx.repo::<D>().column_access().await?;
     let mut fields = field_schemas_for(
         adding,
         &meta.fields,
-        |f| table_readable::<R::Entity>(&access, f),
-        |f| table_writable::<R::Entity>(&access, f),
+        |f| table_readable::<D::Entity>(&access, f),
+        |f| table_writable::<D::Entity>(&access, f),
     );
     mark_references(ctx, meta, &mut fields).await?;
     // A display field that is not output would reveal a hidden or unreadable column.
@@ -299,7 +300,7 @@ pub(crate) async fn build_schema<R: Repo>(
     };
     let mut schemas = Vec::new();
     for a in relations {
-        if let Some(relation) = relation_schema::<R>(ctx, meta, a.as_ref()).await? {
+        if let Some(relation) = relation_schema::<D>(ctx, meta, a.as_ref()).await? {
             schemas.push(relation);
         }
     }
@@ -312,6 +313,6 @@ pub(crate) async fn build_schema<R: Repo>(
         },
         fields,
         relations: schemas,
-        permissions: permissions_of(ctx, &*ops_of::<R>(), meta.lifecycle).await?,
+        permissions: permissions_of(ctx, &*ops_of::<D>(), meta.lifecycle).await?,
     })
 }

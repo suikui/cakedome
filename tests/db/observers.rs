@@ -10,7 +10,8 @@ use cakedome::key::RowId;
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeKind, ChangeObserver};
 
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::dome::{DefaultDome, Dome};
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -20,9 +21,9 @@ use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
 use crate::support::{Log, context, db, identity, insert_customer, past, system_context};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Orders = DefaultRepo<orders::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Orders = DefaultDome<orders::Entity>;
+type Items = DefaultDome<order_items::Entity>;
 
 const ITEMS: HasManyOf<Orders, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 
@@ -86,13 +87,13 @@ impl ChangeObserver for Recorder {
     }
 }
 
-/// A customers Repo that logs its own hooks, to see they run before the observers.
+/// A customers Dome that logs its own hooks, to see they run before the observers.
 struct Hooked {
     log: Log,
 }
 
 #[async_trait]
-impl Repo for Hooked {
+impl Dome for Hooked {
     type Entity = customers::Entity;
 
     async fn after_save(
@@ -208,7 +209,7 @@ async fn add_edit_delete_pass_the_rows_before_and_after() {
 }
 
 #[tokio::test]
-async fn observers_run_after_the_repo_hook_in_registration_order() {
+async fn observers_run_after_the_dome_hook_in_registration_order() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();

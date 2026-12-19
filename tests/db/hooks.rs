@@ -4,9 +4,10 @@ use crate::common::Conventions;
 use std::time::Duration;
 
 use cakedome::Context;
+use cakedome::dome::Dome;
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::registry::Registry;
-use cakedome::repo::{Repo, RepoError};
+use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{self, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -41,7 +42,7 @@ fn name_of(am: &customers::ActiveModel) -> String {
 }
 
 #[async_trait]
-impl Repo for Hooked {
+impl Dome for Hooked {
     type Entity = customers::Entity;
 
     fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
@@ -459,7 +460,7 @@ async fn delete_runs_hooks_in_order() {
 struct NamingHook;
 
 #[async_trait]
-impl Repo for NamingHook {
+impl Dome for NamingHook {
     type Entity = customers::Entity;
 
     async fn before_save(

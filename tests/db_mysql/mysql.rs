@@ -4,8 +4,8 @@ use crate::common::Conventions;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use cakedome::dome::DefaultDome;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::repo::DefaultRepo;
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Set, Statement,
 };
@@ -118,7 +118,7 @@ pub async fn drop_test_db(name: &str) {
         .await;
 }
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 async fn tag(db: &DatabaseConnection, code: &str, name: &str) -> master_tags::Model {
     master_tags::ActiveModel {

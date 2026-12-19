@@ -14,13 +14,14 @@ use crate::association::util::{
 };
 use crate::association::{Arity, HasManyOf, HasOf, primary_column, row_key};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
-use crate::repo::{Repo, RepoEntity, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoEntity, RepoError};
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     /// Returns the hasMany operations of `association` on the row `parent_id`.
@@ -39,16 +40,16 @@ where
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
-    /// let orders = tx.repo::<OrdersRepo>();
-    /// orders.has_many(OrdersRepo::ITEMS, 42).update(11, changes).await?;
-    /// orders.belongs_to_many(OrdersRepo::TAGS, 42).sync(vec![5, 8]).await?;
+    /// let orders = tx.repo::<OrdersDome>();
+    /// orders.has_many(OrdersDome::ITEMS, 42).update(11, changes).await?;
+    /// orders.belongs_to_many(OrdersDome::TAGS, 42).sync(vec![5, 8]).await?;
     /// tx.commit().await?;
     /// ```
-    pub fn has_many<C: Repo, K: RowKey>(
+    pub fn has_many<C: Dome, K: RowKey>(
         &self,
-        association: HasManyOf<R, C, K>,
-        parent_id: Key<R>,
-    ) -> HasManyHandle<'c, R, C, K> {
+        association: HasManyOf<D, C, K>,
+        parent_id: Key<D>,
+    ) -> HasManyHandle<'c, D, C, K> {
         HasManyHandle {
             handle: self.with_context(self.context()),
             association,
@@ -57,28 +58,28 @@ where
     }
 }
 
-/// The hasMany operations of one association on one parent row, from `RepoHandle::has_many`.
+/// The hasMany operations of one association on one parent row, from `Repo::has_many`.
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
 /// declaration is read-only, and every operation returns a `Db` error before writing. The
 /// association must be `usable` (`Forbidden`). Children are read and written through the child
-/// Repo, so its permissions, validation, hooks and observers apply; the foreign key is set from
+/// Dome, so its permissions, validation, hooks and observers apply; the foreign key is set from
 /// the parent and a `Set` one is a `ManagedColumn`.
 ///
 /// Current children have the parent's value in the foreign key, are not soft-deleted and are within
-/// the child Repo's `row_access(View)` and `before_find`. A child of another parent is
+/// the child Dome's `row_access(View)` and `before_find`. A child of another parent is
 /// `NotFound`.
-pub struct HasManyHandle<'c, R: Repo, C: Repo, K: RowKey> {
-    handle: RepoHandle<'c, R>,
-    association: HasManyOf<R, C, K>,
-    parent_id: Key<R>,
+pub struct HasManyHandle<'c, D: Dome, C: Dome, K: RowKey> {
+    handle: Repo<'c, D>,
+    association: HasManyOf<D, C, K>,
+    parent_id: Key<D>,
 }
 
-impl<'c, R, E, C, K> HasManyHandle<'c, R, C, K>
+impl<'c, D, E, C, K> HasManyHandle<'c, D, C, K>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
-    C: Repo,
+    C: Dome,
     K: RowKey,
 {
     /// Inserts one child with the parent's value in the foreign key and returns it.
@@ -121,7 +122,7 @@ where
         tx.finish(result).await
     }
 
-    /// Deletes the current child `id` like the child Repo's `delete`, soft or hard as its
+    /// Deletes the current child `id` like the child Dome's `Repo::delete`, soft or hard as its
     /// lifecycle says. Any other id is `NotFound`.
     pub async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
@@ -137,7 +138,7 @@ where
 
     /// Deletes every current child in primary key order, each like `delete`.
     ///
-    /// A child hidden by the child Repo's `row_access(View)` or `before_find` makes it `Forbidden`
+    /// A child hidden by the child Dome's `row_access(View)` or `before_find` makes it `Forbidden`
     /// before anything is deleted. If delete hooks add or move children, it is a `Db` error.
     pub async fn delete_all(&self) -> Result<(), RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
@@ -151,9 +152,9 @@ where
         tx.finish(result).await
     }
 
-    /// Sets the foreign key of the current child `id` to NULL through the child Repo's update and
-    /// keeps the row, so its Edit permission and column permissions apply. Any other id is
-    /// `NotFound`.
+    /// Sets the foreign key of the current child `id` to NULL through the child Dome's
+    /// `Repo::update` and keeps the row, so its Edit permission and column permissions apply. Any
+    /// other id is `NotFound`.
     ///
     /// A foreign key that is not nullable is `required` under `name`; the child is not deleted
     /// instead. If a hook keeps the foreign key, it is a `Db` error.
@@ -172,9 +173,9 @@ where
 
 // The registered declaration of a hasMany or hasOne, with the parent's value of its binding
 // column.
-pub(super) struct Children<'a, C: Repo> {
+pub(super) struct Children<'a, C: Dome> {
     pub(super) ctx: &'a Context,
-    pub(super) repo: &'static str,
+    pub(super) dome: &'static str,
     pub(super) name: &'static str,
     binding_key: Option<&'static str>,
     fk: ColumnOf<C>,
@@ -182,17 +183,17 @@ pub(super) struct Children<'a, C: Repo> {
     pub(super) parent: Option<RowId>,
 }
 
-impl<'a, C: Repo> Children<'a, C> {
-    pub(super) async fn open<R: Repo, K: RowKey, A: Arity>(
+impl<'a, C: Dome> Children<'a, C> {
+    pub(super) async fn open<D: Dome, K: RowKey, A: Arity>(
         ctx: &'a Context,
-        association: HasOf<R, C, K, A>,
-        parent: &ModelOf<R>,
+        association: HasOf<D, C, K, A>,
+        parent: &ModelOf<D>,
     ) -> Result<Self, RepoError> {
         let name = association.name();
-        let (registered, info) = writable::<R, HasOf<R, C, K, A>>(ctx, name).await?;
+        let (registered, info) = writable::<D, HasOf<D, C, K, A>>(ctx, name).await?;
         Ok(Self {
             ctx,
-            repo: <R as Repo>::repo_name(),
+            dome: <D as Dome>::dome_name(),
             name,
             binding_key: info.binding_key,
             fk: registered.foreign_key(),
@@ -201,7 +202,7 @@ impl<'a, C: Repo> Children<'a, C> {
         })
     }
 
-    pub(super) fn handle(&self) -> RepoHandle<'a, C> {
+    pub(super) fn handle(&self) -> Repo<'a, C> {
         self.ctx.repo::<C>()
     }
 
@@ -276,7 +277,7 @@ impl<'a, C: Repo> Children<'a, C> {
         // Delete hooks may have added or moved children.
         if !self.all(&parent).await?.is_empty() {
             return Err(set_changed(
-                self.repo,
+                self.dome,
                 self.name,
                 "the rows changed while being deleted",
             ));
@@ -358,7 +359,7 @@ impl<'a, C: Repo> Children<'a, C> {
             .remove(id))
     }
 
-    // Every child of the parent, read from the table itself so that neither the child Repo's
+    // Every child of the parent, read from the table itself so that neither the child Dome's
     // `row_access` nor its `before_find` leaves one out. Locked like `current`.
     pub(super) async fn all(&self, parent: &RowId) -> Result<HashSet<Key<C>>, RepoError> {
         let rows = rows_of_parent::<C>(self.ctx, self.fk, parent)?
@@ -376,7 +377,7 @@ impl<'a, C: Repo> Children<'a, C> {
             .one(self.ctx.repo_conn().await?.db())
             .await?;
         if found.is_none() {
-            return Err(left_the_association(self.repo, self.name));
+            return Err(left_the_association(self.dome, self.name));
         }
         Ok(())
     }
@@ -410,7 +411,7 @@ impl<'a, C: Repo> Children<'a, C> {
         let row = self.handle().save_row(am, None, false).await?;
         if row_id_of(&row, self.fk).is_some() {
             return Err(set_changed(
-                self.repo,
+                self.dome,
                 self.name,
                 "the foreign key was not cleared",
             ));

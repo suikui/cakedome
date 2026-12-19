@@ -1,16 +1,16 @@
-//! Separating the Repo name from the table name. No DB.
-//! Two DBs may share a table name; one Repo gets a distinct name so both can be registered.
+//! Separating the Dome name from the table name. No DB.
+//! Two DBs may share a table name; one Dome gets a distinct name so both can be registered.
 
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::association::{BelongsToOf, RelationInfo, RelationKind};
 use cakedome::defaults::RefBy;
+use cakedome::dome::Dome;
 use cakedome::meta::Lifecycle;
 use cakedome::policy::{Action, BasicIdentity, PermissionSet, entity_permission};
 use cakedome::registry::Registry;
-use cakedome::repo::Repo;
 use sea_orm::{DbBackend, EntityTrait, QueryTrait};
 
 mod tenant_products {
@@ -77,16 +77,16 @@ mod items {
 /// Registered under a name different from its table name.
 struct CommonProducts;
 
-impl Repo for CommonProducts {
+impl Dome for CommonProducts {
     type Entity = common_products::Entity;
 
-    fn repo_name() -> &'static str {
+    fn dome_name() -> &'static str {
         "common_master_products"
     }
 }
 
-type TenantProducts = DefaultRepo<tenant_products::Entity>;
-type Items = DefaultRepo<items::Entity>;
+type TenantProducts = DefaultDome<tenant_products::Entity>;
+type Items = DefaultDome<items::Entity>;
 
 const COMMON_PRODUCT: BelongsToOf<Items, CommonProducts> =
     BelongsToOf::new("common_product", items::Column::CommonProductId);
@@ -113,25 +113,25 @@ fn registry() -> Registry {
 
 #[test]
 fn name_defaults_to_the_table_name() {
-    assert_eq!(<TenantProducts as Repo>::repo_name(), "master_products");
-    assert_eq!(<Items as Repo>::repo_name(), "items");
+    assert_eq!(<TenantProducts as Dome>::dome_name(), "master_products");
+    assert_eq!(<Items as Dome>::dome_name(), "items");
     assert_eq!(
-        <CommonProducts as Repo>::repo_name(),
+        <CommonProducts as Dome>::dome_name(),
         "common_master_products"
     );
 }
 
 #[test]
 #[should_panic(expected = "master_products")]
-fn registering_two_repos_with_the_same_name_panics() {
+fn registering_two_domes_with_the_same_name_panics() {
     let mut r = common::registry();
     r.add(TenantProducts::new()).conventions();
-    r.add(DefaultRepo::<common_products::Entity>::new())
+    r.add(DefaultDome::<common_products::Entity>::new())
         .conventions();
 }
 
 #[tokio::test]
-async fn permission_string_uses_the_repo_name() {
+async fn permission_string_uses_the_dome_name() {
     assert_eq!(
         entity_permission::<CommonProducts>(Action::View),
         "entity.common_master_products.view"
@@ -172,14 +172,14 @@ async fn permission_string_uses_the_repo_name() {
 }
 
 #[test]
-fn entity_label_dictionary_is_keyed_by_the_repo_name() {
+fn entity_label_dictionary_is_keyed_by_the_dome_name() {
     let r = registry();
     assert_eq!(r.label_of::<tenant_products::Entity>(), Some("商品"));
     assert_eq!(r.label_of::<common_products::Entity>(), Some("共通の商品"));
 }
 
 #[test]
-fn association_target_uses_the_repo_name() {
+fn association_target_uses_the_dome_name() {
     let r = registry();
     let infos: Vec<RelationInfo> = r
         .relations_of::<items::Entity>()
@@ -207,7 +207,7 @@ fn association_target_uses_the_repo_name() {
 }
 
 #[test]
-fn a_table_name_finds_every_repo_on_that_table() {
+fn a_table_name_finds_every_dome_on_that_table() {
     let r = registry();
     let names = |table| {
         r.metas_for_table(table)
@@ -225,7 +225,7 @@ fn a_table_name_finds_every_repo_on_that_table() {
 
 #[test]
 fn shared_settings_still_see_the_table_name() {
-    // The test conventions depend on the table name (master_*), not the Repo name.
+    // The test conventions depend on the table name (master_*), not the Dome name.
     let r = registry();
     let meta = r.meta_of::<common_products::Entity>().unwrap();
     assert_eq!(meta.lifecycle, Lifecycle::Activatable("is_active"));
@@ -233,11 +233,11 @@ fn shared_settings_still_see_the_table_name() {
 }
 
 #[test]
-fn ref_by_finds_the_target_by_repo_type() {
+fn ref_by_finds_the_target_by_dome_type() {
     // The common `code` is an integer; looking up by table name would hit the default-DB product
     // (string) and mismatch.
     let mut r = registry();
-    r.add(DefaultRepo::<defaults_owner::Entity>::new())
+    r.add(DefaultDome::<defaults_owner::Entity>::new())
         .conventions()
         .default_from(
             defaults_owner::Column::CommonProductId,
@@ -248,9 +248,9 @@ fn ref_by_finds_the_target_by_repo_type() {
 
 #[test]
 #[should_panic(expected = "common_master_products.code")]
-fn ref_by_message_uses_the_repo_name() {
+fn ref_by_message_uses_the_dome_name() {
     let mut r = registry();
-    r.add(DefaultRepo::<defaults_owner::Entity>::new())
+    r.add(DefaultDome::<defaults_owner::Entity>::new())
         .conventions()
         .default_from(
             defaults_owner::Column::CommonProductId,

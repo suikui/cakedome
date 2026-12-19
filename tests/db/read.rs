@@ -2,8 +2,9 @@
 
 use crate::common::Conventions;
 use cakedome::Context;
+use cakedome::dome::{DefaultDome, Dome};
 use cakedome::policy::Action;
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
@@ -11,8 +12,8 @@ use crate::common::registry;
 use crate::entities::{customers, master_tags};
 use crate::support::{context, db, identity, insert_customer, insert_tag};
 
-type Customers = DefaultRepo<customers::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 fn customers_registry() -> cakedome::registry::Registry {
     let mut r = registry();
@@ -27,7 +28,7 @@ fn names(rows: &[customers::Model]) -> Vec<&str> {
 struct ScopedCustomers;
 
 #[async_trait]
-impl Repo for ScopedCustomers {
+impl Dome for ScopedCustomers {
     type Entity = customers::Entity;
 
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {

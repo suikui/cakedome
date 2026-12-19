@@ -5,12 +5,13 @@ mod common;
 use std::sync::Arc;
 
 use cakedome::Context;
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::defaults::{CurrentUserId, DynamicDefault};
+use cakedome::dome::Dome;
 use cakedome::key::RowId;
 use cakedome::policy::{Action, AuthzMark, BasicIdentity, Identity, PermissionSet};
 use cakedome::registry::Registry;
-use cakedome::repo::{Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, QueryFilter, QueryTrait,
@@ -238,7 +239,7 @@ mod docs {
 struct DepartmentDocs;
 
 #[async_trait]
-impl Repo for DepartmentDocs {
+impl Dome for DepartmentDocs {
     type Entity = docs::Entity;
 
     async fn row_access(&self, ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
@@ -276,7 +277,7 @@ async fn row_access_can_use_fields_of_the_application_identity() {
             .unwrap()),
         "SELECT `docs`.`id`, `docs`.`department` FROM `docs` WHERE TRUE"
     );
-    let _ = DefaultRepo::<docs::Entity>::new()
+    let _ = DefaultDome::<docs::Entity>::new()
         .row_access(&user, Action::View)
         .await
         .unwrap();

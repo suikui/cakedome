@@ -1,14 +1,15 @@
 //! What a system save keeps, what a value set in `before_save` skips and what it does not, and
-//! that deleting the children with their parent goes through the child Repo.
+//! that deleting the children with their parent goes through the child Dome.
 
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::policy::{Action, ColumnAccess};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{self, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -40,7 +41,7 @@ struct Guarded {
 }
 
 #[async_trait]
-impl Repo for Guarded {
+impl Dome for Guarded {
     type Entity = customers::Entity;
 
     fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
@@ -205,7 +206,7 @@ struct Items {
 }
 
 #[async_trait]
-impl Repo for Items {
+impl Dome for Items {
     type Entity = order_items::Entity;
 
     async fn before_delete(
@@ -235,16 +236,16 @@ impl Repo for Items {
     }
 }
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::ITEMS)
     }
 }
@@ -273,7 +274,7 @@ struct Setup {
     changes: Log,
 }
 
-fn setup<P: Repo>(db: &DatabaseConnection, parent: P, refuse_can: bool) -> Setup {
+fn setup<P: Dome>(db: &DatabaseConnection, parent: P, refuse_can: bool) -> Setup {
     let (hooks, changes) = (Log::default(), Log::default());
     let mut r = registry();
     r.add(Items {
@@ -351,9 +352,9 @@ async fn active(db: &DatabaseConnection, order: i64, items: &[i64]) -> (bool, Ve
 
 async fn delete_with_items(ctx: &Context, order: i64) -> Result<(), RepoError> {
     let tx = ctx.begin().await?;
-    let orders = tx.repo::<OrdersRepo>();
+    let orders = tx.repo::<OrdersDome>();
     orders
-        .has_many(OrdersRepo::ITEMS, order)
+        .has_many(OrdersDome::ITEMS, order)
         .delete_all()
         .await?;
     orders.delete(order).await?;
@@ -370,7 +371,7 @@ async fn deleting_the_children_with_the_parent_stops_at_the_child_permissions() 
     ] {
         let db = db().await;
         let (order, items) = insert_order(&db, names).await;
-        let s = setup(&db, OrdersRepo, refuse_can);
+        let s = setup(&db, OrdersDome, refuse_can);
 
         let deleted = delete_with_items(&s.ctx, order.id).await;
 
@@ -387,7 +388,7 @@ async fn deleting_the_children_with_the_parent_stops_at_the_child_permissions() 
 async fn deleting_the_children_with_the_parent_runs_the_child_hooks_and_observers() {
     let db = db().await;
     let (order, items) = insert_order(&db, &["a", "b"]).await;
-    let s = setup(&db, OrdersRepo, false);
+    let s = setup(&db, OrdersDome, false);
 
     delete_with_items(&s.ctx, order.id).await.unwrap();
 

@@ -8,14 +8,15 @@ use sea_orm::{
     Value,
 };
 
-use super::RepoHandle;
+use super::Repo;
 use super::save::is_written;
 use crate::association::{Association, primary_column, row_id_of_value};
+use crate::dome::Dome;
 use crate::key::RowId;
 use crate::marshal::{FieldErrors, WriteMode, too_long};
 use crate::messages::params;
 use crate::meta::column_named;
-use crate::repo::{Repo, RepoEntity, RepoError, typed_decl_of};
+use crate::repo::{RepoEntity, RepoError, typed_decl_of};
 use crate::validate::{ValidationInput, Warning};
 
 pub(super) enum KeyCheck {
@@ -25,9 +26,9 @@ pub(super) enum KeyCheck {
 
 type BelongsToRef = (Arc<dyn Association>, RowId);
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     // Check the lookup key before reading an update target. On writes, check only the
@@ -41,7 +42,7 @@ where
             };
             let value = am.get(column);
             let needed = match check {
-                KeyCheck::Lookup => name == primary_column::<R>().as_str(),
+                KeyCheck::Lookup => name == primary_column::<D>().as_str(),
                 KeyCheck::Write(mode) => is_written(&value, mode == WriteMode::Add),
             };
             if needed && let Some(Value::String(Some(key))) = value.into_value() {
@@ -68,7 +69,7 @@ where
     // A key supplied by new_key was not part of the validation.
     pub(super) async fn check_new_primary_key(&self, am: &E::ActiveModel) -> Result<(), RepoError> {
         let mut errors = FieldErrors::default();
-        let checks = Self::set_checks(&[vec![primary_column::<R>()]], None, am, None);
+        let checks = Self::set_checks(&[vec![primary_column::<D>()]], None, am, None);
         self.run_unique(None, checks, &mut errors).await?;
         validation_result(errors)
     }
@@ -76,7 +77,7 @@ where
     // Only non-null values, and on update only values changed from the current row, are checked.
     fn pre_validate(
         &self,
-        repo: &R,
+        dome: &D,
         mode: WriteMode,
         before: Option<&E::Model>,
         after: &E::ActiveModel,
@@ -84,7 +85,7 @@ where
     ) -> (FieldErrors, Vec<BelongsToRef>) {
         let registry = self.ctx.registry();
         let mut errors = FieldErrors::default();
-        repo.validate(
+        dome.validate(
             &ValidationInput {
                 identity: self.ctx.identity(),
                 mode,
@@ -116,7 +117,7 @@ where
                 // key.
                 row_id_of_value(value.clone())
             } else {
-                let Some(decl) = typed_decl_of::<R>(relation.as_ref()) else {
+                let Some(decl) = typed_decl_of::<D>(relation.as_ref()) else {
                     // Cannot be checked, so report `invalid_ref` as `finish_validate` does.
                     errors.add(
                         foreign_key,
@@ -215,7 +216,7 @@ where
         checks: Vec<(&'static str, Condition)>,
         errors: &mut FieldErrors,
     ) -> Result<(), RepoError> {
-        let pk = primary_column::<R>();
+        let pk = primary_column::<D>();
         for (key, condition) in checks {
             let mut select = E::find().filter(condition);
             if let Some(before) = before {
@@ -238,14 +239,14 @@ where
 
     pub(super) async fn run_rules(
         &self,
-        repo: &R,
+        dome: &D,
         uniques: &[Vec<E::Column>],
         mode: WriteMode,
         before: Option<&E::Model>,
         am: &E::ActiveModel,
     ) -> Result<(), RepoError> {
         let invalid_keys = self.string_key_errors(am, KeyCheck::Write(mode));
-        let (mut errors, refs) = self.pre_validate(repo, mode, before, am, &invalid_keys);
+        let (mut errors, refs) = self.pre_validate(dome, mode, before, am, &invalid_keys);
         self.finish_validate(&mut errors, refs).await?;
         let checks = Self::set_checks(uniques, before, am, Some(&invalid_keys));
         errors.merge(invalid_keys);
@@ -256,7 +257,7 @@ where
     // Duplicate Warnings ignore soft-deleted rows.
     pub(super) async fn check_warnings(
         &self,
-        repo: &R,
+        dome: &D,
         soft_delete_column: Option<E::Column>,
         warn_duplicates: &[Vec<E::Column>],
         mode: WriteMode,
@@ -266,7 +267,7 @@ where
         let Some(accepted) = &self.accepted_warnings else {
             return Ok(());
         };
-        let pk = primary_column::<R>();
+        let pk = primary_column::<D>();
         let mut warnings = Vec::new();
         for (key, condition) in Self::set_checks(warn_duplicates, before, am, None) {
             let mut select = E::find().filter(condition);
@@ -302,7 +303,7 @@ where
             before,
             after: am,
         };
-        warnings.extend(repo.warnings(self.ctx, &input).await?);
+        warnings.extend(dome.warnings(self.ctx, &input).await?);
         warnings.retain(|w| !accepted.contains(&w.key));
         if warnings.is_empty() {
             Ok(())

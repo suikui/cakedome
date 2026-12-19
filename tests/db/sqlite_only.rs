@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cakedome::Context;
+use cakedome::dome::{DefaultDome, Dome};
 use cakedome::marshal::WriteMode;
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::ColumnTrait;
 use sea_orm::prelude::async_trait::async_trait;
@@ -17,7 +18,7 @@ use crate::common::registry;
 use crate::entities::customers;
 use crate::support::{context, identity, insert_customer, raw_customer};
 
-type Customers = DefaultRepo<customers::Entity>;
+type Customers = DefaultDome<customers::Entity>;
 
 const ALL: &[&str] = &["entity.customers.*"];
 
@@ -74,7 +75,7 @@ async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
 struct Racing(Arc<AtomicUsize>);
 
 #[async_trait]
-impl Repo for Racing {
+impl Dome for Racing {
     type Entity = customers::Entity;
 
     async fn before_save(
@@ -152,8 +153,8 @@ mod string_keys {
     use crate::common::Conventions;
 
     use cakedome::association::HasManyOf;
-    use cakedome::registry::{Registry, RepoConfig, VerifyKeysError};
-    use cakedome::repo::Repo;
+    use cakedome::dome::{Dome, DomeConfig};
+    use cakedome::registry::{Registry, VerifyKeysError};
     use sea_orm::entity::prelude::*;
     use sea_orm::{ConnectOptions, ConnectionTrait, DatabaseConnection};
 
@@ -175,10 +176,10 @@ mod string_keys {
     impl ActiveModelBehavior for ActiveModel {}
 
     struct Nodes;
-    impl Repo for Nodes {
+    impl Dome for Nodes {
         type Entity = Entity;
 
-        fn initialize(e: RepoConfig<'_, Entity>) -> RepoConfig<'_, Entity> {
+        fn initialize(e: DomeConfig<'_, Entity>) -> DomeConfig<'_, Entity> {
             e.conventions()
                 .association(HasManyOf::<Self, Self>::new("children", Column::Parent))
         }
