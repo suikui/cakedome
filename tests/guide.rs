@@ -18,6 +18,7 @@ use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::PatchError;
 use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
+use cakedome::repo::Child;
 use sea_orm::entity::prelude::*;
 use sea_orm::{Condition, IntoActiveModel, Set};
 use serde_json::json;
@@ -48,7 +49,6 @@ impl TableRules for AppRules {
 
 type CustomersRepo = DefaultRepo<customers::Entity>;
 type OrderItemsRepo = DefaultRepo<order_items::Entity>;
-type OrderTagsRepo = DefaultRepo<setting_order_tags::Entity>;
 type TagsRepo = DefaultRepo<master_tags::Entity>;
 
 pub struct OrdersRepo;
@@ -57,15 +57,12 @@ impl OrdersRepo {
     pub const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
     pub const ITEMS: HasManyOf<Self, OrderItemsRepo> =
-        HasManyOf::new("items", order_items::Column::OrderId)
-            .save(SaveStrategy::Replace)
-            .dependent(true);
+        HasManyOf::new("items", order_items::Column::OrderId);
     pub const TAGS: ManyToManyOf<Self, OrderTagsRepo, TagsRepo> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
-    )
-    .save(SaveStrategy::Replace);
+    );
 }
 
 #[async_trait]
@@ -132,6 +129,30 @@ impl EntityPolicy for OrdersRepo {
     }
 }
 
+pub struct OrderTagsRepo;
+
+#[async_trait]
+impl Repo for OrderTagsRepo {
+    type Entity = setting_order_tags::Entity;
+
+    // `attach` and `sync` set only the two foreign keys; a new pair goes last until `reorder`.
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        am: &mut setting_order_tags::ActiveModel,
+        mode: WriteMode,
+        _before: Option<&setting_order_tags::Model>,
+    ) -> Result<(), RepoError> {
+        if mode == WriteMode::Add && am.seq.is_not_set() {
+            am.seq = Set(i32::MAX);
+        }
+        Ok(())
+    }
+}
+
+impl TablePolicy for OrderTagsRepo {}
+impl EntityPolicy for OrderTagsRepo {}
+
 struct NotesRepo;
 
 impl Repo for NotesRepo {
@@ -171,7 +192,7 @@ fn build_registry() -> Arc<Registry> {
     let mut registry = Registry::new(AppRules, &[("orders", "Order")], &[("title", "Title")]);
     registry.add(CustomersRepo::new());
     registry.add(OrderItemsRepo::new());
-    registry.add(OrderTagsRepo::new());
+    registry.add(OrderTagsRepo);
     registry.add(TagsRepo::new());
     registry.add(OrdersRepo);
     registry.add(NotesRepo);
@@ -213,23 +234,27 @@ async fn guide_examples_run() {
         .unwrap();
     let item = order_items::ActiveModel {
         name: Set("Pen".into()),
+        seq: Set(1),
         ..Default::default()
     };
-    let order = orders
-        .save_with(order.into_active_model())
-        .replace(OrdersRepo::ITEMS, vec![item])
-        .replace_links(OrdersRepo::TAGS, vec![tag.id])
-        .save()
+    let mut edit = orders
+        .edit_relations(order.id, Some(order.modified))
         .await
         .unwrap();
-    orders
-        .unlink(OrdersRepo::TAGS, &order, vec![tag.id])
+    let ids = edit
+        .has_many(OrdersRepo::ITEMS)
+        .append(vec![Child::Insert(item)])
         .await
         .unwrap();
-    orders
-        .link(OrdersRepo::TAGS, &order, vec![tag.id])
+    edit.belongs_to_many(OrdersRepo::TAGS)
+        .sync(vec![tag.id])
         .await
         .unwrap();
+    edit.has_many(OrdersRepo::ITEMS).reorder(ids).await.unwrap();
+    let order = edit.finish().await.unwrap();
+    let tags = orders.belongs_to_many(OrdersRepo::TAGS, order.id);
+    tags.detach(vec![tag.id]).await.unwrap();
+    tags.attach(vec![tag.id]).await.unwrap();
 
     let tx = ctx.begin().await.unwrap();
     let current = tx.repo::<OrdersRepo>().get(order.id).await.unwrap();
@@ -274,9 +299,8 @@ async fn guide_examples_run() {
     assert!(can_delete);
 
     let body = json!({
-        "data": {"title": "Third", "items": [{"name": "Ink"}]},
+        "data": {"title": "Third"},
         "modified": orders.get(order.id).await.unwrap().modified.to_rfc3339(),
-        "associated": ["items"],
     });
     let patch = orders.patch(Some(order.id), &body).await.unwrap();
     let saved = orders.save_patch(patch).await.unwrap();
@@ -294,7 +318,28 @@ async fn guide_examples_run() {
         Err(e) => panic!("{e:?}"),
     }
 
-    orders.delete(order.id).await.unwrap();
-    orders.purge(order.id).await.unwrap();
+    let refused = orders.delete(order.id).await;
+    assert!(matches!(refused, Err(RepoError::Restricted(_))));
+    let mut deletion = orders.begin_delete(order.id).await.unwrap();
+    deletion
+        .has_many(OrdersRepo::ITEMS)
+        .delete_all()
+        .await
+        .unwrap();
+    deletion
+        .belongs_to_many(OrdersRepo::TAGS)
+        .detach_all()
+        .await
+        .unwrap();
+    deletion.finish().await.unwrap();
+    let draft = orders
+        .save(orders::ActiveModel {
+            customer_id: Set(customer.id),
+            title: Set("Draft".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    orders.purge(draft.id).await.unwrap();
     assert!(ctx.authz().is_marked());
 }

@@ -1,6 +1,6 @@
 //! Branches and public functions that no other test reaches, without a DB: `Debug` output,
-//! defaults of the `Association` and `PreparedChildren` traits, a decimal that does not parse and a
-//! rules error at `Registry::add`.
+//! defaults of the `Association` trait, a decimal that does not parse and a rules error at
+//! `Registry::add`.
 
 mod common;
 
@@ -9,11 +9,9 @@ use std::any::Any;
 use cakedome::DefaultRepo;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
-    ManyToManyOf, NestedScope, PreparedChildren, RelationCondition, RelationInfo, RelationInput,
-    RelationKind,
+    ManyToManyOf, RelationCondition, RelationInfo, RelationKind,
 };
 use cakedome::key::RowId;
-use cakedome::marshal::FieldErrors;
 use cakedome::messages::Messages;
 use cakedome::meta::{TableRules, TableSpec};
 use cakedome::policy::{BasicIdentity, ColumnAccess, PermissionSet};
@@ -147,12 +145,9 @@ impl Association for Plain {
             binding_key: None,
             target_binding_key: None,
             label: None,
-            save: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),
-            dependent: false,
-            cascade_callbacks: true,
         }
     }
 
@@ -196,39 +191,11 @@ async fn an_association_with_only_the_required_methods_gets_the_defaults() {
     assert_eq!(plain.owner_foreign_key(), None);
     assert_eq!(plain.child_foreign_key(), None);
     assert_eq!(plain.binding_key(), None);
-    assert!(!plain.dependent());
-    assert!(plain.cascade_callbacks());
     assert!(plain.check_exists(&ctx, &RowId::Int(1)).await.unwrap());
     plain
-        .delete_dependents(&ctx, &RowId::Int(1), false, false)
+        .check_parent_delete(&ctx, &RowId::Int(1), false)
         .await
         .unwrap();
-    let mut errors = FieldErrors::default();
-    let input = plain
-        .read_input(&ctx, &json!([]), &mut errors, &NestedScope::default())
-        .unwrap();
-    assert!(matches!(input, RelationInput::Ignored));
-    assert!(errors.is_empty());
-}
-
-struct Rows;
-
-#[async_trait]
-impl PreparedChildren for Rows {
-    async fn write(
-        self: Box<Self>,
-        _tx: &Context,
-        _parent_id: Option<RowId>,
-        _unchecked: bool,
-        _errors: &mut FieldErrors,
-    ) -> Result<bool, RepoError> {
-        Ok(false)
-    }
-}
-
-#[test]
-fn prepared_children_are_keyed_by_the_primary_key_by_default() {
-    assert_eq!(Rows.parent_key(), None);
 }
 
 #[test]

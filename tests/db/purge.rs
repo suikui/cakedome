@@ -22,8 +22,7 @@ type Items = DefaultRepo<order_items::Entity>;
 struct OrdersRepo;
 
 impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, Items> =
-        HasManyOf::new("items", order_items::Column::OrderId).dependent(true);
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
 impl Repo for OrdersRepo {
@@ -148,7 +147,7 @@ async fn purge_removes_a_master_row_that_delete_refuses() {
         "{deleted:?}"
     );
     let left = master_tags::Entity::find_by_id(tag.id)
-        .one(&db)
+        .one(&*db)
         .await
         .unwrap();
     assert_eq!(left, None);
@@ -204,11 +203,10 @@ async fn unchecked_purge_skips_the_policy() {
 }
 
 #[tokio::test]
-async fn purge_also_purges_dependent_children_including_deactivated_ones() {
+async fn purge_is_restricted_by_children_including_soft_deleted_ones() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let order = insert_order(&db, c.id).await;
-    insert_item(&db, order.id, true).await;
     insert_item(&db, order.id, false).await;
     let mut r = registry();
     r.add(Items::new());
@@ -219,15 +217,24 @@ async fn purge_also_purges_dependent_children_including_deactivated_ones() {
         identity(&["entity.orders.*", "entity.order_items.*"]),
         r,
     );
+    let orders = ctx.repo::<OrdersRepo>();
 
-    ctx.repo::<OrdersRepo>().purge(order.id).await.unwrap();
+    let res = orders.purge(order.id).await;
+    assert!(
+        matches!(&res, Err(RepoError::Restricted(name)) if name == "items"),
+        "{res:?}"
+    );
+    orders.delete(order.id).await.unwrap();
 
-    let order_left = orders::Entity::find_by_id(order.id).one(&db).await.unwrap();
-    let items_left = order_items::Entity::find()
-        .filter(order_items::Column::OrderId.eq(order.id))
-        .count(&db)
+    let order_left = orders::Entity::find_by_id(order.id)
+        .one(&*db)
         .await
         .unwrap();
-    assert_eq!(order_left, None);
-    assert_eq!(items_left, 0);
+    let items_left = order_items::Entity::find()
+        .filter(order_items::Column::OrderId.eq(order.id))
+        .count(&*db)
+        .await
+        .unwrap();
+    assert!(order_left.is_some_and(|o| !o.is_active));
+    assert_eq!(items_left, 1);
 }

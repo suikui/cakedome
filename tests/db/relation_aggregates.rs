@@ -16,7 +16,7 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{countries, customer_notes, customers, documents, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, past};
+use crate::support::{Log, TestDb, context, db, identity, insert_customer, past};
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -214,7 +214,7 @@ fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
 }
 
 /// A DB whose statements are counted.
-async fn counted_db() -> (DatabaseConnection, Arc<Mutex<usize>>) {
+async fn counted_db() -> (TestDb, Arc<Mutex<usize>>) {
     let mut db = db().await;
     let count = Arc::new(Mutex::new(0));
     let seen = count.clone();
@@ -227,7 +227,7 @@ fn take(count: &Arc<Mutex<usize>>) -> usize {
 }
 
 /// A DB that records how many values each statement binds.
-async fn bind_counted_db() -> (DatabaseConnection, Arc<Mutex<Vec<usize>>>) {
+async fn bind_counted_db() -> (TestDb, Arc<Mutex<Vec<usize>>>) {
     let mut db = db().await;
     let binds = Arc::new(Mutex::new(Vec::new()));
     let seen = binds.clone();
@@ -599,7 +599,7 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
         modified: Set(past()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     insert_customer(&db, "unnumbered", true).await;
@@ -618,7 +618,7 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
             modified: Set(past()),
             ..Default::default()
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .unwrap();
     }
@@ -887,7 +887,7 @@ async fn integer_and_uuid_primary_keys_carry_the_counts_back_to_their_rows() {
             region_id: Set(Some(region)),
             name: Set(format!("country{id}")),
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .unwrap();
     }
@@ -899,7 +899,7 @@ async fn integer_and_uuid_primary_keys_carry_the_counts_back_to_their_rows() {
             folder_id: Set(Some(uuid::Uuid::from_u128(folder))),
             title: Set(format!("doc{folder}")),
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .unwrap();
         documents.push(id);

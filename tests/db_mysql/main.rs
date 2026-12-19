@@ -48,8 +48,6 @@ mod observers;
 mod patch;
 #[path = "../db/patch_associations.rs"]
 mod patch_associations;
-#[path = "../db/patch_links.rs"]
-mod patch_links;
 #[path = "../db/policy.rs"]
 mod policy;
 #[path = "../db/policy_matrix.rs"]
@@ -60,16 +58,24 @@ mod purge;
 mod read;
 #[path = "../db/relation_aggregates.rs"]
 mod relation_aggregates;
+#[path = "../db/relation_delete.rs"]
+mod relation_delete;
+#[path = "../db/relation_edit.rs"]
+mod relation_edit;
+#[path = "../db/relation_links.rs"]
+mod relation_links;
+#[path = "../db/relation_order.rs"]
+mod relation_order;
 #[path = "../db/relation_queries.rs"]
 mod relation_queries;
+#[path = "../db/relation_sets.rs"]
+mod relation_sets;
+#[path = "../db/relation_single.rs"]
+mod relation_single;
 #[path = "../db/relations.rs"]
 mod relations;
-#[path = "../db/replace_order.rs"]
-mod replace_order;
 #[path = "../db_pg/row_lock.rs"]
 mod row_lock;
-#[path = "../db/save_associations.rs"]
-mod save_associations;
 #[path = "../db/schema.rs"]
 mod schema;
 #[path = "../db/string_keys.rs"]

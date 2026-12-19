@@ -1,15 +1,12 @@
 //! Many-to-many through a join table without an order column.
 
 use cakedome::association::ManyToManyOf;
-use cakedome::patch::Patching;
 use cakedome::policy::{EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig, SaveStrategy};
-use cakedome::repo::{DefaultRepo, Repo};
+use cakedome::registry::{Registry, RepoConfig};
+use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
 };
-use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_tag_links, orders};
@@ -26,8 +23,7 @@ impl OrdersRepo {
         "tags",
         order_tag_links::Column::OrderId,
         order_tag_links::Column::TagId,
-    )
-    .save(SaveStrategy::Replace);
+    );
 }
 
 impl Repo for OrdersRepo {
@@ -87,49 +83,39 @@ async fn linked_tags(db: &DatabaseConnection, order_id: i64) -> Vec<i64> {
 }
 
 #[tokio::test]
-async fn replace_links_works_without_an_order_column() {
+async fn sync_works_without_an_order_column() {
     let db = db().await;
     let order = insert_order(&db).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
     let ctx = context(&db, identity(ALL), links_registry());
-    let repo = ctx.repo::<OrdersRepo>();
+    let tags = ctx
+        .repo::<OrdersRepo>()
+        .belongs_to_many(OrdersRepo::TAGS, order.id);
 
-    repo.save_with(order.clone().into_active_model())
-        .replace_links(OrdersRepo::TAGS, vec![b.id, a.id])
-        .save()
-        .await
-        .unwrap();
+    tags.sync(vec![b.id, a.id]).await.unwrap();
     assert_eq!(linked_tags(&db, order.id).await, [b.id, a.id]);
 
-    repo.save_with(order.clone().into_active_model())
-        .replace_links(OrdersRepo::TAGS, vec![a.id])
-        .save()
-        .await
-        .unwrap();
+    tags.sync(vec![a.id]).await.unwrap();
     assert_eq!(linked_tags(&db, order.id).await, [a.id]);
 }
 
 #[tokio::test]
-async fn link_and_unlink_work_without_an_order_column() {
+async fn attach_and_detach_work_without_an_order_column() {
     let db = db().await;
     let order = insert_order(&db).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
     let ctx = context(&db, identity(ALL), links_registry());
-    let repo = ctx.repo::<OrdersRepo>();
+    let tags = ctx
+        .repo::<OrdersRepo>()
+        .belongs_to_many(OrdersRepo::TAGS, order.id);
 
-    repo.link(OrdersRepo::TAGS, &order, vec![a.id])
-        .await
-        .unwrap();
-    repo.link(OrdersRepo::TAGS, &order, vec![b.id, a.id])
-        .await
-        .unwrap();
+    tags.attach(vec![a.id]).await.unwrap();
+    tags.attach(vec![b.id, a.id]).await.unwrap();
     assert_eq!(linked_tags(&db, order.id).await, [a.id, b.id]);
 
-    repo.unlink(OrdersRepo::TAGS, &order, vec![a.id])
-        .await
-        .unwrap();
+    tags.detach(vec![a.id]).await.unwrap();
     assert_eq!(linked_tags(&db, order.id).await, [b.id]);
 }
 
@@ -141,7 +127,8 @@ async fn targets_are_read_in_the_join_table_key_order() {
     let b = insert_tag(&db, "b", true).await;
     let ctx = context(&db, identity(ALL), links_registry());
     let repo = ctx.repo::<OrdersRepo>();
-    repo.link(OrdersRepo::TAGS, &order, vec![b.id, a.id])
+    repo.belongs_to_many(OrdersRepo::TAGS, order.id)
+        .attach(vec![b.id, a.id])
         .await
         .unwrap();
 
@@ -155,21 +142,19 @@ async fn targets_are_read_in_the_join_table_key_order() {
 }
 
 #[tokio::test]
-async fn request_data_saves_links_without_an_order_column() {
+async fn reorder_needs_an_order_column() {
     let db = db().await;
     let order = insert_order(&db).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
     let ctx = context(&db, identity(ALL), links_registry());
-    let repo = ctx.repo::<OrdersRepo>();
+    let tags = ctx
+        .repo::<OrdersRepo>()
+        .belongs_to_many(OrdersRepo::TAGS, order.id);
+    tags.attach(vec![a.id, b.id]).await.unwrap();
 
-    let body = json!({
-        "data": {"tags": [a.id, b.id]},
-        "modified": order.modified.to_rfc3339(),
-        "associated": ["tags"],
-    });
-    let patch = repo.patch(Some(order.id), &body).await.unwrap();
-    repo.save_patch(patch).await.unwrap();
+    let res = tags.reorder(vec![b.id, a.id]).await;
 
+    assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
     assert_eq!(linked_tags(&db, order.id).await, [a.id, b.id]);
 }

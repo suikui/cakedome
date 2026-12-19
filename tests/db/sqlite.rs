@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use sea_orm::{ConnectOptions, DatabaseConnection};
 
-use crate::support::connect;
+use crate::support::{TestDb, connect};
 
-pub async fn db() -> DatabaseConnection {
+pub async fn db() -> TestDb {
     // An in-memory SQLite DB is per connection, so use a single connection.
     // Taking a second connection inside a transaction would hang, so keep the wait short and fail.
     let mut options = ConnectOptions::new("sqlite::memory:");
@@ -16,8 +16,15 @@ pub async fn db() -> DatabaseConnection {
         .min_connections(1)
         .acquire_timeout(Duration::from_secs(5))
         .sqlx_logging(false);
-    connect(options).await
+    TestDb::new(connect(options).await, None)
 }
+
+/// An in-memory DB has no name and goes away with its connection.
+pub async fn test_db_exists(_name: &str) -> bool {
+    false
+}
+
+pub async fn drop_test_db(_name: &str) {}
 
 /// File DB with two connections for interleaved-transaction tests; removed on drop.
 pub struct FileDb {

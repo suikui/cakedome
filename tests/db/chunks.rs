@@ -152,7 +152,7 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
             title: Set(format!("d{i}")),
             ..Default::default()
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .unwrap();
     }
@@ -162,7 +162,7 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
             name: Set(format!("c{code}")),
             ..Default::default()
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .unwrap();
     }
@@ -177,7 +177,7 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
     .await;
     let order_ids: Vec<i64> = orders.iter().map(|o| o.id).collect();
     let all_orders: Vec<i64> = orders::Entity::find()
-        .all(&db)
+        .all(&*db)
         .await
         .unwrap()
         .into_iter()
@@ -316,7 +316,7 @@ async fn deleting_rows_already_read_does_not_shift_the_next_page() {
         .collect();
     orders::Entity::delete_many()
         .filter(orders::Column::Id.is_in(first.clone()))
-        .exec(&db)
+        .exec(&*db)
         .await
         .unwrap();
     let (sizes, rest) = read_all(chunks).await;

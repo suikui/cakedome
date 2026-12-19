@@ -18,7 +18,7 @@ use sea_orm::{
 
 use super::belongs_to::foreign_key_readable;
 use super::util::{ColumnOf, ModelOf, key_value, link_order, primary_column, read_in};
-use super::{Arity, Association, Many, One, RelationCondition, SaveStrategy, SortOrder, unique};
+use super::{Arity, Association, Many, One, RelationCondition, SortOrder, unique};
 use crate::context::Context;
 use crate::key::{Key, RowKey};
 use crate::meta::{column_named, default_order};
@@ -44,7 +44,6 @@ pub struct BelongsToOf<S: GuardedRepo, T: GuardedRepo, K: RowKey = Key<T>> {
     pub(super) name: &'static str,
     pub(super) foreign_key: <S::Entity as EntityTrait>::Column,
     pub(super) binding_key: Option<<T::Entity as EntityTrait>::Column>,
-    pub(super) save: bool,
     pub(super) finder: Option<Finder<T>>,
     _types: PhantomData<fn() -> (T, K)>,
 }
@@ -59,11 +58,8 @@ pub struct HasOf<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> {
     pub(super) foreign_key: <T::Entity as EntityTrait>::Column,
     pub(super) binding_key: Option<<S::Entity as EntityTrait>::Column>,
     pub(super) label: Option<&'static str>,
-    pub(super) save: Option<SaveStrategy>,
     pub(super) filter: Option<fn() -> Condition>,
     pub(super) sort: &'static [(<T::Entity as EntityTrait>::Column, SortOrder)],
-    pub(super) dependent: bool,
-    pub(super) cascade_callbacks: bool,
     pub(super) finder: Option<Finder<T>>,
     _types: Marker<(S, K, C)>,
 }
@@ -72,7 +68,7 @@ pub struct HasOf<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> {
 ///
 /// ```text
 /// const ITEMS: HasManyOf<OrdersRepo, OrderItemsRepo> =
-///     HasManyOf::new("items", order_items::Column::OrderId).save(SaveStrategy::Replace);
+///     HasManyOf::new("items", order_items::Column::OrderId);
 /// ```
 pub type HasManyOf<S, T, K = Key<S>> = HasOf<S, T, K, Many>;
 
@@ -83,8 +79,7 @@ pub type HasOneOf<S, T, K = Key<S>> = HasOf<S, T, K, One>;
 ///
 /// `S` is this Repo, `J` the join table Repo and `T` the target Repo. The two join table columns
 /// point at `S` and at `T`. `K` and `TK` are the value types on each side (default: primary key
-/// types); `.binding_key` and `.target_binding_key` point the join table at other columns. The
-/// save strategy is `Replace` or `Append`.
+/// types); `.binding_key` and `.target_binding_key` point the join table at other columns.
 ///
 /// ```text
 /// const TAGS: ManyToManyOf<OrdersRepo, SettingOrderTagsRepo, MasterTagsRepo> = ManyToManyOf::new(
@@ -103,11 +98,8 @@ pub struct ManyToManyOf<
     pub(super) binding_key: Option<<S::Entity as EntityTrait>::Column>,
     pub(super) target_binding_key: Option<<T::Entity as EntityTrait>::Column>,
     pub(super) label: Option<&'static str>,
-    pub(super) save: Option<SaveStrategy>,
     pub(super) filter: Option<fn() -> Condition>,
     pub(super) sort: &'static [(<T::Entity as EntityTrait>::Column, SortOrder)],
-    pub(super) dependent: bool,
-    pub(super) cascade_callbacks: bool,
     pub(super) finder: Option<Finder<T>>,
     _types: Marker<(S, T, K, TK)>,
 }
@@ -119,7 +111,6 @@ impl<S: GuardedRepo, T: GuardedRepo> BelongsToOf<S, T> {
             name,
             foreign_key,
             binding_key: None,
-            save: false,
             finder: None,
             _types: PhantomData,
         }
@@ -140,22 +131,13 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> BelongsToOf<S, T, K> {
             name: self.name,
             foreign_key: self.foreign_key,
             binding_key: Some(column),
-            save: self.save,
             finder: self.finder,
             _types: PhantomData,
         }
     }
 
-    /// Also saves the target row sent in the body: it is written before the parent and its
-    /// primary key (or `binding_key` column) becomes the foreign key.
-    pub const fn save(mut self) -> Self {
-        self.save = true;
-        self
-    }
-
     /// Sets a `finder`, an async function that adds conditions and order to the target `LoadQuery`.
-    /// ANDed with `filter`, it defines which rows are related in loading, matching, saving and
-    /// deleting; its order applies only when loading.
+    /// The condition also applies when selecting a target. Order applies only when loading.
     pub const fn finder(mut self, f: Finder<T>) -> Self {
         self.finder = Some(f);
         self
@@ -166,6 +148,10 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> BelongsToOf<S, T, K> {
         ctx: &Context,
     ) -> Result<QueryParts<T>, RepoError> {
         query_of::<T>(ctx, None, self.finder).await
+    }
+
+    pub(crate) fn relation_condition(&self) -> RelationCondition {
+        RelationCondition::of::<T>(None, self.finder)
     }
 
     pub const fn name(&self) -> &'static str {
@@ -189,11 +175,8 @@ impl<S: GuardedRepo, T: GuardedRepo, C: Arity> HasOf<S, T, Key<S>, C> {
             foreign_key,
             binding_key: None,
             label: None,
-            save: None,
             filter: None,
             sort: &[],
-            dependent: false,
-            cascade_callbacks: true,
             finder: None,
             _types: PhantomData,
         }
@@ -215,11 +198,8 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
             foreign_key: self.foreign_key,
             binding_key: Some(column),
             label: self.label,
-            save: self.save,
             filter: self.filter,
             sort: self.sort,
-            dependent: self.dependent,
-            cascade_callbacks: self.cascade_callbacks,
             finder: self.finder,
             _types: PhantomData,
         }
@@ -235,29 +215,18 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
         self
     }
 
-    /// Sets a condition, as a function because `Condition` cannot be a const. ANDed when reading.
+    /// Sets a condition on the children, as a function because `Condition` cannot be a const.
+    ///
+    /// The condition narrows reads and makes the declaration read-only: its hasMany and hasOne
+    /// operations return a `Db` error before writing. Write through a declaration without
+    /// `filter` and `finder`.
     pub const fn filter(mut self, f: fn() -> Condition) -> Self {
         self.filter = Some(f);
         self
     }
 
-    /// Deletes the children when the parent is deleted, through the child Repo's `delete` (so soft
-    /// delete, permissions and hooks apply).
-    pub const fn dependent(mut self, dependent: bool) -> Self {
-        self.dependent = dependent;
-        self
-    }
-
-    /// Whether removals and NULL updates go row by row through the child Repo (default true, so
-    /// Policy, hooks, observers and history apply); false uses one statement and skips them.
-    pub const fn cascade_callbacks(mut self, on: bool) -> Self {
-        self.cascade_callbacks = on;
-        self
-    }
-
-    /// Sets a `finder`, an async function that adds conditions and order to the target `LoadQuery`.
-    /// ANDed with `filter`, it defines which rows are related in loading, matching, saving and
-    /// deleting; its order applies only when loading.
+    /// Sets a `finder`, an async function that adds conditions and order to the target `LoadQuery`
+    /// when reading. Like `filter`, it makes the declaration read-only.
     pub const fn finder(mut self, f: Finder<T>) -> Self {
         self.finder = Some(f);
         self
@@ -293,26 +262,15 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
 }
 
 impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> HasManyOf<S, T, K> {
-    /// Sets how children in the body are saved. Without it they are not saved.
-    pub const fn save(mut self, save: SaveStrategy) -> Self {
-        self.save = Some(save);
-        self
-    }
-
     /// Sets the order of the children, placed before the child's default order when reading.
+    ///
+    /// It only orders reads: the order column is written by `reorder` alone, and the declaration
+    /// stays writable.
     pub const fn sort(
         mut self,
         sort: &'static [(<T::Entity as EntityTrait>::Column, SortOrder)],
     ) -> Self {
         self.sort = sort;
-        self
-    }
-}
-
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> HasOneOf<S, T, K> {
-    /// Also saves the target row sent in the body; without it the body value is `read_only`.
-    pub const fn save(mut self) -> Self {
-        self.save = Some(SaveStrategy::Append);
         self
     }
 }
@@ -331,11 +289,8 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo> ManyToManyOf<S, J, T> {
             binding_key: None,
             target_binding_key: None,
             label: None,
-            save: None,
             filter: None,
             sort: &[],
-            dependent: true,
-            cascade_callbacks: true,
             finder: None,
             _types: PhantomData,
         }
@@ -360,11 +315,8 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
             binding_key: Some(column),
             target_binding_key: self.target_binding_key,
             label: self.label,
-            save: self.save,
             filter: self.filter,
             sort: self.sort,
-            dependent: self.dependent,
-            cascade_callbacks: self.cascade_callbacks,
             finder: self.finder,
             _types: PhantomData,
         }
@@ -384,11 +336,8 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
             binding_key: self.binding_key,
             target_binding_key: Some(column),
             label: self.label,
-            save: self.save,
             filter: self.filter,
             sort: self.sort,
-            dependent: self.dependent,
-            cascade_callbacks: self.cascade_callbacks,
             finder: self.finder,
             _types: PhantomData,
         }
@@ -412,34 +361,21 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
         self
     }
 
-    /// Sets how the body is saved (default: not saved). `AppendWithDelete` panics at registration.
-    pub const fn save(mut self, save: SaveStrategy) -> Self {
-        self.save = Some(save);
-        self
-    }
-
-    /// Sets a condition, as a function because `Condition` cannot be a const. ANDed when reading.
+    /// Sets a condition on the targets, as a function because `Condition` cannot be a const.
+    ///
+    /// The condition narrows reads and makes the declaration read-only: its many-to-many
+    /// operations return a `Db` error before writing. Write through a declaration without
+    /// `filter` and `finder`.
     pub const fn filter(mut self, f: fn() -> Condition) -> Self {
         self.filter = Some(f);
         self
     }
 
-    /// Deletes the join rows when the parent is deleted, through the join Repo's `delete` (so soft
-    /// delete, permissions and hooks apply). Defaults to true.
-    pub const fn dependent(mut self, dependent: bool) -> Self {
-        self.dependent = dependent;
-        self
-    }
-
-    /// Whether removals go row by row through the join Repo (default true, so Policy, hooks,
-    /// observers and history apply); false uses one statement and skips them.
-    pub const fn cascade_callbacks(mut self, on: bool) -> Self {
-        self.cascade_callbacks = on;
-        self
-    }
-
     /// Sets the order of the targets, placed before the target's default order when reading.
     /// Without it targets follow the join table's default order (its order column, else its key).
+    ///
+    /// It only orders reads: the join table's order column is written by `reorder` alone, and the
+    /// declaration stays writable.
     pub const fn sort(
         mut self,
         sort: &'static [(<T::Entity as EntityTrait>::Column, SortOrder)],
@@ -448,9 +384,8 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
         self
     }
 
-    /// Sets a `finder`, an async function that adds conditions and order to the target `LoadQuery`.
-    /// ANDed with `filter`, it defines which rows are related in loading, matching, saving and
-    /// deleting; its order applies only when loading.
+    /// Sets a `finder`, an async function that adds conditions and order to the target `LoadQuery`
+    /// when reading. Like `filter`, it makes the declaration read-only.
     pub const fn finder(mut self, f: Finder<T>) -> Self {
         self.finder = Some(f);
         self

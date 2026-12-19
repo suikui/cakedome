@@ -200,14 +200,28 @@ fn association_target_uses_the_repo_name() {
             binding_key: None,
             target_binding_key: None,
             label: None,
-            save: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),
-            dependent: false,
-            cascade_callbacks: true,
         }]
     );
+}
+
+#[test]
+fn a_table_name_finds_every_repo_on_that_table() {
+    let r = registry();
+    let names = |table| {
+        r.metas_for_table(table)
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names("master_products"),
+        ["master_products", "common_master_products"]
+    );
+    assert_eq!(names("items"), ["items"]);
+    assert!(names("common_master_products").is_empty());
+    assert!(names("missing").is_empty());
 }
 
 #[test]

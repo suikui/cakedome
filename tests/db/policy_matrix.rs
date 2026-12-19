@@ -12,7 +12,7 @@ use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
 use cakedome::repo::{DefaultRepo, Loaded, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, IntoActiveModel};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
 use serde_json::json;
 
 use crate::common::registry;
@@ -174,23 +174,25 @@ enum Op {
     Touch,
     Delete,
     Purge,
-    SaveWithChildren,
-    LinkItems,
-    UnlinkItems,
-    ReplaceItems,
-    LinkTags,
-    UnlinkTags,
-    ReplaceLinks,
+    EditWithChildren,
+    InsertItem,
+    DeleteItem,
+    DeleteAllItems,
+    AttachTags,
+    DetachTags,
+    SyncTags,
+    DeleteWithChildren,
     PatchAdd,
     PatchEdit,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Outcome {
     Ok,
     Empty,
     Forbidden,
     NotFound,
+    Restricted,
     /// The association was not loaded (a read that drops an unusable association).
     Dropped,
     JsonWithTitle,
@@ -203,6 +205,7 @@ fn failure(e: RepoError) -> Outcome {
     match e {
         RepoError::Forbidden => Outcome::Forbidden,
         RepoError::NotFound => Outcome::NotFound,
+        RepoError::Restricted(_) => Outcome::Restricted,
         RepoError::Validation(errors) => invalid(&errors),
         other => Outcome::Other(format!("{other:?}")),
     }
@@ -403,30 +406,53 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny, unchecked: bool) -> Ou
         Op::Touch => done(repo.touch(id).await),
         Op::Delete => done(repo.delete(id).await),
         Op::Purge => done(repo.purge(id).await),
-        Op::SaveWithChildren => done(
-            repo.save_with(s.order.clone().into_active_model())
-                .replace(OrdersRepo::ITEMS, vec![new_item()])
-                .save()
+        Op::EditWithChildren => {
+            let edited = async {
+                let mut edit = repo.edit_relations(id, None).await?;
+                edit.update(orders::ActiveModel {
+                    title: Set("edited".to_string()),
+                    ..Default::default()
+                })
+                .await?;
+                edit.has_many(OrdersRepo::ITEMS).insert(new_item()).await?;
+                edit.finish().await
+            };
+            done(edited.await)
+        }
+        Op::InsertItem => done(
+            repo.has_many(OrdersRepo::ITEMS, id)
+                .insert(new_item())
                 .await,
         ),
-        Op::LinkItems => done(
-            repo.link(OrdersRepo::ITEMS, &s.order, vec![new_item()])
+        Op::DeleteItem => done(repo.has_many(OrdersRepo::ITEMS, id).delete(s.item.id).await),
+        Op::DeleteAllItems => done(repo.has_many(OrdersRepo::ITEMS, id).delete_all().await),
+        Op::AttachTags => done(
+            repo.belongs_to_many(OrdersRepo::TAGS, id)
+                .attach(vec![s.tag_b])
                 .await,
         ),
-        Op::UnlinkItems => done(
-            repo.unlink(OrdersRepo::ITEMS, &s.order, vec![s.item.id])
+        Op::DetachTags => done(
+            repo.belongs_to_many(OrdersRepo::TAGS, id)
+                .detach(vec![s.tag_a])
                 .await,
         ),
-        Op::ReplaceItems => done(
-            repo.replace(OrdersRepo::ITEMS, &s.order, vec![new_item()])
+        Op::SyncTags => done(
+            repo.belongs_to_many(OrdersRepo::TAGS, id)
+                .sync(vec![s.tag_b])
                 .await,
         ),
-        Op::LinkTags => done(repo.link(OrdersRepo::TAGS, &s.order, vec![s.tag_b]).await),
-        Op::UnlinkTags => done(repo.unlink(OrdersRepo::TAGS, &s.order, vec![s.tag_a]).await),
-        Op::ReplaceLinks => done(
-            repo.replace_links(OrdersRepo::TAGS, &s.order, vec![s.tag_b])
-                .await,
-        ),
+        Op::DeleteWithChildren => {
+            let deleted = async {
+                let mut deletion = repo.begin_delete(id).await?;
+                deletion.has_many(OrdersRepo::ITEMS).delete_all().await?;
+                deletion
+                    .belongs_to_many(OrdersRepo::TAGS)
+                    .detach_all()
+                    .await?;
+                deletion.finish().await
+            };
+            done(deleted.await)
+        }
         Op::PatchAdd => {
             let body = json!({"data": {"customer_id": 1, "title": "patched"}});
             match repo.patch(None, &body).await {
@@ -532,24 +558,40 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
     row(Touch, ColumnRead, Outcome::Ok);
     row(Touch, EntityEdit, Outcome::Ok);
 
-    for op in [Delete, Purge] {
-        row(op, Deny::None, Outcome::Ok);
+    // The order still has its item and tag, which a plain delete or purge refuses only after the
+    // Policy has passed.
+    for (op, allowed) in [
+        (Delete, Outcome::Restricted),
+        (Purge, Outcome::Restricted),
+        (DeleteWithChildren, Outcome::Ok),
+    ] {
+        row(op, Deny::None, allowed.clone());
         row(op, Can(Action::Delete), Outcome::Forbidden);
-        row(op, Can(Edit), Outcome::Ok);
+        row(op, Can(Edit), allowed.clone());
         row(op, Scope(Action::Delete), Outcome::NotFound);
-        row(op, Scope(Edit), Outcome::Ok);
+        row(op, Scope(Edit), allowed.clone());
         row(op, EntityDelete, Outcome::Forbidden);
-        row(op, EntityEdit, Outcome::Ok);
+        row(op, EntityEdit, allowed);
     }
+    row(
+        DeleteWithChildren,
+        ChildCan(Action::Delete),
+        Outcome::Forbidden,
+    );
+    row(
+        DeleteWithChildren,
+        JoinCan(Action::Delete),
+        Outcome::Forbidden,
+    );
 
     for op in [
-        SaveWithChildren,
-        LinkItems,
-        UnlinkItems,
-        ReplaceItems,
-        LinkTags,
-        UnlinkTags,
-        ReplaceLinks,
+        EditWithChildren,
+        InsertItem,
+        DeleteItem,
+        DeleteAllItems,
+        AttachTags,
+        DetachTags,
+        SyncTags,
     ] {
         row(op, Deny::None, Outcome::Ok);
         row(op, Can(Edit), Outcome::Forbidden);
@@ -557,24 +599,18 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
         row(op, Scope(Edit), Outcome::NotFound);
         row(op, EntityEdit, Outcome::Forbidden);
     }
-    row(SaveWithChildren, ChildCan(Add), Outcome::Forbidden);
-    row(
-        SaveWithChildren,
-        ChildCan(Action::Delete),
-        Outcome::Forbidden,
-    );
-    row(LinkItems, ChildCan(Add), Outcome::Forbidden);
-    row(UnlinkItems, ChildCan(Action::Delete), Outcome::Forbidden);
-    row(ReplaceItems, ChildCan(Add), Outcome::Forbidden);
-    row(ReplaceItems, ChildCan(Action::Delete), Outcome::Forbidden);
-    row(LinkTags, JoinCan(Add), Outcome::Forbidden);
-    row(UnlinkTags, JoinCan(Action::Delete), Outcome::Forbidden);
-    row(ReplaceLinks, JoinCan(Add), Outcome::Forbidden);
-    row(ReplaceLinks, JoinCan(Action::Delete), Outcome::Forbidden);
+    row(EditWithChildren, ChildCan(Add), Outcome::Forbidden);
+    row(InsertItem, ChildCan(Add), Outcome::Forbidden);
+    row(DeleteItem, ChildCan(Action::Delete), Outcome::Forbidden);
+    row(DeleteAllItems, ChildCan(Action::Delete), Outcome::Forbidden);
+    row(AttachTags, JoinCan(Add), Outcome::Forbidden);
+    row(DetachTags, JoinCan(Action::Delete), Outcome::Forbidden);
+    row(SyncTags, JoinCan(Add), Outcome::Forbidden);
+    row(SyncTags, JoinCan(Action::Delete), Outcome::Forbidden);
     t
 }
 
-const ALL_OPS: [Op; 25] = [
+const ALL_OPS: [Op; 26] = [
     Op::FindAll,
     Op::FindCount,
     Op::Get,
@@ -591,13 +627,14 @@ const ALL_OPS: [Op; 25] = [
     Op::Touch,
     Op::Delete,
     Op::Purge,
-    Op::SaveWithChildren,
-    Op::LinkItems,
-    Op::UnlinkItems,
-    Op::ReplaceItems,
-    Op::LinkTags,
-    Op::UnlinkTags,
-    Op::ReplaceLinks,
+    Op::EditWithChildren,
+    Op::InsertItem,
+    Op::DeleteItem,
+    Op::DeleteAllItems,
+    Op::AttachTags,
+    Op::DetachTags,
+    Op::SyncTags,
+    Op::DeleteWithChildren,
     Op::PatchAdd,
     Op::PatchEdit,
 ];
@@ -623,6 +660,7 @@ async fn each_policy_part_refuses_the_operations_it_covers() {
             Op::ToJsonOne => Outcome::JsonWithoutTitle,
             // `patch` and `save_patch` do not inherit `unchecked()`.
             Op::PatchAdd | Op::PatchEdit => Outcome::Forbidden,
+            Op::Delete | Op::Purge => Outcome::Restricted,
             _ => Outcome::Ok,
         };
         let actual = run(&db, op, Deny::All, true).await;

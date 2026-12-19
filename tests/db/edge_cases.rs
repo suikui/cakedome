@@ -103,7 +103,7 @@ async fn a_foreign_key_with_a_binding_key_is_checked_by_the_bound_column() {
         is_active: Set(true),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let mut r = registry();
@@ -146,7 +146,7 @@ async fn an_edit_that_keeps_the_foreign_key_does_not_check_it_again() {
         seq: Set(0),
         ..item("dangling", None)
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let ctx = ctx_with(&db, tag_registry());
@@ -274,7 +274,7 @@ async fn a_uuid_binding_key_is_checked_against_the_target() {
         title: Set("doc".to_string()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     let mut r = registry();
@@ -391,7 +391,7 @@ async fn a_many_to_many_can_contain_an_association_of_its_targets() {
         modified: Set(past()),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     order_tag_links::ActiveModel {
@@ -399,7 +399,7 @@ async fn a_many_to_many_can_contain_an_association_of_its_targets() {
         tag_id: Set(tag.id),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
     for name in ["x", "y"] {
@@ -412,7 +412,7 @@ async fn a_many_to_many_can_contain_an_association_of_its_targets() {
             modified: Set(past()),
             ..item(name, None)
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .unwrap();
     }

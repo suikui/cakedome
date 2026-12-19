@@ -25,13 +25,13 @@ mod delete;
 mod notify;
 mod save;
 
-pub(crate) use save::SaveSource;
-
 /// Reads and writes the rows of Repo `R`'s Entity through its Policy. Created by `ctx.repo::<R>()`.
 ///
 /// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`.
-/// - Write: `save`, `insert`, `update`, `save_if_unmodified`, `save_with`, `touch`, `delete`, `link`,
-///   `unlink`, `replace`, `replace_links`.
+/// - Write: `save`, `insert`, `update`, `save_if_unmodified`, `touch`, `delete`, `purge`.
+/// - Associations, each operation chosen by the caller: `has_many`, `has_one`, `belongs_to`,
+///   `belongs_to_many`, `edit_relations` and `insert_relations` for several in one edit, and
+///   `begin_delete` to release the references to a row before deleting it.
 /// - Authorization: `check`, `can`, `columns`.
 /// - Modes: `unchecked` skips the Policy; `option` passes a value to `before_find`.
 pub struct RepoHandle<'c, R: GuardedRepo> {
@@ -42,9 +42,6 @@ pub struct RepoHandle<'c, R: GuardedRepo> {
     // Set only when saving from request data; `None` skips Warning checks.
     accepted_warnings: Option<Vec<String>>,
     options: FindOptions,
-    // False skips `before_find` when reading before get, update, touch and delete (dependent child
-    // deletes).
-    before_find: bool,
 }
 
 impl<'c, R, E> RepoHandle<'c, R>
@@ -59,15 +56,14 @@ where
             unchecked: false,
             accepted_warnings: None,
             options: FindOptions::default(),
-            before_find: true,
         }
     }
 
     /// Passes a value to `before_find`, looked up by type. It reaches `get`, the reads before
     /// updates and deletes, and any `find` made from this handle.
     ///
-    /// The reads before updates include the parent row read by `save_with`, `link`, `unlink`,
-    /// `replace`, `replace_links` and `save_patch`. Associated rows (children, belongsTo targets,
+    /// The reads before updates include the parent row read by `edit_relations`, `begin_delete`,
+    /// the association operations and `save_patch`. Associated rows (children, belongsTo targets,
     /// join rows and many-to-many targets) are read through their own Repo without these values.
     pub fn option<T: Any + Send + Sync>(mut self, value: T) -> Self {
         self.options.insert(value);
@@ -89,24 +85,15 @@ where
             unchecked: self.unchecked,
             accepted_warnings: self.accepted_warnings.clone(),
             options: self.options.clone(),
-            before_find: self.before_find,
         }
     }
 
-    pub(crate) fn without_before_find(mut self) -> Self {
-        self.before_find = false;
-        self
-    }
-
-    async fn before_find_condition(
+    pub(super) async fn before_find_condition(
         &self,
         ctx: &Context,
         repo: &R,
         action: Action,
     ) -> Result<Condition, RepoError> {
-        if !self.before_find {
-            return Ok(Condition::all());
-        }
         Ok(run_before_find::<R>(ctx, repo, action, &self.options, true)
             .await?
             .condition)
@@ -158,6 +145,7 @@ where
             aggregated: Vec::new(),
             relation_error: None,
             drop_found_orders: false,
+            lock: None,
         }
     }
 
@@ -424,17 +412,25 @@ where
     ///
     /// - `Activatable`: never deletes; returns `NotDeletable` before any check or read. Set
     ///   `is_active` to false with `save` instead.
-    /// - `SoftDelete`: `can(Delete)`, reads under `scope(Delete)` (`NotFound` if missing),
-    ///   `can_delete` (`Forbidden`), then sets `is_active = FALSE` and `modified`.
+    /// - `SoftDelete`: `can(Delete)`, reads under `scope(Delete)` and `before_find` (`NotFound` if
+    ///   missing), `can_delete` (`Forbidden`), `before_delete`, then sets `is_active = FALSE` and
+    ///   `modified`.
     /// - `HardDelete`: the same checks, then deletes the row.
     ///
-    /// For associations with `dependent`, children (for many-to-many, the join rows) are deleted
-    /// one by one through their own Repo's `delete` after the parent's `before_delete` and before
-    /// the parent is removed, with the same `unchecked` mode. A child's error aborts everything.
+    /// Children and join rows are never changed. If a row of a registered hasMany, hasOne or
+    /// many-to-many still refers to this one, it returns `Restricted` with the association name
+    /// and deletes nothing. A soft delete counts the rows that are not soft-deleted, inactive
+    /// `Activatable` rows included; a hard delete counts soft-deleted rows too. Associations that
+    /// share the binding column, the child or join table and its foreign key are checked once,
+    /// under the first registered name. Neither `filter`, `finder` nor any Policy narrows the
+    /// check. To delete or detach those rows first, use `begin_delete`.
     ///
-    /// Runs in one transaction (a savepoint inside one) with the dependent children, so an `Err`
-    /// from `after_delete` or an observer leaves no change. A failed delete inside a transaction
-    /// rolls back only its savepoint, and the outer transaction can go on unless it was lost (see
+    /// The row is read with `SELECT … FOR UPDATE` before the references are checked, so an edit
+    /// that adds a child to the row commits before they are read.
+    ///
+    /// Runs in one transaction (a savepoint inside one), so an `Err` from `after_delete` or an
+    /// observer leaves no change. A failed delete inside a transaction rolls back only its
+    /// savepoint, and the outer transaction can go on unless it was lost (see
     /// `Context::begin`). On SQLite it can fail like `save`. Commit hooks run after the outermost
     /// commit.
     pub async fn delete(&self, id: Key<R>) -> Result<(), RepoError> {
@@ -450,9 +446,10 @@ where
     /// `Activatable` rows that `delete` refuses.
     ///
     /// Checks run as in `delete` (`can(Delete)`, `scope(Delete)` and `before_find`, `can_delete`),
-    /// but without the active-flag filter. Dependent children and join rows are purged too,
-    /// including deactivated ones. Delete hooks and observers run with `ChangeKind::Delete`. Runs
-    /// in one transaction as `delete`; see `save` for its failures.
+    /// but without the active-flag filter. Like a hard `delete`, it changes no child or join row
+    /// and returns `Restricted` while any row refers to this one, soft-deleted rows included.
+    /// Delete hooks and observers run with `ChangeKind::Delete`. Runs in one transaction as
+    /// `delete`; see `save` for its failures.
     pub async fn purge(&self, id: Key<R>) -> Result<(), RepoError> {
         let tx = self.ctx.begin_write().await?;
         let result = self

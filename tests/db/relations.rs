@@ -1,4 +1,4 @@
-//! Reading relations (contain, load), save_with, link/unlink, and deleting children with a parent.
+//! Reading relations (contain, load).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -7,18 +7,13 @@ use cakedome::Context;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf,
 };
-use cakedome::registry::{Registry, RepoConfig, SaveStrategy};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
-use sea_orm::ActiveValue::{Set, Unchanged};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder,
-};
+use cakedome::registry::{Registry, RepoConfig};
+use cakedome::repo::{DefaultRepo, Repo};
+use sea_orm::ActiveValue::Set;
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
 
 use crate::common::registry;
-use crate::entities::{
-    customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
-};
+use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
 type Customers = DefaultRepo<customers::Entity>;
@@ -31,16 +26,12 @@ struct OrdersRepo;
 impl OrdersRepo {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId)
-        .save(SaveStrategy::Replace)
-        .dependent(true);
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
     const TAGS: ManyToManyOf<Self, OrderTags, Tags> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
-    )
-    .save(SaveStrategy::Replace)
-    .dependent(true);
+    );
 }
 
 impl Repo for OrdersRepo {
@@ -120,37 +111,6 @@ async fn insert_link(db: &DatabaseConnection, order_id: i64, tag_id: i64, seq: i
     .insert(db)
     .await
     .unwrap();
-}
-
-fn new_item(name: &str) -> order_items::ActiveModel {
-    order_items::ActiveModel {
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
-}
-
-async fn items_of(db: &DatabaseConnection, order_id: i64) -> Vec<(String, i32, bool)> {
-    order_items::Entity::find()
-        .filter(order_items::Column::OrderId.eq(order_id))
-        .order_by_asc(order_items::Column::Id)
-        .all(db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|i| (i.name, i.seq, i.is_active))
-        .collect()
-}
-
-async fn links_of(db: &DatabaseConnection, order_id: i64) -> Vec<(i64, i32)> {
-    setting_order_tags::Entity::find()
-        .filter(setting_order_tags::Column::OrderId.eq(order_id))
-        .order_by_asc(setting_order_tags::Column::Seq)
-        .all(db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|l| (l.tag_id, l.seq))
-        .collect()
 }
 
 #[tokio::test]
@@ -326,248 +286,4 @@ async fn load_groups_children_by_parent() {
         items[&o2.id].is_empty(),
         "parents without children get an empty entry"
     );
-}
-
-#[tokio::test]
-async fn save_with_replace_updates_adds_and_removes_children() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let o = insert_order(&db, c.id, "o").await;
-    insert_item(&db, o.id, "A", 1, true).await;
-    let b = insert_item(&db, o.id, "B", 2, true).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-
-    let saved = ctx
-        .repo::<OrdersRepo>()
-        .save_with(orders::ActiveModel {
-            id: Unchanged(o.id),
-            ..Default::default()
-        })
-        .replace(
-            OrdersRepo::ITEMS,
-            vec![
-                order_items::ActiveModel {
-                    id: Unchanged(b.id),
-                    name: Set("B2".to_string()),
-                    ..Default::default()
-                },
-                new_item("C"),
-            ],
-        )
-        .save()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        items_of(&db, o.id).await,
-        [
-            ("A".to_string(), 1, false),
-            ("B2".to_string(), 1, true),
-            ("C".to_string(), 2, true),
-        ],
-        "omitted A is deleted, B updated and re-sequenced, C added"
-    );
-    assert!(
-        saved.modified > past(),
-        "parent modified advances when children change"
-    );
-}
-
-#[tokio::test]
-async fn save_with_writes_nothing_when_a_link_target_is_invalid() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-
-    let res = ctx
-        .repo::<OrdersRepo>()
-        .save_with(orders::ActiveModel {
-            customer_id: Set(c.id),
-            title: Set("bad".to_string()),
-            ..Default::default()
-        })
-        .replace_links(OrdersRepo::TAGS, vec![i64::MAX])
-        .save()
-        .await;
-
-    match res {
-        Err(RepoError::Validation(errors)) => {
-            let codes: Vec<&str> = errors.0["tags.0"].iter().map(|e| e.code).collect();
-            assert_eq!(codes, ["invalid_ref"]);
-        }
-        other => panic!("expected Validation: {other:?}"),
-    }
-    assert!(
-        orders::Entity::find().all(&db).await.unwrap().is_empty(),
-        "parent is rolled back too"
-    );
-}
-
-#[tokio::test]
-async fn replace_links_sets_targets_in_the_given_order() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let o = insert_order(&db, c.id, "o").await;
-    let t1 = insert_tag(&db, "t1", true).await;
-    let t2 = insert_tag(&db, "t2", true).await;
-    let t3 = insert_tag(&db, "t3", true).await;
-    insert_link(&db, o.id, t1.id, 1).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-
-    ctx.repo::<OrdersRepo>()
-        .save_with(orders::ActiveModel {
-            id: Unchanged(o.id),
-            ..Default::default()
-        })
-        .replace_links(OrdersRepo::TAGS, vec![t3.id, t2.id])
-        .save()
-        .await
-        .unwrap();
-
-    assert_eq!(links_of(&db, o.id).await, [(t3.id, 1), (t2.id, 2)]);
-}
-
-#[tokio::test]
-async fn link_and_unlink_add_and_remove_pairs_and_children() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let o = insert_order(&db, c.id, "o").await;
-    let t1 = insert_tag(&db, "t1", true).await;
-    let t2 = insert_tag(&db, "t2", true).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let repo = ctx.repo::<OrdersRepo>();
-
-    repo.link(OrdersRepo::TAGS, &o, vec![t1.id, t2.id])
-        .await
-        .unwrap();
-    repo.unlink(OrdersRepo::TAGS, &o, vec![t1.id])
-        .await
-        .unwrap();
-    repo.link(OrdersRepo::ITEMS, &o, vec![new_item("X")])
-        .await
-        .unwrap();
-
-    let tags: Vec<i64> = links_of(&db, o.id).await.into_iter().map(|l| l.0).collect();
-    assert_eq!(tags, [t2.id]);
-    let items: Vec<String> = items_of(&db, o.id).await.into_iter().map(|i| i.0).collect();
-    assert_eq!(items, ["X"]);
-}
-
-#[tokio::test]
-async fn deleting_the_parent_removes_dependent_children_and_pairs() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let o = insert_order(&db, c.id, "o").await;
-    insert_item(&db, o.id, "A", 1, true).await;
-    let t = insert_tag(&db, "t", true).await;
-    insert_link(&db, o.id, t.id, 1).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-
-    ctx.repo::<OrdersRepo>().delete(o.id).await.unwrap();
-
-    let order = orders::Entity::find_by_id(o.id).one(&db).await.unwrap();
-    assert!(!order.expect("row remains (soft delete)").is_active);
-    assert_eq!(items_of(&db, o.id).await, [("A".to_string(), 1, false)]);
-    assert!(
-        links_of(&db, o.id).await.is_empty(),
-        "pairs are deleted, the tags remain"
-    );
-    assert!(
-        master_tags::Entity::find_by_id(t.id)
-            .one(&db)
-            .await
-            .unwrap()
-            .is_some()
-    );
-}
-
-type Notes = DefaultRepo<customer_notes::Entity>;
-
-struct CustomersWithNotes;
-
-impl CustomersWithNotes {
-    const NOTES: HasManyOf<Self, Notes> =
-        HasManyOf::new("notes", customer_notes::Column::CustomerId)
-            .save(SaveStrategy::Replace)
-            .cascade_callbacks(false);
-}
-
-impl Repo for CustomersWithNotes {
-    type Entity = customers::Entity;
-
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES)
-    }
-}
-
-impl cakedome::policy::TablePolicy for CustomersWithNotes {}
-impl cakedome::policy::EntityPolicy for CustomersWithNotes {}
-
-async fn insert_note(
-    db: &DatabaseConnection,
-    customer_id: i64,
-    body: &str,
-) -> customer_notes::Model {
-    customer_notes::ActiveModel {
-        customer_id: Set(Some(customer_id)),
-        body: Set(body.to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn raw_note(db: &DatabaseConnection, id: i64) -> customer_notes::Model {
-    customer_notes::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .unwrap()
-        .unwrap()
-}
-
-#[tokio::test]
-async fn replace_without_cascade_callbacks_sets_null_on_removed_children() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let kept = insert_note(&db, c.id, "kept").await;
-    let removed = insert_note(&db, c.id, "removed").await;
-    let mut r = registry();
-    r.add(Notes::new());
-    r.add(CustomersWithNotes);
-    r.verify();
-    let ctx = context(
-        &db,
-        identity(&["entity.customers.*", "entity.customer_notes.*"]),
-        r,
-    );
-
-    ctx.repo::<CustomersWithNotes>()
-        .save_with(customers::ActiveModel {
-            id: Unchanged(c.id),
-            ..Default::default()
-        })
-        .replace(
-            CustomersWithNotes::NOTES,
-            vec![customer_notes::ActiveModel {
-                id: Unchanged(kept.id),
-                ..Default::default()
-            }],
-        )
-        .save()
-        .await
-        .unwrap();
-
-    let removed = raw_note(&db, removed.id).await;
-    assert_eq!(
-        removed.customer_id, None,
-        "row remains: nullable and not dependent"
-    );
-    assert!(
-        removed.modified > past(),
-        "modified advances even with a single UPDATE"
-    );
-    assert_eq!(raw_note(&db, kept.id).await.customer_id, Some(c.id));
 }

@@ -1,4 +1,5 @@
-//! When and in what order a row's save hooks run when it is saved with its associations.
+//! Which save hooks run when a row is saved alone, and when its associations are changed with
+//! the explicit association operations.
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
@@ -6,26 +7,25 @@ use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig, SaveStrategy};
-use cakedome::repo::{DefaultRepo, Nested, Repo, RepoError};
+use cakedome::registry::{Registry, RepoConfig};
+use cakedome::repo::{Child, DefaultRepo, Repo, RepoError};
 use cakedome::validate::{ValidationInput, Warning};
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter,
-    QueryOrder,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
 };
 use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past, raw_customer};
+use crate::relation_edit::OrderTags;
+use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
 
 type Tags = DefaultRepo<master_tags::Entity>;
-type OrderTags = DefaultRepo<setting_order_tags::Entity>;
 type Stamps = Arc<Mutex<Vec<DateTime<Utc>>>>;
 
 const ALL: &[&str] = &[
@@ -41,8 +41,7 @@ struct Customers {
 }
 
 impl Customers {
-    const ORDERS: HasManyOf<Self, Orders> =
-        HasManyOf::new("orders", orders::Column::CustomerId).save(SaveStrategy::Replace);
+    const ORDERS: HasManyOf<Self, Orders> = HasManyOf::new("orders", orders::Column::CustomerId);
 }
 
 #[async_trait]
@@ -98,16 +97,13 @@ struct Orders {
 
 impl Orders {
     const CUSTOMER: BelongsToOf<Self, Customers> =
-        BelongsToOf::new("customer", orders::Column::CustomerId).save();
-    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId)
-        .save(SaveStrategy::Replace)
-        .dependent(true);
+        BelongsToOf::new("customer", orders::Column::CustomerId);
+    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
     const TAGS: ManyToManyOf<Self, OrderTags, Tags> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
-    )
-    .save(SaveStrategy::Replace);
+    );
 }
 
 #[async_trait]
@@ -293,7 +289,7 @@ fn hooked_context(db: &DatabaseConnection, setup: Setup) -> (Context, Log, Stamp
     let stamps = Stamps::default();
     let mut r: Registry = registry();
     r.add(Tags::new());
-    r.add(OrderTags::new());
+    r.add(OrderTags);
     r.add(Items { log: log.clone() });
     r.add(Customers { log: log.clone() });
     r.add(Orders {
@@ -412,579 +408,6 @@ async fn order_with_items(
 }
 
 #[tokio::test]
-async fn editing_the_order_and_an_item_runs_the_order_after_save_after_the_items() {
-    let mut db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a", "b"]).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, stamps) = hooked_context(&db, Setup::default());
-
-    let saved = ctx
-        .repo::<Orders>()
-        .save_with(orders::ActiveModel {
-            id: Unchanged(o.id),
-            title: Set("o2".to_string()),
-            ..Default::default()
-        })
-        .replace(
-            Orders::ITEMS,
-            vec![
-                renamed_item(items[0].id, "a2"),
-                order_items::ActiveModel {
-                    id: Unchanged(items[1].id),
-                    ..Default::default()
-                },
-            ],
-        )
-        .save()
-        .await
-        .unwrap();
-
-    let sql = sql.take();
-    let stored = raw_order(&db, o.id).await;
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Edit",
-            "items:before_save:Edit:a2",
-            "items:after_save:Edit:a2",
-            "observe:order_items:edit",
-            "orders:after_save:Edit:a2,b",
-            "observe:orders:edit",
-            "items:commit:a2",
-            "orders:commit",
-        ]
-    );
-    assert_eq!(updates_of(&sql, "orders"), 1, "{sql:#?}");
-    assert_eq!(stored.title, "o2");
-    assert_eq!(saved.modified, stored.modified);
-    assert_eq!(*stamps.lock().unwrap(), [stored.modified]);
-}
-
-#[tokio::test]
-async fn changing_only_an_item_runs_the_order_hooks_once_and_touches_it() {
-    let mut db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, stamps) = hooked_context(&db, Setup::default());
-
-    let saved = ctx
-        .repo::<Orders>()
-        .save_with(order_id_only(o.id))
-        .replace(Orders::ITEMS, vec![renamed_item(items[0].id, "a2")])
-        .if_unmodified(o.modified)
-        .save()
-        .await
-        .unwrap();
-
-    let sql = sql.take();
-    let stored = raw_order(&db, o.id).await;
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Edit",
-            "items:before_save:Edit:a2",
-            "items:after_save:Edit:a2",
-            "observe:order_items:edit",
-            "orders:after_save:Edit:a2",
-            "items:commit:a2",
-            "orders:commit",
-        ],
-        "touching the order is not an observed change"
-    );
-    assert_eq!(updates_of(&sql, "orders"), 1, "{sql:#?}");
-    assert!(stored.modified > past());
-    assert_eq!(saved.modified, stored.modified);
-    assert_eq!(*stamps.lock().unwrap(), [stored.modified]);
-}
-
-#[tokio::test]
-async fn resending_the_same_items_runs_the_order_hooks_without_writing() {
-    let mut db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, stamps) = hooked_context(&db, Setup::default());
-
-    let saved = ctx
-        .repo::<Orders>()
-        .save_with(order_id_only(o.id))
-        .replace(Orders::ITEMS, vec![renamed_item(items[0].id, "a")])
-        .save()
-        .await
-        .unwrap();
-
-    let sql = sql.take();
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Edit",
-            "orders:after_save:Edit:a",
-            "orders:commit",
-        ]
-    );
-    assert_eq!(updates_of(&sql, ""), 0, "{sql:#?}");
-    assert_eq!(saved.modified, past());
-    assert_eq!(*stamps.lock().unwrap(), [past()]);
-}
-
-#[tokio::test]
-async fn unsetting_an_unchanged_column_does_not_write_the_order() {
-    let mut db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, _) = hooked_context(
-        &db,
-        Setup {
-            unset_title: true,
-            ..Setup::default()
-        },
-    );
-
-    let saved = ctx
-        .repo::<Orders>()
-        .save_with(o.clone().into_active_model())
-        .replace(Orders::ITEMS, vec![renamed_item(items[0].id, "a")])
-        .save()
-        .await
-        .unwrap();
-
-    let statements = sql.take();
-    assert_eq!(updates_of(&statements, "orders"), 0, "{statements:#?}");
-    assert_eq!(saved, o);
-    assert_eq!(raw_order(&db, o.id).await, o);
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Edit",
-            "orders:after_save:Edit:a",
-            "orders:commit"
-        ]
-    );
-}
-
-#[tokio::test]
-async fn an_order_before_rules_value_is_written_when_only_items_change() {
-    let mut db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let other = insert_customer(&db, "other", true).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, stamps) = hooked_context(
-        &db,
-        Setup {
-            customer_in_rules: Some(other.id),
-            ..Setup::default()
-        },
-    );
-
-    let saved = ctx
-        .repo::<Orders>()
-        .save_with(order_id_only(o.id))
-        .replace(Orders::ITEMS, vec![renamed_item(items[0].id, "a2")])
-        .save()
-        .await
-        .unwrap();
-
-    let statements = sql.take();
-    let stored = raw_order(&db, o.id).await;
-    let entries = log.take();
-    assert!(
-        entries.contains(&"observe:orders:edit".to_string()),
-        "{entries:?}"
-    );
-    assert_eq!(updates_of(&statements, "orders"), 1, "{statements:#?}");
-    assert_eq!(stored.customer_id, other.id);
-    assert!(stored.modified > past());
-    assert_eq!(saved, stored);
-    assert_eq!(*stamps.lock().unwrap(), [stored.modified]);
-}
-
-#[tokio::test]
-async fn hook_values_equal_to_the_current_row_are_not_written() {
-    let mut db = db().await;
-    let (c, o, items) = order_with_items(&db, &["a"]).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, stamps) = hooked_context(
-        &db,
-        Setup {
-            customer_in_rules: Some(c.id),
-            retitle: Some("o"),
-            ..Setup::default()
-        },
-    );
-
-    let saved = ctx
-        .repo::<Orders>()
-        .save_with(order_id_only(o.id))
-        .replace(Orders::ITEMS, vec![renamed_item(items[0].id, "a2")])
-        .save()
-        .await
-        .unwrap();
-
-    let statements = sql.take();
-    let stored = raw_order(&db, o.id).await;
-    let entries = log.take();
-    assert!(
-        entries.iter().all(|e| !e.starts_with("observe:orders")),
-        "only touched: {entries:?}"
-    );
-    assert_eq!(updates_of(&statements, "orders"), 1, "{statements:#?}");
-    assert_eq!((stored.customer_id, stored.title.as_str()), (c.id, "o"));
-    assert!(stored.modified > past());
-    assert_eq!(saved.modified, stored.modified);
-    assert_eq!(*stamps.lock().unwrap(), [stored.modified]);
-}
-
-#[tokio::test]
-async fn an_empty_list_of_items_counts_as_an_association() {
-    let db = db().await;
-    let (_, o, _) = order_with_items(&db, &["a"]).await;
-    let (ctx, log, _) = hooked_context(&db, Setup::default());
-
-    ctx.repo::<Orders>()
-        .save_with(order_id_only(o.id))
-        .replace(Orders::ITEMS, vec![])
-        .save()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Edit",
-            "observe:order_items:delete",
-            "orders:after_save:Edit:",
-            "orders:commit",
-        ]
-    );
-    assert!(item_names(&db, o.id).await.is_empty());
-    assert!(raw_order(&db, o.id).await.modified > past());
-}
-
-#[tokio::test]
-async fn saving_the_order_without_columns_or_associations_runs_no_hooks() {
-    let mut db = db().await;
-    let (_, o, _) = order_with_items(&db, &["a"]).await;
-    let other = insert_customer(&db, "other", true).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, _) = hooked_context(
-        &db,
-        Setup {
-            customer_in_rules: Some(other.id),
-            ..Setup::default()
-        },
-    );
-
-    let repo = ctx.repo::<Orders>();
-    repo.save_with(order_id_only(o.id)).save().await.unwrap();
-    repo.save(order_id_only(o.id)).await.unwrap();
-
-    let sql = sql.take();
-    assert_eq!(log.take(), Vec::<String>::new());
-    assert_eq!(updates_of(&sql, ""), 0, "{sql:#?}");
-    assert_eq!(raw_order(&db, o.id).await, o);
-}
-
-#[tokio::test]
-async fn link_unlink_and_replace_run_no_order_hooks() {
-    let db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a", "b"]).await;
-    let tag = insert_tag(&db, "t1", true).await;
-    let (ctx, log, stamps) = hooked_context(&db, Setup::default());
-    let repo = ctx.repo::<Orders>();
-
-    repo.link(Orders::TAGS, &o, vec![tag.id]).await.unwrap();
-    repo.replace_links(Orders::TAGS, &o, vec![]).await.unwrap();
-    repo.link(Orders::ITEMS, &o, vec![new_item("c")])
-        .await
-        .unwrap();
-    repo.unlink(Orders::ITEMS, &o, vec![items[1].id])
-        .await
-        .unwrap();
-    repo.replace(Orders::ITEMS, &o, vec![renamed_item(items[0].id, "a2")])
-        .await
-        .unwrap();
-
-    let entries = log.take();
-    assert!(
-        entries.iter().all(|e| !e.starts_with("orders:")),
-        "{entries:?}"
-    );
-    assert!(entries.contains(&"items:after_save:Add:c".to_string()));
-    assert!(entries.contains(&"items:after_save:Edit:a2".to_string()));
-    assert!(stamps.lock().unwrap().is_empty());
-    assert_eq!(item_names(&db, o.id).await, ["a2"]);
-    assert!(raw_order(&db, o.id).await.modified > past());
-}
-
-#[tokio::test]
-async fn an_order_before_save_that_sets_a_column_writes_it_instead_of_touching() {
-    let mut db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, stamps) = hooked_context(
-        &db,
-        Setup {
-            retitle: Some("by hook"),
-            ..Setup::default()
-        },
-    );
-
-    let saved = ctx
-        .repo::<Orders>()
-        .save_with(order_id_only(o.id))
-        .replace(Orders::ITEMS, vec![renamed_item(items[0].id, "a2")])
-        .save()
-        .await
-        .unwrap();
-
-    let sql = sql.take();
-    let stored = raw_order(&db, o.id).await;
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Edit",
-            "items:before_save:Edit:a2",
-            "items:after_save:Edit:a2",
-            "observe:order_items:edit",
-            "orders:after_save:Edit:a2",
-            "observe:orders:edit",
-            "items:commit:a2",
-            "orders:commit",
-        ]
-    );
-    assert_eq!(updates_of(&sql, "orders"), 1, "{sql:#?}");
-    assert_eq!(stored.title, "by hook");
-    assert!(stored.modified > past());
-    assert_eq!(saved, stored);
-    assert_eq!(*stamps.lock().unwrap(), [stored.modified]);
-}
-
-#[tokio::test]
-async fn an_item_error_skips_the_order_after_save_and_writes_nothing() {
-    let db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let (ctx, log, stamps) = hooked_context(&db, Setup::default());
-
-    let res = ctx
-        .repo::<Orders>()
-        .save_with(orders::ActiveModel {
-            id: Unchanged(o.id),
-            title: Set("o2".to_string()),
-            ..Default::default()
-        })
-        .replace(
-            Orders::ITEMS,
-            vec![renamed_item(items[0].id, "a2"), new_item("bad")],
-        )
-        .save()
-        .await;
-
-    assert!(matches!(res, Err(RepoError::Validation(_))), "{res:?}");
-    let entries = log.take();
-    assert_eq!(
-        entries.first().map(String::as_str),
-        Some("orders:before_save:Edit")
-    );
-    assert!(
-        entries
-            .iter()
-            .all(|e| !e.starts_with("orders:after_save") && !e.contains("commit")),
-        "{entries:?}"
-    );
-    assert!(stamps.lock().unwrap().is_empty());
-    let stored = raw_order(&db, o.id).await;
-    assert_eq!((stored.title.as_str(), stored.modified), ("o", past()));
-    assert_eq!(item_names(&db, o.id).await, ["a"]);
-}
-
-#[tokio::test]
-async fn an_order_after_save_error_rolls_back_the_items() {
-    let db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let (ctx, log, _) = hooked_context(
-        &db,
-        Setup {
-            fail_after_save: true,
-            ..Setup::default()
-        },
-    );
-
-    let res = ctx
-        .repo::<Orders>()
-        .save_with(order_id_only(o.id))
-        .replace(
-            Orders::ITEMS,
-            vec![renamed_item(items[0].id, "a2"), new_item("c")],
-        )
-        .save()
-        .await;
-
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let entries = log.take();
-    assert!(
-        entries.contains(&"orders:after_save:Edit:a2,c".to_string()),
-        "{entries:?}"
-    );
-    assert!(entries.iter().all(|e| !e.contains("commit")), "{entries:?}");
-    assert_eq!(raw_order(&db, o.id).await.modified, past());
-    assert_eq!(item_names(&db, o.id).await, ["a"]);
-}
-
-#[tokio::test]
-async fn adding_an_order_with_items_runs_the_order_after_save_last() {
-    let db = db().await;
-    let c = insert_customer(&db, "c", true).await;
-    let (ctx, log, _) = hooked_context(&db, Setup::default());
-
-    let saved = ctx
-        .repo::<Orders>()
-        .save_with(orders::ActiveModel {
-            customer_id: Set(c.id),
-            title: Set("new".to_string()),
-            ..Default::default()
-        })
-        .replace(Orders::ITEMS, vec![new_item("a")])
-        .save()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Add",
-            "items:before_save:Add:a",
-            "items:after_save:Add:a",
-            "observe:order_items:add",
-            "orders:after_save:Add:a",
-            "observe:orders:add",
-            "items:commit:a",
-            "orders:commit",
-        ]
-    );
-    assert_eq!(item_names(&db, saved.id).await, ["a"]);
-}
-
-#[tokio::test]
-async fn nested_rows_run_their_after_save_after_their_children() {
-    let db = db().await;
-    let (c, o, items) = order_with_items(&db, &["a"]).await;
-    let (ctx, log, _) = hooked_context(&db, Setup::default());
-
-    ctx.repo::<Customers>()
-        .save_with(customers::ActiveModel {
-            id: Unchanged(c.id),
-            name: Set("c2".to_string()),
-            ..Default::default()
-        })
-        .replace_nested(
-            Customers::ORDERS,
-            vec![
-                Nested::new(order_id_only(o.id))
-                    .replace(Orders::ITEMS, vec![renamed_item(items[0].id, "a2")]),
-            ],
-        )
-        .save()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        log.take(),
-        [
-            "customers:before_save:Edit",
-            "orders:before_save:Edit",
-            "items:before_save:Edit:a2",
-            "items:after_save:Edit:a2",
-            "observe:order_items:edit",
-            "orders:after_save:Edit:a2",
-            "customers:after_save:Edit",
-            "observe:customers:edit",
-            "items:commit:a2",
-            "orders:commit",
-            "customers:commit",
-        ]
-    );
-    assert!(raw_order(&db, o.id).await.modified > past());
-}
-
-#[tokio::test]
-async fn a_child_written_only_by_its_before_save_advances_the_parent() {
-    let db = db().await;
-    let (c, o, items) = order_with_items(&db, &["a"]).await;
-    let (ctx, log, _) = hooked_context(
-        &db,
-        Setup {
-            retitle: Some("by hook"),
-            ..Setup::default()
-        },
-    );
-
-    ctx.repo::<Customers>()
-        .save_with(customers::ActiveModel {
-            id: Unchanged(c.id),
-            ..Default::default()
-        })
-        .replace_nested(
-            Customers::ORDERS,
-            vec![
-                Nested::new(order_id_only(o.id))
-                    .replace(Orders::ITEMS, vec![renamed_item(items[0].id, "a")]),
-            ],
-        )
-        .save()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        log.take(),
-        [
-            "customers:before_save:Edit",
-            "orders:before_save:Edit",
-            "orders:after_save:Edit:a",
-            "observe:orders:edit",
-            "customers:after_save:Edit",
-            "orders:commit",
-            "customers:commit",
-        ]
-    );
-    assert_eq!(raw_order(&db, o.id).await.title, "by hook");
-    assert!(raw_customer(&db, c.id).await.unwrap().modified > past());
-}
-
-#[tokio::test]
-async fn a_customer_saved_through_the_order_is_saved_before_the_order_hooks() {
-    let db = db().await;
-    let (c, o, _) = order_with_items(&db, &["a"]).await;
-    let (ctx, log, _) = hooked_context(&db, Setup::default());
-
-    ctx.repo::<Orders>()
-        .save_with(order_id_only(o.id))
-        .belongs_to(
-            Orders::CUSTOMER,
-            customers::ActiveModel {
-                id: Unchanged(c.id),
-                name: Set("c2".to_string()),
-                ..Default::default()
-            },
-        )
-        .save()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        log.take(),
-        [
-            "customers:before_save:Edit",
-            "customers:after_save:Edit",
-            "observe:customers:edit",
-            "orders:before_save:Edit",
-            "orders:after_save:Edit:a",
-            "observe:orders:edit",
-            "customers:commit",
-            "orders:commit",
-        ]
-    );
-}
-
-#[tokio::test]
 async fn unchanged_patch_ignores_values_added_by_rules_without_associations() {
     let mut db = db().await;
     let (c, o, _) = order_with_items(&db, &[]).await;
@@ -1030,53 +453,6 @@ async fn unchanged_patch_checks_the_lock_before_comparing_values() {
 }
 
 #[tokio::test]
-async fn unchanged_patch_writes_neither_the_order_nor_its_belongs_to_target() {
-    let mut db = db().await;
-    let (c, o, _) = order_with_items(&db, &[]).await;
-    let sql = record_sql(&mut db);
-    let (ctx, log, _) = hooked_context(&db, Setup::default());
-    let repo = ctx.repo::<Orders>();
-    let body = json!({
-        "data": {"customer": {"id": c.id, "name": c.name, "email": null}},
-        "modified": o.modified.to_rfc3339(),
-    });
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
-    let statements = sql.take();
-    assert_eq!(updates_of(&statements, "customers"), 0);
-    assert_eq!(updates_of(&statements, "orders"), 0);
-    assert_eq!(saved, o);
-    assert_eq!(raw_customer(&db, c.id).await, Some(c));
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Edit",
-            "orders:after_save:Edit:",
-            "orders:commit"
-        ]
-    );
-}
-
-#[tokio::test]
-async fn unchanged_patch_columns_and_a_changed_item_only_touch_the_order() {
-    let db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let (ctx, log, _) = hooked_context(&db, Setup::default());
-    let repo = ctx.repo::<Orders>();
-    let body = json!({
-        "data": {"title": o.title, "items": [{"id": items[0].id, "name": "a2"}]},
-        "modified": o.modified.to_rfc3339(),
-    });
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
-    assert_eq!(item_names(&db, o.id).await, ["a2"]);
-    assert!(saved.modified > o.modified);
-    let entries = log.take();
-    assert!(entries.contains(&"orders:after_save:Edit:a2".to_string()));
-    assert!(!entries.contains(&"observe:orders:edit".to_string()));
-}
-
-#[tokio::test]
 async fn unchanged_patch_columns_are_omitted_from_a_partial_update() {
     let mut db = db().await;
     let (c, o, _) = order_with_items(&db, &[]).await;
@@ -1101,93 +477,88 @@ async fn unchanged_patch_columns_are_omitted_from_a_partial_update() {
 }
 
 #[tokio::test]
-async fn explicit_sets_of_the_same_value_still_write_in_save_and_save_with() {
-    let mut db = db().await;
-    let (_, o, _) = order_with_items(&db, &[]).await;
-    let sql = record_sql(&mut db);
+async fn saving_only_the_order_keeps_its_items_and_runs_no_item_hooks() {
+    let db = db().await;
+    let (_, o, _) = order_with_items(&db, &["a", "b"]).await;
     let (ctx, log, _) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
-    let am = orders::ActiveModel {
-        title: Set(o.title.clone()),
-        ..order_id_only(o.id)
-    };
-    repo.save(am.clone()).await.unwrap();
-    repo.save_with(am).save().await.unwrap();
-    assert_eq!(updates_of(&sql.take(), "orders"), 2);
-    assert_eq!(
-        log.take()
-            .iter()
-            .filter(|e| *e == "observe:orders:edit")
-            .count(),
-        2
-    );
-}
 
-#[tokio::test]
-async fn an_items_only_patch_checks_order_warnings_before_running_save_hooks() {
-    let db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
-    let other = insert_customer(&db, "other", true).await;
-    let (ctx, log, _) = hooked_context(
-        &db,
-        Setup {
-            customer_in_rules: Some(other.id),
-            retitle: Some("by hook"),
-            ..Setup::default()
+    repo.save(orders::ActiveModel {
+        title: Set("saved".to_string()),
+        ..order_id_only(o.id)
+    })
+    .await
+    .unwrap();
+    repo.update(
+        o.id,
+        orders::ActiveModel {
+            title: Set("updated".to_string()),
+            ..Default::default()
         },
-    );
-    let repo = ctx.repo::<Orders>();
-    let mut body = json!({
-        "data": {"items": [{"id": items[0].id, "name": "a2"}]},
-        "modified": o.modified.to_rfc3339_opts(SecondsFormat::Micros, true),
+    )
+    .await
+    .unwrap();
+    let saved = raw_order(&db, o.id).await;
+    let body = json!({
+        "data": {"title": "patched"},
+        "modified": saved.modified.to_rfc3339(),
     });
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let result = repo.save_patch(patch).await;
-    assert!(
-        matches!(&result, Err(PatchError::Warnings(w)) if w.len() == 1 && w[0].key == "customer_id.confirm"),
-        "{result:?}"
-    );
-    assert!(log.take().is_empty());
-    assert_eq!(raw_order(&db, o.id).await, o);
-    assert_eq!(item_names(&db, o.id).await, ["a"]);
+    repo.save_patch(patch).await.unwrap();
 
-    body["acceptWarnings"] = json!(["customer_id.confirm"]);
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
-    assert_eq!(saved.customer_id, other.id);
-    assert_eq!(saved.title, "by hook");
-    assert_eq!(raw_order(&db, o.id).await, saved);
-    assert_eq!(item_names(&db, o.id).await, ["a2"]);
+    let entries = log.take();
+    assert!(
+        entries.iter().all(|e| !e.starts_with("items:")),
+        "{entries:?}"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.starts_with("orders:after_save:Edit:a,b"))
+            .count(),
+        3,
+        "{entries:?}"
+    );
+    assert_eq!(item_names(&db, o.id).await, ["a", "b"]);
+    assert_eq!(raw_order(&db, o.id).await.title, "patched");
 }
 
 #[tokio::test]
-async fn save_patch_with_only_items_runs_the_order_hooks_like_save_with() {
+async fn association_operations_run_no_order_save_hooks_and_touch_it() {
     let db = db().await;
-    let (_, o, items) = order_with_items(&db, &["a"]).await;
+    let (_, o, items) = order_with_items(&db, &["a", "b"]).await;
+    let tag = insert_tag(&db, "t1", true).await;
     let (ctx, log, stamps) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
-    let body = json!({
-        "data": {"items": [{"id": items[0].id, "name": "a2"}]},
-        "modified": o.modified.to_rfc3339_opts(SecondsFormat::Micros, true),
-    });
 
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
+    repo.belongs_to_many(Orders::TAGS, o.id)
+        .attach(vec![tag.id])
+        .await
+        .unwrap();
+    repo.belongs_to_many(Orders::TAGS, o.id)
+        .sync(vec![])
+        .await
+        .unwrap();
+    let mut edit = repo.edit_relations(o.id, None).await.unwrap();
+    let mut item_rows = edit.has_many(Orders::ITEMS);
+    item_rows.delete(items[1].id).await.unwrap();
+    item_rows
+        .append(vec![
+            Child::Update(items[0].id, renamed_item(items[0].id, "a2")),
+            Child::Insert(new_item("c")),
+        ])
+        .await
+        .unwrap();
+    edit.finish().await.unwrap();
 
-    let stored = raw_order(&db, o.id).await;
-    assert_eq!(
-        log.take(),
-        [
-            "orders:before_save:Edit",
-            "items:before_save:Edit:a2",
-            "items:after_save:Edit:a2",
-            "observe:order_items:edit",
-            "orders:after_save:Edit:a2",
-            "items:commit:a2",
-            "orders:commit",
-        ]
+    let entries = log.take();
+    assert!(
+        entries.iter().all(|e| !e.starts_with("orders:")),
+        "{entries:?}"
     );
-    assert!(stored.modified > past());
-    assert_eq!(saved.modified, stored.modified);
-    assert_eq!(*stamps.lock().unwrap(), [stored.modified]);
+    assert!(entries.contains(&"items:after_save:Add:c".to_string()));
+    assert!(entries.contains(&"items:after_save:Edit:a2".to_string()));
+    assert!(stamps.lock().unwrap().is_empty());
+    assert_eq!(item_names(&db, o.id).await, ["a2", "c"]);
+    assert!(raw_order(&db, o.id).await.modified > past());
 }

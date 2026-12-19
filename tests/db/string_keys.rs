@@ -11,8 +11,8 @@ use cakedome::key::RowId;
 use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{AuthzMark, ColumnAccess, EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig, SaveStrategy, VerifyKeysError};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::{Registry, RepoConfig, VerifyKeysError};
+use cakedome::repo::{Child, DefaultRepo, Repo, RepoError};
 use cakedome::schema::Schema;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{Log, context, db, identity, insert_customer};
+use crate::support::{Log, TestDb, context, db, identity, insert_customer};
 
 mod regions {
     use sea_orm::entity::prelude::*;
@@ -199,17 +199,13 @@ struct Regions {
 }
 
 impl Regions {
-    const SHOPS: HasManyOf<Self, Shops> = HasManyOf::new("shops", shops::Column::RegionId)
-        .save(SaveStrategy::Replace)
-        .dependent(true);
+    const SHOPS: HasManyOf<Self, Shops> = HasManyOf::new("shops", shops::Column::RegionId);
     const LANGUAGES: ManyToManyOf<Self, Links, Languages, String, String> = ManyToManyOf::new(
         "languages",
         region_languages::Column::RegionId,
         region_languages::Column::LanguageCode,
     )
-    .target_binding_key::<String>(languages::Column::Code)
-    .save(SaveStrategy::Replace)
-    .dependent(true);
+    .target_binding_key::<String>(languages::Column::Code);
 }
 
 #[async_trait]
@@ -242,9 +238,7 @@ impl Shops {
     const LANGUAGE: BelongsToOf<Self, Languages, String> =
         BelongsToOf::new("language", shops::Column::LanguageCode)
             .binding_key(languages::Column::Code);
-    const SEALS: HasManyOf<Self, Seals> = HasManyOf::new("seals", seals::Column::ShopId)
-        .save(SaveStrategy::Replace)
-        .dependent(true);
+    const SEALS: HasManyOf<Self, Seals> = HasManyOf::new("seals", seals::Column::ShopId);
 }
 
 impl Repo for Shops {
@@ -332,7 +326,7 @@ async fn recreate<E: EntityTrait>(db: &DatabaseConnection, entity: E, definition
     create(db, entity, definition).await;
 }
 
-async fn string_key_db() -> DatabaseConnection {
+async fn string_key_db() -> TestDb {
     let db = db().await;
     let definition = exact(db.get_database_backend());
     create(&db, regions::Entity, definition).await;
@@ -365,7 +359,7 @@ async fn verified(db: &DatabaseConnection, registry: Registry) -> Context {
     )
 }
 
-async fn setup() -> (DatabaseConnection, Context) {
+async fn setup() -> (TestDb, Context) {
     let db = string_key_db().await;
     let ctx = verified(&db, string_registry(&Log::default())).await;
     (db, ctx)
@@ -513,12 +507,6 @@ async fn patch_region(
     let patch = repo
         .patch(id.map(str::to_string), &json!({"data": data}))
         .await?;
-    repo.save_patch(patch).await
-}
-
-async fn patch_shop(ctx: &Context, id: i64, data: Value) -> Result<shops::Model, PatchError> {
-    let repo = ctx.repo::<Shops>();
-    let patch = repo.patch(Some(id), &json!({"data": data})).await?;
     repo.save_patch(patch).await
 }
 
@@ -848,7 +836,7 @@ async fn a_binding_key_column_follows_the_exact_key() {
 }
 
 #[tokio::test]
-async fn resending_the_children_keeps_them_and_an_empty_list_removes_only_the_own_ones() {
+async fn unchanged_children_are_not_written_and_delete_all_removes_only_the_own_ones() {
     let mut db = string_key_db().await;
     insert_region(&db, "JP").await;
     insert_region(&db, "jp").await;
@@ -858,23 +846,32 @@ async fn resending_the_children_keeps_them_and_an_empty_list_removes_only_the_ow
     let writes = record_writes(&mut db);
     let ctx = verified(&db, string_registry(&Log::default())).await;
     let before = all_shops(&db).await;
+    let shops_of = ctx
+        .repo::<Regions>()
+        .has_many(Regions::SHOPS, "JP".to_string());
+    let named = |name: &str| shops::ActiveModel {
+        name: Set(name.to_string()),
+        ..Default::default()
+    };
 
-    let resent = json!({"shops": [{"id": a.id, "name": "a"}, {"id": b.id, "name": "b"}]});
-    patch_region(&ctx, Some("JP"), resent).await.unwrap();
+    shops_of
+        .append(vec![
+            Child::Update(a.id, named("a")),
+            Child::Update(b.id, named("b")),
+        ])
+        .await
+        .unwrap();
     assert_eq!(writes.take(), Vec::<String>::new());
     assert_eq!(all_shops(&db).await, before);
 
     // The same row of another region is not a child of this one.
-    let stolen = json!({"shops": [{"id": other.id, "name": "x"}]});
-    assert_eq!(
-        invalid(patch_region(&ctx, Some("JP"), stolen).await),
-        one("shops.0.id", "not_found")
-    );
+    let stolen = shops_of
+        .append(vec![Child::Update(other.id, named("x"))])
+        .await;
+    assert_eq!(validation(stolen), one("shops.0.id", "not_found"));
     assert_eq!(all_shops(&db).await, before);
 
-    patch_region(&ctx, Some("JP"), json!({"shops": []}))
-        .await
-        .unwrap();
+    shops_of.delete_all().await.unwrap();
     assert_eq!(all_shops(&db).await, [other]);
 }
 
@@ -899,25 +896,18 @@ async fn many_to_many_rows_follow_the_exact_keys_on_both_sides() {
     assert_eq!(read, ["JA", "ja"]);
 
     // The join rows keep their id and note.
-    repo.replace_links(Regions::LANGUAGES, &parent, vec![lower.id, upper.id])
-        .await
-        .unwrap();
-    repo.link(Regions::LANGUAGES, &parent, vec![upper.id])
-        .await
-        .unwrap();
+    let languages = repo.belongs_to_many(Regions::LANGUAGES, "JP".to_string());
+    languages.sync(vec![lower.id, upper.id]).await.unwrap();
+    languages.attach(vec![upper.id]).await.unwrap();
     assert_eq!(
         all_links(&db).await,
         [first.clone(), second.clone(), other.clone()]
     );
 
-    repo.unlink(Regions::LANGUAGES, &parent, vec![upper.id])
-        .await
-        .unwrap();
+    languages.detach(vec![upper.id]).await.unwrap();
     assert_eq!(all_links(&db).await, [first.clone(), other.clone()]);
 
-    patch_region(&ctx, Some("JP"), json!({"languages": [upper.id]}))
-        .await
-        .unwrap();
+    languages.sync(vec![upper.id]).await.unwrap();
     let links = all_links(&db).await;
     assert_eq!(links.len(), 2);
     assert!(links.contains(&other));
@@ -927,22 +917,44 @@ async fn many_to_many_rows_follow_the_exact_keys_on_both_sides() {
             .any(|l| l.region_id == "JP" && l.language_code == "JA")
     );
 
-    repo.delete("JP".to_string()).await.unwrap();
+    let res = repo.delete("JP".to_string()).await;
+    assert!(
+        matches!(&res, Err(RepoError::Restricted(name)) if name == "languages"),
+        "{res:?}"
+    );
+    let mut deletion = repo.begin_delete("JP".to_string()).await.unwrap();
+    deletion
+        .belongs_to_many(Regions::LANGUAGES)
+        .detach_all()
+        .await
+        .unwrap();
+    deletion.finish().await.unwrap();
     assert_eq!(all_links(&db).await, [other]);
 }
 
 #[tokio::test]
-async fn deleting_a_parent_deletes_only_the_children_of_its_exact_key() {
+async fn deleting_a_parent_is_restricted_and_deletes_only_the_children_of_its_exact_key() {
     let (db, ctx) = setup().await;
     for key in KEYS {
         insert_region(&db, key).await;
         insert_shop(&db, key, key).await;
     }
+    insert_region(&db, "Jp").await;
+    let regions = ctx.repo::<Regions>();
 
-    ctx.repo::<Regions>()
-        .delete("JP".to_string())
+    let res = regions.delete("JP".to_string()).await;
+    assert!(
+        matches!(&res, Err(RepoError::Restricted(name)) if name == "shops"),
+        "{res:?}"
+    );
+    regions.delete("Jp".to_string()).await.unwrap();
+    let mut deletion = regions.begin_delete("JP".to_string()).await.unwrap();
+    deletion
+        .has_many(Regions::SHOPS)
+        .delete_all()
         .await
         .unwrap();
+    deletion.finish().await.unwrap();
 
     let mut left: Vec<String> = all_shops(&db).await.into_iter().map(|s| s.name).collect();
     left.sort();
@@ -950,15 +962,25 @@ async fn deleting_a_parent_deletes_only_the_children_of_its_exact_key() {
 }
 
 #[tokio::test]
-async fn children_with_a_string_key_are_replaced_by_the_exact_key() {
+async fn children_with_a_string_key_are_found_by_the_exact_key() {
     let (db, ctx) = setup().await;
     let shop = insert_shop(&db, "JP", "shop").await;
     for code in ["A", "a", "A "] {
         insert_seal(&db, code, shop.id).await;
     }
+    let seals_of = ctx.repo::<Shops>().has_many(Shops::SEALS, shop.id);
 
-    let data = json!({"seals": [{"id": "a", "body": "edited"}, {"id": "A "}]});
-    patch_shop(&ctx, shop.id, data).await.unwrap();
+    seals_of
+        .update(
+            "a".to_string(),
+            seals::ActiveModel {
+                body: Set("edited".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    seals_of.delete("A".to_string()).await.unwrap();
 
     assert_eq!(
         seal_rows(&db, shop.id).await,
@@ -967,46 +989,23 @@ async fn children_with_a_string_key_are_replaced_by_the_exact_key() {
             ("a".to_string(), "edited".to_string())
         ]
     );
-
-    ctx.repo::<Shops>()
-        .replace(
-            Shops::SEALS,
-            &shop,
-            vec![seals::ActiveModel {
-                code: Unchanged("a".to_string()),
-                ..Default::default()
-            }],
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        seal_rows(&db, shop.id).await,
-        [("a".to_string(), "edited".to_string())]
-    );
 }
 
 #[tokio::test]
-async fn the_key_of_a_new_child_comes_from_the_repo_not_the_request() {
+async fn the_key_of_a_new_child_comes_from_the_repo() {
     let (db, ctx) = setup().await;
     let shop = insert_shop(&db, "JP", "shop").await;
     insert_seal(&db, "A", shop.id).await;
-    let before = seal_rows(&db, shop.id).await;
+    let seals_of = ctx.repo::<Shops>().has_many(Shops::SEALS, shop.id);
+    let body = |text: &str| seals::ActiveModel {
+        body: Set(text.to_string()),
+        ..Default::default()
+    };
 
-    // An id names an existing child, and the key column itself is read-only.
-    let unknown = json!({"seals": [{"id": "A"}, {"id": "B", "body": "b"}]});
-    assert_eq!(
-        invalid(patch_shop(&ctx, shop.id, unknown).await),
-        one("seals.1.id", "not_found")
-    );
-    let chosen = json!({"seals": [{"id": "A"}, {"code": "B", "body": "b"}]});
-    assert_eq!(
-        invalid(patch_shop(&ctx, shop.id, chosen).await),
-        one("seals.1.code", "read_only")
-    );
-    assert_eq!(seal_rows(&db, shop.id).await, before);
+    let res = seals_of.update("B".to_string(), body("b")).await;
+    assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
+    seals_of.insert(body("b")).await.unwrap();
 
-    let added = json!({"seals": [{"id": "A"}, {"body": "b"}]});
-    patch_shop(&ctx, shop.id, added).await.unwrap();
     let rows = seal_rows(&db, shop.id).await;
     assert_eq!(rows.len(), 2);
     assert!(rows[1].0.starts_with("new-"));
@@ -1192,48 +1191,45 @@ async fn an_unverified_connection_refuses_every_read_and_write() {
             .map(drop),
     ));
     results.push((
-        "replace",
-        repo.replace(Regions::SHOPS, &parent, vec![]).await,
+        "has_many",
+        repo.has_many(Regions::SHOPS, id()).delete_all().await,
     ));
     results.push((
-        "link",
-        repo.link(Regions::LANGUAGES, &parent, vec![language.id])
+        "attach",
+        repo.belongs_to_many(Regions::LANGUAGES, id())
+            .attach(vec![language.id])
             .await,
     ));
     results.push((
-        "unlink",
-        repo.unlink(Regions::LANGUAGES, &parent, vec![language.id])
+        "detach",
+        repo.belongs_to_many(Regions::LANGUAGES, id())
+            .detach(vec![language.id])
             .await,
     ));
     results.push((
-        "replace_links",
-        repo.replace_links(Regions::LANGUAGES, &parent, vec![])
+        "sync",
+        repo.belongs_to_many(Regions::LANGUAGES, id())
+            .sync(vec![])
             .await,
     ));
     results.push((
-        "save_with",
-        repo.save_with(region("JP"))
-            .replace(Regions::SHOPS, vec![])
-            .save()
-            .await
-            .map(drop),
+        "edit_relations",
+        repo.edit_relations(id(), None).await.map(drop),
     ));
+    results.push(("begin_delete", repo.begin_delete(id()).await.map(drop)));
     results.push((
         "an integer key of the same registry",
         ctx.repo::<Customers>().get(customer.id).await.map(drop),
     ));
     let key = RowId::from(id());
     results.push((
-        "delete_dependents of a hasMany",
-        Regions::SHOPS
-            .cascade_callbacks(false)
-            .delete_dependents(&ctx, &key, true, false)
-            .await,
+        "check_parent_delete of a hasMany",
+        Regions::SHOPS.check_parent_delete(&ctx, &key, false).await,
     ));
     results.push((
-        "delete_dependents of a manyToMany",
+        "check_parent_delete of a manyToMany",
         Regions::LANGUAGES
-            .delete_dependents(&ctx, &key, true, false)
+            .check_parent_delete(&ctx, &key, false)
             .await,
     ));
     let body = json!({"data": {"shops": []}});

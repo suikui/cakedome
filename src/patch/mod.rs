@@ -1,6 +1,4 @@
-//! `Patching::patch` and `save_patch`: convert a JSON body, with associated rows, to an ActiveModel
-//! and save it in one transaction. Layers built on top of the ORM (such as a JSON API) use these
-//! two.
+//! Single-row JSON conversion and persistence.
 
 use std::sync::Arc;
 
@@ -9,19 +7,13 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{DbErr, EntityTrait};
 use serde_json::Value as Json;
 
-use crate::association::{PreparedChildren, PreparedParent};
 use crate::context::Context;
 use crate::key::Key;
 use crate::marshal::FieldErrors;
 use crate::registry::EntityMeta;
 use crate::repo::{GuardedRepo, RepoError, RepoHandle};
 
-mod child;
 mod save;
-
-pub(crate) use child::{
-    ChildSpec, JoinSpec, prepare_children, prepare_join, prepare_one, prepare_parent,
-};
 
 /// The error of `patch` and `save_patch`.
 #[derive(Debug)]
@@ -87,8 +79,6 @@ pub struct Patch<R: GuardedRepo> {
     pub am: <R::Entity as EntityTrait>::ActiveModel,
     pub(super) id: Option<Key<R>>,
     pub(super) expected: Option<DateTime<Utc>>,
-    pub(super) parents: Vec<Box<dyn PreparedParent>>,
-    pub(super) prepared: Vec<Box<dyn PreparedChildren>>,
     pub(super) accepted: Vec<String>,
 }
 
@@ -99,75 +89,27 @@ impl<R: GuardedRepo> Patch<R> {
     }
 }
 
-/// Options for `patch_with`.
-#[derive(Clone, Debug, Default)]
-pub struct PatchOptions {
-    // `None` falls back to the body's `associated`, then to the default: all usable associations of
-    // the parent, none inside child or target rows.
-    associated: Option<Vec<String>>,
-}
-
-impl PatchOptions {
-    /// Sets the association names to accept (`"items"`); keys for others are silently dropped, and
-    /// an empty list accepts none. The body's `associated` is then ignored. An unregistered name is
-    /// a code error, `Repo(Db)`.
-    ///
-    /// A nested name (`"orders.items"`) accepts `orders` at the top and only `items` inside its
-    /// rows.
-    pub fn associated<I, S>(mut self, names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.associated = Some(names.into_iter().map(Into::into).collect());
-        self
-    }
-
-    pub(super) fn listed(&self) -> Option<&[String]> {
-        self.associated.as_deref()
-    }
-}
-
 /// Adds `patch` and `save_patch` to `RepoHandle` (`use cakedome::patch::Patching;`).
 ///
 /// ```text
 /// let repo = ctx.repo::<OrdersRepo>();
 /// let mut p = repo.patch(Some(id), &body).await?;   // does not save
 /// p.am.note = Set(Some("added in code".into()));
-/// let saved = repo.save_patch(p).await?;            // writes the parent and associations
+/// let saved = repo.save_patch(p).await?;            // writes this row
 /// ```
 ///
 /// The checks are the same even for an `unchecked()` handle: the mode is not inherited.
 #[async_trait]
 pub trait Patching<R: GuardedRepo> {
-    /// Converts a request body (`data`, `modified`, `acceptWarnings`, `associated`) without saving.
-    ///
-    /// Accepted associations come from the body's `associated` (an array of strings; otherwise or
-    /// for an unregistered name, `BadRequest`). By default only the first level is accepted: usable
-    /// associations of the parent, and those inside child or target rows are silently dropped.
-    /// Nested ones are written as paths (`"orders.items"`).
-    ///
-    /// Order: body shape (`BadRequest`), permission (Add or Edit), `before_marshal`, splitting out
-    /// associations, first-stage validation, `after_marshal`. First-stage errors are `Invalid`.
-    async fn patch(&self, id: Option<Key<R>>, body: &Json) -> Result<Patch<R>, PatchError> {
-        self.patch_with(id, body, PatchOptions::default()).await
-    }
-
-    /// Like `patch`, with the association names to accept. An unregistered name is a code error,
-    /// `Repo(Db)`.
-    async fn patch_with(
-        &self,
-        id: Option<Key<R>>,
-        body: &Json,
-        options: PatchOptions,
-    ) -> Result<Patch<R>, PatchError>;
+    /// Converts a single row. Association keys are rejected as unknown fields.
+    async fn patch(&self, id: Option<Key<R>>, body: &Json) -> Result<Patch<R>, PatchError>;
 
     /// Saves a converted body in one transaction, checking the optimistic lock and Warnings.
     /// On a conflict it returns `Conflict` with the current row.
     ///
     /// On update, values equal to the current row are omitted after permission checks,
     /// before the rules run. This includes values set on `Patch::am` in code. With no
-    /// changed columns and no associations, the rules still run but the row is not
+    /// changed columns, the rules still run but the row is not
     /// written and the save hooks and observers are skipped.
     async fn save_patch(
         &self,
@@ -177,20 +119,13 @@ pub trait Patching<R: GuardedRepo> {
 
 #[async_trait]
 impl<'c, R: GuardedRepo> Patching<R> for RepoHandle<'c, R> {
-    async fn patch_with(
-        &self,
-        id: Option<Key<R>>,
-        body: &Json,
-        options: PatchOptions,
-    ) -> Result<Patch<R>, PatchError> {
+    async fn patch(&self, id: Option<Key<R>>, body: &Json) -> Result<Patch<R>, PatchError> {
         let ctx = self.context();
         let marshaller = marshaller_of::<R>(ctx)
             .ok_or_else(|| RepoError::NotRegistered(R::repo_name().to_string()))?;
         let meta = marshaller.meta(ctx)?;
         ctx.check_usable()?;
-        let read = marshaller
-            .read_body(ctx, meta, id.as_ref(), body, &options)
-            .await?;
+        let read = marshaller.read_body(ctx, meta, id.as_ref(), body).await?;
         marshaller.marshal(ctx, meta, id.as_ref(), read).await
     }
 

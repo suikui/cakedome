@@ -6,8 +6,8 @@ An ORM layer on [SeaORM](https://www.sea-ql.org/SeaORM/) that puts every read an
 entity through a Repo with a Policy.
 
 Inspired by the [CakePHP](https://cakephp.org/) ORM: table classes with associations, `contain`
-for eager loading, request data marshalled into entities with validation, and nested saves. The
-same ideas are written for Rust with typed declarations.
+for eager loading, and request data marshalled into entities with validation. The same ideas are
+written for Rust with typed declarations.
 
 Status: 0.x. The API may change between minor versions.
 
@@ -29,8 +29,9 @@ Claude) under the maintainer's direction.
   entries in primary keys and unique indexes.
 - **Typed associations.** `BelongsToOf`, `HasManyOf`, `HasOneOf` and `ManyToManyOf` are declared
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
-  `IN` query per association (`load`, `contain`), filter across associations, and save nested
-  rows (`save_with`, `link`, `unlink`).
+  `IN` query per association (`load`, `contain`) and filter across associations. Saving a row
+  never writes its associations: the application calls each operation explicitly
+  (`has_many(..).append`, `belongs_to_many(..).sync`, `edit_relations` for several at once).
 - **Table lifecycles.** Soft delete, activatable masters and hard delete are decided by your table
   rules; created and modified timestamps are managed for you.
 - **JSON in and out.** Request data becomes an ActiveModel with validation errors as codes and
@@ -48,7 +49,9 @@ cakedome does:
 - Runs the Policy on every read and write, and reuses `TablePolicy` answers within a `Context`.
 - Reads and writes rows through SeaORM with soft delete, timestamps, optimistic locking,
   transactions (savepoints when nested) and after-commit hooks.
-- Loads, filters across and saves associations, including nested saves and dependent deletes.
+- Loads and filters across associations, and runs the association operations the application
+  chooses, checking ownership, permissions and conflicts. Deleting a parent that still has
+  children or links fails with `Restricted`; `begin_delete` releases them first.
 - Turns request data into ActiveModels (type and length checks, unique and reference checks) and
   rows into JSON.
 - Checks the registrations at startup: column and Rust types, association keys, default

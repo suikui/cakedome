@@ -1,11 +1,9 @@
 //! The `relations` part of a schema.
 
-use sea_orm::Order;
-
 use super::field::{field_schemas, mark_references};
 use super::permission::permissions_of;
 use super::{EntityRef, NestedEntityInfo, NestedSchema, RelationSchema, ThroughRef};
-use crate::association::{Association, AssociationType, SaveStrategy};
+use crate::association::{Association, AssociationType};
 use crate::context::Context;
 use crate::json::{TargetOps, target_ops};
 use crate::registry::EntityMeta;
@@ -16,19 +14,6 @@ struct NestedSchemaParts {
     schema: NestedSchema,
     /// The first column of the default order (the order column, else the primary key).
     order_by: String,
-    /// Whether the order column was left out of the fields (then it is filled in the order sent).
-    drops_order_column: bool,
-    /// The target's order column, if any.
-    order_column: Option<&'static str>,
-}
-
-/// The name of a save strategy, as `save` in the schema.
-fn save_name(save: SaveStrategy) -> &'static str {
-    match save {
-        SaveStrategy::Replace => "replace",
-        SaveStrategy::Append => "append",
-        SaveStrategy::AppendWithDelete => "append_with_delete",
-    }
 }
 
 /// Builds one entry of `relations` from the association and the registration of its target;
@@ -62,14 +47,9 @@ pub(super) async fn relation_schema<R: GuardedRepo>(
             let Some(ops) = target_ops::<R>(relation) else {
                 return Ok(None);
             };
-            let drops_seq =
-                kind == AssociationType::OneToMany && info.save == Some(SaveStrategy::Replace);
-            let Some(NestedSchemaParts {
-                schema,
-                order_by,
-                drops_order_column,
-                order_column,
-            }) = nested_schema(ctx, &*ops, &[info.foreign_key], drops_seq).await?
+            let drops_order = kind == AssociationType::OneToMany;
+            let Some(NestedSchemaParts { schema, order_by }) =
+                nested_schema(ctx, &*ops, &[info.foreign_key], drops_order).await?
             else {
                 return Ok(None);
             };
@@ -82,23 +62,14 @@ pub(super) async fn relation_schema<R: GuardedRepo>(
                 entity: target.to_string(),
             };
             Ok(Some(if kind == AssociationType::OneToMany {
-                // The association's order comes before the target's default order when children
-                // are read, so the saved order is read back only if it starts with the order
-                // column ascending.
                 let first = relation.read_order(ctx).await?.into_iter().next();
-                let reorderable = drops_order_column
-                    && first.as_ref().is_none_or(|(column, order)| {
-                        Some(*column) == order_column && matches!(order, Order::Asc)
-                    });
                 let order_by = first.map_or(order_by, |(column, _)| column.to_string());
                 RelationSchema::HasMany {
                     name,
                     label,
                     foreign_key,
                     reference,
-                    save: info.save.map(save_name),
                     order_by,
-                    reorderable,
                     schema,
                 }
             } else {
@@ -107,7 +78,6 @@ pub(super) async fn relation_schema<R: GuardedRepo>(
                     label,
                     foreign_key,
                     reference,
-                    save: info.save.is_some(),
                     schema,
                 }
             }))
@@ -140,7 +110,6 @@ pub(super) async fn relation_schema<R: GuardedRepo>(
                     entity: target.to_string(),
                     through: through.to_string(),
                 },
-                save: info.save.map(save_name),
                 join_schema,
             }))
         }
@@ -149,25 +118,26 @@ pub(super) async fn relation_schema<R: GuardedRepo>(
 
 /// The schema of `ops` as a child (hasMany, hasOne) or join table, without the `hidden` fields.
 ///
-/// With `drops_seq`, the order column is left out too, as the server fills it. `None` when the
-/// target is not registered.
+/// With `drops_order`, the order column is left out too: the order of hasMany children and join
+/// rows is set by the application with `reorder`, not entered by the user. `None` when the target
+/// is not registered.
 async fn nested_schema(
     ctx: &Context,
     ops: &dyn TargetOps,
     hidden: &[&str],
-    drops_seq: bool,
+    drops_order: bool,
 ) -> Result<Option<NestedSchemaParts>, RepoError> {
     let Some(meta) = ctx.registry().meta(ops.name()) else {
         return Ok(None);
     };
     let access = ops.columns(ctx).await?;
     let spec = &meta.spec;
-    let drops_seq = drops_seq && spec.order_column.is_some();
+    let drops_order = drops_order && spec.order_column.is_some();
     let mut fields = field_schemas(
         &meta.fields,
         |f| {
             !hidden.contains(&f.name)
-                && !(drops_seq && spec.order_column == Some(f.name))
+                && !(drops_order && spec.order_column == Some(f.name))
                 && access.table_readable(f)
         },
         |f| access.table_writable(f),
@@ -188,10 +158,5 @@ async fn nested_schema(
         fields,
         permissions: permissions_of(ctx, ops, spec).await?,
     };
-    Ok(Some(NestedSchemaParts {
-        schema,
-        order_by,
-        drops_order_column: drops_seq,
-        order_column: spec.order_column,
-    }))
+    Ok(Some(NestedSchemaParts { schema, order_by }))
 }

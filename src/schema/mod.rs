@@ -118,6 +118,8 @@ pub enum RelationSchema {
         #[serde(rename = "ref")]
         reference: EntityRef,
     },
+    /// Any number of target rows per parent row; the target schema leaves out the foreign key and
+    /// the order column.
     HasMany {
         name: String,
         label: String,
@@ -125,11 +127,8 @@ pub enum RelationSchema {
         foreign_key: String,
         #[serde(rename = "ref")]
         reference: EntityRef,
-        save: Option<&'static str>,
         #[serde(rename = "orderBy")]
         order_by: String,
-        /// Whether rows can be reordered in the UI (the order column is filled in the order sent).
-        reorderable: bool,
         schema: NestedSchema,
     },
     /// Zero or one target row per parent row; the target schema leaves out the foreign key.
@@ -140,7 +139,6 @@ pub enum RelationSchema {
         foreign_key: String,
         #[serde(rename = "ref")]
         reference: EntityRef,
-        save: bool,
         schema: NestedSchema,
     },
     ManyToMany {
@@ -148,7 +146,6 @@ pub enum RelationSchema {
         label: String,
         #[serde(rename = "ref")]
         reference: ThroughRef,
-        save: Option<&'static str>,
         /// The join table schema (the shape of `_joinData`), without the two foreign keys and the
         /// order column.
         #[serde(rename = "joinSchema")]

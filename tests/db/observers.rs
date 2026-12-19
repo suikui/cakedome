@@ -9,8 +9,8 @@ use cakedome::key::RowId;
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeKind, ChangeObserver};
 use cakedome::policy::{EntityPolicy, TablePolicy};
-use cakedome::registry::SaveStrategy;
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+
+use cakedome::repo::{Child, DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -24,9 +24,7 @@ type Customers = DefaultRepo<customers::Entity>;
 type Orders = DefaultRepo<orders::Entity>;
 type Items = DefaultRepo<order_items::Entity>;
 
-const ITEMS: HasManyOf<Orders, Items> = HasManyOf::new("items", order_items::Column::OrderId)
-    .save(SaveStrategy::Replace)
-    .dependent(true);
+const ITEMS: HasManyOf<Orders, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 
 #[derive(Clone, Debug)]
 struct Seen {
@@ -169,6 +167,10 @@ async fn add_edit_delete_pass_the_rows_before_and_after() {
         })
         .await
         .unwrap();
+    ctx.repo::<Customers>()
+        .update(added.id, new_customer("更新"))
+        .await
+        .unwrap();
     ctx.repo::<Customers>().delete(added.id).await.unwrap();
 
     let seen = seen.lock().unwrap().clone();
@@ -181,11 +183,12 @@ async fn add_edit_delete_pass_the_rows_before_and_after() {
         [
             ("customers", RowId::Int(added.id), "add"),
             ("customers", RowId::Int(added.id), "edit"),
+            ("customers", RowId::Int(added.id), "edit"),
             ("customers", RowId::Int(added.id), "delete"),
         ]
     );
 
-    let (add, edit, delete) = (&seen[0], &seen[1], &seen[2]);
+    let (add, edit, update, delete) = (&seen[0], &seen[1], &seen[2], &seen[3]);
     assert!(add.before.is_none());
     let after = add.after.as_ref().unwrap();
     assert_eq!(after["id"], json!(added.id));
@@ -198,8 +201,10 @@ async fn add_edit_delete_pass_the_rows_before_and_after() {
 
     assert_eq!(edit.before.as_ref().unwrap()["name"], json!("ob_rows"));
     assert_eq!(edit.after.as_ref().unwrap()["name"], json!("変更"));
+    assert_eq!(update.before.as_ref().unwrap()["name"], json!("変更"));
+    assert_eq!(update.after.as_ref().unwrap()["name"], json!("更新"));
 
-    assert_eq!(delete.before.as_ref().unwrap()["name"], json!("変更"));
+    assert_eq!(delete.before.as_ref().unwrap()["name"], json!("更新"));
     assert!(delete.after.is_none(), "a soft delete has no after row");
 }
 
@@ -259,7 +264,7 @@ async fn observer_error_rolls_back_the_save_and_skips_later_observers() {
 
     let rows = customers::Entity::find()
         .filter(customers::Column::Name.eq("ob_fail"))
-        .all(&db)
+        .all(&*db)
         .await
         .unwrap();
     assert!(rows.is_empty(), "{rows:?}");
@@ -289,7 +294,7 @@ async fn an_observer_error_outside_a_transaction_leaves_no_change() {
     assert!(matches!(deleted, Err(RepoError::Forbidden)), "{deleted:?}");
     let rows = customers::Entity::find()
         .filter(customers::Column::Name.eq("ob_fail"))
-        .all(&db)
+        .all(&*db)
         .await
         .unwrap();
     assert_eq!(rows, [existing]);
@@ -444,34 +449,35 @@ fn orders_context(db: &DatabaseConnection, log: &Log) -> Context {
 }
 
 #[tokio::test]
-async fn children_saved_with_the_parent_are_observed() {
+async fn children_changed_in_an_edit_are_observed() {
     let db = db().await;
     let log = Log::default();
     let ctx = orders_context(&db, &log);
     let (o, items) = order_with_items(&db).await;
 
-    ctx.repo::<Orders>()
-        .save_with(orders::ActiveModel {
-            id: Unchanged(o.id),
-            ..Default::default()
-        })
-        .replace(
-            ITEMS,
-            vec![
-                order_items::ActiveModel {
-                    id: Unchanged(items[0]),
-                    name: Set("変更".to_string()),
-                    ..Default::default()
-                },
-                order_items::ActiveModel {
-                    name: Set("追加".to_string()),
-                    ..Default::default()
-                },
-            ],
-        )
-        .save()
+    let mut edit = ctx
+        .repo::<Orders>()
+        .edit_relations(o.id, None)
         .await
         .unwrap();
+    let mut rows = edit.has_many(ITEMS);
+    rows.delete(items[1]).await.unwrap();
+    rows.append(vec![
+        Child::Update(
+            items[0],
+            order_items::ActiveModel {
+                name: Set("変更".to_string()),
+                ..Default::default()
+            },
+        ),
+        Child::Insert(order_items::ActiveModel {
+            name: Set("追加".to_string()),
+            ..Default::default()
+        }),
+    ])
+    .await
+    .unwrap();
+    edit.finish().await.unwrap();
 
     let entries = log.take();
     let mut kinds: Vec<&str> = entries
@@ -493,13 +499,15 @@ async fn children_saved_with_the_parent_are_observed() {
 }
 
 #[tokio::test]
-async fn dependent_deletes_are_observed_children_first() {
+async fn children_deleted_before_the_parent_are_observed_first() {
     let db = db().await;
     let log = Log::default();
     let ctx = orders_context(&db, &log);
     let (o, items) = order_with_items(&db).await;
 
-    ctx.repo::<Orders>().delete(o.id).await.unwrap();
+    let mut deletion = ctx.repo::<Orders>().begin_delete(o.id).await.unwrap();
+    deletion.has_many(ITEMS).delete_all().await.unwrap();
+    deletion.finish().await.unwrap();
 
     let entries = log.take();
     assert_eq!(entries.len(), 3, "{entries:?}");

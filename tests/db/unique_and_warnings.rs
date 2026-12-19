@@ -338,7 +338,7 @@ async fn editing_without_changing_the_name_has_no_warning() {
     tag_with_name(&db, "wn_edit_b", "wn_edit").await;
     let b = master_tags::Entity::find()
         .filter(master_tags::Column::Code.eq("wn_edit_b"))
-        .one(&db)
+        .one(&*db)
         .await
         .unwrap()
         .unwrap();
@@ -387,7 +387,7 @@ async fn duplicate_warnings_ignore_soft_deleted_rows_but_not_inactive_masters() 
         is_active: Set(false),
         ..Default::default()
     }
-    .insert(&db)
+    .insert(&*db)
     .await
     .unwrap();
 

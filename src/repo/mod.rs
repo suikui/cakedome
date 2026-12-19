@@ -10,9 +10,8 @@ pub(crate) mod contain;
 mod find;
 mod guard;
 mod handle;
-mod link;
 mod loaded;
-mod save_with;
+mod relations;
 
 pub use before_find::{FindOptions, FindQuery};
 pub use chunks::Chunks;
@@ -22,12 +21,15 @@ pub use contain::{
 pub(crate) use contain::{NameTree, load_related};
 pub(crate) use contain::{TypedDecl, typed_decl_of};
 pub use find::Find;
+pub(crate) use find::shared_lock;
 pub use handle::RepoHandle;
-pub(crate) use handle::SaveSource;
-pub use link::Linkable;
 pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
-pub use save_with::{Nested, SaveWith};
+pub use relations::{
+    BelongsToEdit, BelongsToHandle, Child, DeleteLinks, DeleteMany, DeleteOne, HasManyEdit,
+    HasManyHandle, HasOneEdit, HasOneHandle, ManyToManyEdit, ManyToManyHandle, RelationDelete,
+    RelationEdit,
+};
 
 use std::marker::PhantomData;
 
@@ -56,6 +58,10 @@ pub enum RepoError {
     ManagedColumn(String),
     #[error("entity cannot be deleted (deactivate it instead)")]
     NotDeletable,
+    /// A row of the association still refers to the row to delete (`delete`, `purge`,
+    /// `RelationDelete::finish`). Holds the association name.
+    #[error("rows of association {0} still reference this row")]
+    Restricted(String),
     /// Second-stage input validation (`Repo::validate`) failed.
     #[error("invalid input")]
     Validation(FieldErrors),
@@ -171,10 +177,13 @@ pub trait Repo: Send + Sync + 'static {
     /// columns or joins.
     ///
     /// `primary` is false when the ORM itself reads an association target (contain, filters across
-    /// associations, belongsTo checks, current children on save, RefBy defaults). `options` are the
-    /// values passed with `RepoHandle::option` or `Find::option`.
+    /// associations, belongsTo checks, the current children and join rows of an association
+    /// operation, RefBy defaults). `options` are the values passed with `RepoHandle::option` or
+    /// `Find::option`.
     ///
-    /// Not applied to unique checks, duplicate Warnings, dependent child deletes or `read_where`.
+    /// Not applied to unique checks, duplicate Warnings, the reads that make sure an association
+    /// operation sees every row of the parent, the reference check before a delete, or
+    /// `read_where`.
     /// Reading another Entity through `ctx.repo` is allowed; reading the same one fails with
     /// `BeforeFindReentered`. It runs once per query, so keep it cheap.
     async fn before_find(
@@ -190,9 +199,9 @@ pub trait Repo: Send + Sync + 'static {
     /// Rewrites the request data before it becomes an ActiveModel. Does nothing by default.
     ///
     /// Called only by layers that save from request data (such as a JSON API), not by
-    /// `RepoHandle::save`. `data` still holds association keys. For hasMany children the child
-    /// Repo's hook runs per row (`options.association()` is the association name); never for
-    /// many-to-many. Order: permission check, `before_marshal`, first-stage validation,
+    /// `RepoHandle::save`, and only for the row itself, never for associated rows. A key of `data`
+    /// that is not a column, such as an association name, is an `unknown` field error unless this
+    /// hook removes it. Order: permission check, `before_marshal`, first-stage validation,
     /// `after_marshal`, `can_add`/`can_edit`, `validate`, unique check, `before_save`.
     async fn before_marshal(
         &self,
@@ -206,8 +215,7 @@ pub trait Repo: Send + Sync + 'static {
     /// Fixes the ActiveModel or adds errors after first-stage validation. Does nothing by default.
     ///
     /// Called only by layers that save from request data, and not for rows whose ActiveModel could
-    /// not be built. `data` is read-only. Children run before the parent; never for many-to-many.
-    /// Errors added to `errors` stop the save (child keys are `association.row.field`).
+    /// not be built. `data` is read-only. Errors added to `errors` stop the save.
     async fn after_marshal(
         &self,
         _ctx: &Context,
@@ -229,9 +237,8 @@ pub trait Repo: Send + Sync + 'static {
     /// Returns Warnings: things that can be saved but a person should confirm. Empty by default.
     ///
     /// Called only by layers that save from request data, after `warn_duplicate` and only when
-    /// there are no validation errors. `save_patch` checks the parent's warnings before
-    /// `before_save` even when the patch supplies only associations. Rules that must hold
-    /// belong in `validate`.
+    /// there are no validation errors. `save_patch` checks them before `before_save`; an update
+    /// that writes no column checks none. Rules that must hold belong in `validate`.
     async fn warnings(
         &self,
         _ctx: &Context,
@@ -253,13 +260,10 @@ pub trait Repo: Send + Sync + 'static {
     /// Runs just before a save. Does nothing by default.
     ///
     /// Insert: after `can_add` and `validate`, before `created` is set. Update: after `validate`,
-    /// before `modified` is set; not called when no column is written, except in a save with
-    /// associations (`save_with(..).save()`, `save_patch`) that passes at least one association.
-    /// In that case the row is written only if this hook or `before_rules` leaves a column with a
-    /// value different from the current row. Values added to `am` skip `can_write` and `validate`,
-    /// and managed columns (`created`, `modified`, `is_active`) are set afterwards and overwrite
-    /// them. `Err` aborts the save. Called also when `unchecked`; writes join the surrounding
-    /// transaction.
+    /// before `modified` is set; not called when no column is written. Values added to `am` skip
+    /// `can_write` and `validate`, and managed columns (`created`, `modified`, `is_active`) are set
+    /// afterwards and overwrite them. `Err` aborts the save. Called also when `unchecked`; writes
+    /// join the surrounding transaction.
     ///
     /// `before` is the row before the save (`None` on insert), without a re-read.
     async fn before_save(
@@ -307,14 +311,14 @@ pub trait Repo: Send + Sync + 'static {
 
     /// Runs after a successful save, before the Registry observers. Does nothing by default.
     ///
-    /// Called if `before_save` ran and the row and its associations were saved successfully,
-    /// even when no update was needed. If a child or link fails to save, the parent's
-    /// `after_save` is skipped. The hook can read the saved children and links.
+    /// Called after `before_save` and the write; not called when no column is written. An
+    /// association operation calls it for each child or join row it writes, and for the parent
+    /// only when it writes the parent (`RelationEdit::update`, belongsTo `select` and `clear`).
     ///
-    /// `model` is the row after the write or touch, or the current row if neither was needed.
-    /// `before` is the row before the save (`None` on insert). `Err` is returned to the caller and
-    /// rolls back the save's transaction (a savepoint inside one), children included, so nothing
-    /// is left. Called also when `unchecked`.
+    /// `model` is the row after the write. `before` is the row before the save (`None` on insert).
+    /// `Err` is returned to the caller and rolls back the save's transaction (a savepoint inside
+    /// one), so nothing is left; inside a `RelationEdit` it also makes `finish` roll the edit back.
+    /// Called also when `unchecked`.
     ///
     /// The hook always runs in a transaction, so see `Context::conn` before ignoring the error of a
     /// statement.
@@ -372,8 +376,9 @@ pub trait Repo: Send + Sync + 'static {
     /// Runs right after a delete, before the Registry observers. Does nothing by default.
     ///
     /// `model` is the row read before the delete (also for soft delete). `Err` is returned to the
-    /// caller and rolls back the delete's transaction (a savepoint inside one), dependent children
-    /// included, so nothing is left. Called also when `unchecked`.
+    /// caller and rolls back the delete's transaction (a savepoint inside one), so nothing is
+    /// left; after `begin_delete`, the changes to children and join rows are rolled back too.
+    /// Called also when `unchecked`.
     async fn after_delete(
         &self,
         _ctx: &Context,

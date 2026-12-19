@@ -6,12 +6,65 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+Saving a row no longer writes its associations. The application calls an explicit operation for
+each change to children, join rows or a belongsTo foreign key, and deletes a parent only after
+releasing the rows that refer to it. The nested saves of 0.2.0 are removed; see "Migrating from
+0.2.0" at the end of this section.
+
 ### Added
 
 - `RepoHandle::update(id, changes)` edits an existing row, with the same edit policy, validation
   and hooks as `save`. The key in the changes can be omitted or match the supplied key.
 - `Registry::associations`, `association`, `associations_between` and `incoming_associations`
   look up direct declarations by registered Repo name.
+- `Registry::metas_for_table` returns every registered entity on a physical table, as one table
+  can be served by several Repos.
+- Explicit association operations, each on the parent's current rows of one association:
+  - belongsTo: `select(target)` points the parent's foreign key at a target that can be selected
+    (`invalid_ref` otherwise), and `clear()` sets a nullable one to NULL (`required` otherwise).
+    Both write the parent like `RelationEdit::update`, and never write the target.
+  - hasOne: `current`, `insert`, `update`, `set` (update the current row or add one), `delete`
+    and `nullify`.
+  - hasMany: `insert`, `update`, `append` (`Child::Insert` and `Child::Update`, in order, returning
+    the keys), `delete`, `delete_all`, `nullify` and `reorder`. Children an operation does not name
+    are kept.
+  - Many-to-many: `attach`, `detach`, `sync`, `update_join` and `reorder`. They write join rows
+    only; the targets are kept. `sync` deletes the pairs of other targets and adds the missing
+    ones, keeping the attributes and order of the pairs it keeps.
+
+  Children and join rows are read and written through their own Repo, with its Policy, column
+  permissions, validation, hooks and observers. cakedome sets the child's foreign key and the
+  join row's two keys from the parent (`ManagedColumn` if the caller sets them); a child of another
+  parent is `NotFound`. `nullify` keeps the child and sets its foreign key to NULL through the
+  child Repo; a foreign key that is not nullable is `required` under the association name, and the
+  child is not deleted instead. `delete_all`, `sync` and `reorder` run only when every row of the
+  parent is visible through the Repos' scope and `before_find` (`Forbidden` otherwise, without
+  telling which). `reorder` takes every row exactly once (`duplicate`, `not_found`, `incomplete`)
+  and numbers the order column from 1, writing only the rows whose number changes; a Repo without
+  an order column is a `Db` error. A row that a hook of an earlier row moved out of the
+  association is a `Db` error. `attach` does not count a pair hidden by the join Repo's scope or
+  `before_find`, so it adds a second pair for that target unless a unique index on the parent and
+  target columns refuses it.
+- `RepoHandle::edit_relations(id, expected)` checks the parent's Edit policy, locks it with
+  `SELECT … FOR UPDATE`, checks `modified` once (`Conflict`), and returns a `RelationEdit` for
+  several operations in one transaction: `has_many`, `has_one`, `belongs_to`, `belongs_to_many`
+  and `update` for the parent's own columns. `RelationEdit::finish` advances the parent's
+  `modified` once if only its children or links changed, and commits; if any operation failed, or
+  the edit is dropped without `finish`, everything is rolled back. `insert_relations(am)` inserts
+  a new parent and returns an edit that adds its first children and links without Edit on it.
+- `RepoHandle::belongs_to`, `has_one`, `has_many` and `belongs_to_many(association, parent_id)`
+  run each operation in its own edit, with `if_unmodified` for optimistic locking.
+- `RepoHandle::begin_delete(id)` checks the parent's Delete policy (Edit is not needed), locks it,
+  runs `before_delete` once and returns a `RelationDelete`. It offers only operations that release
+  the rows referring to the parent: `has_many(..)` (`delete`, `delete_all`, `nullify`),
+  `has_one(..)` (`delete`, `nullify`) and `belongs_to_many(..).detach_all()`, which deletes every
+  join row of the parent, also those whose target is soft-deleted or missing.
+  `RelationDelete::finish` checks the references again and deletes the parent. A failure, or
+  dropping the deletion without `finish`, rolls back the changes to the children too.
+- `RepoError::Restricted(association)`: a row of the association still refers to the row to
+  delete.
+- The message key `incomplete` ("Every row must be given exactly once"), for a `reorder` that
+  leaves a row out.
 
 - `Registry::verify_keys`: checks on a connection that every string key column (a string primary
   key, and the string columns of associations) compares and stores values exactly as Rust does,
@@ -41,8 +94,6 @@ All notable changes to this project are documented in this file. The format is b
   like `KeyKind`. Include a wildcard arm when matching it.
 - **Breaking**. `Registry::add` panics for a `String` primary key with the column type `Text`.
   Declare its length with `String(StringLen::N(n))`.
-- Rows inside an association no longer take a new string primary key from JSON (`read_only`),
-  also when the column is not named `id`. Use `Repo::new_key`.
 - Typed saves reject empty string keys with `required` and oversized ones with `max_length`
   before checking references. A nullable foreign key may still be `None`. The same checks run
   just before writing, since MySQL and PostgreSQL can silently truncate trailing spaces.
@@ -60,8 +111,91 @@ All notable changes to this project are documented in this file. The format is b
   `ctx.conn()` separately.
 - Single saves and deletes now read and write in one transaction, so on SQLite they can fail with
   `database is locked` when another connection writes at the same time. Try them again.
-- `SaveStrategy::Replace` removes the missing children first, so it fails while a kept child still
-  refers to a removed one by a foreign key. Clear the reference in an earlier save.
+- **Breaking**. `RepoHandle::delete` and `purge` never change children or join rows. While a row
+  of a registered hasMany, hasOne or many-to-many still refers to the row, they return
+  `RepoError::Restricted` with the association name and delete nothing. A soft delete counts the
+  rows that are not soft-deleted, deactivated `Activatable` rows included; a hard delete and
+  `purge` count soft-deleted rows too. Declarations that share the parent column, the child or
+  join table and its foreign key are checked once, under the first registered name. Neither
+  `filter`, `finder` nor any Policy narrows the check. The row is read with `SELECT … FOR UPDATE`
+  first, so a child that an edit running at the same time adds is seen. In 0.2.0 `delete` deleted
+  the children and join rows of `dependent` associations and left the others. To migrate, release
+  them with `begin_delete`.
+- **Breaking**. `Association::delete_dependents` is replaced by `check_parent_delete`, which returns
+  `Restricted` while a row refers to the parent. The default finds no reference.
+- **Breaking**. `Patching::patch` converts one row. An association name in `data` is an `unknown`
+  field error, and a body with `associated` is a `BadRequest`. Save the associations with the
+  operations above.
+- **Breaking**. A hasMany, hasOne or many-to-many declaration with a `filter` or a `finder` is
+  read-only: every association operation through it returns a `Db` error before writing. Write
+  through a declaration without them. `sort` and `label` do not restrict writes.
+- **Breaking**. The relation schemas have no `save`. A hasMany has no `reorderable`, and its child
+  schema leaves out the order column, which `reorder` sets.
+- Reads of target rows that decide an association (whether a target exists, is visible or
+  matches the association's condition, as in `layer::selectable`, the belongsTo reference check of
+  a save and the targets of `select`, `attach` and `sync`) take a shared lock as strong as the
+  database's own foreign key check: `FOR KEY SHARE` on PostgreSQL, which does not hold up updates
+  of the target's non-key columns, and `FOR SHARE` on MySQL.
+
+### Removed
+
+- `RepoHandle::save_with` with `SaveWith` and `Nested`: the nested saves of children, join rows
+  and belongsTo targets with a row.
+- `RepoHandle::link`, `unlink`, `replace` and `replace_links`, and the `Linkable` trait.
+- `.save()` and `.save(strategy)` on declarations, `SaveStrategy` (also from `prelude` and
+  `registry`) and `RelationInfo::save`.
+- `dependent` and `cascade_callbacks` on declarations, `RelationInfo::dependent` and
+  `RelationInfo::cascade_callbacks`, and `Association::dependent` and `cascade_callbacks`.
+- `Association::read_input`, with `RelationInput`, `NestedScope`, `PreparedChildren`,
+  `PreparedParent`, `PrepareFn`, `PrepareFuture`, `PrepareParentFn`, `PrepareParentFuture`,
+  `prepare_fn` and `prepare_parent_fn`.
+- `Patching::patch_with` and `patch::PatchOptions`, with the nested rows of `patch` and the
+  body's `associated`.
+
+Migrating from 0.2.0:
+
+- `save_with(..).replace(ITEMS, rows)`: name what happens to each child. A child left out is no
+  longer deleted unless you delete it.
+
+  ```rust
+  // 0.2.0
+  orders.save_with(order.into_active_model()).replace(OrdersRepo::ITEMS, rows).save().await?;
+
+  // now
+  let mut edit = orders.edit_relations(order.id, Some(order.modified)).await?;
+  let mut items = edit.has_many(OrdersRepo::ITEMS);
+  items.delete(dropped_id).await?;
+  let ids = items
+      .append(vec![Child::Update(kept_id, changes), Child::Insert(new_item)])
+      .await?;
+  items.reorder(ids).await?;
+  let order = edit.finish().await?;
+  ```
+
+- `replace_links`: use `sync`. It keeps the attributes and order of the pairs it keeps; set them
+  with `update_join` and `reorder`.
+
+  ```rust
+  // 0.2.0
+  orders.replace_links(OrdersRepo::TAGS, &order, vec![5, 8]).await?;
+
+  // now
+  orders.belongs_to_many(OrdersRepo::TAGS, order.id).sync(vec![5, 8]).await?;
+  ```
+
+- `dependent(true)`: remove it from the declaration and release the rows before the parent is
+  deleted.
+
+  ```rust
+  // 0.2.0, with ITEMS and TAGS declared `.dependent(true)`
+  orders.delete(order.id).await?;
+
+  // now
+  let mut deletion = orders.begin_delete(order.id).await?;
+  deletion.has_many(OrdersRepo::ITEMS).delete_all().await?;
+  deletion.belongs_to_many(OrdersRepo::TAGS).detach_all().await?;
+  deletion.finish().await?;
+  ```
 
 ## [0.2.0] - 2026-12-13
 

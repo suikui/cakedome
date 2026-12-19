@@ -8,13 +8,13 @@ use std::any::Any;
 use cakedome::DefaultRepo;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, ManyToManyOf,
-    RelationInfo, RelationKind,
+    RelationInfo, RelationKind, SortOrder,
 };
 use cakedome::defaults::DynamicDefault;
 use cakedome::messages::Messages;
 use cakedome::meta::FieldKind;
 use cakedome::policy::{BasicIdentity, PermissionSet};
-use cakedome::registry::Registry;
+use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::RepoError;
 use cakedome::{Context, layer};
 use sea_orm::prelude::async_trait::async_trait;
@@ -189,12 +189,52 @@ mod account_groups {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod comments {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "comments")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        pub post_id: Option<i64>,
+        pub account_id: i64,
+        #[sea_orm(column_type = "String(StringLen::N(50))")]
+        pub body: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod post_groups {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "post_groups")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        pub post_id: i64,
+        pub group_id: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 type Lines = DefaultRepo<lines::Entity>;
 type Products = DefaultRepo<products::Entity>;
 type Accounts = DefaultRepo<accounts::Entity>;
 type Posts = DefaultRepo<posts::Entity>;
 type Groups = DefaultRepo<groups::Entity>;
 type AccountGroups = DefaultRepo<account_groups::Entity>;
+type Comments = DefaultRepo<comments::Entity>;
+type PostGroups = DefaultRepo<post_groups::Entity>;
 
 #[test]
 fn text_columns_keep_their_field_kind() {
@@ -257,6 +297,75 @@ fn association_lookup_preserves_names_direction_and_registration_order() {
     );
     assert_eq!(r.associations_between("accounts", "products").count(), 0);
     assert_eq!(r.incoming_associations("missing").count(), 0);
+}
+
+// ---- several declarations on the same rows ----
+
+const COMMENTS: HasManyOf<Posts, Comments> = HasManyOf::new("comments", comments::Column::PostId);
+const POST_GROUPS: ManyToManyOf<Posts, PostGroups, Groups> = ManyToManyOf::new(
+    "groups",
+    post_groups::Column::PostId,
+    post_groups::Column::GroupId,
+);
+
+fn some_comments() -> Condition {
+    Condition::all().add(comments::Column::AccountId.eq(1))
+}
+
+fn managed(
+    posts: impl FnOnce(RepoConfig<'_, posts::Entity>),
+    accounts: impl FnOnce(RepoConfig<'_, accounts::Entity>),
+) -> Registry {
+    let mut r = common::registry();
+    accounts(r.add(Accounts::new()));
+    r.add(Comments::new());
+    r.add(Groups::new());
+    r.add(PostGroups::new());
+    posts(r.add(Posts::new()));
+    r
+}
+
+fn info_of(r: &Registry, name: &str) -> RelationInfo {
+    r.association("posts", name).unwrap().info()
+}
+
+#[test]
+fn several_declarations_on_the_same_rows_are_accepted_and_report_their_filter() {
+    const SOME: HasManyOf<Posts, Comments> =
+        HasManyOf::new("some_comments", comments::Column::PostId).filter(some_comments);
+    const SORTED: HasManyOf<Posts, Comments> =
+        HasManyOf::new("sorted_comments", comments::Column::PostId)
+            .sort(&[(comments::Column::Id, SortOrder::Desc)]);
+    const LATEST: HasOneOf<Posts, Comments> = HasOneOf::new("latest", comments::Column::PostId);
+    const MORE_GROUPS: ManyToManyOf<Posts, PostGroups, Groups> = ManyToManyOf::new(
+        "more_groups",
+        post_groups::Column::PostId,
+        post_groups::Column::GroupId,
+    );
+    let r = managed(
+        |c| {
+            c.association(AUTHOR)
+                .association(COMMENTS)
+                .association(SOME)
+                .association(SORTED)
+                .association(LATEST)
+                .association(POST_GROUPS)
+                .association(MORE_GROUPS);
+        },
+        |_| {},
+    );
+    r.verify();
+
+    let flags = |name| {
+        let info = info_of(&r, name);
+        (info.filtered, info.finder)
+    };
+    assert_eq!(flags("comments"), (false, false));
+    assert_eq!(flags("some_comments"), (true, false));
+    assert_eq!(flags("sorted_comments"), (false, false));
+    assert_eq!(flags("latest"), (false, false));
+    assert_eq!(flags("groups"), (false, false));
+    assert_eq!(flags("more_groups"), (false, false));
 }
 
 #[test]
@@ -642,12 +751,9 @@ impl Association for Ghost {
             binding_key: None,
             target_binding_key: None,
             label: None,
-            save: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),
-            dependent: false,
-            cascade_callbacks: true,
         }
     }
 

@@ -188,7 +188,6 @@ async fn prelude_is_enough_to_write_register_and_use_repos() {
 fn prelude_names_the_other_declarations() {
     const ORDERS: HasManyOf<Customers, OrdersRepo> =
         HasManyOf::new("orders", orders::Column::CustomerId)
-            .save(SaveStrategy::Replace)
             .sort(&[(orders::Column::Id, SortOrder::Desc)]);
     let _ = HasOneOf::<Customers, OrdersRepo>::new("order", orders::Column::CustomerId);
     let _ = std::any::type_name::<ManyToManyOf<Customers, OrdersRepo, Customers>>();

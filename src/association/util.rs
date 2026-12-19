@@ -19,7 +19,7 @@ use crate::meta::column_named;
 use crate::policy::{Action, resolve};
 use crate::repo::{Repo, RepoError, RepoHandle, typed_decl_of};
 
-use super::{Association, RelationCondition};
+use super::Association;
 
 pub(crate) type ModelOf<R> = <<R as Repo>::Entity as EntityTrait>::Model;
 pub(crate) type ColumnOf<R> = <<R as Repo>::Entity as EntityTrait>::Column;
@@ -63,18 +63,11 @@ pub fn row_key<R: GuardedRepo>(model: &ModelOf<R>) -> Option<Key<R>> {
     key_value(model, primary_column::<R>())
 }
 
-pub(crate) async fn owner_value<S: GuardedRepo>(
-    ctx: &Context,
-    owner: Key<S>,
-    column: ColumnOf<S>,
-) -> Result<Option<RowId>, RepoError> {
-    let Some(parent) = <S::Entity as EntityTrait>::find_by_id(owner)
-        .one(ctx.repo_conn().await?.db())
-        .await?
-    else {
-        return Ok(None);
-    };
-    Ok(row_id_of(&parent, column))
+// Found just before a row is written: a hook of an earlier row moved it out of the association.
+pub(crate) fn left_the_association(repo: &str, name: &str) -> RepoError {
+    RepoError::Db(DbErr::Custom(format!(
+        "{repo}: association {name}: a row left the association before it was written"
+    )))
 }
 
 pub(crate) fn handle_of<R: GuardedRepo>(ctx: &Context, unchecked: bool) -> RepoHandle<'_, R> {
@@ -214,23 +207,6 @@ pub(crate) fn require_parent(
         );
     }
     parent_id
-}
-
-pub(crate) async fn current_children<R: GuardedRepo>(
-    ctx: &Context,
-    unchecked: bool,
-    column: ColumnOf<R>,
-    parent_value: &RowId,
-    filter: &RelationCondition,
-) -> Result<Vec<ModelOf<R>>, RepoError> {
-    let mut find = handle_of::<R>(ctx, unchecked)
-        .find()
-        .for_association()
-        .filter(column.eq(Value::from(parent_value)));
-    if let Some(condition) = filter.condition(ctx).await? {
-        find = find.filter(condition);
-    }
-    find.all().await
 }
 
 pub(crate) fn strip_same_values<R: GuardedRepo>(
