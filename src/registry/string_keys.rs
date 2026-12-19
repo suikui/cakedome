@@ -1,5 +1,7 @@
 //! The string columns used as keys, and the checks of `Registry::verify_keys` on them.
 
+mod mysql;
+mod postgres;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
@@ -14,6 +16,7 @@ use super::{Entry, Registry};
 use crate::association::AssociationType;
 use crate::key::KeyKind;
 use crate::meta::FieldKind;
+use postgres::PgCollation;
 
 /// A string key column that the DB does not compare or store as Rust does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,8 +187,8 @@ impl StringKeys {
         let mut checked: Vec<Result<Option<PgCollation>, String>> = Vec::new();
         for column in &self.columns {
             checked.push(match db.get_database_backend() {
-                DbBackend::MySql => check_mysql(db, column).await?.map(|()| None),
-                DbBackend::Postgres => check_postgres(db, column).await?.map(Some),
+                DbBackend::MySql => mysql::check(db, column).await?.map(|()| None),
+                DbBackend::Postgres => postgres::check(db, column).await?.map(Some),
                 #[cfg(feature = "sqlite")]
                 DbBackend::Sqlite => sqlite::check(db, column).await?.map(|()| None),
                 #[cfg(not(feature = "sqlite"))]
@@ -250,92 +253,4 @@ async fn query_one(
         values,
     ))
     .await
-}
-
-/// The only utf8mb4 collation of MySQL that compares code points and does not pad with spaces.
-const MYSQL_COLLATION: &str = "utf8mb4_0900_bin";
-
-async fn check_mysql(db: &DatabaseConnection, column: &KeyColumn) -> Checked<()> {
-    let sql = "SELECT CAST(DATA_TYPE AS CHAR), CAST(COLLATION_NAME AS CHAR), \
-               CAST(CHARACTER_MAXIMUM_LENGTH AS SIGNED) FROM information_schema.COLUMNS \
-               WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? AND COLUMN_NAME = ?";
-    let values = vec![
-        column.schema.clone().into(),
-        column.table.into(),
-        column.name.into(),
-    ];
-    let Some(row) = query_one(db, sql, values).await? else {
-        return not_found();
-    };
-    let data_type: String = row.try_get_by_index(0)?;
-    if data_type != "varchar" {
-        return Ok(Err(format!(
-            "type {data_type} (use VARCHAR with COLLATE {MYSQL_COLLATION})"
-        )));
-    }
-    let collation: String = row.try_get_by_index(1)?;
-    if collation != MYSQL_COLLATION {
-        return Ok(Err(format!(
-            "collation {collation} (use COLLATE {MYSQL_COLLATION})"
-        )));
-    }
-    Ok(column
-        .length_problem(row.try_get_by_index(2)?)
-        .map_or(Ok(()), Err))
-}
-
-struct PgCollation {
-    oid: i64,
-    name: String,
-}
-
-impl PgCollation {
-    const DEFAULT_OID: i64 = 100;
-
-    fn comparable_with(&self, other: &Self) -> bool {
-        self.oid == other.oid || [self.oid, other.oid].contains(&Self::DEFAULT_OID)
-    }
-}
-
-async fn check_postgres(db: &DatabaseConnection, column: &KeyColumn) -> Checked<PgCollation> {
-    let sql = "SELECT current_setting('server_encoding'), t.typname::text, a.atttypmod, \
-               a.attcollation::int8, c.collname::text, c.collisdeterministic \
-               FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
-               LEFT JOIN pg_collation c ON c.oid = a.attcollation \
-               WHERE a.attrelid = to_regclass(CASE WHEN $1::text IS NULL \
-               THEN format('%I', $2::text) ELSE format('%I.%I', $1::text, $2::text) END) \
-               AND a.attname = $3 AND NOT a.attisdropped";
-    let values = vec![
-        column.schema.clone().into(),
-        column.table.into(),
-        column.name.into(),
-    ];
-    let Some(row) = query_one(db, sql, values).await? else {
-        return not_found();
-    };
-    let encoding: String = row.try_get_by_index(0)?;
-    if encoding != "UTF8" {
-        return Ok(Err(format!("database encoding {encoding} (use UTF8)")));
-    }
-    let type_name: String = row.try_get_by_index(1)?;
-    if !["varchar", "text"].contains(&type_name.as_str()) {
-        return Ok(Err(format!("type {type_name} (use varchar or text)")));
-    }
-    let collation = PgCollation {
-        oid: row.try_get_by_index(3)?,
-        name: row.try_get_by_index(4)?,
-    };
-    let deterministic: bool = row.try_get_by_index(5)?;
-    if !deterministic {
-        return Ok(Err(format!(
-            "collation {} is not deterministic (use a deterministic one)",
-            collation.name
-        )));
-    }
-    // The modifier of varchar(n) is n + 4, and -1 without a length.
-    let modifier: i32 = row.try_get_by_index(2)?;
-    let problem = (modifier > 4)
-        .then(|| column.length_problem(i64::from(modifier) - 4))
-        .flatten();
-    Ok(problem.map_or(Ok(collation), Err))
 }
