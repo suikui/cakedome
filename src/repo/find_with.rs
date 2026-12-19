@@ -1,7 +1,7 @@
 //! `FindWith`, a `Find` with associations contained and aggregates added: `all` reads the rows, then
 //! loads and attaches the rest.
 
-use crate::repo::GuardedRepo;
+use crate::repo::Repo;
 use std::any::TypeId;
 use std::sync::Arc;
 
@@ -12,11 +12,11 @@ use super::contain::{Containable, ErasedContain, Slot, load_all, validate_all};
 use super::contain_by_name::default_contains;
 use super::{Find, Loaded, RepoEntity, RepoError};
 use crate::association::Association;
-use crate::association::{Arity, HasManyOf, HasOf, Loadable, handle_of, registered};
+use crate::association::{Arity, HasManyOf, HasOf, Loadable, registered};
 use crate::key::RowKey;
 
 /// A `Find` with associations contained; `all` reads the rows and the associations.
-pub struct FindWith<'c, R: GuardedRepo> {
+pub struct FindWith<'c, R: Repo> {
     pub(super) find: Find<'c, R>,
     contains: Vec<Arc<dyn ErasedContain<R>>>,
     defaults: bool,
@@ -25,7 +25,7 @@ pub struct FindWith<'c, R: GuardedRepo> {
 
 impl<'c, R, E> FindWith<'c, R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     pub(super) fn new(find: Find<'c, R>) -> Self {
@@ -37,9 +37,8 @@ where
         }
     }
 
-    /// Adds the associations of `default_contain`, silently dropping levels the caller cannot view
-    /// (not dropped when `unchecked`). `all` fails with `RepoError::Db` if a name is also contained
-    /// explicitly.
+    /// Adds the associations of `default_contain`, silently dropping levels the caller cannot view.
+    /// `all` fails with `RepoError::Db` if a name is also contained explicitly.
     pub fn contain_default(mut self) -> Self {
         self.defaults = true;
         self
@@ -74,19 +73,16 @@ where
     }
 
     /// Same as `Find::with_count`.
-    pub fn with_count<T: GuardedRepo, K: RowKey>(self, association: HasManyOf<R, T, K>) -> Self {
+    pub fn with_count<T: Repo, K: RowKey>(self, association: HasManyOf<R, T, K>) -> Self {
         self.aggregate(association, true)
     }
 
     /// Same as `Find::with_exists`.
-    pub fn with_exists<T: GuardedRepo, K: RowKey, C: Arity>(
-        self,
-        association: HasOf<R, T, K, C>,
-    ) -> Self {
+    pub fn with_exists<T: Repo, K: RowKey, C: Arity>(self, association: HasOf<R, T, K, C>) -> Self {
         self.aggregate(association, false)
     }
 
-    fn aggregate<T: GuardedRepo, K: RowKey, C: Arity>(
+    fn aggregate<T: Repo, K: RowKey, C: Arity>(
         mut self,
         association: HasOf<R, T, K, C>,
         count: bool,
@@ -164,17 +160,16 @@ where
     /// the aggregates of `with_count` and `with_exists`.
     pub async fn all(self) -> Result<Vec<Loaded<E::Model>>, RepoError> {
         let ctx = self.find.ctx;
-        let unchecked = self.find.unchecked;
         let mut contains = self.contains;
         if self.defaults {
-            contains.extend(default_contains::<R>(ctx, unchecked).await?);
+            contains.extend(default_contains::<R>(ctx).await?);
         }
         validate_all(&contains)?;
         let rows = self.find.all().await?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let handle = handle_of::<R>(ctx, unchecked);
+        let handle = ctx.repo::<R>();
         let mut rows = load_all(
             &handle,
             &contains,
@@ -182,7 +177,7 @@ where
         )
         .await?;
         for aggregate in &self.aggregates {
-            let counts = aggregate.aggregate.counts(ctx, unchecked, &rows).await?;
+            let counts = aggregate.aggregate.counts(ctx, &rows).await?;
             for (row, count) in rows.iter_mut().zip(counts) {
                 let key = (aggregate.name, aggregate.declaration);
                 if aggregate.count {

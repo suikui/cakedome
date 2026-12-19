@@ -1,7 +1,6 @@
 //! Helpers shared by typed loading and by the hasMany and many-to-many writers.
 
 use crate::messages::{Messages, params};
-use crate::repo::GuardedRepo;
 use std::collections::HashMap;
 
 use sea_orm::Value;
@@ -17,7 +16,7 @@ use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::meta::column_named;
 use crate::policy::{Action, resolve};
-use crate::repo::{Repo, RepoError, RepoHandle, typed_decl_of};
+use crate::repo::{Repo, RepoError, typed_decl_of};
 
 use super::Association;
 
@@ -25,7 +24,7 @@ pub(crate) type ModelOf<R> = <<R as Repo>::Entity as EntityTrait>::Model;
 pub(crate) type ColumnOf<R> = <<R as Repo>::Entity as EntityTrait>::Column;
 
 /// Returns the primary key column of `R`.
-pub fn primary_column<R: GuardedRepo>() -> ColumnOf<R> {
+pub fn primary_column<R: Repo>() -> ColumnOf<R> {
     <<R::Entity as EntityTrait>::PrimaryKey as Iterable>::iter()
         .next()
         .expect("the entity has a primary key")
@@ -59,7 +58,7 @@ pub(crate) fn row_id_of_value(value: Value) -> Option<RowId> {
 }
 
 /// Returns the primary key of `model`.
-pub fn row_key<R: GuardedRepo>(model: &ModelOf<R>) -> Option<Key<R>> {
+pub fn row_key<R: Repo>(model: &ModelOf<R>) -> Option<Key<R>> {
     key_value(model, primary_column::<R>())
 }
 
@@ -70,22 +69,12 @@ pub(crate) fn left_the_association(repo: &str, name: &str) -> RepoError {
     )))
 }
 
-pub(crate) fn handle_of<R: GuardedRepo>(ctx: &Context, unchecked: bool) -> RepoHandle<'_, R> {
-    let handle = ctx.repo::<R>();
-    if unchecked {
-        handle.unchecked()
-    } else {
-        handle
-    }
-}
-
 /// Reads the rows of `R` with `column IN ids AND condition` in one query, in `orders` order.
 ///
-/// `R`'s `can(View)`, scope and soft delete apply unless `unchecked`. Reads nothing for empty
-/// `ids`. The caller supplies the complete order; no default order is added.
-pub async fn read_in<R: GuardedRepo, K: RowKey>(
+/// `R`'s `can(View)`, `row_access` and soft delete apply. Reads nothing for empty `ids`. The
+/// caller supplies the complete order; no default order is added.
+pub async fn read_in<R: Repo, K: RowKey>(
     ctx: &Context,
-    unchecked: bool,
     column: ColumnOf<R>,
     ids: &[K],
     condition: Option<Condition>,
@@ -94,7 +83,8 @@ pub async fn read_in<R: GuardedRepo, K: RowKey>(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut find = handle_of::<R>(ctx, unchecked)
+    let mut find = ctx
+        .repo::<R>()
         .find()
         .for_association()
         .filter(column.is_in(ids.iter().cloned()));
@@ -129,33 +119,14 @@ pub(crate) fn link_order<P: RowKey, T: RowKey>(
 }
 
 /// Builds the subquery `SELECT column FROM target WHERE condition` without running it.
-/// The target Repo's `find()` adds its scope and soft delete (`for_association`).
-pub async fn target_subquery<T: GuardedRepo>(
+/// The target Repo's `find()` adds its `row_access` and soft delete (`for_association`).
+pub async fn target_subquery<T: Repo>(
     ctx: &Context,
-    column: &str,
-    condition: Condition,
-) -> Result<SelectStatement, RepoError> {
-    target_subquery_of::<T>(ctx, false, column, condition).await
-}
-
-/// Same as `target_subquery`, but reads the target `unchecked`: the Policy checks and the scope
-/// are skipped, while soft delete and `before_find` still apply.
-pub async fn target_subquery_unchecked<T: GuardedRepo>(
-    ctx: &Context,
-    column: &str,
-    condition: Condition,
-) -> Result<SelectStatement, RepoError> {
-    target_subquery_of::<T>(ctx, true, column, condition).await
-}
-
-pub(super) async fn target_subquery_of<T: GuardedRepo>(
-    ctx: &Context,
-    unchecked: bool,
     column: &str,
     condition: Condition,
 ) -> Result<SelectStatement, RepoError> {
     let column = own_column::<T>(column)?;
-    handle_of::<T>(ctx, unchecked)
+    ctx.repo::<T>()
         .find()
         .for_association()
         .filter(condition)
@@ -163,7 +134,7 @@ pub(super) async fn target_subquery_of<T: GuardedRepo>(
         .await
 }
 
-pub(crate) fn own_column<R: GuardedRepo>(name: &str) -> Result<ColumnOf<R>, DbErr> {
+pub(crate) fn own_column<R: Repo>(name: &str) -> Result<ColumnOf<R>, DbErr> {
     column_named::<R::Entity>(name).ok_or_else(|| {
         DbErr::Custom(format!(
             "{}: column {name} does not exist",
@@ -172,19 +143,9 @@ pub(crate) fn own_column<R: GuardedRepo>(name: &str) -> Result<ColumnOf<R>, DbEr
     })
 }
 
-pub(crate) async fn can_view<R: GuardedRepo>(ctx: &Context) -> Result<bool, RepoError> {
+pub(crate) async fn can_view<R: Repo>(ctx: &Context) -> Result<bool, RepoError> {
     match ctx.registry().repo::<R>() {
         Some(repo) => resolve::can(ctx, &*repo, Action::View).await,
-        None => Ok(false),
-    }
-}
-
-pub(crate) async fn can_contain<S: GuardedRepo>(
-    ctx: &Context,
-    name: &str,
-) -> Result<bool, RepoError> {
-    match ctx.registry().repo::<S>() {
-        Some(repo) => resolve::can_contain(ctx, &*repo, name).await,
         None => Ok(false),
     }
 }
@@ -209,7 +170,7 @@ pub(crate) fn require_parent(
     parent_id
 }
 
-pub(crate) fn strip_same_values<R: GuardedRepo>(
+pub(crate) fn strip_same_values<R: Repo>(
     am: &mut <R::Entity as EntityTrait>::ActiveModel,
     now: &ModelOf<R>,
 ) -> bool {
@@ -230,9 +191,6 @@ pub(crate) fn strip_same_values<R: GuardedRepo>(
 
 /// Reads a JSON value as the target primary key of the association `relation` of `S`.
 /// `None` if the association is not typed or the value cannot be read.
-pub fn target_id_from_json<S: GuardedRepo>(
-    relation: &dyn Association,
-    value: &Json,
-) -> Option<RowId> {
+pub fn target_id_from_json<S: Repo>(relation: &dyn Association, value: &Json) -> Option<RowId> {
     typed_decl_of::<S>(relation)?.target_id_from_json(value)
 }

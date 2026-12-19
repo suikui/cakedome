@@ -3,7 +3,7 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::policy::Action;
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
@@ -14,7 +14,9 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past, raw_customer};
+use crate::support::{
+    Log, context, db, identity, insert_customer, insert_tag, past, raw_customer, system_context,
+};
 
 type Customers = DefaultRepo<customers::Entity>;
 type Tags = DefaultRepo<master_tags::Entity>;
@@ -33,9 +35,6 @@ impl Repo for OrdersRepo {
         e.conventions().association(Self::ITEMS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 /// Sees only names starting with `a`, and logs the delete hooks.
 struct ScopedCustomers {
@@ -63,16 +62,11 @@ impl Repo for ScopedCustomers {
         self.log.push(format!("after_delete {}", model.name));
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for ScopedCustomers {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customers::Column::Name.starts_with("a")))
     }
 }
-
-impl EntityPolicy for ScopedCustomers {}
 
 fn scoped_registry(log: &Log) -> Registry {
     let mut r = registry();
@@ -155,7 +149,7 @@ async fn purge_removes_a_master_row_that_delete_refuses() {
 }
 
 #[tokio::test]
-async fn purge_needs_delete_permission_applies_the_scope_and_runs_delete_hooks() {
+async fn purge_needs_delete_permission_applies_row_access_and_runs_delete_hooks() {
     let db = db().await;
     let inside = insert_customer(&db, "a_in", true).await;
     let outside = insert_customer(&db, "b_out", true).await;
@@ -190,17 +184,23 @@ async fn purge_needs_delete_permission_applies_the_scope_and_runs_delete_hooks()
 }
 
 #[tokio::test]
-async fn unchecked_purge_skips_the_policy() {
+async fn the_system_purges_with_the_default_permissions_but_only_within_row_access() {
     let db = db().await;
-    let c = insert_customer(&db, "b_out", true).await;
+    let inside = insert_customer(&db, "a_in", true).await;
+    let outside = insert_customer(&db, "b_out", true).await;
     let log = Log::default();
-    let ctx = context(&db, identity(&[]), scoped_registry(&log));
+    let ctx = system_context(&db, scoped_registry(&log));
 
-    let hidden = ctx.repo::<ScopedCustomers>().unchecked().purge(c.id).await;
+    let hidden = ctx.repo::<ScopedCustomers>().purge(outside.id).await;
+    ctx.repo::<ScopedCustomers>()
+        .purge(inside.id)
+        .await
+        .unwrap();
 
-    // Unchecked skips `can` and the scope, so the row outside the scope is purged.
-    assert!(hidden.is_ok(), "{hidden:?}");
-    assert_eq!(raw_customer(&db, c.id).await, None);
+    assert!(matches!(hidden, Err(RepoError::NotFound)), "{hidden:?}");
+    assert_eq!(log.take(), ["before_delete a_in", "after_delete a_in"]);
+    assert_eq!(raw_customer(&db, inside.id).await, None);
+    assert!(raw_customer(&db, outside.id).await.is_some());
 }
 
 #[tokio::test]

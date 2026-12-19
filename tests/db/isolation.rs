@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{FindOptions, FindQuery, Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
@@ -54,9 +53,6 @@ impl Repo for ItemsRepo {
     }
 }
 
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
-
 fn not_done() -> Condition {
     Condition::all().add(order_items::Column::Name.ne("done"))
 }
@@ -75,9 +71,6 @@ impl Repo for OrdersRepo {
         e.conventions().association(Self::PENDING)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
     let db = db().await;

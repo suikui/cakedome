@@ -1,4 +1,4 @@
-//! Per-column access (`ColumnAccess`, returned by `TablePolicy::columns`).
+//! Per-column access (`ColumnAccess`, returned by `Repo::column_access`).
 //!
 //! Columns are held by name so the value can be carried across `.await` without requiring
 //! `Entity::Column` to be `Send + Sync`.
@@ -28,7 +28,7 @@ impl Default for Rule {
 }
 
 /// The columns the viewer can read and write (table level) and the conditions that hide a column
-/// per row. Returned in one call by `TablePolicy::columns`.
+/// per row. Returned in one call by `Repo::column_access`.
 ///
 /// Unrestricted columns are readable and writable. Start from `all()` and add restrictions:
 ///

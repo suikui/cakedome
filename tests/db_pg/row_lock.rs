@@ -8,7 +8,6 @@ use std::time::Duration;
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
 use cakedome::marshal::WriteMode;
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::RepoConfig;
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
@@ -17,11 +16,8 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 use crate::backend::db;
 use crate::common::registry;
-use crate::entities::{
-    customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
-};
-use crate::relation_edit::{codes, insert_order, item};
-use crate::relation_order::{insert_item, named, seqs_of, unique_seq_db};
+use crate::entities::{customer_notes, customers, master_tags, orders, setting_order_tags};
+use crate::relation_edit::insert_order;
 use crate::support::{context, identity, insert_customer, insert_tag, raw_customer};
 
 type Customers = DefaultRepo<customers::Entity>;
@@ -145,9 +141,6 @@ impl Repo for Racing {
     }
 }
 
-impl TablePolicy for Racing {}
-impl EntityPolicy for Racing {}
-
 /// Runs two `save_if` calls on the same row at once, outside any transaction.
 async fn race(
     db: &sea_orm::DatabaseConnection,
@@ -186,7 +179,7 @@ async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
     }
 }
 
-// ---- association edits ----
+// ---- association operations ----
 
 type Notes = DefaultRepo<customer_notes::Entity>;
 
@@ -204,9 +197,6 @@ impl Repo for NotedCustomers {
         e.conventions().association(Self::NOTES)
     }
 }
-
-impl TablePolicy for NotedCustomers {}
-impl EntityPolicy for NotedCustomers {}
 
 const NOTED: &[&str] = &["entity.customers.*", "entity.customer_notes.*"];
 
@@ -236,204 +226,48 @@ async fn note_bodies(db: &sea_orm::DatabaseConnection) -> Vec<String> {
         .collect()
 }
 
-/// Runs a single-operation edit of `id` on another connection while `first` holds the parent.
-fn spawn_second_edit(
+/// Inserts a note of `id` on another connection while `first` holds the parent.
+fn spawn_second_insert(
     db: &sea_orm::DatabaseConnection,
     id: i64,
-    expected: Option<chrono::DateTime<chrono::Utc>>,
 ) -> tokio::task::JoinHandle<Result<(), RepoError>> {
     let racing = noted_context(db);
     tokio::spawn(async move {
-        let notes = racing.repo::<NotedCustomers>();
-        let notes = notes.has_many(NotedCustomers::NOTES, id);
-        let notes = match expected {
-            Some(expected) => notes.only_if(customers::Column::Modified.eq(expected)),
-            None => notes,
-        };
-        notes.insert(note("second")).await.map(drop)
+        racing
+            .repo::<NotedCustomers>()
+            .has_many(NotedCustomers::NOTES, id)
+            .insert(note("second"))
+            .await
+            .map(drop)
     })
 }
 
-/// The parent is read with `SELECT … FOR UPDATE`, so a second edit of it waits for the first to
-/// commit, then sees the new `modified` and gets `Conflict`.
+/// An operation reads the parent with `SELECT … FOR UPDATE`, so an operation on the same parent
+/// from another transaction waits for the first to commit, and neither writes the parent.
 #[tokio::test]
-async fn an_edit_racing_an_uncommitted_edit_waits_and_then_conflicts() {
+async fn operations_on_one_parent_run_one_after_the_other() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
 
     let first = ctx.begin().await.unwrap();
-    let mut edit = first
+    first
         .repo::<NotedCustomers>()
-        .edit_relations_if(row.id, customers::Column::Modified.eq(row.modified))
-        .await
-        .unwrap();
-    edit.has_many(NotedCustomers::NOTES)
+        .has_many(NotedCustomers::NOTES, row.id)
         .insert(note("first"))
         .await
         .unwrap();
-    edit.finish().await.unwrap();
-    let second = spawn_second_edit(&db, row.id, Some(row.modified));
+    let second = spawn_second_insert(&db, row.id);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !second.is_finished(),
-        "the second edit waits for the parent"
-    );
-    first.commit().await.unwrap();
-    let res = second.await.unwrap();
-
-    assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
-    assert_eq!(note_bodies(&db).await, ["first"]);
-}
-
-/// Without an expected `modified`, the second edit waits and then runs after the first.
-#[tokio::test]
-async fn edits_of_one_parent_without_a_lock_check_run_one_after_the_other() {
-    let db = db().await;
-    let row = insert_customer(&db, "row", true).await;
-    let ctx = noted_context(&db);
-
-    let first = ctx.begin().await.unwrap();
-    let mut edit = first
-        .repo::<NotedCustomers>()
-        .edit_relations(row.id)
-        .await
-        .unwrap();
-    edit.has_many(NotedCustomers::NOTES)
-        .insert(note("first"))
-        .await
-        .unwrap();
-    let touched = edit.finish().await.unwrap();
-    let second = spawn_second_edit(&db, row.id, None);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !second.is_finished(),
-        "the second edit waits for the parent"
+        "the second operation waits for the parent"
     );
     first.commit().await.unwrap();
     second.await.unwrap().unwrap();
 
     assert_eq!(note_bodies(&db).await, ["first", "second"]);
-    let stored = raw_customer(&db, row.id).await.unwrap();
-    assert!(stored.modified > touched.modified);
-}
-
-type Items = DefaultRepo<order_items::Entity>;
-
-struct ItemOrders;
-
-impl ItemOrders {
-    const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
-}
-
-impl Repo for ItemOrders {
-    type Entity = orders::Entity;
-
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.conventions().association(Self::ITEMS)
-    }
-}
-
-impl TablePolicy for ItemOrders {}
-impl EntityPolicy for ItemOrders {}
-
-fn item_context(db: &sea_orm::DatabaseConnection) -> Context {
-    let mut r = registry();
-    r.add(ItemOrders);
-    r.add(Items::new()).conventions();
-    r.verify();
-    context(
-        db,
-        identity(&["entity.orders.*", "entity.order_items.*"]),
-        r,
-    )
-}
-
-fn spawn_reorder(
-    db: &sea_orm::DatabaseConnection,
-    order_id: i64,
-    ids: Vec<i64>,
-) -> tokio::task::JoinHandle<Result<(), RepoError>> {
-    let racing = item_context(db);
-    tokio::spawn(async move {
-        racing
-            .repo::<ItemOrders>()
-            .has_many(ItemOrders::ITEMS, order_id)
-            .reorder(ids)
-            .await
-    })
-}
-
-/// A reorder sent while another edit of the parent adds a child waits for it, and then fails
-/// because the new child is left out.
-#[tokio::test]
-async fn a_reorder_racing_an_edit_that_adds_a_child_waits_and_then_needs_it() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", 1, true).await;
-    let b = insert_item(&db, order.id, "b", 2, true).await;
-    let ctx = item_context(&db);
-
-    let first = ctx.begin().await.unwrap();
-    let mut edit = first
-        .repo::<ItemOrders>()
-        .edit_relations(order.id)
-        .await
-        .unwrap();
-    edit.has_many(ItemOrders::ITEMS)
-        .insert(order_items::ActiveModel {
-            seq: Set(3),
-            ..item("c")
-        })
-        .await
-        .unwrap();
-    edit.finish().await.unwrap();
-    let second = spawn_reorder(&db, order.id, vec![b.id, a.id]);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!second.is_finished(), "the reorder waits for the parent");
-    first.commit().await.unwrap();
-
-    assert_eq!(
-        codes(second.await.unwrap()),
-        [("items".to_string(), "incomplete")]
-    );
-    assert_eq!(
-        seqs_of(&db, order.id).await,
-        named(&[("a", 1), ("b", 2), ("c", 3)])
-    );
-}
-
-/// Two reorders of one parent run one after the other, so the swaps of a unique position do not
-/// meet.
-#[tokio::test]
-async fn racing_reorders_run_one_after_the_other_past_a_unique_position() {
-    let db = unique_seq_db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", 1, true).await;
-    let b = insert_item(&db, order.id, "b", 2, true).await;
-    let c = insert_item(&db, order.id, "c", 3, true).await;
-    let ctx = item_context(&db);
-
-    let first = ctx.begin().await.unwrap();
-    first
-        .repo::<ItemOrders>()
-        .has_many(ItemOrders::ITEMS, order.id)
-        .reorder(vec![c.id, b.id, a.id])
-        .await
-        .unwrap();
-    let second = spawn_reorder(&db, order.id, vec![b.id, c.id, a.id]);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !second.is_finished(),
-        "the second reorder waits for the parent"
-    );
-    first.commit().await.unwrap();
-
-    second.await.unwrap().unwrap();
-    assert_eq!(
-        seqs_of(&db, order.id).await,
-        named(&[("a", 3), ("b", 1), ("c", 2)])
-    );
+    assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
 }
 
 type Tags = DefaultRepo<master_tags::Entity>;
@@ -444,7 +278,7 @@ struct OrderTags;
 impl Repo for OrderTags {
     type Entity = setting_order_tags::Entity;
 
-    async fn before_rules(
+    async fn before_save(
         &self,
         _ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
@@ -457,9 +291,6 @@ impl Repo for OrderTags {
         Ok(())
     }
 }
-
-impl TablePolicy for OrderTags {}
-impl EntityPolicy for OrderTags {}
 
 struct TagOrders;
 
@@ -478,9 +309,6 @@ impl Repo for TagOrders {
         e.conventions().association(Self::TAGS)
     }
 }
-
-impl TablePolicy for TagOrders {}
-impl EntityPolicy for TagOrders {}
 
 fn tag_context(db: &sea_orm::DatabaseConnection) -> Context {
     let mut r = registry();
@@ -565,25 +393,21 @@ async fn a_parent_delete_in_an_older_transaction_sees_a_child_committed_after_it
     assert_eq!(note_bodies(&db).await, ["late"]);
 }
 
-/// A parent delete locks the parent before it reads the rows it manages, so it waits for an edit
-/// that adds a child and then sees the child.
+/// A parent delete locks the parent before it reads the rows it manages, so it waits for an
+/// operation that adds a child and then sees the child.
 #[tokio::test]
-async fn a_parent_delete_racing_an_edit_that_adds_a_child_waits_and_then_is_restricted() {
+async fn a_parent_delete_racing_an_operation_that_adds_a_child_waits_and_then_is_restricted() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
 
     let first = ctx.begin().await.unwrap();
-    let mut edit = first
+    first
         .repo::<NotedCustomers>()
-        .edit_relations(row.id)
-        .await
-        .unwrap();
-    edit.has_many(NotedCustomers::NOTES)
+        .has_many(NotedCustomers::NOTES, row.id)
         .insert(note("first"))
         .await
         .unwrap();
-    edit.finish().await.unwrap();
     let racing = noted_context(&db);
     let id = row.id;
     let second = tokio::spawn(async move { racing.repo::<NotedCustomers>().delete(id).await });

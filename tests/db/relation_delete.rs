@@ -1,6 +1,6 @@
 //! Deleting a parent: `delete` and `purge` change no child and are refused while a registered
-//! association still references the parent; `begin_delete` lets the caller clean the children up
-//! first.
+//! association still references the parent; the caller cleans the children up first, in the same
+//! transaction.
 
 use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
@@ -9,7 +9,7 @@ use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::marshal::WriteMode;
 use cakedome::meta::{Lifecycle, column_named};
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::policy::Action;
 use cakedome::registry::RepoConfig;
 use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -49,10 +49,7 @@ impl Repo for Orders {
     }
 }
 
-impl TablePolicy for Orders {}
-impl EntityPolicy for Orders {}
-
-/// Items: `scope(View)` hides "secret", `before_find` hides "other_tenant", `before_delete`
+/// Items: `row_access(View)` hides "secret", `before_find` hides "other_tenant", `before_delete`
 /// refuses "locked", and after the next delete of an item, `after_delete` moves the item
 /// `moving.0` to the order `moving.1`.
 struct Items {
@@ -93,7 +90,6 @@ impl Repo for Items {
         let moving = self.moving.lock().unwrap().take();
         if let Some((item, order)) = moving {
             ctx.repo::<Items>()
-                .unchecked()
                 .update(
                     item,
                     order_items::ActiveModel {
@@ -105,19 +101,14 @@ impl Repo for Items {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for Items {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::View => Condition::all().add(order_items::Column::Name.ne("secret")),
             _ => Condition::all(),
         })
     }
 }
-
-impl EntityPolicy for Items {}
 
 /// A new pair gets the position 0 unless one is sent.
 struct OrderTags;
@@ -126,7 +117,7 @@ struct OrderTags;
 impl Repo for OrderTags {
     type Entity = setting_order_tags::Entity;
 
-    async fn before_rules(
+    async fn before_save(
         &self,
         _ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
@@ -139,9 +130,6 @@ impl Repo for OrderTags {
         Ok(())
     }
 }
-
-impl TablePolicy for OrderTags {}
-impl EntityPolicy for OrderTags {}
 
 type Tags = DefaultRepo<master_tags::Entity>;
 type Notes = DefaultRepo<customer_notes::Entity>;
@@ -175,9 +163,6 @@ impl Repo for Customers {
     }
 }
 
-impl TablePolicy for Customers {}
-impl EntityPolicy for Customers {}
-
 /// Customers that declare only the pinned notes.
 struct PinnedOnly;
 
@@ -193,9 +178,6 @@ impl Repo for PinnedOnly {
         e.conventions().association(Self::PINNED)
     }
 }
-
-impl TablePolicy for PinnedOnly {}
-impl EntityPolicy for PinnedOnly {}
 
 /// Replaces the lifecycle of the table with the one listed for it, if any.
 fn with_lifecycle<'a, E: EntityTrait>(
@@ -316,12 +298,18 @@ fn is_db_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) ->
     matches!(result, Err(RepoError::Db(DbErr::Custom(m))) if m.contains(text))
 }
 
-/// Deletes the order after deleting its items and detaching its tags.
+/// Deletes the order after deleting its items and detaching its tags, in one transaction.
 async fn delete_order_with_children(ctx: &Context, id: i64) -> Result<(), RepoError> {
-    let mut deletion = ctx.repo::<Orders>().begin_delete(id).await?;
-    deletion.has_many(Orders::ITEMS).delete_all().await?;
-    deletion.belongs_to_many(Orders::TAGS).detach_all().await?;
-    deletion.finish().await
+    let tx = ctx.begin().await?;
+    let orders = tx.repo::<Orders>();
+    orders.has_many(Orders::ITEMS, id).delete_all().await?;
+    orders
+        .belongs_to_many(Orders::TAGS, id)
+        .detach_all()
+        .await?;
+    orders.delete(id).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 // ---- a direct delete ----
@@ -492,20 +480,28 @@ async fn deleting_a_customer_after_deleting_its_billing_and_nullifying_its_notes
     let note = insert_note(&db, customer.id, "memo").await;
     let pinned = insert_note(&db, customer.id, "pinned").await;
     let s = delete_context(&db, ALL);
-    let customers = s.ctx.repo::<Customers>();
 
-    let mut deletion = customers.begin_delete(customer.id).await.unwrap();
-    let res = deletion.has_one(Customers::BILLING).nullify().await;
+    let res = s
+        .ctx
+        .repo::<Customers>()
+        .has_one(Customers::BILLING, customer.id)
+        .nullify()
+        .await;
     assert_eq!(codes(res), [("billing".to_string(), "required")]);
-    drop(deletion);
     assert_eq!(billings_of(&db).await.len(), 1);
 
-    let mut deletion = customers.begin_delete(customer.id).await.unwrap();
-    deletion.has_one(Customers::BILLING).delete().await.unwrap();
-    let mut notes = deletion.has_many(Customers::NOTES);
+    let tx = s.ctx.begin().await.unwrap();
+    let customers = tx.repo::<Customers>();
+    customers
+        .has_one(Customers::BILLING, customer.id)
+        .delete()
+        .await
+        .unwrap();
+    let notes = customers.has_many(Customers::NOTES, customer.id);
     notes.nullify(note.id).await.unwrap();
     notes.nullify(pinned.id).await.unwrap();
-    deletion.finish().await.unwrap();
+    customers.delete(customer.id).await.unwrap();
+    tx.commit().await.unwrap();
 
     assert!(!raw_customer(&db, customer.id).await.unwrap().is_active);
     assert!(billings_of(&db).await.is_empty());
@@ -591,20 +587,25 @@ async fn a_child_that_refuses_its_delete_rolls_everything_back() {
     let locked = insert_item(&db, order.id, "locked", true).await;
     let s = delete_context(&db, ALL);
 
-    let mut deletion = s.ctx.repo::<Orders>().begin_delete(order.id).await.unwrap();
-    let mut items = deletion.has_many(Orders::ITEMS);
-    items.delete(a.id).await.unwrap();
-    let res = items.delete(locked.id).await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = deletion.finish().await;
+    let res: Result<(), RepoError> = async {
+        let tx = s.ctx.begin().await?;
+        let orders = tx.repo::<Orders>();
+        let items = orders.has_many(Orders::ITEMS, order.id);
+        items.delete(a.id).await?;
+        items.delete(locked.id).await?;
+        orders.delete(order.id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
 
-    assert!(res.is_err(), "{res:?}");
+    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     assert_eq!(raw_order(&db, order.id).await, order);
     assert_eq!(items_of(&db, order.id).await, [a, locked]);
 }
 
 #[tokio::test]
-async fn finish_is_restricted_by_a_reference_left_and_dropping_rolls_back() {
+async fn a_reference_left_restricts_the_delete_and_dropping_rolls_back() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let a = insert_item(&db, order.id, "a", true).await;
@@ -612,48 +613,36 @@ async fn finish_is_restricted_by_a_reference_left_and_dropping_rolls_back() {
     insert_pair(&db, order.id, tag.id, "n").await;
     let pairs = pairs_of(&db, order.id).await;
     let s = delete_context(&db, ALL);
-    let orders = s.ctx.repo::<Orders>();
 
-    let mut deletion = orders.begin_delete(order.id).await.unwrap();
-    deletion.has_many(Orders::ITEMS).delete_all().await.unwrap();
-    let res = deletion.finish().await;
+    let tx = s.ctx.begin().await.unwrap();
+    let orders = tx.repo::<Orders>();
+    orders
+        .has_many(Orders::ITEMS, order.id)
+        .delete_all()
+        .await
+        .unwrap();
+    let res = orders.delete(order.id).await;
     assert!(is_restricted(&res, "tags"), "{res:?}");
+    drop(tx);
     assert_eq!(raw_order(&db, order.id).await, order);
     assert_eq!(items_of(&db, order.id).await, std::slice::from_ref(&a));
 
-    let mut deletion = orders.begin_delete(order.id).await.unwrap();
-    deletion.has_many(Orders::ITEMS).delete_all().await.unwrap();
-    deletion
-        .belongs_to_many(Orders::TAGS)
+    let tx = s.ctx.begin().await.unwrap();
+    let orders = tx.repo::<Orders>();
+    orders
+        .has_many(Orders::ITEMS, order.id)
+        .delete_all()
+        .await
+        .unwrap();
+    orders
+        .belongs_to_many(Orders::TAGS, order.id)
         .detach_all()
         .await
         .unwrap();
-    drop(deletion);
+    drop(tx);
     assert_eq!(raw_order(&db, order.id).await, order);
     assert_eq!(items_of(&db, order.id).await, [a]);
     assert_eq!(pairs_of(&db, order.id).await, pairs);
-}
-
-#[tokio::test]
-async fn begin_delete_checks_the_parent_like_delete() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let s = delete_context(&db, &["entity.orders.view", "entity.orders.edit"]);
-
-    let res = s.ctx.repo::<Orders>().begin_delete(order.id).await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{:?}", res.err());
-
-    let s = delete_context(&db, ALL);
-    let res = s.ctx.repo::<Orders>().begin_delete(order.id + 1000).await;
-    assert!(matches!(res, Err(RepoError::NotFound)), "{:?}", res.err());
-
-    let tag = insert_tag(&db, "t", true).await;
-    let res = s.ctx.repo::<Tags>().begin_delete(tag.id).await;
-    assert!(
-        matches!(res, Err(RepoError::NotDeletable)),
-        "{:?}",
-        res.err()
-    );
 }
 
 #[tokio::test]

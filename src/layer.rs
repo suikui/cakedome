@@ -14,7 +14,7 @@ use crate::messages::Messages;
 use crate::meta::FieldMeta;
 use crate::policy::Action;
 use crate::registry::{EntityMeta, Registry, RepoConfig};
-use crate::repo::{GuardedRepo, Repo, RepoError};
+use crate::repo::{Repo, RepoError};
 use crate::schema::{Schema, build_schema};
 
 pub use crate::association::reference::selectable;
@@ -52,7 +52,7 @@ pub fn dynamic_defaults<E: EntityTrait>(
 }
 
 /// Returns the registered Repo `R` (the same `Arc` that `add` holds).
-pub fn repo_of<R: GuardedRepo>(config: &RepoConfig<'_, R::Entity>) -> Arc<R> {
+pub fn repo_of<R: Repo>(config: &RepoConfig<'_, R::Entity>) -> Arc<R> {
     config.repo_of::<R>()
 }
 
@@ -78,7 +78,7 @@ pub enum SchemaUsage {
 /// looked up by name among the associations registered on `R` (`RepoError::Db` if it is not one)
 /// and left out if it is not usable; lower levels of the tree are not used. The fields,
 /// permissions and associations follow the Identity.
-pub async fn schema_for_response<R: GuardedRepo>(
+pub async fn schema_for_response<R: Repo>(
     ctx: &Context,
     usage: SchemaUsage,
     tree: &ContainTree,

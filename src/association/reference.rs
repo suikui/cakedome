@@ -1,7 +1,7 @@
 //! Checks that a row may be chosen as the target of a foreign key, and bulk helpers that work
-//! without the target's Policy.
+//! without the target's permissions.
 
-use crate::repo::GuardedRepo;
+use crate::repo::Repo;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
@@ -17,16 +17,16 @@ use crate::repo::{RepoError, shared_lock};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
-/// False without `can(View)` on `R`; otherwise the row must be within scope and soft delete, and
-/// active if `R` is Activatable. The row is read with a shared lock as strong as the database's
+/// False without `can(View)` on `R`; otherwise the row must be within `row_access` and soft delete,
+/// and active if `R` is Activatable. The row is read with a shared lock as strong as the database's
 /// own foreign key check takes (`FOR KEY SHARE` on PostgreSQL, `FOR SHARE` on MySQL, none on
 /// SQLite), so that MySQL sees a row committed after the first read of the transaction.
-pub async fn selectable<R: GuardedRepo>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
+pub async fn selectable<R: Repo>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
     selectable_by::<R, Key<R>>(ctx, primary_column::<R>(), id, None).await
 }
 
 /// A `value` that is not a `K` counts as not found.
-pub(crate) async fn selectable_by<R: GuardedRepo, K: RowKey>(
+pub(crate) async fn selectable_by<R: Repo, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<R>,
     value: &RowId,
@@ -60,10 +60,10 @@ pub(crate) async fn selectable_by<R: GuardedRepo, K: RowKey>(
 
 /// Returns the `column` values among `ids` whose rows match the association condition.
 ///
-/// Policy and soft delete are deliberately skipped: the condition alone defines which rows are
+/// Permissions and soft delete are deliberately skipped: the condition alone defines which rows are
 /// related, so the targets an association operation accepts do not depend on the viewer. Read with
 /// a shared lock like `selectable`.
-pub(crate) async fn matching_by<R: GuardedRepo, K: RowKey>(
+pub(crate) async fn matching_by<R: Repo, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<R>,
     ids: &[RowId],
@@ -84,7 +84,7 @@ pub(crate) async fn matching_by<R: GuardedRepo, K: RowKey>(
 }
 
 // Read with a shared lock like `selectable`.
-pub(crate) async fn binding_values<R: GuardedRepo>(
+pub(crate) async fn binding_values<R: Repo>(
     ctx: &Context,
     column: ColumnOf<R>,
     ids: &[RowId],
@@ -107,8 +107,8 @@ pub(crate) async fn binding_values<R: GuardedRepo>(
 }
 
 // A locking read sees the latest rows even in an older MySQL snapshot. A single reference
-// suffices. In particular no join to the target, finder or Policy can hide a reference.
-pub(super) async fn restrict<R: GuardedRepo>(
+// suffices. In particular no join to the target, finder or permission can hide a reference.
+pub(super) async fn restrict<R: Repo>(
     ctx: &Context,
     name: &str,
     fk: ColumnOf<R>,
@@ -130,7 +130,7 @@ pub(super) async fn restrict<R: GuardedRepo>(
     Ok(())
 }
 
-fn not_soft_deleted<R: GuardedRepo>(
+fn not_soft_deleted<R: Repo>(
     ctx: &Context,
 ) -> Result<Option<sea_orm::sea_query::SimpleExpr>, RepoError> {
     let meta = ctx.registry().registered_meta::<R>()?;

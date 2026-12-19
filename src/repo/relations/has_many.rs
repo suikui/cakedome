@@ -1,48 +1,50 @@
-//! hasMany operations on the parent of a `RelationEdit`: `insert`, `append`, `update`, `delete`,
-//! `nullify`, and the whole-set `delete_all` and `reorder`. Children left out of an operation are
-//! kept as they are.
+//! hasMany operations: `insert`, `update`, `delete` and `nullify` of one child, and `delete_all`.
+//! Children left out of an operation are kept as they are.
 
 use std::collections::{HashMap, HashSet};
 
-use sea_orm::sea_query::IntoCondition;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic,
-    QueryFilter, Value,
+    ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, IdenStatic, ModelTrait, QueryFilter,
+    Value,
 };
 
-use super::{
-    Positions, RelationEdit, in_given_order, rows_of_parent, set_changed, validation, writable,
-};
+use super::{rows_of_parent, set_changed, writable};
 use crate::association::util::{
-    ColumnOf, ModelOf, handle_of, left_the_association, require_parent, row_id_of,
-    strip_same_values,
+    ColumnOf, ModelOf, left_the_association, require_parent, row_id_of, strip_same_values,
 };
 use crate::association::{Arity, HasManyOf, HasOf, primary_column, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
-use crate::repo::{GuardedRepo, Repo, RepoEntity, RepoError, RepoHandle};
-
-/// A child row for hasMany operations: a new row, or an existing child's key and changes.
-pub enum Child<C: GuardedRepo> {
-    /// A new child. It is inserted even if its primary key is set.
-    Insert(<C::Entity as EntityTrait>::ActiveModel),
-    /// Changes to a current child of the parent, by its primary key. The key in the changes can be
-    /// omitted or match it (`ManagedColumn` otherwise).
-    Update(Key<C>, <C::Entity as EntityTrait>::ActiveModel),
-}
+use crate::repo::{Repo, RepoEntity, RepoError, RepoHandle};
 
 impl<'c, R, E> RepoHandle<'c, R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     /// Returns the hasMany operations of `association` on the row `parent_id`.
     ///
-    /// Each operation runs in its own edit: `edit_relations(parent_id)`, the operation of
-    /// `HasManyEdit`, then `finish`, or a rollback and the operation's error. The handle can run
-    /// any number of operations; `unchecked` and `option` carry over to the edits.
-    pub fn has_many<C: GuardedRepo, K: RowKey>(
+    /// Each operation runs in its own transaction (a savepoint inside one) and rolls back on
+    /// `Err`. It first checks the parent's `can(View)` (`Forbidden`, or `Unauthenticated` if not
+    /// logged in) and locks the parent row within `row_access(View)`, soft delete and
+    /// `before_find` with `SELECT … FOR UPDATE` (`NotFound` if missing). The parent's Edit
+    /// permission, save hooks and observers are not involved and the parent is not written; to
+    /// change it as well, call `update`, `save_if` or `touch` in the same transaction. Values
+    /// passed with `option` reach the read of the parent.
+    ///
+    /// On MySQL and PostgreSQL an operation on the same parent waits for the transaction of the
+    /// first to end. SQLite has no row lock: a write that races another connection fails with `Db`
+    /// (`database is locked`).
+    ///
+    /// ```text
+    /// let tx = ctx.begin().await?;
+    /// let orders = tx.repo::<OrdersRepo>();
+    /// orders.has_many(OrdersRepo::ITEMS, 42).update(11, changes).await?;
+    /// orders.belongs_to_many(OrdersRepo::TAGS, 42).sync(vec![5, 8]).await?;
+    /// tx.commit().await?;
+    /// ```
+    pub fn has_many<C: Repo, K: RowKey>(
         &self,
         association: HasManyOf<R, C, K>,
         parent_id: Key<R>,
@@ -51,70 +53,51 @@ where
             handle: self.with_context(self.context()),
             association,
             parent_id,
-            condition: None,
         }
     }
 }
 
-/// The hasMany operations of one association on the parent of a `RelationEdit`.
+/// The hasMany operations of one association on one parent row, from `RepoHandle::has_many`.
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
-/// declaration is read-only, and every operation returns a `Db` error before writing. Without
-/// `unchecked`, the association must be `usable` (`Forbidden`). Children are read and written
-/// through the child Repo, so its Policy, validation, hooks and observers apply; the foreign key
-/// is set from the parent and a `Set` one is a `ManagedColumn`. Any `Err` makes the edit's
-/// `finish` fail.
+/// declaration is read-only, and every operation returns a `Db` error before writing. The
+/// association must be `usable` (`Forbidden`). Children are read and written through the child
+/// Repo, so its permissions, validation, hooks and observers apply; the foreign key is set from
+/// the parent and a `Set` one is a `ManagedColumn`.
 ///
-/// Current children have the parent's value in the foreign key, are not soft-deleted and are
-/// within the child Repo's View scope and `before_find`. In an edit from `insert_relations` only
-/// `insert` and `append` without updates are allowed (`Forbidden` otherwise).
-pub struct HasManyEdit<'e, R: GuardedRepo, C: GuardedRepo, K: RowKey> {
-    edit: &'e mut RelationEdit<R>,
+/// Current children have the parent's value in the foreign key, are not soft-deleted and are within
+/// the child Repo's `row_access(View)` and `before_find`. A child of another parent is
+/// `NotFound`.
+pub struct HasManyHandle<'c, R: Repo, C: Repo, K: RowKey> {
+    handle: RepoHandle<'c, R>,
     association: HasManyOf<R, C, K>,
+    parent_id: Key<R>,
 }
 
-impl<'e, R, E, C, K> HasManyEdit<'e, R, C, K>
+impl<'c, R, E, C, K> HasManyHandle<'c, R, C, K>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
-    C: GuardedRepo,
+    C: Repo,
     K: RowKey,
 {
-    pub(super) fn new(edit: &'e mut RelationEdit<R>, association: HasManyOf<R, C, K>) -> Self {
-        Self { edit, association }
-    }
-
-    /// Inserts one child, like `append` with one `Child::Insert`, and returns it. Validation error
-    /// keys have no `name.index` prefix.
+    /// Inserts one child with the parent's value in the foreign key and returns it.
+    ///
+    /// A NULL parent `binding_key` value is `invalid` under `name`. Validation error keys of the
+    /// child have no prefix.
     pub async fn insert(
-        &mut self,
+        &self,
         am: <C::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<C>, RepoError> {
-        let result = match self.write(vec![Child::Insert(am)], ErrorPath::Row).await {
-            Ok(mut saved) => saved
-                .pop()
-                .map(|(_, model)| model)
-                .ok_or_else(|| DbErr::Custom("the child was not saved".to_string()).into()),
-            Err(e) => Err(e),
-        };
-        self.edit.record(result)
-    }
-
-    /// Inserts and updates children in order and returns their primary keys in that order; other
-    /// children are kept.
-    ///
-    /// Before writing: a NULL parent `binding_key` value is `invalid` under `name`, and an updated
-    /// key that is repeated (`duplicate`) or not a current child (`not_found`) is an error under
-    /// `name.index.id`. In an edit from `insert_relations` an update is `Forbidden`. An update
-    /// writes only values that differ from the current row. Validation errors of the rows are
-    /// collected under `name.index`. If a hook moves a child to update out of the association
-    /// before it is written, it is a `Db` error.
-    pub async fn append(&mut self, rows: Vec<Child<C>>) -> Result<Vec<Key<C>>, RepoError> {
-        let result = self
-            .write(rows, ErrorPath::Index)
-            .await
-            .map(|saved| saved.into_iter().map(|(id, _)| id).collect());
-        self.edit.record(result)
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Children::open(&tx, self.association, &parent)
+                .await?
+                .insert(am)
+                .await
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// Updates the current child `id` and returns it, writing only values that differ from the
@@ -123,227 +106,74 @@ where
     /// A `Set` foreign key, or a primary key other than `id`, is a `ManagedColumn`. A child that is
     /// not current is `NotFound`. Validation error keys have no prefix.
     pub async fn update(
-        &mut self,
+        &self,
         id: Key<C>,
         changes: <C::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<C>, RepoError> {
-        let result = self.update_child(id, changes).await;
-        self.edit.record(result)
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Children::open(&tx, self.association, &parent)
+                .await?
+                .update(id, changes)
+                .await
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// Deletes the current child `id` like the child Repo's `delete`, soft or hard as its
     /// lifecycle says. Any other id is `NotFound`.
-    pub async fn delete(&mut self, id: Key<C>) -> Result<(), RepoError> {
-        let result = self.delete_child(id).await;
-        self.edit.record(result)
+    pub async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Children::open(&tx, self.association, &parent)
+                .await?
+                .delete(id)
+                .await
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// Deletes every current child in primary key order, each like `delete`.
     ///
-    /// A child hidden by the child Repo's View scope or `before_find` makes it `Forbidden` before
-    /// anything is deleted, also `unchecked`. If delete hooks add or move children, it is a `Db`
-    /// error.
-    pub async fn delete_all(&mut self) -> Result<(), RepoError> {
-        let result = self.delete_every_child().await;
-        self.edit.record(result)
+    /// A child hidden by the child Repo's `row_access(View)` or `before_find` makes it `Forbidden`
+    /// before anything is deleted. If delete hooks add or move children, it is a `Db` error.
+    pub async fn delete_all(&self) -> Result<(), RepoError> {
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Children::open(&tx, self.association, &parent)
+                .await?
+                .delete_all()
+                .await
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// Sets the foreign key of the current child `id` to NULL through the child Repo's update and
-    /// keeps the row, so its Edit policy and column permissions apply. Any other id is `NotFound`.
+    /// keeps the row, so its Edit permission and column permissions apply. Any other id is
+    /// `NotFound`.
     ///
     /// A foreign key that is not nullable is `required` under `name`; the child is not deleted
     /// instead. If a hook keeps the foreign key, it is a `Db` error.
-    pub async fn nullify(&mut self, id: Key<C>) -> Result<(), RepoError> {
-        let result = self.clear_key(id).await;
-        self.edit.record(result)
+    pub async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
+        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
+        let result = async {
+            Children::open(&tx, self.association, &parent)
+                .await?
+                .release(id)
+                .await
+        }
+        .await;
+        tx.finish(result).await
     }
-
-    /// Numbers the children from 1 in the order of `ids`, in the order column of the child Repo
-    /// (`RepoConfig::order_column`). The children themselves do not change.
-    ///
-    /// `ids` must name every child exactly once: a repeated id is `duplicate` and an id that is not
-    /// a current child (another parent's, missing or soft-deleted) is `not_found`, under
-    /// `name.index`; if they are all valid, a child left out is `incomplete` under `name`. Like
-    /// `delete_all`, a hidden child makes it `Forbidden`. A child Repo without an order column is a
-    /// `Db` error, and in an edit from `insert_relations` it is `Forbidden`.
-    ///
-    /// Only children whose number changes are written, in the order of `ids`, through the child
-    /// Repo as an update of the order column, with its Policy, column permissions, validation,
-    /// hooks and observers. Each of them must be within the child Repo's Edit scope and
-    /// `before_find` (`Forbidden` otherwise, before anything is written). They are first moved
-    /// past the positions in use with a bare UPDATE, so that a unique index on the parent and the
-    /// position does not stop them; hooks and observers see the row as it was before. If hooks
-    /// leave a row at another number or move it away, it is a `Db` error. Without a change it
-    /// writes nothing.
-    pub async fn reorder(&mut self, ids: Vec<Key<C>>) -> Result<(), RepoError> {
-        let result = self.reorder_children(ids).await;
-        self.edit.record(result)
-    }
-
-    async fn write(
-        &mut self,
-        rows: Vec<Child<C>>,
-        path: ErrorPath,
-    ) -> Result<Vec<(Key<C>, ModelOf<C>)>, RepoError> {
-        let edit = &mut *self.edit;
-        let children =
-            Children::open(&edit.tx, edit.unchecked, self.association, &edit.parent).await?;
-        let mut errors = FieldErrors::default();
-        let Some(parent) = children.require_parent(!rows.is_empty(), &mut errors) else {
-            return validation(errors).map(|()| Vec::new());
-        };
-        children.check_columns(&rows)?;
-        let repeated = children.repeated_updates(&rows, &mut errors);
-        let updates = rows.iter().any(|row| matches!(row, Child::Update(..)));
-        if edit.new && updates {
-            return Err(RepoError::Forbidden);
-        }
-        let current = if updates {
-            children.current(&parent, None).await?
-        } else {
-            HashMap::new()
-        };
-        children.missing_updates(&rows, &repeated, &current, &mut errors);
-        validation(errors)?;
-        children
-            .write(&parent, &current, rows, path, &mut edit.changed)
-            .await
-    }
-
-    async fn update_child(
-        &mut self,
-        id: Key<C>,
-        mut changes: <C::Entity as EntityTrait>::ActiveModel,
-    ) -> Result<ModelOf<C>, RepoError> {
-        let edit = &mut *self.edit;
-        let children =
-            Children::open(&edit.tx, edit.unchecked, self.association, &edit.parent).await?;
-        if edit.new {
-            return Err(RepoError::Forbidden);
-        }
-        children.check_changes(&id, &changes)?;
-        let now = children
-            .current_one(&id)
-            .await?
-            .ok_or(RepoError::NotFound)?;
-        changes.try_set(children.pk, id.into())?;
-        strip_same_values::<C>(&mut changes, &now);
-        let (model, written) = children.handle().save_row_written(changes, false).await?;
-        edit.changed |= written;
-        Ok(model)
-    }
-
-    async fn delete_child(&mut self, id: Key<C>) -> Result<(), RepoError> {
-        let edit = &mut *self.edit;
-        let children =
-            Children::open(&edit.tx, edit.unchecked, self.association, &edit.parent).await?;
-        if edit.new {
-            return Err(RepoError::Forbidden);
-        }
-        if children.current_one(&id).await?.is_none() {
-            return Err(RepoError::NotFound);
-        }
-        children
-            .handle()
-            .remove_without_transaction(id, false)
-            .await?;
-        edit.changed = true;
-        Ok(())
-    }
-
-    async fn delete_every_child(&mut self) -> Result<(), RepoError> {
-        let edit = &mut *self.edit;
-        let children =
-            Children::open(&edit.tx, edit.unchecked, self.association, &edit.parent).await?;
-        if edit.new {
-            return Err(RepoError::Forbidden);
-        }
-        let Some(parent) = children.parent.clone() else {
-            return Ok(());
-        };
-        let mut ids: Vec<Key<C>> = children.whole_set(&parent).await?.into_keys().collect();
-        if ids.is_empty() {
-            return Ok(());
-        }
-        ids.sort();
-        let child = children.handle();
-        for id in ids {
-            children.check_still_child(&parent, &id).await?;
-            child.remove_without_transaction(id, false).await?;
-            edit.changed = true;
-        }
-        // Delete hooks may have added or moved children.
-        if !children.all(&parent).await?.is_empty() {
-            return Err(set_changed(
-                children.repo,
-                children.name,
-                "the rows changed while being deleted",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn clear_key(&mut self, id: Key<C>) -> Result<(), RepoError> {
-        let edit = &mut *self.edit;
-        let children =
-            Children::open(&edit.tx, edit.unchecked, self.association, &edit.parent).await?;
-        if edit.new {
-            return Err(RepoError::Forbidden);
-        }
-        if children.current_one(&id).await?.is_none() {
-            return Err(RepoError::NotFound);
-        }
-
-        children.nullify(id).await?;
-        edit.changed = true;
-        Ok(())
-    }
-    async fn reorder_children(&mut self, ids: Vec<Key<C>>) -> Result<(), RepoError> {
-        let edit = &mut *self.edit;
-        let children =
-            Children::open(&edit.tx, edit.unchecked, self.association, &edit.parent).await?;
-        let positions = Positions::<C>::open(
-            children.ctx,
-            edit.unchecked,
-            children.repo,
-            children.name,
-            children.fk,
-        )?;
-        if edit.new {
-            return Err(RepoError::Forbidden);
-        }
-        let mut errors = FieldErrors::default();
-        let Some(parent) = children.require_parent(!ids.is_empty(), &mut errors) else {
-            return validation(errors);
-        };
-        let current = children.whole_set(&parent).await?;
-        let given = ids.into_iter().map(|id| (id.clone(), Some(id))).collect();
-        let rows = in_given_order(
-            children.ctx.registry().messages(),
-            children.name,
-            given,
-            current,
-        )?;
-        positions.renumber(&parent, rows, &mut edit.changed).await
-    }
-}
-
-// Where `Children::write` puts the validation errors of a row.
-#[derive(Clone, Copy)]
-pub(super) enum ErrorPath {
-    // The row's own keys.
-    Row,
-    // Under `name`.
-    Name,
-    // Under `name.index`.
-    Index,
 }
 
 // The registered declaration of a hasMany or hasOne, with the parent's value of its binding
 // column.
-pub(super) struct Children<'a, C: GuardedRepo> {
+pub(super) struct Children<'a, C: Repo> {
     pub(super) ctx: &'a Context,
-    unchecked: bool,
     pub(super) repo: &'static str,
     pub(super) name: &'static str,
     binding_key: Option<&'static str>,
@@ -352,18 +182,16 @@ pub(super) struct Children<'a, C: GuardedRepo> {
     pub(super) parent: Option<RowId>,
 }
 
-impl<'a, C: GuardedRepo> Children<'a, C> {
-    pub(super) async fn open<R: GuardedRepo, K: RowKey, A: Arity>(
+impl<'a, C: Repo> Children<'a, C> {
+    pub(super) async fn open<R: Repo, K: RowKey, A: Arity>(
         ctx: &'a Context,
-        unchecked: bool,
         association: HasOf<R, C, K, A>,
         parent: &ModelOf<R>,
     ) -> Result<Self, RepoError> {
         let name = association.name();
-        let (registered, info) = writable::<R, HasOf<R, C, K, A>>(ctx, unchecked, name).await?;
+        let (registered, info) = writable::<R, HasOf<R, C, K, A>>(ctx, name).await?;
         Ok(Self {
             ctx,
-            unchecked,
             repo: <R as Repo>::repo_name(),
             name,
             binding_key: info.binding_key,
@@ -374,7 +202,7 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
     }
 
     pub(super) fn handle(&self) -> RepoHandle<'a, C> {
-        handle_of::<C>(self.ctx, self.unchecked)
+        self.ctx.repo::<C>()
     }
 
     pub(super) fn require_parent(
@@ -392,31 +220,75 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
         )
     }
 
-    fn check_columns(&self, rows: &[Child<C>]) -> Result<(), RepoError> {
-        for row in rows {
-            match row {
-                Child::Insert(am) => self.check_foreign_key(am)?,
-                Child::Update(id, am) => self.check_changes(id, am)?,
-            }
-        }
-        Ok(())
+    async fn insert(
+        &self,
+        am: <C::Entity as EntityTrait>::ActiveModel,
+    ) -> Result<ModelOf<C>, RepoError> {
+        let mut errors = FieldErrors::default();
+        let Some(parent) = self.require_parent(true, &mut errors) else {
+            return Err(RepoError::Validation(errors));
+        };
+        self.check_foreign_key(&am)?;
+        self.add(&parent, am).await
     }
 
-    fn check_changes(
+    async fn update(
         &self,
-        id: &Key<C>,
-        am: &<C::Entity as EntityTrait>::ActiveModel,
-    ) -> Result<(), RepoError> {
-        self.check_foreign_key(am)?;
+        id: Key<C>,
+        mut changes: <C::Entity as EntityTrait>::ActiveModel,
+    ) -> Result<ModelOf<C>, RepoError> {
+        self.check_foreign_key(&changes)?;
         let key: Value = id.clone().into();
-        if am
+        if changes
             .get(self.pk)
             .into_value()
             .is_some_and(|value| value != key)
         {
             return Err(RepoError::ManagedColumn(self.pk.as_str().to_string()));
         }
+        let now = self.current_one(&id).await?.ok_or(RepoError::NotFound)?;
+        changes.try_set(self.pk, key)?;
+        strip_same_values::<C>(&mut changes, &now);
+        self.save_child(changes, &now).await
+    }
+
+    async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
+        if self.current_one(&id).await?.is_none() {
+            return Err(RepoError::NotFound);
+        }
+        self.handle().remove_without_transaction(id, false).await
+    }
+
+    async fn delete_all(&self) -> Result<(), RepoError> {
+        let Some(parent) = self.parent.clone() else {
+            return Ok(());
+        };
+        let mut ids: Vec<Key<C>> = self.whole_set(&parent).await?.into_keys().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort();
+        let child = self.handle();
+        for id in ids {
+            self.check_still_child(&parent, &id).await?;
+            child.remove_without_transaction(id, false).await?;
+        }
+        // Delete hooks may have added or moved children.
+        if !self.all(&parent).await?.is_empty() {
+            return Err(set_changed(
+                self.repo,
+                self.name,
+                "the rows changed while being deleted",
+            ));
+        }
         Ok(())
+    }
+
+    async fn release(&self, id: Key<C>) -> Result<(), RepoError> {
+        if self.current_one(&id).await?.is_none() {
+            return Err(RepoError::NotFound);
+        }
+        self.nullify(id).await
     }
 
     pub(super) fn check_foreign_key(
@@ -429,45 +301,27 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
         Ok(())
     }
 
-    // Adds `duplicate` under `name.index.id` for an update key seen before, and returns which rows
-    // repeat one.
-    fn repeated_updates(&self, rows: &[Child<C>], errors: &mut FieldErrors) -> Vec<bool> {
-        let messages = self.ctx.registry().messages();
-        let mut seen: HashSet<&Key<C>> = HashSet::new();
-        let repeated: Vec<bool> = rows
-            .iter()
-            .map(|row| matches!(row, Child::Update(id, _) if !seen.insert(id)))
-            .collect();
-        for (index, _) in repeated.iter().enumerate().filter(|(_, r)| **r) {
-            errors.add(
-                &format!("{}.{index}.id", self.name),
-                "duplicate",
-                &messages.text("duplicate", &[]),
-            );
-        }
-        repeated
+    // Inserts `am` as a child of `parent`, even if its primary key is set.
+    pub(super) async fn add(
+        &self,
+        parent: &RowId,
+        mut am: <C::Entity as EntityTrait>::ActiveModel,
+    ) -> Result<ModelOf<C>, RepoError> {
+        let value = Value::from(parent);
+        am.try_set(self.fk, value.clone())?;
+        self.handle()
+            .save_fixed_row(am, true, &[(self.fk, value)])
+            .await
     }
 
-    fn missing_updates(
+    // Updates the current child `now`, keeping it a child of the parent.
+    pub(super) async fn save_child(
         &self,
-        rows: &[Child<C>],
-        repeated: &[bool],
-        current: &HashMap<Key<C>, ModelOf<C>>,
-        errors: &mut FieldErrors,
-    ) {
-        let messages = self.ctx.registry().messages();
-        for (index, row) in rows.iter().enumerate() {
-            if let Child::Update(id, _) = row
-                && !repeated[index]
-                && !current.contains_key(id)
-            {
-                errors.add(
-                    &format!("{}.{index}.id", self.name),
-                    "not_found",
-                    &messages.text("not_found", &[]),
-                );
-            }
-        }
+        changes: <C::Entity as EntityTrait>::ActiveModel,
+        now: &ModelOf<C>,
+    ) -> Result<ModelOf<C>, RepoError> {
+        let fixed = [(self.fk, now.get(self.fk))];
+        self.handle().save_fixed_row(changes, false, &fixed).await
     }
 
     // Read as the current children of a save, but locked, so that MySQL does not take them from
@@ -505,7 +359,7 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
     }
 
     // Every child of the parent, read from the table itself so that neither the child Repo's
-    // scope nor its `before_find` leaves one out. Locked like `current`.
+    // `row_access` nor its `before_find` leaves one out. Locked like `current`.
     pub(super) async fn all(&self, parent: &RowId) -> Result<HashSet<Key<C>>, RepoError> {
         let rows = rows_of_parent::<C>(self.ctx, self.fk, parent)?
             .all(self.ctx.repo_conn().await?.db())
@@ -538,54 +392,6 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
         Ok(current)
     }
 
-    // Writes the rows in order. Validation errors of a row are collected as `path` says and the
-    // other rows are still written; other errors return at once.
-    pub(super) async fn write(
-        &self,
-        parent: &RowId,
-        current: &HashMap<Key<C>, ModelOf<C>>,
-        rows: Vec<Child<C>>,
-        path: ErrorPath,
-        changed: &mut bool,
-    ) -> Result<Vec<(Key<C>, ModelOf<C>)>, RepoError> {
-        let child = self.handle();
-        let mut errors = FieldErrors::default();
-        let mut saved = Vec::with_capacity(rows.len());
-        for (index, row) in rows.into_iter().enumerate() {
-            let result = match row {
-                Child::Insert(mut am) => {
-                    am.try_set(self.fk, Value::from(parent))?;
-                    child.save_row_written(am, true).await
-                }
-                Child::Update(id, mut am) => {
-                    self.check_still_child(parent, &id).await?;
-                    am.try_set(self.pk, id.clone().into())?;
-                    if let Some(now) = current.get(&id) {
-                        strip_same_values::<C>(&mut am, now);
-                    }
-                    child.save_row_written(am, false).await
-                }
-            };
-            match result {
-                Ok((model, written)) => {
-                    *changed |= written;
-                    let id = row_key::<C>(&model)
-                        .ok_or_else(|| DbErr::Custom("the saved child has no id".to_string()))?;
-                    saved.push((id, model));
-                }
-                Err(RepoError::Validation(e)) => match path {
-                    ErrorPath::Row => errors.merge(e),
-                    ErrorPath::Name => errors.merge_prefixed(self.name, e),
-                    ErrorPath::Index => {
-                        errors.merge_prefixed(&format!("{}.{index}", self.name), e);
-                    }
-                },
-                Err(e) => return Err(e),
-            }
-        }
-        validation(errors).map(|()| saved)
-    }
-
     pub(super) async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
         if !self.fk.def().is_null() {
             let mut errors = FieldErrors::default();
@@ -601,7 +407,7 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
         let mut am = <<C::Entity as EntityTrait>::ActiveModel as ActiveModelTrait>::default();
         am.try_set(self.pk, id.into())?;
         am.try_set(self.fk, Value::from(parent).as_null())?;
-        let (row, _) = self.handle().save_row_written(am, false).await?;
+        let row = self.handle().save_row(am, None, false).await?;
         if row_id_of(&row, self.fk).is_some() {
             return Err(set_changed(
                 self.repo,
@@ -610,95 +416,5 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
             ));
         }
         Ok(())
-    }
-}
-
-/// The hasMany operations of one association on one parent row, from `RepoHandle::has_many`.
-/// Each operation opens and finishes its own edit; see `HasManyEdit` for what it does.
-pub struct HasManyHandle<'c, R: GuardedRepo, C: GuardedRepo, K: RowKey> {
-    handle: RepoHandle<'c, R>,
-    association: HasManyOf<R, C, K>,
-    parent_id: Key<R>,
-    condition: Option<Condition>,
-}
-
-impl<'c, R, E, C, K> HasManyHandle<'c, R, C, K>
-where
-    R: GuardedRepo<Entity = E>,
-    E: RepoEntity,
-    C: GuardedRepo,
-    K: RowKey,
-{
-    /// Makes each operation open its edit with `edit_relations_if`, so it fails with `Conflict`
-    /// unless the parent meets `condition` when the operation starts.
-    pub fn only_if(mut self, condition: impl IntoCondition) -> Self {
-        self.condition = Some(condition.into_condition());
-        self
-    }
-
-    /// Runs `HasManyEdit::insert` in its own edit.
-    pub async fn insert(
-        &self,
-        am: <C::Entity as EntityTrait>::ActiveModel,
-    ) -> Result<ModelOf<C>, RepoError> {
-        let mut edit = self.open().await?;
-        let result = edit.has_many(self.association).insert(am).await;
-        edit.conclude(result).await
-    }
-
-    /// Runs `HasManyEdit::append` in its own edit.
-    pub async fn append(&self, rows: Vec<Child<C>>) -> Result<Vec<Key<C>>, RepoError> {
-        let mut edit = self.open().await?;
-        let result = edit.has_many(self.association).append(rows).await;
-        edit.conclude(result).await
-    }
-
-    /// Runs `HasManyEdit::update` in its own edit.
-    pub async fn update(
-        &self,
-        id: Key<C>,
-        changes: <C::Entity as EntityTrait>::ActiveModel,
-    ) -> Result<ModelOf<C>, RepoError> {
-        let mut edit = self.open().await?;
-        let result = edit.has_many(self.association).update(id, changes).await;
-        edit.conclude(result).await
-    }
-
-    /// Runs `HasManyEdit::delete` in its own edit.
-    pub async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
-        let mut edit = self.open().await?;
-        let result = edit.has_many(self.association).delete(id).await;
-        edit.conclude(result).await
-    }
-
-    /// Runs `HasManyEdit::delete_all` in its own edit.
-    pub async fn delete_all(&self) -> Result<(), RepoError> {
-        let mut edit = self.open().await?;
-        let result = edit.has_many(self.association).delete_all().await;
-        edit.conclude(result).await
-    }
-
-    /// Runs `HasManyEdit::nullify` in its own edit.
-    pub async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
-        let mut edit = self.open().await?;
-        let result = edit.has_many(self.association).nullify(id).await;
-        edit.conclude(result).await
-    }
-    /// Runs `HasManyEdit::reorder` in its own edit.
-    pub async fn reorder(&self, ids: Vec<Key<C>>) -> Result<(), RepoError> {
-        let mut edit = self.open().await?;
-        let result = edit.has_many(self.association).reorder(ids).await;
-        edit.conclude(result).await
-    }
-
-    async fn open(&self) -> Result<RelationEdit<R>, RepoError> {
-        match &self.condition {
-            Some(condition) => {
-                self.handle
-                    .edit_relations_if(self.parent_id.clone(), condition.clone())
-                    .await
-            }
-            None => self.handle.edit_relations(self.parent_id.clone()).await,
-        }
     }
 }

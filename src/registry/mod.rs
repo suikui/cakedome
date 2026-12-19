@@ -1,4 +1,4 @@
-//! Registration of entities and the Repo (config, Policy, validation) that serves each.
+//! Registration of entities and the Repo (config, permissions, validation) that serves each.
 //! `EntityMeta` holds the static information, read-only after startup; `RepoConfig` writes it
 //! during `Repo::initialize` with typed columns and associations, so mistakes fail to compile.
 
@@ -12,7 +12,6 @@ pub use entity_meta::EntityMeta;
 pub(crate) use string_keys::StringKeys;
 pub use string_keys::{KeyColumnProblem, VerifyKeysError};
 
-use crate::repo::GuardedRepo;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -37,7 +36,7 @@ pub(crate) struct RepoType {
 }
 
 impl RepoType {
-    pub(crate) fn of<R: GuardedRepo>() -> Self {
+    pub(crate) fn of<R: Repo>() -> Self {
         Self {
             entity: TypeId::of::<R::Entity>(),
             repo: TypeId::of::<R>(),
@@ -130,7 +129,7 @@ impl Registry {
     /// registry.add(CustomersRepo { credit_cap: config.credit_cap });
     /// registry.add(DefaultRepo::<master_colors::Entity>::new());
     /// ```
-    pub fn add<R: GuardedRepo>(&mut self, repo: R) -> RepoConfig<'_, R::Entity> {
+    pub fn add<R: Repo>(&mut self, repo: R) -> RepoConfig<'_, R::Entity> {
         self.string_keys = OnceLock::new();
         let name = <R as Repo>::repo_name().to_string();
         if self.entries.values().any(|e| e.meta.name == name)
@@ -221,7 +220,7 @@ impl Registry {
     }
 
     /// Returns the static information of `R`'s entity, or `NotRegistered` naming the Repo.
-    pub(crate) fn registered_meta<R: GuardedRepo>(&self) -> Result<&EntityMeta, RepoError> {
+    pub(crate) fn registered_meta<R: Repo>(&self) -> Result<&EntityMeta, RepoError> {
         self.meta_of::<R::Entity>()
             .ok_or_else(|| RepoError::NotRegistered(<R as Repo>::repo_name().to_string()))
     }
@@ -412,12 +411,7 @@ impl Registry {
 
     /// Panics if the Repo type `R` declared by an association differs from the one registered for
     /// its Entity. An unregistered Entity is not checked.
-    pub(crate) fn check_declared_repo<R: GuardedRepo>(
-        &self,
-        table: &str,
-        association: &str,
-        role: &str,
-    ) {
+    pub(crate) fn check_declared_repo<R: Repo>(&self, table: &str, association: &str, role: &str) {
         let declared = RepoType::of::<R>();
         if let Some(registered) = self.entries.get(&declared.entity)
             && registered.repo_type.repo != declared.repo
@@ -466,12 +460,12 @@ impl Registry {
     /// be read), or `None` if `R::Entity` is unregistered or registered with another Repo type.
     ///
     /// `RepoHandle` turns `None` into `NotRegistered`.
-    pub fn repo<R: GuardedRepo>(&self) -> Option<Arc<R>> {
+    pub fn repo<R: Repo>(&self) -> Option<Arc<R>> {
         let e = self.entries.get(&TypeId::of::<R::Entity>())?;
         e.repo.downcast_ref::<Arc<R>>().cloned()
     }
 
-    pub(crate) fn typed_decl<R: GuardedRepo>(&self, name: &str) -> Option<Arc<dyn TypedDecl<R>>> {
+    pub(crate) fn typed_decl<R: Repo>(&self, name: &str) -> Option<Arc<dyn TypedDecl<R>>> {
         let relation = self
             .meta_of::<R::Entity>()?
             .relations

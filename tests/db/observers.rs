@@ -9,9 +9,8 @@ use cakedome::association::HasManyOf;
 use cakedome::key::RowId;
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeKind, ChangeObserver};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 
-use cakedome::repo::{Child, DefaultRepo, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -19,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, past};
+use crate::support::{Log, context, db, identity, insert_customer, past, system_context};
 
 type Customers = DefaultRepo<customers::Entity>;
 type Orders = DefaultRepo<orders::Entity>;
@@ -120,9 +119,6 @@ impl Repo for Hooked {
         Ok(())
     }
 }
-
-impl TablePolicy for Hooked {}
-impl EntityPolicy for Hooked {}
 
 const CUSTOMERS: &[&str] = &["entity.customers.*"];
 const ORDERS_ALL: &[&str] = &[
@@ -331,19 +327,18 @@ async fn unchanged_update_is_not_observed() {
 }
 
 #[tokio::test]
-async fn unchecked_save_is_observed() {
+async fn a_system_save_is_observed() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();
     r.add(Customers::new()).conventions();
     r.observe(Recorder::new("a", &log));
     r.verify();
-    let ctx = context(&db, identity(&[]), r);
+    let ctx = system_context(&db, r);
 
     let added = ctx
         .repo::<Customers>()
-        .unchecked()
-        .save(new_customer("ob_unchecked"))
+        .save(new_customer("ob_system"))
         .await
         .unwrap();
 
@@ -453,31 +448,31 @@ fn orders_context(db: &DatabaseConnection, log: &Log) -> Context {
 }
 
 #[tokio::test]
-async fn children_changed_in_an_edit_are_observed() {
+async fn children_changed_by_association_operations_are_observed() {
     let db = db().await;
     let log = Log::default();
     let ctx = orders_context(&db, &log);
     let (o, items) = order_with_items(&db).await;
 
-    let mut edit = ctx.repo::<Orders>().edit_relations(o.id).await.unwrap();
-    let mut rows = edit.has_many(ITEMS);
+    let tx = ctx.begin().await.unwrap();
+    let rows = tx.repo::<Orders>().has_many(ITEMS, o.id);
     rows.delete(items[1]).await.unwrap();
-    rows.append(vec![
-        Child::Update(
-            items[0],
-            order_items::ActiveModel {
-                name: Set("変更".to_string()),
-                ..Default::default()
-            },
-        ),
-        Child::Insert(order_items::ActiveModel {
-            name: Set("追加".to_string()),
+    rows.update(
+        items[0],
+        order_items::ActiveModel {
+            name: Set("変更".to_string()),
             ..Default::default()
-        }),
-    ])
+        },
+    )
     .await
     .unwrap();
-    edit.finish().await.unwrap();
+    rows.insert(order_items::ActiveModel {
+        name: Set("追加".to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
 
     let entries = log.take();
     let mut kinds: Vec<&str> = entries
@@ -505,9 +500,11 @@ async fn children_deleted_before_the_parent_are_observed_first() {
     let ctx = orders_context(&db, &log);
     let (o, items) = order_with_items(&db).await;
 
-    let mut deletion = ctx.repo::<Orders>().begin_delete(o.id).await.unwrap();
-    deletion.has_many(ITEMS).delete_all().await.unwrap();
-    deletion.finish().await.unwrap();
+    let tx = ctx.begin().await.unwrap();
+    let orders = tx.repo::<Orders>();
+    orders.has_many(ITEMS, o.id).delete_all().await.unwrap();
+    orders.delete(o.id).await.unwrap();
+    tx.commit().await.unwrap();
 
     let entries = log.take();
     assert_eq!(entries.len(), 3, "{entries:?}");

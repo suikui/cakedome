@@ -12,7 +12,6 @@ use sea_orm::{
 
 use tokio::sync::OwnedMutexGuard;
 
-use super::deferred::{Pending, run_hooks};
 use super::{Conn, Context};
 
 /// Sets `lost` when dropped before `done`, as a cancelled future is only seen by its drop.
@@ -87,7 +86,7 @@ impl Context {
         Ok(self.transaction(savepoint, Arc::clone(lost)))
     }
 
-    // Hold the parent's lock through the savepoint and the handoff of commit hooks.
+    // Hold the parent's lock until the savepoint ends.
     // Each child has its own lock so hooks can read or save through their Context.
     pub(crate) async fn begin_write(&self) -> Result<Transaction, DbErr> {
         let guard = self.lock_operations().await;
@@ -136,16 +135,13 @@ impl Context {
                     operations: Arc::default(),
                     lost,
                 },
-                pool: self.pool.clone(),
                 verified_keys: self.verified_keys.clone(),
-                pending: Some(Pending::default()),
                 authz: self.authz.clone(),
                 registry: self.registry.clone(),
                 policy_cache: Arc::clone(&self.policy_cache),
                 extensions: Arc::clone(&self.extensions),
             },
-            // A nested transaction hands its hooks to the outer one on commit.
-            parent: self.pending.clone(),
+            nested: matches!(self.conn, Conn::Tx { .. }),
             write_guard: None,
         }
     }
@@ -153,85 +149,47 @@ impl Context {
 
 /// A Context for an open transaction, usable as a `Context` through `Deref` (`tx.repo::<R>()`).
 ///
-/// `commit` commits and `rollback` cancels; dropping it rolls back. After-commit hooks run after
-/// the outermost commit, in save order. A nested commit hands them to the outer transaction and a
-/// nested rollback discards them.
+/// `commit` commits and `rollback` cancels; dropping it rolls back. Inside a transaction they
+/// release or roll back the savepoint.
 pub struct Transaction {
     ctx: Context,
-    parent: Option<Pending>,
+    /// A savepoint inside another transaction.
+    nested: bool,
     // Drop after the DB transaction, also when a pending save is cancelled.
     write_guard: Option<OwnedMutexGuard<()>>,
 }
 
 impl Transaction {
-    /// Commits. At the outermost level, runs after-commit hooks afterwards (their `Err` is not
-    /// returned).
+    /// Commits.
     ///
     /// On PostgreSQL, returns an `Err` and commits nothing if the error of a failed statement was
-    /// ignored. An `Err` here rolls back and runs no after-commit hooks.
+    /// ignored. An `Err` here rolls back.
     pub async fn commit(self) -> Result<(), DbErr> {
         self.check_not_lost()?;
         let Transaction {
             ctx,
-            parent,
+            nested,
             write_guard: _guard,
         } = self;
-        let Context {
-            identity,
-            conn,
-            pool,
-            verified_keys,
-            pending,
-            authz,
-            registry,
-            policy_cache,
-            extensions,
-        } = ctx;
-        let Conn::Tx { tx, .. } = conn else {
+        let Conn::Tx { tx, .. } = ctx.conn else {
             unreachable!("a Transaction always holds a transaction connection")
         };
-        if parent.is_none() {
+        if !nested {
             // PostgreSQL answers COMMIT with a silent ROLLBACK after a failed statement.
             check_not_aborted(&tx).await?;
         }
-        tx.commit().await?;
-        let hooks = pending
-            .map(|p| {
-                std::mem::take(&mut *p.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-            })
-            .unwrap_or_default();
-        match parent {
-            Some(parent) => parent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(hooks),
-            None => {
-                let outside = Context {
-                    identity,
-                    conn: Conn::Pool(pool.clone()),
-                    pool,
-                    verified_keys,
-                    pending: None,
-                    authz,
-                    registry,
-                    policy_cache,
-                    extensions,
-                };
-                run_hooks(&outside, hooks).await;
-            }
-        }
-        Ok(())
+        tx.commit().await
     }
 
-    /// Rolls back without running after-commit hooks.
+    /// Rolls back.
     pub async fn rollback(self) -> Result<(), DbErr> {
         let Conn::Tx { tx, lost, .. } = self.ctx.conn else {
             unreachable!("a Transaction always holds a transaction connection")
         };
-        let ended = self.parent.is_some() && sqlite_transaction_ended(&tx).await;
+        let ended = self.nested && sqlite_transaction_ended(&tx).await;
         let result = tx.rollback().await;
         // The savepoint is gone because the database ended the whole transaction.
-        if (result.is_err() || ended) && self.parent.is_some() {
+        if (result.is_err() || ended) && self.nested {
             lost.store(true, Ordering::SeqCst);
         }
         result

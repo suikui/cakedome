@@ -1,8 +1,9 @@
-//! Reuses `TablePolicy` results within one `Context`.
+//! Reuses the results of the permission methods of `Repo` within one `Context`.
 //!
-//! Every `TablePolicy` call in cakedome goes through these functions. The key is the Repo type, the
-//! method and its argument. The cache lives in `Context` and is shared with transactions begun from
-//! it. No lock is held across a call, and `Err` is not cached.
+//! Every call of `Repo::can`, `row_access` and `column_access` in cakedome goes through these
+//! functions. The key is the Repo type, the method and its argument. The cache lives in `Context`
+//! and is shared with transactions begun from it. No lock is held across a call, and `Err` is not
+//! cached.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -13,14 +14,13 @@ use sea_orm::Condition;
 
 use super::{Action, ColumnAccess};
 use crate::context::Context;
-use crate::repo::{GuardedRepo, RepoError};
+use crate::repo::{Repo, RepoError};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum What {
     Can(Action),
-    Scope(Action),
-    Columns,
-    CanContain(String),
+    RowAccess(Action),
+    ColumnAccess,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -70,7 +70,7 @@ where
     Ok(value)
 }
 
-pub(crate) async fn can<R: GuardedRepo>(
+pub(crate) async fn can<R: Repo>(
     ctx: &Context,
     repo: &R,
     action: Action,
@@ -78,33 +78,20 @@ pub(crate) async fn can<R: GuardedRepo>(
     cached::<R, _, _>(ctx, What::Can(action), repo.can(ctx, action)).await
 }
 
-pub(crate) async fn scope<R: GuardedRepo>(
+pub(crate) async fn row_access<R: Repo>(
     ctx: &Context,
     repo: &R,
     action: Action,
 ) -> Result<Condition, RepoError> {
-    cached::<R, _, _>(ctx, What::Scope(action), repo.scope(ctx, action)).await
+    cached::<R, _, _>(ctx, What::RowAccess(action), repo.row_access(ctx, action)).await
 }
 
-pub(crate) async fn columns<R: GuardedRepo>(
+pub(crate) async fn column_access<R: Repo>(
     ctx: &Context,
     repo: &R,
 ) -> Result<Arc<ColumnAccess<R::Entity>>, RepoError> {
-    cached::<R, _, _>(ctx, What::Columns, async {
-        Ok(Arc::new(repo.columns(ctx).await?))
+    cached::<R, _, _>(ctx, What::ColumnAccess, async {
+        Ok(Arc::new(repo.column_access(ctx).await?))
     })
-    .await
-}
-
-pub(crate) async fn can_contain<R: GuardedRepo>(
-    ctx: &Context,
-    repo: &R,
-    name: &str,
-) -> Result<bool, RepoError> {
-    cached::<R, _, _>(
-        ctx,
-        What::CanContain(name.to_string()),
-        repo.can_contain(ctx, name),
-    )
     .await
 }

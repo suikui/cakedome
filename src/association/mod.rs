@@ -88,9 +88,9 @@ pub(crate) use load::{registered, resolve};
 pub use typed::{
     BelongsToOf, Declaration, Finder, FinderFuture, HasManyOf, HasOf, HasOneOf, ManyToManyOf,
 };
-pub(crate) use util::{ModelOf, handle_of, key_value, row_id_of_value};
+pub use util::target_subquery;
+pub(crate) use util::{ModelOf, key_value, row_id_of_value};
 pub(crate) use util::{primary_column, row_key};
-pub use util::{target_subquery, target_subquery_unchecked};
 
 use std::any::Any;
 use std::collections::HashSet;
@@ -98,7 +98,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{Condition, DbErr, Order};
+use sea_orm::{Condition, Order};
 
 use crate::context::Context;
 use crate::json::TargetOps;
@@ -182,8 +182,7 @@ pub enum Cardinality {
 /// The Registry holds it as `Arc<dyn Association>`. An application can add its own kind by
 /// implementing this trait with `Declaration`, `Related`, `Loadable` and `Containable`, and
 /// registering through `RepoConfig::add_association`; `target_subquery`, `repo::typed_contain` and
-/// `LoadQuery::into_parts` help with the pieces, and `target_subquery_unchecked` with
-/// `matching_condition_unchecked`.
+/// `LoadQuery::into_parts` help with the pieces.
 #[async_trait]
 pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Name used in `contain` and as the JSON key.
@@ -224,9 +223,9 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
 
     /// Returns whether the viewer may use the association.
     ///
-    /// Needs `can(View)` on the target (and on the join table for many-to-many) and `can_contain`
-    /// on the parent; belongsTo also needs the foreign key column to be readable in every row.
-    /// Async because a Policy may read the DB.
+    /// Needs `can(View)` on the target (and on the join table for many-to-many); belongsTo also
+    /// needs the foreign key column to be readable in every row. Async because a permission method
+    /// may read the DB.
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError>;
 
     /// Returns how the association connects the tables.
@@ -248,29 +247,13 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
 
     /// Turns a condition on the target rows into `column IN (subquery)` on the own side.
     ///
-    /// The subquery carries the scope and soft delete of the target (and join table) and the
+    /// The subquery carries the `row_access` and soft delete of the target (and join table) and the
     /// association `filter` and `finder`. Parent rows are not duplicated.
     async fn matching_condition(
         &self,
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError>;
-
-    /// Same as `matching_condition`, but reads the target (and the join table for many-to-many)
-    /// `unchecked`: the Policy checks and the scope are skipped, while soft delete, the
-    /// association `filter` and `finder`, and `before_find` still apply.
-    ///
-    /// The default returns an error, as the kind does not support it.
-    async fn matching_condition_unchecked(
-        &self,
-        _ctx: &Context,
-        _target: Condition,
-    ) -> Result<Condition, RepoError> {
-        Err(RepoError::Db(DbErr::Custom(format!(
-            "association {}: this association kind does not support unchecked matching",
-            self.name()
-        ))))
-    }
 
     /// Builds the typed contain, boxed as `Arc<dyn TypedDecl<S>>`; the caller downcasts it.
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync>;
@@ -288,8 +271,8 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
 
     /// Returns `Restricted` with the association name if a row still refers to the locked parent
     /// whose binding value is `parent`, before the parent is deleted. Neither the association's
-    /// `filter` and `finder` nor any Policy hides a row from it. Soft-deleted rows count only with
-    /// `physical`. The default finds no reference.
+    /// `filter` and `finder` nor any permission hides a row from it. Soft-deleted rows count only
+    /// with `physical`. The default finds no reference.
     async fn check_parent_delete(
         &self,
         _ctx: &Context,

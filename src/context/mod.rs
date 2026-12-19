@@ -1,6 +1,5 @@
 //! The entry point of Repo operations: who (`Identity`) and which DB (a pool or a transaction).
 
-mod deferred;
 mod transaction;
 
 pub use transaction::Transaction;
@@ -18,8 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use crate::policy::resolve::PolicyCache;
 use crate::policy::{AuthzMark, Identity};
 use crate::registry::{Registry, StringKeys};
-use crate::repo::{GuardedRepo, RepoError, RepoHandle};
-use deferred::Pending;
+use crate::repo::{Repo, RepoError, RepoHandle};
 
 /// The connection of a `Context`: a plain `DatabaseConnection`, or one that
 /// `Registry::verify_keys` has checked.
@@ -90,12 +88,8 @@ impl RepoConnection<'_> {
 pub struct Context {
     identity: Arc<dyn Identity>,
     conn: Conn,
-    /// The connection outside any transaction, used for the Context of after-commit hooks.
-    pool: DatabaseConnection,
     /// The string keys `Registry::verify_keys` checked on the connection.
     verified_keys: Option<Arc<StringKeys>>,
-    /// Hooks to run after commit; `None` for a pool, where they run right after the save.
-    pending: Option<Pending>,
     authz: AuthzMark,
     registry: Arc<Registry>,
     /// Shared with Contexts made by `begin`.
@@ -127,10 +121,8 @@ impl Context {
         let Connection { db, keys } = db.into();
         Self {
             identity,
-            conn: Conn::Pool(db.clone()),
-            pool: db,
+            conn: Conn::Pool(db),
             verified_keys: keys,
-            pending: None,
             authz,
             registry,
             policy_cache: Arc::default(),
@@ -140,9 +132,9 @@ impl Context {
 
     /// Returns the Context with `value` added (a value of the same type is replaced).
     ///
-    /// Set values when creating the Context. They are inherited by transactions from `begin` and by
-    /// the Context of after-commit hooks. Adding a value starts a fresh Policy result cache, since
-    /// Policies may read it; transactions begun earlier keep the previous values and cache.
+    /// Set values when creating the Context. They are inherited by transactions from `begin`.
+    /// Adding a value starts a fresh cache of permission answers, since they may read it;
+    /// transactions begun earlier keep the previous values and cache.
     pub fn with_extension<T: Any + Send + Sync>(mut self, value: T) -> Self {
         Arc::make_mut(&mut self.extensions).insert(TypeId::of::<T>(), Arc::new(value));
         self.policy_cache = Arc::default();
@@ -190,7 +182,8 @@ impl Context {
         }
     }
 
-    /// Acquire only for DB work. Policies and hooks may call another Repo on this Context.
+    /// Acquire only for DB work. Permission methods and hooks may call another Repo on this
+    /// Context.
     pub(crate) async fn repo_conn(&self) -> Result<RepoConnection<'_>, RepoError> {
         let guard = self.lock_operations().await;
         // A sibling may have lost the transaction while this operation waited.
@@ -244,15 +237,15 @@ impl Context {
 
     /// Returns a handle for Repo `R`, the entry point to read and write entities.
     ///
-    /// Every handle operation passes the Policy checks before touching the DB, and uses the
+    /// Every handle operation passes the permission checks before touching the DB, and uses the
     /// transaction connection when called on a `Transaction`. Creating a handle never fails; the
     /// registry is checked by each operation, which returns `NotRegistered` if `R` is not
-    /// registered (even with `unchecked`).
+    /// registered.
     ///
     /// ```text
     /// let c = ctx.repo::<CustomersRepo>().get(id).await?;
     /// ```
-    pub fn repo<R: GuardedRepo>(&self) -> RepoHandle<'_, R> {
+    pub fn repo<R: Repo>(&self) -> RepoHandle<'_, R> {
         RepoHandle::new(self)
     }
 }

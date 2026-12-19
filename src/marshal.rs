@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Map, Value as Json};
 use uuid::Uuid;
 
-use crate::key::{RowId, RowKey};
+use crate::key::RowKey;
 use crate::messages::{Messages, params};
 use crate::meta::{FieldKind, FieldMeta, column_named};
 
@@ -23,29 +23,6 @@ use crate::meta::{FieldKind, FieldMeta, column_named};
 pub enum WriteMode {
     Add,
     Edit,
-}
-
-/// Context passed to before_marshal / after_marshal.
-#[derive(Clone, Debug)]
-pub struct MarshalOptions {
-    mode: WriteMode,
-    id: Option<RowId>,
-}
-
-impl MarshalOptions {
-    pub(crate) fn new(mode: WriteMode, id: Option<RowId>) -> Self {
-        Self { mode, id }
-    }
-
-    /// Returns whether this is an add or an edit.
-    pub fn mode(&self) -> WriteMode {
-        self.mode
-    }
-
-    /// Returns the id of the row being edited (the URL id), or `None` on an add.
-    pub fn id(&self) -> Option<&RowId> {
-        self.id.as_ref()
-    }
 }
 
 /// An error on one field: a machine-readable `code`, a `message` for display and the `params` used.

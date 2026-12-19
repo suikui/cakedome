@@ -5,7 +5,7 @@ use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::BelongsToOf;
 use cakedome::layer;
-use cakedome::policy::{ColumnAccess, EntityPolicy, TablePolicy};
+use cakedome::policy::ColumnAccess;
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::Set;
@@ -31,28 +31,21 @@ impl Repo for HiddenTitleOrders {
     }
 }
 
-impl TablePolicy for HiddenTitleOrders {}
-impl EntityPolicy for HiddenTitleOrders {}
-
-/// Orders shown by a title that the column Policy does not let anyone read.
+/// Orders shown by a title that `column_access` does not let anyone read.
 struct UnreadableTitleOrders;
 
+#[async_trait]
 impl Repo for UnreadableTitleOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
         e.conventions().display_field(orders::Column::Title)
     }
-}
 
-#[async_trait]
-impl TablePolicy for UnreadableTitleOrders {
-    async fn columns(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+    async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         Ok(ColumnAccess::all().hide(orders::Column::Title))
     }
 }
-
-impl EntityPolicy for UnreadableTitleOrders {}
 
 /// Items whose tag is a belongsTo through a hidden foreign key, contained by default.
 struct HiddenTagItems;
@@ -72,9 +65,6 @@ impl Repo for HiddenTagItems {
     }
 }
 
-impl TablePolicy for HiddenTagItems {}
-impl EntityPolicy for HiddenTagItems {}
-
 /// Items whose tag is a belongsTo through a foreign key readable only on rows named "public".
 struct RowHiddenTagItems;
 
@@ -82,6 +72,7 @@ impl RowHiddenTagItems {
     const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
 }
 
+#[async_trait]
 impl Repo for RowHiddenTagItems {
     type Entity = order_items::Entity;
 
@@ -90,19 +81,17 @@ impl Repo for RowHiddenTagItems {
             .association(Self::TAG)
             .default_contain(["tag"])
     }
-}
 
-#[async_trait]
-impl TablePolicy for RowHiddenTagItems {
-    async fn columns(&self, _: &Context) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
+    async fn column_access(
+        &self,
+        _: &Context,
+    ) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
         Ok(ColumnAccess::all().read_where(
             order_items::Column::TagId,
             Condition::all().add(order_items::Column::Name.eq("public")),
         ))
     }
 }
-
-impl EntityPolicy for RowHiddenTagItems {}
 
 const ALL: &[&str] = &["*"];
 

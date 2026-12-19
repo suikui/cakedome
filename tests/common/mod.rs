@@ -62,7 +62,7 @@ impl<E: EntityTrait> Conventions for RepoConfig<'_, E> {
     }
 }
 
-/// Context without a DB (for Policy-only tests; reading the DB fails).
+/// Context without a DB (for permission-only tests; reading the DB fails).
 pub fn context(identity: impl cakedome::policy::Identity) -> cakedome::Context {
     cakedome::Context::new(
         identity,

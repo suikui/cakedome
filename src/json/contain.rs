@@ -1,6 +1,6 @@
 //! The tree of associations to include (`ContainTree`) and JSON conversion of typed `Loaded` rows.
 
-use crate::repo::GuardedRepo;
+use crate::repo::Repo;
 use std::sync::Arc;
 
 use sea_orm::DbErr;
@@ -74,7 +74,7 @@ impl ContainTree {
 
 impl<R, E> JsonFor<R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     pub(crate) async fn attach_loaded(
@@ -112,7 +112,7 @@ where
     }
 }
 
-pub(crate) async fn loaded_to_json<R: GuardedRepo>(
+pub(crate) async fn loaded_to_json<R: Repo>(
     ctx: &Context,
     rows: &[Loaded<<R::Entity as sea_orm::EntityTrait>::Model>],
 ) -> Result<Vec<Json>, RepoError> {
@@ -129,16 +129,6 @@ pub async fn trace(
     meta: &EntityMeta,
     path: &str,
 ) -> Result<(Vec<Arc<dyn Association>>, bool), RepoError> {
-    trace_path(ctx, meta, path, false).await
-}
-
-// Unchecked only requires registration.
-pub(crate) async fn trace_path(
-    ctx: &Context,
-    meta: &EntityMeta,
-    path: &str,
-    unchecked: bool,
-) -> Result<(Vec<Arc<dyn Association>>, bool), RepoError> {
     let mut found: Vec<Arc<dyn Association>> = Vec::new();
     for segment in path.split('.') {
         let relations = match found.last() {
@@ -149,7 +139,7 @@ pub(crate) async fn trace_path(
                 .map(|target| &target.relations),
         };
         let next = match relations.and_then(|rs| rs.iter().find(|r| r.name() == segment)) {
-            Some(r) if unchecked || r.usable(ctx).await? => Some(r.clone()),
+            Some(r) if r.usable(ctx).await? => Some(r.clone()),
             _ => None,
         };
         match next {
@@ -165,17 +155,9 @@ pub async fn default_contain_tree(
     ctx: &Context,
     meta: &EntityMeta,
 ) -> Result<ContainTree, RepoError> {
-    default_tree(ctx, meta, false).await
-}
-
-pub(crate) async fn default_tree(
-    ctx: &Context,
-    meta: &EntityMeta,
-    unchecked: bool,
-) -> Result<ContainTree, RepoError> {
     let mut tree = ContainTree::default();
     for path in &meta.default_contain {
-        let (found, _) = trace_path(ctx, meta, path, unchecked).await?;
+        let (found, _) = trace(ctx, meta, path).await?;
         tree.insert(&found);
     }
     Ok(tree)
@@ -183,7 +165,7 @@ pub(crate) async fn default_tree(
 
 impl<R, E> JsonFor<R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     /// Loads the associations of `tree` for `rows` with a typed contain and puts them in `datas`

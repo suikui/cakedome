@@ -4,9 +4,8 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{Association, FinderFuture, HasManyOf, LoadQuery, SortOrder};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::RepoConfig;
-use cakedome::repo::{Containable, DefaultRepo, GuardedRepo, Repo};
+use cakedome::repo::{Containable, DefaultRepo, Repo};
 use cakedome::schema::RelationSchema;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait};
@@ -35,9 +34,6 @@ macro_rules! orders_with_items_sorted_by {
                 e.conventions().association(Self::ITEMS)
             }
         }
-
-        impl TablePolicy for $name {}
-        impl EntityPolicy for $name {}
     };
 }
 
@@ -58,7 +54,7 @@ fn without_blocked(_ctx: &Context, q: LoadQuery<Items>) -> FinderFuture<'_, Item
 
 /// Stores an order with items Z (seq 1) and A (seq 2), reads them back with `items`, and checks
 /// the `orderBy` of `items` in the schema.
-async fn check<R: GuardedRepo<Entity = orders::Entity>, A: Containable<R> + Association>(
+async fn check<R: Repo<Entity = orders::Entity>, A: Containable<R> + Association>(
     repo: R,
     items: A,
     order_by: &str,

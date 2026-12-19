@@ -1,9 +1,9 @@
-//! An ORM layer on SeaORM that runs every read and write of an entity through a Repo with a
-//! Policy.
+//! An ORM layer on SeaORM that runs every read and write of an entity through a Repo with its
+//! permissions.
 //!
-//! Implement `Repo`, `TablePolicy` and `EntityPolicy` for each entity, register them in a
-//! `Registry`, and call `ctx.repo::<R>()` on a `Context` made per request. `prelude` imports the
-//! common items; `layer` holds building blocks for layers on top of the ORM, such as a JSON API.
+//! Implement `Repo` for each entity, register the Repos in a `Registry`, and call
+//! `ctx.repo::<R>()` on a `Context` made per request. `prelude` imports the common items; `layer`
+//! holds building blocks for layers on top of the ORM, such as a JSON API.
 
 pub mod association;
 pub mod clock;
@@ -25,4 +25,4 @@ pub mod schema;
 pub mod validate;
 
 pub use context::{Context, Transaction};
-pub use repo::{DefaultRepo, GuardedRepo, Repo, RepoHandle};
+pub use repo::{DefaultRepo, Repo, RepoHandle};

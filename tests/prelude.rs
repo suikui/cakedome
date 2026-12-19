@@ -85,23 +85,37 @@ impl Repo for OrdersRepo {
     ) -> Result<Vec<Warning>, RepoError> {
         Ok(Vec::new())
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(action != Action::Delete && ctx.identity().is_authenticated())
     }
 
-    async fn columns(&self, _ctx: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+        Ok(Condition::all())
+    }
+
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        _am: &mut orders::ActiveModel,
+        mode: WriteMode,
+        before: Option<&orders::Model>,
+    ) -> Result<(), RepoError> {
+        if mode == WriteMode::Edit && before.is_some_and(|b| b.title == "frozen") {
+            return Err(RepoError::Forbidden);
+        }
+        Ok(())
+    }
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         Ok(ColumnAccess::all())
     }
 }
 
-#[async_trait]
-impl EntityPolicy for OrdersRepo {}
-
-async fn count_all<R: GuardedRepo>(ctx: &Context) -> Result<u64, RepoError> {
+async fn count_all<R: Repo>(ctx: &Context) -> Result<u64, RepoError> {
     ctx.repo::<R>().find().count().await
 }
 

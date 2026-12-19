@@ -4,11 +4,11 @@ use super::RepoHandle;
 use crate::context::Context;
 use crate::key::{Key, RowKey};
 use crate::observer::{Change, ChangeKind};
-use crate::repo::{GuardedRepo, RepoEntity, RepoError};
+use crate::repo::{Repo, RepoEntity, RepoError};
 
 impl<'c, R, E> RepoHandle<'c, R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     pub(super) async fn notify(

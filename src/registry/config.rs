@@ -12,7 +12,7 @@ use crate::association::{Association, Declaration};
 use crate::defaults::DynamicDefault;
 use crate::json::LABEL_KEY;
 use crate::meta::{FieldMeta, Lifecycle, column_named};
-use crate::repo::{GuardedRepo, MAX_CONTAIN_DEPTH};
+use crate::repo::{MAX_CONTAIN_DEPTH, Repo};
 
 /// Settings of a registered entity, returned by `Registry::add` and received by `Repo::initialize`.
 /// Methods chain.
@@ -50,13 +50,13 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
         self
     }
 
-    pub(crate) fn repo_of<R: GuardedRepo<Entity = E>>(&self) -> Arc<R> {
+    pub(crate) fn repo_of<R: Repo<Entity = E>>(&self) -> Arc<R> {
         self.registry.repo::<R>().expect("registered by add()")
     }
 
     /// Sets whether generic layers (such as a JSON API) expose the entity (default true).
     ///
-    /// A hidden entity still works through the ORM (`ctx.repo`, associations, Policy, hooks); use
+    /// A hidden entity still works through the ORM (`ctx.repo`, associations, permissions, hooks); use
     /// it for tables registered only for associations, such as join tables.
     pub fn api(mut self, exposed: bool) -> Self {
         self.meta().api = exposed;

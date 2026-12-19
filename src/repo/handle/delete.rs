@@ -1,4 +1,4 @@
-//! Authorize and lock the parent before any explicit cleanup. Check references last.
+//! Authorize and lock the row first, check references last.
 
 use sea_orm::{
     ActiveModelTrait, DbErr, IdenStatic, IntoActiveModel, ModelTrait, QueryFilter, QuerySelect,
@@ -14,11 +14,11 @@ use crate::meta::{Lifecycle, column_named, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::guard::{authorize, scoped_condition};
-use crate::repo::{GuardedRepo, RepoEntity, RepoError};
+use crate::repo::{Repo, RepoEntity, RepoError};
 
 impl<'c, R, E> RepoHandle<'c, R>
 where
-    R: GuardedRepo<Entity = E>,
+    R: Repo<Entity = E>,
     E: RepoEntity,
 {
     // `delete` or `purge` for callers that already hold a transaction, so no savepoint is added.
@@ -31,23 +31,19 @@ where
         self.finish_delete(parent, purge).await
     }
 
-    pub(in crate::repo) async fn lock_for_delete(
-        &self,
-        id: Key<R>,
-        purge: bool,
-    ) -> Result<E::Model, RepoError> {
+    async fn lock_for_delete(&self, id: Key<R>, purge: bool) -> Result<E::Model, RepoError> {
         let ctx = self.ctx;
         let lifecycle = ctx.registry().registered_meta::<R>()?.lifecycle;
         if !purge && matches!(lifecycle, Lifecycle::Activatable(_)) {
             return Err(RepoError::NotDeletable);
         }
-        let guard = authorize::<R>(ctx, Action::Delete, self.unchecked).await?;
+        let guard = authorize::<R>(ctx, Action::Delete).await?;
         let condition = scoped_condition(ctx, &guard, Action::Delete, !purge).await?;
         let found = self
             .before_find_condition(ctx, &guard.repo, Action::Delete)
             .await?;
-        // Locked before the rows the associations manage are read, so that an edit adding a
-        // child to this row commits first and its child is seen.
+        // Locked before the rows the associations manage are read, so that an association
+        // operation adding a child to this row commits first and its child is seen.
         let model = E::find_by_id(id.clone())
             .filter(condition)
             .filter(found)
@@ -55,19 +51,12 @@ where
             .one(ctx.repo_conn().await?.db())
             .await?
             .ok_or(RepoError::NotFound)?;
-        if !guard.can_delete(ctx, &model).await? {
-            return Err(RepoError::Forbidden);
-        }
         guard.repo.before_delete(ctx, &model).await?;
 
         Ok(model)
     }
 
-    pub(in crate::repo) async fn finish_delete(
-        &self,
-        model: E::Model,
-        purge: bool,
-    ) -> Result<(), RepoError> {
+    async fn finish_delete(&self, model: E::Model, purge: bool) -> Result<(), RepoError> {
         let ctx = self.ctx;
         let meta = ctx.registry().registered_meta::<R>()?;
         let physical = purge || meta.lifecycle == Lifecycle::HardDelete;
@@ -99,9 +88,7 @@ where
         }
         repo.after_delete(ctx, &model).await?;
         self.notify(ctx, ChangeKind::Delete, id, Some(&model), None)
-            .await?;
-        ctx.after_delete_commit(repo, &model).await;
-        Ok(())
+            .await
     }
 
     // Aliases of the same edge share a single check. A null binding value has no children.

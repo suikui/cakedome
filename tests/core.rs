@@ -1,13 +1,12 @@
-//! Column lookup, Policy defaults, Registry, AuthzMark and clock. No DB.
+//! Column lookup, permission defaults, Registry, AuthzMark and clock. No DB.
 
 mod common;
 
 use crate::common::Conventions;
+use cakedome::marshal::WriteMode;
 use cakedome::meta::column_named;
-use cakedome::policy::{
-    Action, AuthzMark, BasicIdentity, EntityPolicy, PermissionSet, TablePolicy, entity_permission,
-};
-use cakedome::repo::DefaultRepo;
+use cakedome::policy::{Action, AuthzMark, BasicIdentity, PermissionSet, entity_permission};
+use cakedome::repo::{DefaultRepo, Repo};
 
 mod widgets {
     use sea_orm::entity::prelude::*;
@@ -89,7 +88,7 @@ fn action_names_and_permission_strings() {
 }
 
 #[tokio::test]
-async fn default_table_policy_checks_entity_permission() {
+async fn default_can_checks_the_entity_permission() {
     let p = DefaultRepo::<widgets::Entity>::new();
     let viewer = common::context(identity(&["entity.widgets.view"]));
 
@@ -107,19 +106,19 @@ async fn default_table_policy_checks_entity_permission() {
 }
 
 #[tokio::test]
-async fn default_table_policy_has_no_scope_and_allows_columns() {
+async fn default_row_access_and_column_access_allow_everything() {
     let p = DefaultRepo::<widgets::Entity>::new();
     let ctx = common::context(identity(&[]));
-    let scope = p.scope(&ctx, Action::View).await.unwrap();
-    assert!(scope.is_empty(), "default scope adds no condition");
-    let access = p.columns(&ctx).await.unwrap();
+    let rows = p.row_access(&ctx, Action::View).await.unwrap();
+    assert!(rows.is_empty(), "default row_access adds no condition");
+    let access = p.column_access(&ctx).await.unwrap();
     assert!(access.can_read(widgets::Column::Name));
     assert!(access.can_write(widgets::Column::Name));
     assert!(access.read_scope(widgets::Column::Name).is_none());
 }
 
 #[tokio::test]
-async fn default_entity_policy_allows_everything() {
+async fn default_hooks_allow_every_row() {
     use sea_orm::ActiveValue::NotSet;
     let p = DefaultRepo::<widgets::Entity>::new();
     let ctx = common::context(identity(&[]));
@@ -131,16 +130,20 @@ async fn default_entity_policy_allows_everything() {
         modified: now,
         is_active: true,
     };
-    let am = widgets::ActiveModel {
+    let mut am = widgets::ActiveModel {
         id: NotSet,
         name: NotSet,
         created: NotSet,
         modified: NotSet,
         is_active: NotSet,
     };
-    assert!(p.can_add(&ctx, &am).await.unwrap());
-    assert!(p.can_edit(&ctx, &model, &am).await.unwrap());
-    assert!(p.can_delete(&ctx, &model).await.unwrap());
+    p.before_save(&ctx, &mut am, WriteMode::Add, None)
+        .await
+        .unwrap();
+    p.before_save(&ctx, &mut am, WriteMode::Edit, Some(&model))
+        .await
+        .unwrap();
+    p.before_delete(&ctx, &model).await.unwrap();
 }
 
 #[test]
@@ -186,10 +189,6 @@ struct WidgetsRepo;
 impl cakedome::repo::Repo for WidgetsRepo {
     type Entity = widgets::Entity;
 }
-
-impl cakedome::policy::TablePolicy for WidgetsRepo {}
-
-impl cakedome::policy::EntityPolicy for WidgetsRepo {}
 
 #[test]
 #[should_panic(expected = "widgets")]

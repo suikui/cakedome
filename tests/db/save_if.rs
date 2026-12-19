@@ -1,29 +1,26 @@
-//! Conditional saves: `save_if`, `save_patch_if`, `edit_relations_if` and `only_if` check the
-//! condition on the locked row, after the permission and scope checks, and change nothing when it
-//! is false.
+//! Conditional saves: `save_if` and `save_patch_if` check the condition on the locked row, after
+//! the permission and row_access checks, and change nothing when it is false.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cakedome::Context;
-use cakedome::association::HasManyOf;
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{Patch, PatchError, Patching};
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::policy::{Action, BasicIdentity};
 use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::{Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter,
+    PaginatorTrait,
 };
 use serde_json::json;
 
-use crate::entities::{customer_notes, customers};
-use crate::support::{Log, context, create_table, db, identity, insert_customer, past};
+use crate::support::{Log, context, create_table, db, identity, past};
 
 mod products {
     use sea_orm::entity::prelude::*;
@@ -54,7 +51,8 @@ use products::Column::{IsActive, Modified, Status, Version};
 const ALL: &[&str] = &["entity.products.*"];
 
 /// Logs the save hooks; `after_save` fails for a row named `fail`. With `arrived`, `before_save`
-/// waits up to 500 ms for another save to reach it.
+/// waits up to 500 ms for another save to reach it. Archived rows are outside `row_access(Edit)`;
+/// locked rows cannot be edited.
 #[derive(Clone, Default)]
 struct Products {
     log: Log,
@@ -74,8 +72,11 @@ impl Repo for Products {
         _ctx: &Context,
         _am: &mut products::ActiveModel,
         _mode: WriteMode,
-        _before: Option<&products::Model>,
+        before: Option<&products::Model>,
     ) -> Result<(), RepoError> {
+        if before.is_some_and(|row| row.status == "locked") {
+            return Err(RepoError::Forbidden);
+        }
         self.log.push("before_save");
         if let Some(arrived) = &self.arrived {
             arrived.fetch_add(1, Ordering::SeqCst);
@@ -103,37 +104,11 @@ impl Repo for Products {
         Ok(())
     }
 
-    async fn after_save_commit(
-        &self,
-        _ctx: &Context,
-        _model: &products::Model,
-        _mode: WriteMode,
-    ) -> Result<(), RepoError> {
-        self.log.push("after_save_commit");
-        Ok(())
-    }
-}
-
-/// Archived rows are outside the edit scope; locked rows cannot be edited.
-#[async_trait]
-impl TablePolicy for Products {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::Edit => Condition::all().add(Status.ne("archived")),
             _ => Condition::all(),
         })
-    }
-}
-
-#[async_trait]
-impl EntityPolicy for Products {
-    async fn can_edit(
-        &self,
-        _ctx: &Context,
-        before: &products::Model,
-        _after: &products::ActiveModel,
-    ) -> Result<bool, RepoError> {
-        Ok(before.status != "locked")
     }
 }
 
@@ -236,7 +211,7 @@ async fn a_matching_version_saves_once_with_the_usual_hooks() {
     assert_eq!(stored(&db, row.id).await, saved);
     assert_eq!(
         sorted(log.take()),
-        ["after_save", "after_save_commit", "before_save", "observer"]
+        ["after_save", "before_save", "observer"]
     );
 }
 
@@ -344,7 +319,7 @@ async fn save_if_only_updates_an_existing_row() {
 }
 
 #[tokio::test]
-async fn rows_outside_the_edit_scope_are_not_found_whatever_the_condition() {
+async fn rows_outside_row_access_for_edit_are_not_found_whatever_the_condition() {
     let db = db().await;
     let (ctx, _log, archived) = setup(&db, "archived", ALL).await;
     let repo = ctx.repo::<Products>();
@@ -368,7 +343,7 @@ async fn rows_outside_the_edit_scope_are_not_found_whatever_the_condition() {
 }
 
 #[tokio::test]
-async fn permission_errors_come_before_the_condition() {
+async fn permission_errors_come_before_the_condition_and_before_save_after_it() {
     let db = db().await;
     let (ctx, _log, row) = setup(&db, "draft", &["entity.products.view"]).await;
     let res = ctx
@@ -378,22 +353,28 @@ async fn permission_errors_come_before_the_condition() {
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
 
     let db = crate::support::db().await;
-    let (ctx, _log, locked) = setup(&db, "locked", ALL).await;
-    let res = ctx
-        .repo::<Products>()
-        .save_if(priced(locked.id, 200), Version.eq(2))
-        .await;
+    let (ctx, log, locked) = setup(&db, "locked", ALL).await;
+    let repo = ctx.repo::<Products>();
+    let res = repo.save_if(priced(locked.id, 200), Version.eq(2)).await;
+    assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
+    let res = repo.save_if(priced(locked.id, 200), Version.eq(3)).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    assert!(log.take().is_empty());
+    assert_eq!(stored(&db, locked.id).await, locked);
 }
 
 #[tokio::test]
-async fn unchecked_keeps_the_condition() {
+async fn the_system_keeps_the_condition() {
     let db = db().await;
-    let (ctx, _log, row) = setup(&db, "draft", &[]).await;
+    let (_ctx, _log, row) = setup(&db, "draft", &[]).await;
+    let ctx = context(
+        &db,
+        BasicIdentity::system(),
+        product_registry(Products::default()),
+    );
 
     let res = ctx
         .repo::<Products>()
-        .unchecked()
         .save_if(priced(row.id, 200), Version.eq(2))
         .await;
 
@@ -402,7 +383,7 @@ async fn unchecked_keeps_the_condition() {
 }
 
 #[tokio::test]
-async fn a_failing_after_save_leaves_the_row_and_no_commit_notice() {
+async fn a_failing_after_save_leaves_the_row() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let failing = products::ActiveModel {
@@ -416,10 +397,6 @@ async fn a_failing_after_save_leaves_the_row_and_no_commit_notice() {
     assert_eq!(stored(&db, row.id).await, row);
     let entries = log.take();
     assert!(entries.contains(&"after_save".to_string()), "{entries:?}");
-    assert!(
-        !entries.contains(&"after_save_commit".to_string()),
-        "{entries:?}"
-    );
 }
 
 /// Two saves of version 3 to 4 from separate Contexts at once: one wins, the other gets
@@ -455,13 +432,11 @@ async fn racing_saves_of_one_version_do_not_both_succeed() {
     let current = stored(&db, row.id).await;
     assert_eq!((current.price, current.version), (won, 4));
     let entries = log.take();
-    for once in ["after_save_commit", "observer"] {
-        assert_eq!(
-            entries.iter().filter(|e| *e == once).count(),
-            1,
-            "{entries:?}"
-        );
-    }
+    assert_eq!(
+        entries.iter().filter(|e| *e == "observer").count(),
+        1,
+        "{entries:?}"
+    );
 }
 
 // ---- JSON ----
@@ -554,162 +529,4 @@ async fn save_patch_if_keeps_the_target_and_the_accepted_warnings() {
     let saved = repo.save_patch_if(p, Version.eq(1)).await.unwrap();
     assert_eq!((saved.id, saved.name.as_str()), (second.id, "a"));
     assert_eq!(stored(&db, second.id).await.name, "a");
-}
-
-// ---- association edits ----
-
-type Notes = DefaultRepo<customer_notes::Entity>;
-
-struct NotedCustomers;
-
-impl NotedCustomers {
-    const NOTES: HasManyOf<Self, Notes> =
-        HasManyOf::new("notes", customer_notes::Column::CustomerId);
-}
-
-impl Repo for NotedCustomers {
-    type Entity = customers::Entity;
-
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        use customers::Column::{Created, IsActive, Modified};
-        e.soft_delete(IsActive)
-            .created_column(Created)
-            .modified_column(Modified)
-            .association(Self::NOTES)
-    }
-}
-
-impl TablePolicy for NotedCustomers {}
-
-/// A customer named 凍結 cannot be edited.
-#[async_trait]
-impl EntityPolicy for NotedCustomers {
-    async fn can_edit(
-        &self,
-        _ctx: &Context,
-        before: &customers::Model,
-        _after: &customers::ActiveModel,
-    ) -> Result<bool, RepoError> {
-        Ok(before.name != "凍結")
-    }
-}
-
-const NOTED: &[&str] = &["entity.customers.*", "entity.customer_notes.*"];
-
-fn noted_context(db: &DatabaseConnection, patterns: &[&str]) -> Context {
-    use customer_notes::Column::{Created, Modified};
-    let mut r = Registry::new(&[], &[]);
-    r.add(NotedCustomers);
-    r.add(Notes::new())
-        .created_column(Created)
-        .modified_column(Modified);
-    r.verify();
-    context(db, identity(patterns), r)
-}
-
-fn note(body: &str) -> customer_notes::ActiveModel {
-    customer_notes::ActiveModel {
-        body: Set(body.to_string()),
-        ..Default::default()
-    }
-}
-
-async fn notes_of(db: &DatabaseConnection, customer_id: i64) -> u64 {
-    customer_notes::Entity::find()
-        .filter(customer_notes::Column::CustomerId.eq(customer_id))
-        .count(db)
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn edit_relations_if_checks_the_parent_once_when_it_opens() {
-    let db = db().await;
-    let customer = insert_customer(&db, "顧客", true).await;
-    let ctx = noted_context(&db, NOTED);
-    let repo = ctx.repo::<NotedCustomers>();
-
-    let mut edit = repo
-        .edit_relations_if(
-            customer.id,
-            customers::Column::Modified.eq(customer.modified),
-        )
-        .await
-        .unwrap();
-    edit.has_many(NotedCustomers::NOTES)
-        .insert(note("一"))
-        .await
-        .unwrap();
-    edit.has_many(NotedCustomers::NOTES)
-        .insert(note("二"))
-        .await
-        .unwrap();
-    edit.finish().await.unwrap();
-    assert_eq!(notes_of(&db, customer.id).await, 2);
-
-    let res = repo
-        .edit_relations_if(customer.id, customers::Column::Name.eq("別人"))
-        .await
-        .err();
-    assert!(matches!(res, Some(RepoError::Conflict)), "{res:?}");
-    let mut edit = repo.edit_relations(customer.id).await.unwrap();
-    edit.has_many(NotedCustomers::NOTES)
-        .insert(note("三"))
-        .await
-        .unwrap();
-    edit.finish().await.unwrap();
-    assert_eq!(notes_of(&db, customer.id).await, 3);
-}
-
-#[tokio::test]
-async fn the_parent_condition_comes_after_permission_and_scope() {
-    let db = db().await;
-    let customer = insert_customer(&db, "顧客", true).await;
-    let deleted = insert_customer(&db, "削除済み", false).await;
-    let frozen = insert_customer(&db, "凍結", true).await;
-    let false_condition = || customers::Column::Name.eq("別人");
-
-    let ctx = noted_context(&db, &["entity.customers.view", "entity.customer_notes.*"]);
-    let res = ctx
-        .repo::<NotedCustomers>()
-        .edit_relations_if(customer.id, false_condition())
-        .await
-        .err();
-    assert!(matches!(res, Some(RepoError::Forbidden)), "{res:?}");
-
-    let ctx = noted_context(&db, NOTED);
-    let repo = ctx.repo::<NotedCustomers>();
-    let res = repo
-        .edit_relations_if(deleted.id, false_condition())
-        .await
-        .err();
-    assert!(matches!(res, Some(RepoError::NotFound)), "{res:?}");
-    let res = repo
-        .edit_relations_if(frozen.id, false_condition())
-        .await
-        .err();
-    assert!(matches!(res, Some(RepoError::Forbidden)), "{res:?}");
-}
-
-#[tokio::test]
-async fn only_if_makes_each_handle_operation_check_the_parent() {
-    let db = db().await;
-    let customer = insert_customer(&db, "顧客", true).await;
-    let ctx = noted_context(&db, NOTED);
-    let repo = ctx.repo::<NotedCustomers>();
-
-    let res = repo
-        .has_many(NotedCustomers::NOTES, customer.id)
-        .only_if(customers::Column::Name.eq("別人"))
-        .insert(note("一"))
-        .await;
-    assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
-    assert_eq!(notes_of(&db, customer.id).await, 0);
-
-    let notes = repo
-        .has_many(NotedCustomers::NOTES, customer.id)
-        .only_if(customers::Column::Name.eq("顧客"));
-    notes.insert(note("一")).await.unwrap();
-    notes.insert(note("二")).await.unwrap();
-    assert_eq!(notes_of(&db, customer.id).await, 2);
 }

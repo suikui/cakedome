@@ -1,15 +1,15 @@
-//! hasMany operations on given children and on every child of the parent: `append`, `update`,
-//! `delete`, `delete_all` and `nullify`. Children left out of an operation are kept.
+//! hasMany operations on given children and on every child of the parent: `update`, `delete`,
+//! `delete_all` and `nullify`. Children left out of an operation are kept.
 
 use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::marshal::{FieldErrors, WriteMode};
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::marshal::FieldErrors;
+use cakedome::policy::{Action, BasicIdentity};
 use cakedome::registry::RepoConfig;
-use cakedome::repo::{Child, DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
@@ -20,7 +20,7 @@ use sea_orm::{
 use crate::common::registry;
 use crate::entities::{customer_notes, customers, order_items, orders};
 use crate::relation_edit::{
-    Changes, codes, insert_item, insert_order, item, items_of, raw_order, rename,
+    Changes, codes, insert_item, insert_order, items_of, raw_order, rename,
 };
 use crate::support::{Log, context, db, identity, insert_customer, past};
 
@@ -39,19 +39,14 @@ impl Repo for Orders {
     }
 }
 
-impl TablePolicy for Orders {}
-impl EntityPolicy for Orders {}
-
 /// Side effects of the item hooks, set by a test.
 #[derive(Clone, Default)]
 struct Hooks {
     /// After the next delete of an item, moves the item `.0` to the order `.1`.
     move_after_delete: Arc<Mutex<Option<(i64, i64)>>>,
-    /// After the next edit of an item, moves the item `.0` to the order `.1`.
-    move_after_save: Arc<Mutex<Option<(i64, i64)>>>,
 }
 
-/// Items: `scope(View)` hides "secret", `before_find` hides "other_tenant" and `validate`
+/// Items: `row_access(View)` hides "secret", `before_find` hides "other_tenant" and `validate`
 /// refuses "ng".
 struct Items {
     hooks: Hooks,
@@ -78,30 +73,6 @@ impl Repo for Items {
         Ok(())
     }
 
-    async fn after_save(
-        &self,
-        ctx: &Context,
-        _model: &order_items::Model,
-        mode: WriteMode,
-        _before: Option<&order_items::Model>,
-    ) -> Result<(), RepoError> {
-        if mode == WriteMode::Edit {
-            let moving = self.hooks.move_after_save.lock().unwrap().take();
-            if let Some((item, order)) = moving {
-                ctx.repo::<Items>()
-                    .update(
-                        item,
-                        order_items::ActiveModel {
-                            order_id: Set(order),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-
     async fn after_delete(
         &self,
         ctx: &Context,
@@ -121,19 +92,14 @@ impl Repo for Items {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for Items {
-    async fn scope(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::View => Condition::all().add(order_items::Column::Name.ne("secret")),
             _ => Condition::all(),
         })
     }
 }
-
-impl EntityPolicy for Items {}
 
 type Notes = DefaultRepo<customer_notes::Entity>;
 
@@ -153,9 +119,6 @@ impl Repo for Customers {
     }
 }
 
-impl TablePolicy for Customers {}
-impl EntityPolicy for Customers {}
-
 const ALL: &[&str] = &[
     "entity.orders.*",
     "entity.order_items.*",
@@ -169,6 +132,10 @@ struct Logs {
 }
 
 fn sets_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) {
+    sets_context_as(db, identity(patterns))
+}
+
+fn sets_context_as(db: &DatabaseConnection, identity: BasicIdentity) -> (Context, Logs) {
     let changes = Log::default();
     let hooks = Hooks::default();
     let mut r = registry();
@@ -181,7 +148,7 @@ fn sets_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) {
     r.add(Notes::new()).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
-    (context(db, identity(patterns), r), Logs { changes, hooks })
+    (context(db, identity, r), Logs { changes, hooks })
 }
 
 fn without<'a>(patterns: &[&'a str], entity: &str, granted: &[&'a str]) -> Vec<&'a str> {
@@ -219,14 +186,6 @@ async fn notes_of(db: &DatabaseConnection) -> Vec<customer_notes::Model> {
         .unwrap()
 }
 
-fn new_order(customer_id: i64) -> orders::ActiveModel {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set("新しい注文".to_string()),
-        ..Default::default()
-    }
-}
-
 fn is_db_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
     matches!(result, Err(RepoError::Db(DbErr::Custom(m))) if m.contains(text))
 }
@@ -234,7 +193,7 @@ fn is_db_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) ->
 // ---- given children ----
 
 #[tokio::test]
-async fn left_out_children_are_kept_and_an_empty_append_writes_nothing() {
+async fn left_out_children_are_kept() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let pen = insert_item(&db, order.id, "ペン", true).await;
@@ -242,21 +201,17 @@ async fn left_out_children_are_kept_and_an_empty_append_writes_nothing() {
     let (ctx, logs) = sets_context(&db, ALL);
     let items = ctx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
 
-    let ids = items.append(Vec::new()).await.unwrap();
-    assert!(ids.is_empty());
-    assert_eq!(raw_order(&db, order.id).await, order, "no change, no touch");
-    assert!(logs.changes.take().is_empty());
-
-    let ids = items
-        .append(vec![Child::Update(paper.id, rename("便箋"))])
-        .await
-        .unwrap();
-    assert_eq!(ids, [paper.id]);
+    let updated = items.update(paper.id, rename("便箋")).await.unwrap();
+    assert_eq!(updated.id, paper.id);
     let stored = items_of(&db, order.id).await;
     assert_eq!(stored[0], pen, "the child left out is not written");
     assert_eq!(stored[1].name, "便箋");
     assert_eq!(logs.changes.take(), ["order_items:edit"]);
-    assert!(raw_order(&db, order.id).await.modified > order.modified);
+    assert_eq!(
+        raw_order(&db, order.id).await,
+        order,
+        "the parent is not written"
+    );
 }
 
 #[tokio::test]
@@ -272,8 +227,6 @@ async fn update_changes_one_current_child() {
 
     let updated = items.update(a.id, rename("a2")).await.unwrap();
     assert_eq!((updated.name.as_str(), updated.order_id), ("a2", order.id));
-    let touched = raw_order(&db, order.id).await;
-    assert!(touched.modified > order.modified);
 
     let res = items.update(elsewhere.id, rename("x")).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
@@ -311,8 +264,8 @@ async fn update_changes_one_current_child() {
 
     assert_eq!(
         raw_order(&db, order.id).await,
-        touched,
-        "no change, no touch"
+        order,
+        "the parent is not written"
     );
     assert_eq!(items_of(&db, order.id).await[1], b);
     assert_eq!(items_of(&db, other.id).await, [elsewhere]);
@@ -430,22 +383,20 @@ async fn delete_all_refuses_while_a_child_is_hidden() {
     assert_eq!(items_of(&db, order.id).await, [a.clone(), secret.clone()]);
     assert!(logs.changes.take().is_empty());
 
-    let ids = items
-        .append(vec![Child::Update(a.id, rename("a2"))])
-        .await
-        .unwrap();
-    assert_eq!(ids, [a.id], "operations on given rows still work");
+    let updated = items.update(a.id, rename("a2")).await.unwrap();
+    assert_eq!(updated.id, a.id, "operations on given rows still work");
 }
 
 #[tokio::test]
-async fn a_child_hidden_by_before_find_blocks_delete_all_even_unchecked() {
+async fn a_child_hidden_by_before_find_blocks_delete_all_also_for_the_system() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let a = insert_item(&db, order.id, "a", true).await;
     let hidden = insert_item(&db, order.id, "other_tenant", true).await;
     let (ctx, _) = sets_context(&db, ALL);
+    let (system, _) = sets_context_as(&db, BasicIdentity::system());
 
-    for orders in [ctx.repo::<Orders>(), ctx.repo::<Orders>().unchecked()] {
+    for orders in [ctx.repo::<Orders>(), system.repo::<Orders>()] {
         let res = orders.has_many(Orders::ITEMS, order.id).delete_all().await;
         assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     }
@@ -473,44 +424,6 @@ async fn soft_deleted_children_are_not_in_the_set() {
 }
 
 // ---- permissions ----
-
-#[tokio::test]
-async fn a_new_parent_can_only_add_rows() {
-    let db = db().await;
-    let customer = insert_customer(&db, "顧客", true).await;
-    let (ctx, _) = sets_context(&db, ALL);
-    let orders = ctx.repo::<Orders>();
-
-    let mut edit = orders
-        .insert_relations(new_order(customer.id))
-        .await
-        .unwrap();
-    let mut items = edit.has_many(Orders::ITEMS);
-    let a = items.insert(item("a")).await.unwrap();
-    let res = items.update(a.id, rename("a2")).await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = items.delete(a.id).await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = items.delete_all().await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = items.nullify(a.id).await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    assert!(edit.finish().await.is_err());
-    assert!(orders::Entity::find().all(&*db).await.unwrap().is_empty());
-
-    let mut edit = orders
-        .insert_relations(new_order(customer.id))
-        .await
-        .unwrap();
-    let ids = edit
-        .has_many(Orders::ITEMS)
-        .append(vec![Child::Insert(item("b")), Child::Insert(item("c"))])
-        .await
-        .unwrap();
-    let saved = edit.finish().await.unwrap();
-    let stored: Vec<i64> = items_of(&db, saved.id).await.iter().map(|i| i.id).collect();
-    assert_eq!(ids, stored);
-}
 
 #[tokio::test]
 async fn deleting_and_nullifying_need_the_child_permissions() {
@@ -575,29 +488,6 @@ async fn a_hook_that_moves_a_child_away_fails_delete_all() {
         .delete_all()
         .await;
 
-    assert!(is_db_error(&res, "left the association"), "{res:?}");
-    assert_eq!(items_of(&db, order.id).await, [a, b]);
-    assert!(items_of(&db, other.id).await.is_empty());
-}
-
-#[tokio::test]
-async fn a_hook_that_moves_a_child_away_fails_append() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
-    let b = insert_item(&db, order.id, "b", true).await;
-    let (ctx, logs) = sets_context(&db, ALL);
-    *logs.hooks.move_after_save.lock().unwrap() = Some((b.id, other.id));
-
-    let res = ctx
-        .repo::<Orders>()
-        .has_many(Orders::ITEMS, order.id)
-        .append(vec![
-            Child::Update(a.id, rename("a2")),
-            Child::Update(b.id, rename("b2")),
-        ])
-        .await;
     assert!(is_db_error(&res, "left the association"), "{res:?}");
     assert_eq!(items_of(&db, order.id).await, [a, b]);
     assert!(items_of(&db, other.id).await.is_empty());

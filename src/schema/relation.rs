@@ -7,7 +7,7 @@ use crate::association::{Association, AssociationType};
 use crate::context::Context;
 use crate::json::{TargetOps, target_ops};
 use crate::registry::EntityMeta;
-use crate::repo::{GuardedRepo, RepoError};
+use crate::repo::{Repo, RepoError};
 
 /// The result of `nested_schema`.
 struct NestedSchemaParts {
@@ -18,7 +18,7 @@ struct NestedSchemaParts {
 
 /// Builds one entry of `relations` from the association and the registration of its target;
 /// `None` when the target or the join table is not registered.
-pub(super) async fn relation_schema<R: GuardedRepo>(
+pub(super) async fn relation_schema<R: Repo>(
     ctx: &Context,
     owner: &EntityMeta,
     relation: &dyn Association,
@@ -119,8 +119,8 @@ pub(super) async fn relation_schema<R: GuardedRepo>(
 /// The schema of `ops` as a child (hasMany, hasOne) or join table, without the `hidden` fields.
 ///
 /// With `drops_order`, the order column is left out too: the order of hasMany children and join
-/// rows is set by the application with `reorder`, not entered by the user. `None` when the target
-/// is not registered.
+/// rows is set by the application, not entered by the user. `None` when the target is not
+/// registered.
 async fn nested_schema(
     ctx: &Context,
     ops: &dyn TargetOps,
@@ -130,7 +130,7 @@ async fn nested_schema(
     let Some(meta) = ctx.registry().meta(ops.name()) else {
         return Ok(None);
     };
-    let access = ops.columns(ctx).await?;
+    let access = ops.column_access(ctx).await?;
     let drops_order = drops_order && meta.order_column.is_some();
     let mut fields = field_schemas(
         &meta.fields,

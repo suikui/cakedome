@@ -31,7 +31,7 @@ use crate::json::{default_contain_tree, ops_of};
 use crate::policy::Action;
 use crate::policy::columns::{table_readable, table_writable};
 use crate::registry::EntityMeta;
-use crate::repo::{GuardedRepo, Repo, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoError, RepoHandle};
 
 /// Whether this Identity may do each action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -170,20 +170,19 @@ pub struct NestedEntityInfo {
 type Lookup = fn(&Context, &str) -> Result<Arc<dyn Association>, RepoError>;
 
 /// Builds the schema of `R`, returned by `RepoHandle::schema` and `new_schema`.
-pub struct SchemaBuilder<'c, R: GuardedRepo> {
+pub struct SchemaBuilder<'c, R: Repo> {
     ctx: &'c Context,
-    unchecked: bool,
     adding: bool,
     // `None` until `contain` is called; then the associations are looked up by `build`.
     contains: Option<Vec<(&'static str, Lookup)>>,
     _repo: PhantomData<fn() -> R>,
 }
 
-impl<'c, R: GuardedRepo> RepoHandle<'c, R> {
+impl<'c, R: Repo> RepoHandle<'c, R> {
     /// Starts the schema of existing rows and lists; `build` checks `can(View)`.
     ///
-    /// The fields, permissions and associations always follow the Identity; `unchecked` skips
-    /// only the action check. Building a schema reads no rows (a Policy may still read the DB).
+    /// The fields, permissions and associations follow the Identity. Building a schema reads no
+    /// rows (a permission method may still read the DB).
     pub fn schema(&self) -> SchemaBuilder<'c, R> {
         self.schema_builder(false)
     }
@@ -199,7 +198,6 @@ impl<'c, R: GuardedRepo> RepoHandle<'c, R> {
     fn schema_builder(&self, adding: bool) -> SchemaBuilder<'c, R> {
         SchemaBuilder {
             ctx: self.context(),
-            unchecked: self.is_unchecked(),
             adding,
             contains: None,
             _repo: PhantomData,
@@ -207,12 +205,12 @@ impl<'c, R: GuardedRepo> RepoHandle<'c, R> {
     }
 }
 
-impl<'c, R: GuardedRepo> SchemaBuilder<'c, R> {
+impl<'c, R: Repo> SchemaBuilder<'c, R> {
     /// Adds an association to `relations`, in call order; a repeated name is dropped.
     ///
     /// Without `contain`, the top level of `default_contain` is used, up to the levels the
     /// Identity can use. `build` fails with `RepoError::Db` if the association is not the
-    /// registered one, and with `Forbidden` if it is not usable (also when `unchecked`).
+    /// registered one, and with `Forbidden` if it is not usable.
     pub fn contain<A: Loadable<R> + Association>(mut self, association: A) -> Self {
         let lookup: Lookup = registered::<R, A>;
         self.contains
@@ -232,13 +230,7 @@ impl<'c, R: GuardedRepo> SchemaBuilder<'c, R> {
         } else {
             Action::View
         };
-        let handle = ctx.repo::<R>();
-        let handle = if self.unchecked {
-            handle.unchecked()
-        } else {
-            handle
-        };
-        handle.check(action).await?;
+        ctx.repo::<R>().check(action).await?;
         let relations = match self.contains {
             None => {
                 let meta = ctx
@@ -273,16 +265,16 @@ fn primary_key_name(meta: &EntityMeta) -> &'static str {
         .map_or("", |f| f.name)
 }
 
-fn not_registered<R: GuardedRepo>() -> RepoError {
+fn not_registered<R: Repo>() -> RepoError {
     RepoError::NotRegistered(<R as Repo>::repo_name().to_string())
 }
 
 /// Builds the schema of `R` with `relations` as its associations; no action is checked here.
 ///
-/// Field access and `permissions` follow the `TablePolicy`. A foreign key field gets `ref` when its
-/// association is usable, whether contained or not. `adding` makes a string primary key
-/// enterable.
-pub(crate) async fn build_schema<R: GuardedRepo>(
+/// Field access and `permissions` follow `Repo::can` and `Repo::column_access`. A foreign key field
+/// gets `ref` when its association is usable, whether contained or not. `adding` makes a string
+/// primary key enterable.
+pub(crate) async fn build_schema<R: Repo>(
     ctx: &Context,
     adding: bool,
     relations: &[Arc<dyn Association>],
@@ -291,7 +283,7 @@ pub(crate) async fn build_schema<R: GuardedRepo>(
         .registry()
         .meta_of::<R::Entity>()
         .ok_or_else(not_registered::<R>)?;
-    let access = ctx.repo::<R>().columns().await?;
+    let access = ctx.repo::<R>().column_access().await?;
     let mut fields = field_schemas_for(
         adding,
         &meta.fields,

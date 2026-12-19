@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::layer::{self, ContainTree, SchemaUsage};
-use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess, EntityPolicy, TablePolicy};
+use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use cakedome::schema::Schema;
@@ -46,9 +46,6 @@ impl Repo for CustomersRepo {
     }
 }
 
-impl TablePolicy for CustomersRepo {}
-impl EntityPolicy for CustomersRepo {}
-
 struct OrdersRepo;
 
 impl OrdersRepo {
@@ -80,9 +77,6 @@ impl Repo for OrdersRepo {
     }
 }
 
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
-
 struct ItemsRepo;
 
 impl ItemsRepo {
@@ -97,9 +91,6 @@ impl Repo for ItemsRepo {
     }
 }
 
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
-
 /// Orders whose title is read-only and whose `created` cannot be read.
 struct GuardedOrders;
 
@@ -108,24 +99,20 @@ impl GuardedOrders {
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
+#[async_trait]
 impl Repo for GuardedOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
         e.conventions().association(Self::CUSTOMER)
     }
-}
 
-#[async_trait]
-impl TablePolicy for GuardedOrders {
-    async fn columns(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+    async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         Ok(ColumnAccess::all()
             .read_only(orders::Column::Title)
             .hide(orders::Column::Created))
     }
 }
-
-impl EntityPolicy for GuardedOrders {}
 
 fn full_registry() -> Registry {
     let mut r = registry();
@@ -540,14 +527,32 @@ async fn an_unregistered_repo_is_not_registered() {
 }
 
 #[tokio::test]
-async fn schema_needs_view_and_new_schema_needs_add_unless_unchecked() {
+async fn schema_needs_view_and_new_schema_needs_add_which_the_system_has() {
     let db = db().await;
     let ctx = context(&db, &["entity.orders.view"]);
     let repo = ctx.repo::<OrdersRepo>();
 
     let viewed = repo.schema().build().await.unwrap();
     let added = repo.new_schema().build().await;
-    let unchecked = repo.unchecked().new_schema().build().await.unwrap();
+    let system = Context::new(
+        BasicIdentity::system(),
+        db.clone(),
+        AuthzMark::default(),
+        Arc::new(full_registry()),
+    );
+    let system_added = system
+        .repo::<OrdersRepo>()
+        .new_schema()
+        .build()
+        .await
+        .unwrap();
+    let everything = context(&db, ALL);
+    let everything_added = everything
+        .repo::<OrdersRepo>()
+        .new_schema()
+        .build()
+        .await
+        .unwrap();
     let nobody = context(&db, &[]);
     let hidden = nobody.repo::<OrdersRepo>().schema().build().await;
     let anonymous = Context::new(
@@ -563,8 +568,11 @@ async fn schema_needs_view_and_new_schema_needs_add_unless_unchecked() {
         json!({"view": true, "add": false, "edit": false, "delete": false})
     );
     assert!(matches!(added, Err(RepoError::Forbidden)), "{added:?}");
-    assert_eq!(unchecked.permissions, viewed.permissions);
-    assert_eq!(relation_names(&unchecked), Vec::<String>::new());
+    assert_eq!(to_json(&system_added), to_json(&everything_added));
+    assert_eq!(
+        to_json(&system_added)["permissions"],
+        json!({"view": true, "add": true, "edit": true, "delete": true})
+    );
     assert!(matches!(hidden, Err(RepoError::Forbidden)), "{hidden:?}");
     assert!(
         matches!(unauthenticated, Err(RepoError::Unauthenticated)),
@@ -591,7 +599,7 @@ async fn an_activatable_table_cannot_be_deleted() {
 }
 
 #[tokio::test]
-async fn fields_follow_the_column_policy() {
+async fn fields_follow_the_column_access() {
     let db = db().await;
     let mut guarded = registry();
     guarded.add(GuardedOrders);

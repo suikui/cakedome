@@ -1,5 +1,5 @@
-//! Explicit association operations on one parent: `edit_relations`, `insert_relations`, the
-//! single-operation handles, hasMany `insert` / `append` and many-to-many `attach`.
+//! Explicit association operations on one parent: hasMany `insert` and `update` and many-to-many
+//! `attach`, each in its own transaction or together in the caller's.
 
 use crate::common::Conventions;
 use std::time::Duration;
@@ -8,9 +8,8 @@ use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{Child, DefaultRepo, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
@@ -28,7 +27,7 @@ use crate::support::{Log, context, db, identity, insert_customer, insert_tag, pa
 
 type Notes = DefaultRepo<customer_notes::Entity>;
 
-/// Logs its save hooks; `can_edit` refuses an order titled "locked".
+/// Logs its save hooks; `before_save` refuses to edit an order titled "locked".
 struct Orders {
     log: Log,
 }
@@ -64,8 +63,11 @@ impl Repo for Orders {
         _ctx: &Context,
         _am: &mut orders::ActiveModel,
         _mode: WriteMode,
-        _before: Option<&orders::Model>,
+        before: Option<&orders::Model>,
     ) -> Result<(), RepoError> {
+        if before.is_some_and(|order| order.title == "locked") {
+            return Err(RepoError::Forbidden);
+        }
         self.log.push("order:before_save");
         Ok(())
     }
@@ -82,22 +84,8 @@ impl Repo for Orders {
     }
 }
 
-impl TablePolicy for Orders {}
-
-#[async_trait]
-impl EntityPolicy for Orders {
-    async fn can_edit(
-        &self,
-        _ctx: &Context,
-        before: &orders::Model,
-        _after: &orders::ActiveModel,
-    ) -> Result<bool, RepoError> {
-        Ok(before.title != "locked")
-    }
-}
-
 /// `validate` refuses the name "ng". `before_save` reads the parent order through the hook's
-/// Context and logs it; the commit hook logs too.
+/// Context and logs it.
 struct Items {
     log: Log,
 }
@@ -136,20 +124,7 @@ impl Repo for Items {
         self.log.push(format!("item:{mode}:{name}:{}", order.title));
         Ok(())
     }
-
-    async fn after_save_commit(
-        &self,
-        _ctx: &Context,
-        model: &order_items::Model,
-        _mode: WriteMode,
-    ) -> Result<(), RepoError> {
-        self.log.push(format!("item:commit:{}", model.name));
-        Ok(())
-    }
 }
-
-impl TablePolicy for Items {}
-impl EntityPolicy for Items {}
 
 /// Gives a new pair the position 0 unless one is sent, as an application default.
 pub(crate) struct OrderTags;
@@ -158,7 +133,7 @@ pub(crate) struct OrderTags;
 impl Repo for OrderTags {
     type Entity = setting_order_tags::Entity;
 
-    async fn before_rules(
+    async fn before_save(
         &self,
         _ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
@@ -171,9 +146,6 @@ impl Repo for OrderTags {
         Ok(())
     }
 }
-
-impl TablePolicy for OrderTags {}
-impl EntityPolicy for OrderTags {}
 
 struct Tags;
 
@@ -188,9 +160,6 @@ impl Repo for Tags {
         e.conventions().association(Self::ITEMS)
     }
 }
-
-impl TablePolicy for Tags {}
-impl EntityPolicy for Tags {}
 
 /// Notes bound to `customers.account_no`.
 struct Customers;
@@ -208,9 +177,6 @@ impl Repo for Customers {
         e.conventions().association(Self::NOTES)
     }
 }
-
-impl TablePolicy for Customers {}
-impl EntityPolicy for Customers {}
 
 /// Records `table:kind` of each change.
 pub(crate) struct Changes(pub(crate) Log);
@@ -404,14 +370,10 @@ pub(crate) fn codes(
     }
 }
 
-pub(crate) fn is_finish_error<T: std::fmt::Debug>(result: &Result<T, RepoError>) -> bool {
-    matches!(result, Err(RepoError::Db(_)))
-}
-
-// ---- adding and touching ----
+// ---- several operations in one transaction ----
 
 #[tokio::test]
-async fn an_edit_adds_children_and_links_then_touches_the_parent_once() {
+async fn a_transaction_adds_children_and_links_without_writing_the_parent() {
     let mut db = db().await;
     let order = insert_order(&db, "注文").await;
     let (t1, t2) = (
@@ -421,47 +383,28 @@ async fn an_edit_adds_children_and_links_then_touches_the_parent_once() {
     let sql = record_sql(&mut db);
     let (ctx, logs) = edit_context(&db, ALL);
 
-    let mut edit = ctx
-        .repo::<Orders>()
-        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
-        .await
-        .unwrap();
-    let ids = edit
-        .has_many(Orders::ITEMS)
-        .append(vec![Child::Insert(item("a")), Child::Insert(item("b"))])
-        .await
-        .unwrap();
-    edit.belongs_to_many(Orders::TAGS)
+    let tx = ctx.begin().await.unwrap();
+    let orders = tx.repo::<Orders>();
+    let items = orders.has_many(Orders::ITEMS, order.id);
+    let a = items.insert(item("a")).await.unwrap();
+    let b = items.insert(item("b")).await.unwrap();
+    orders
+        .belongs_to_many(Orders::TAGS, order.id)
         .attach(vec![t2.id, t1.id])
         .await
         .unwrap();
-    let saved = edit.finish().await.unwrap();
+    tx.commit().await.unwrap();
 
-    let items = items_of(&db, order.id).await;
-    assert_eq!(ids, items.iter().map(|i| i.id).collect::<Vec<_>>());
-    assert_eq!(
-        items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
-        ["a", "b"]
-    );
+    assert_eq!(items_of(&db, order.id).await, [a, b]);
     let pairs = pairs_of(&db, order.id).await;
     assert_eq!(
         pairs.iter().map(|p| p.0).collect::<Vec<_>>(),
         [t2.id, t1.id]
     );
-    assert!(saved.modified > order.modified);
-    assert_eq!(raw_order(&db, order.id).await, saved);
-    assert_eq!(saved.title, "注文");
+    assert_eq!(raw_order(&db, order.id).await, order);
     let sql = sql.take();
-    assert_eq!(count(&sql, "UPDATE", "orders"), 1, "{sql:#?}");
-    assert_eq!(
-        logs.hooks.take(),
-        [
-            "item:add:a:注文",
-            "item:add:b:注文",
-            "item:commit:a",
-            "item:commit:b",
-        ]
-    );
+    assert_eq!(count(&sql, "UPDATE", "orders"), 0, "{sql:#?}");
+    assert_eq!(logs.hooks.take(), ["item:add:a:注文", "item:add:b:注文"]);
     assert_eq!(
         logs.changes.take(),
         [
@@ -474,7 +417,7 @@ async fn an_edit_adds_children_and_links_then_touches_the_parent_once() {
 }
 
 #[tokio::test]
-async fn an_edit_without_changes_writes_nothing() {
+async fn operations_without_changes_write_nothing() {
     let mut db = db().await;
     let order = insert_order(&db, "注文").await;
     let a = insert_item(&db, order.id, "a", true).await;
@@ -482,37 +425,23 @@ async fn an_edit_without_changes_writes_nothing() {
     insert_pair(&db, order.id, t1.id, "memo").await;
     let sql = record_sql(&mut db);
     let (ctx, logs) = edit_context(&db, ALL);
+    let orders = ctx.repo::<Orders>();
 
-    let mut edit = ctx
-        .repo::<Orders>()
-        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
+    let same = orders
+        .has_many(Orders::ITEMS, order.id)
+        .update(a.id, rename("a"))
         .await
         .unwrap();
-    let ids = edit
-        .has_many(Orders::ITEMS)
-        .append(vec![Child::Update(a.id, rename("a"))])
-        .await
-        .unwrap();
-    edit.has_many(Orders::ITEMS)
-        .append(Vec::new())
-        .await
-        .unwrap();
-    edit.belongs_to_many(Orders::TAGS)
-        .attach(vec![t1.id])
-        .await
-        .unwrap();
-    edit.belongs_to_many(Orders::TAGS)
-        .attach(Vec::new())
-        .await
-        .unwrap();
-    let saved = edit.finish().await.unwrap();
+    let tags = orders.belongs_to_many(Orders::TAGS, order.id);
+    tags.attach(vec![t1.id]).await.unwrap();
+    tags.attach(Vec::new()).await.unwrap();
 
-    assert_eq!(ids, [a.id]);
-    assert_eq!(saved, order);
+    assert_eq!(same, a);
     let sql = sql.take();
     assert!(writes(&sql).is_empty(), "{sql:#?}");
     assert!(logs.hooks.take().is_empty());
     assert!(logs.changes.take().is_empty());
+    assert_eq!(raw_order(&db, order.id).await, order);
     assert_eq!(
         pairs_of(&db, order.id).await,
         [(t1.id, 7, Some("memo".into()))]
@@ -520,135 +449,43 @@ async fn an_edit_without_changes_writes_nothing() {
 }
 
 #[tokio::test]
-async fn updating_the_parent_in_the_edit_replaces_the_touch() {
+async fn a_transaction_updates_the_parent_only_when_asked() {
     let mut db = db().await;
     let order = insert_order(&db, "注文").await;
     let sql = record_sql(&mut db);
     let (ctx, logs) = edit_context(&db, ALL);
 
-    let mut edit = ctx
-        .repo::<Orders>()
-        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
+    let tx = ctx.begin().await.unwrap();
+    let orders = tx.repo::<Orders>();
+    orders
+        .has_many(Orders::ITEMS, order.id)
+        .insert(item("a"))
         .await
         .unwrap();
-    edit.has_many(Orders::ITEMS)
-        .append(vec![Child::Insert(item("a"))])
+    let updated = orders
+        .update(
+            order.id,
+            orders::ActiveModel {
+                title: Set("変更".to_string()),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-    let updated = edit
-        .update(orders::ActiveModel {
-            title: Set("変更".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(edit.parent(), &updated);
-    let saved = edit.finish().await.unwrap();
+    tx.commit().await.unwrap();
 
-    assert_eq!(saved, updated);
-    assert_eq!(saved.title, "変更");
-    assert_eq!(raw_order(&db, order.id).await, saved);
+    assert_eq!(updated.title, "変更");
+    assert_eq!(raw_order(&db, order.id).await, updated);
     let sql = sql.take();
     assert_eq!(count(&sql, "UPDATE", "orders"), 1, "{sql:#?}");
     assert_eq!(
         logs.hooks.take(),
-        [
-            "item:add:a:注文",
-            "order:before_save",
-            "order:after_save",
-            "item:commit:a",
-        ]
+        ["item:add:a:注文", "order:before_save", "order:after_save"]
     );
     assert_eq!(logs.changes.take(), ["order_items:add", "orders:edit"]);
 }
 
-#[tokio::test]
-async fn a_stale_modified_is_a_conflict_even_without_changes() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let (ctx, logs) = edit_context(&db, ALL);
-    let stale = past() - chrono::Duration::seconds(1);
-    let orders = ctx.repo::<Orders>();
-
-    assert!(matches!(
-        orders
-            .edit_relations_if(order.id, orders::Column::Modified.eq(stale))
-            .await,
-        Err(RepoError::Conflict)
-    ));
-    let single = orders
-        .has_many(Orders::ITEMS, order.id)
-        .only_if(orders::Column::Modified.eq(stale))
-        .append(vec![Child::Insert(item("a"))])
-        .await;
-    assert!(matches!(single, Err(RepoError::Conflict)), "{single:?}");
-    let attached = orders
-        .belongs_to_many(Orders::TAGS, order.id)
-        .only_if(orders::Column::Modified.eq(stale))
-        .attach(Vec::new())
-        .await;
-    assert!(matches!(attached, Err(RepoError::Conflict)), "{attached:?}");
-
-    assert_eq!(raw_order(&db, order.id).await, order);
-    assert!(items_of(&db, order.id).await.is_empty());
-    assert!(logs.hooks.take().is_empty());
-}
-
-#[tokio::test]
-async fn an_edit_of_a_parent_without_a_modified_column_does_not_touch_it() {
-    let mut db = db().await;
-    let tag = insert_tag(&db, "t1", true).await;
-    let order = insert_order(&db, "注文").await;
-    let sql = record_sql(&mut db);
-    let (ctx, _logs) = edit_context(&db, ALL);
-    let tags = ctx.repo::<Tags>();
-
-    let mut edit = tags.edit_relations(tag.id).await.unwrap();
-    let mut am = item("a");
-    am.order_id = Set(order.id);
-    edit.has_many(Tags::ITEMS)
-        .append(vec![Child::Insert(am)])
-        .await
-        .unwrap();
-    assert_eq!(edit.finish().await.unwrap(), tag);
-    let sql = sql.take();
-    assert_eq!(count(&sql, "UPDATE", "master_tags"), 0, "{sql:#?}");
-    assert_eq!(items_of(&db, order.id).await[0].tag_id, Some(tag.id));
-}
-
 // ---- the parent's checks ----
-
-#[tokio::test]
-async fn editing_needs_edit_on_the_parent_and_its_can_edit() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let locked = insert_order(&db, "locked").await;
-    let view_only: Vec<&str> = ALL
-        .iter()
-        .copied()
-        .filter(|p| *p != "entity.orders.*")
-        .chain(["entity.orders.view"])
-        .collect();
-    let (ctx, _) = edit_context(&db, &view_only);
-    assert!(matches!(
-        ctx.repo::<Orders>().edit_relations(order.id).await,
-        Err(RepoError::Forbidden)
-    ));
-    let single = ctx
-        .repo::<Orders>()
-        .has_many(Orders::ITEMS, order.id)
-        .append(vec![Child::Insert(item("a"))])
-        .await;
-    assert!(matches!(single, Err(RepoError::Forbidden)), "{single:?}");
-
-    let (ctx, _) = edit_context(&db, ALL);
-    assert!(matches!(
-        ctx.repo::<Orders>().edit_relations(locked.id).await,
-        Err(RepoError::Forbidden)
-    ));
-    assert!(items_of(&db, order.id).await.is_empty());
-    assert!(items_of(&db, locked.id).await.is_empty());
-}
 
 #[tokio::test]
 async fn a_missing_or_deleted_parent_is_not_found() {
@@ -658,11 +495,14 @@ async fn a_missing_or_deleted_parent_is_not_found() {
     ctx.repo::<Orders>().delete(order.id).await.unwrap();
 
     for id in [order.id, order.id + 100] {
-        assert!(matches!(
-            ctx.repo::<Orders>().edit_relations(id).await,
-            Err(RepoError::NotFound)
-        ));
+        let res = ctx
+            .repo::<Orders>()
+            .has_many(Orders::ITEMS, id)
+            .insert(item("a"))
+            .await;
+        assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     }
+    assert!(items_of(&db, order.id).await.is_empty());
 }
 
 #[tokio::test]
@@ -677,23 +517,22 @@ async fn children_are_checked_through_their_own_repo() {
         .collect();
     let (ctx, logs) = edit_context(&db, &no_item_add);
 
-    let mut edit = ctx.repo::<Orders>().edit_relations(order.id).await.unwrap();
-    let added = edit
-        .has_many(Orders::ITEMS)
-        .append(vec![Child::Insert(item("a"))])
+    let added = ctx
+        .repo::<Orders>()
+        .has_many(Orders::ITEMS, order.id)
+        .insert(item("a"))
         .await;
     assert!(matches!(added, Err(RepoError::Forbidden)), "{added:?}");
-    assert!(is_finish_error(&edit.finish().await));
 
     assert!(items_of(&db, order.id).await.is_empty());
     assert_eq!(raw_order(&db, order.id).await, order);
     assert!(logs.changes.take().is_empty());
 }
 
-// ---- which children an edit can update ----
+// ---- which children an operation can update ----
 
 #[tokio::test]
-async fn append_updates_only_current_children_and_rejects_repeated_ids() {
+async fn update_and_delete_take_only_a_current_child() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let other = insert_order(&db, "別の注文").await;
@@ -704,60 +543,16 @@ async fn append_updates_only_current_children_and_rejects_repeated_ids() {
     let items = ctx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
 
     for id in [elsewhere.id, gone.id, elsewhere.id + 100] {
-        let res = items
-            .append(vec![
-                Child::Insert(item("new")),
-                Child::Update(id, rename("x")),
-            ])
-            .await;
-        assert_eq!(codes(res), [("items.1.id".to_string(), "not_found")]);
+        let res = items.update(id, rename("x")).await;
+        assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
+        let res = items.delete(id).await;
+        assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     }
-    let repeated = items
-        .append(vec![
-            Child::Update(a.id, rename("x")),
-            Child::Update(a.id, rename("y")),
-        ])
-        .await;
-    assert_eq!(codes(repeated), [("items.1.id".to_string(), "duplicate")]);
 
     assert_eq!(items_of(&db, order.id).await, [a, gone]);
     assert_eq!(items_of(&db, other.id).await, [elsewhere]);
     assert_eq!(raw_order(&db, order.id).await, order);
     assert!(logs.changes.take().is_empty());
-}
-
-#[tokio::test]
-async fn append_returns_the_keys_in_input_order() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
-    let b = insert_item(&db, order.id, "b", true).await;
-    let (ctx, logs) = edit_context(&db, ALL);
-
-    let ids = ctx
-        .repo::<Orders>()
-        .has_many(Orders::ITEMS, order.id)
-        .append(vec![
-            Child::Update(b.id, rename("b2")),
-            Child::Insert(item("c")),
-            Child::Update(a.id, Default::default()),
-        ])
-        .await
-        .unwrap();
-
-    let items = items_of(&db, order.id).await;
-    assert_eq!(ids, [b.id, items[2].id, a.id]);
-    assert_eq!(
-        items
-            .iter()
-            .map(|i| (i.name.as_str(), i.seq))
-            .collect::<Vec<_>>(),
-        [("a", 1), ("b2", 1), ("c", 1)],
-        "append keeps the order column as given"
-    );
-    assert_eq!(items[0], a, "an unchanged child is not written");
-    assert_eq!(logs.changes.take(), ["order_items:edit", "order_items:add"]);
-    assert!(raw_order(&db, order.id).await.modified > order.modified);
 }
 
 #[tokio::test]
@@ -773,12 +568,11 @@ async fn the_foreign_key_is_set_by_the_association_only() {
         ..item("moved")
     };
 
-    for row in [
-        Child::Insert(moved(other.id)),
-        Child::Insert(moved(order.id)),
-        Child::Update(a.id, moved(other.id)),
+    for res in [
+        items.insert(moved(other.id)).await,
+        items.insert(moved(order.id)).await,
+        items.update(a.id, moved(other.id)).await,
     ] {
-        let res = items.append(vec![row]).await;
         assert!(
             matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "order_id"),
             "{res:?}"
@@ -786,10 +580,6 @@ async fn the_foreign_key_is_set_by_the_association_only() {
     }
     let inserted = items.insert(item("new")).await.unwrap();
     assert_eq!(inserted.order_id, order.id);
-    assert!(matches!(
-        items.insert(moved(other.id)).await,
-        Err(RepoError::ManagedColumn(c)) if c == "order_id"
-    ));
     assert!(items_of(&db, other.id).await.is_empty());
     assert_eq!(items_of(&db, order.id).await, [a, inserted]);
 }
@@ -807,19 +597,14 @@ async fn an_update_cannot_name_another_key_in_its_changes() {
         ..rename(name)
     };
 
-    let res = items
-        .append(vec![Child::Update(a.id, keyed(b.id, "x"))])
-        .await;
+    let res = items.update(a.id, keyed(b.id, "x")).await;
     assert!(
         matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "id"),
         "{res:?}"
     );
-    let ids = items
-        .append(vec![Child::Update(a.id, keyed(a.id, "a2"))])
-        .await
-        .unwrap();
+    let updated = items.update(a.id, keyed(a.id, "a2")).await.unwrap();
 
-    assert_eq!(ids, [a.id]);
+    assert_eq!(updated.id, a.id);
     let names: Vec<String> = items_of(&db, order.id)
         .await
         .into_iter()
@@ -842,7 +627,7 @@ async fn an_insert_with_a_taken_key_never_updates_that_row() {
     let res = ctx
         .repo::<Orders>()
         .has_many(Orders::ITEMS, order.id)
-        .append(vec![Child::Insert(taken)])
+        .insert(taken)
         .await;
 
     assert!(res.is_err(), "{res:?}");
@@ -863,12 +648,12 @@ async fn a_binding_key_links_children_and_a_null_one_is_an_error() {
         ..Default::default()
     };
 
-    let ids = customers_repo
+    let added = customers_repo
         .has_many(Customers::NOTES, with_no.id)
-        .append(vec![Child::Insert(note())])
+        .insert(note())
         .await
         .unwrap();
-    let stored = customer_notes::Entity::find_by_id(ids[0])
+    let stored = customer_notes::Entity::find_by_id(added.id)
         .one(&*db)
         .await
         .unwrap()
@@ -877,7 +662,7 @@ async fn a_binding_key_links_children_and_a_null_one_is_an_error() {
 
     let res = customers_repo
         .has_many(Customers::NOTES, without.id)
-        .append(vec![Child::Insert(note())])
+        .insert(note())
         .await;
     assert_eq!(codes(res), [("notes".to_string(), "invalid")]);
     assert_eq!(
@@ -915,7 +700,7 @@ async fn attach_adds_only_the_missing_pairs() {
         "the kept pair is unchanged and the new one takes the join table's default order"
     );
     assert_eq!(logs.changes.take(), ["setting_order_tags:add"]);
-    assert!(raw_order(&db, order.id).await.modified > order.modified);
+    assert_eq!(raw_order(&db, order.id).await, order);
 }
 
 #[tokio::test]
@@ -962,37 +747,29 @@ const ADD_ONLY: &[&str] = &[
 ];
 
 #[tokio::test]
-async fn insert_relations_adds_the_parent_and_its_first_rows_without_edit() {
+async fn a_new_parent_takes_its_first_rows_without_edit() {
     let mut db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
     let t1 = insert_tag(&db, "t1", true).await;
     let sql = record_sql(&mut db);
     let (ctx, logs) = edit_context(&db, ADD_ONLY);
 
-    let mut edit = ctx
-        .repo::<Orders>()
-        .insert_relations(new_order(customer.id))
-        .await
-        .unwrap();
-    let id = edit.parent().id;
-    edit.has_many(Orders::ITEMS)
-        .insert(item("a"))
-        .await
-        .unwrap();
-    edit.has_many(Orders::ITEMS)
-        .append(vec![Child::Insert(item("b"))])
-        .await
-        .unwrap();
-    edit.belongs_to_many(Orders::TAGS)
+    let tx = ctx.begin().await.unwrap();
+    let orders = tx.repo::<Orders>();
+    let saved = orders.insert(new_order(customer.id)).await.unwrap();
+    let items = orders.has_many(Orders::ITEMS, saved.id);
+    items.insert(item("a")).await.unwrap();
+    items.insert(item("b")).await.unwrap();
+    orders
+        .belongs_to_many(Orders::TAGS, saved.id)
         .attach(vec![t1.id])
         .await
         .unwrap();
-    let saved = edit.finish().await.unwrap();
+    tx.commit().await.unwrap();
 
-    assert_eq!(saved.id, id);
-    assert_eq!(raw_order(&db, id).await, saved);
-    assert_eq!(items_of(&db, id).await.len(), 2);
-    assert_eq!(pairs_of(&db, id).await.len(), 1);
+    assert_eq!(raw_order(&db, saved.id).await, saved);
+    assert_eq!(items_of(&db, saved.id).await.len(), 2);
+    assert_eq!(pairs_of(&db, saved.id).await.len(), 1);
     let sql = sql.take();
     assert_eq!(count(&sql, "INSERT", "orders"), 1, "{sql:#?}");
     assert_eq!(count(&sql, "UPDATE", "orders"), 0, "{sql:#?}");
@@ -1003,161 +780,51 @@ async fn insert_relations_adds_the_parent_and_its_first_rows_without_edit() {
             "order:after_save",
             "item:add:a:新しい注文",
             "item:add:b:新しい注文",
-            "item:commit:a",
-            "item:commit:b",
         ]
     );
-}
-
-#[tokio::test]
-async fn a_new_parent_cannot_take_update_or_remove_existing_rows() {
-    let db = db().await;
-    let customer = insert_customer(&db, "顧客", true).await;
-    let other = insert_order(&db, "別の注文").await;
-    let elsewhere = insert_item(&db, other.id, "elsewhere", true).await;
-    let (ctx, _) = edit_context(&db, ALL);
-
-    let mut edit = ctx
-        .repo::<Orders>()
-        .insert_relations(new_order(customer.id))
-        .await
-        .unwrap();
-    let res = edit
-        .has_many(Orders::ITEMS)
-        .append(vec![Child::Update(elsewhere.id, rename("taken"))])
-        .await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    assert!(is_finish_error(&edit.finish().await));
-
-    let titles: Vec<String> = orders::Entity::find()
-        .all(&*db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|o| o.title)
-        .collect();
-    assert_eq!(titles, ["別の注文"], "the new parent is rolled back too");
-    assert_eq!(items_of(&db, other.id).await, [elsewhere]);
-}
-
-#[tokio::test]
-async fn after_finish_a_new_parent_needs_edit_like_any_other() {
-    let db = db().await;
-    let customer = insert_customer(&db, "顧客", true).await;
-    let (ctx, _) = edit_context(&db, ADD_ONLY);
-    let tx = ctx.begin().await.unwrap();
-
-    let edit = tx
-        .repo::<Orders>()
-        .insert_relations(new_order(customer.id))
-        .await
-        .unwrap();
-    let saved = edit.finish().await.unwrap();
-    assert!(matches!(
-        tx.repo::<Orders>().edit_relations(saved.id).await,
-        Err(RepoError::Forbidden)
-    ));
-    let single = tx
-        .repo::<Orders>()
-        .has_many(Orders::ITEMS, saved.id)
-        .insert(item("late"))
-        .await;
-    assert!(matches!(single, Err(RepoError::Forbidden)), "{single:?}");
-    tx.commit().await.unwrap();
-    assert!(items_of(&db, saved.id).await.is_empty());
 }
 
 // ---- failures, savepoints and hooks ----
 
 #[tokio::test]
-async fn a_failed_operation_rolls_back_the_whole_edit() {
+async fn an_error_in_a_transaction_rolls_back_every_operation() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
-    let (ctx, logs) = edit_context(&db, ALL);
+    let (ctx, _) = edit_context(&db, ALL);
 
-    let mut edit = ctx
-        .repo::<Orders>()
-        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
-        .await
-        .unwrap();
-    let res = edit
-        .has_many(Orders::ITEMS)
-        .append(vec![Child::Insert(item("ok")), Child::Insert(item("ng"))])
-        .await;
-    assert_eq!(codes(res), [("items.1.name".to_string(), "ng")]);
-    // Later operations may still run, for example to collect their errors.
-    edit.belongs_to_many(Orders::TAGS)
-        .attach(vec![t1.id])
-        .await
-        .unwrap();
-    assert!(is_finish_error(&edit.finish().await));
+    let res: Result<(), RepoError> = async {
+        let tx = ctx.begin().await?;
+        let orders = tx.repo::<Orders>();
+        orders
+            .belongs_to_many(Orders::TAGS, order.id)
+            .attach(vec![t1.id])
+            .await?;
+        let items = orders.has_many(Orders::ITEMS, order.id);
+        items.insert(item("ok")).await?;
+        items.insert(item("ng")).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    assert_eq!(codes(res), [("name".to_string(), "ng")]);
 
     assert!(items_of(&db, order.id).await.is_empty());
     assert!(pairs_of(&db, order.id).await.is_empty());
     assert_eq!(raw_order(&db, order.id).await, order);
-    assert!(
-        logs.hooks
-            .take()
-            .iter()
-            .all(|h| !h.starts_with("item:commit")),
-        "no commit hook runs for a rolled-back edit"
-    );
 }
 
 #[tokio::test]
-async fn dropping_an_edit_rolls_it_back() {
+async fn an_operation_inside_a_transaction_is_a_savepoint() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
-    let (ctx, logs) = edit_context(&db, ALL);
-
-    let mut edit = ctx.repo::<Orders>().edit_relations(order.id).await.unwrap();
-    edit.has_many(Orders::ITEMS)
-        .insert(item("a"))
-        .await
-        .unwrap();
-    drop(edit);
-
-    assert!(items_of(&db, order.id).await.is_empty());
-    assert_eq!(raw_order(&db, order.id).await, order);
-    assert!(
-        logs.hooks
-            .take()
-            .iter()
-            .all(|h| !h.starts_with("item:commit"))
-    );
-}
-
-#[tokio::test]
-async fn an_edit_inside_a_transaction_is_a_savepoint() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let (ctx, logs) = edit_context(&db, ALL);
+    let (ctx, _) = edit_context(&db, ALL);
 
     let tx = ctx.begin().await.unwrap();
-    let mut failed = tx.repo::<Orders>().edit_relations(order.id).await.unwrap();
-    failed
-        .has_many(Orders::ITEMS)
-        .insert(item("dropped"))
-        .await
-        .unwrap();
-    let res = failed.has_many(Orders::ITEMS).insert(item("ng")).await;
+    let items = tx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
+    items.insert(item("kept")).await.unwrap();
+    let res = items.insert(item("ng")).await;
     assert_eq!(codes(res), [("name".to_string(), "ng")]);
-    assert!(is_finish_error(&failed.finish().await));
-
-    let mut kept = tx.repo::<Orders>().edit_relations(order.id).await.unwrap();
-    kept.has_many(Orders::ITEMS)
-        .insert(item("kept"))
-        .await
-        .unwrap();
-    kept.finish().await.unwrap();
-    assert!(
-        logs.hooks
-            .take()
-            .iter()
-            .all(|h| !h.starts_with("item:commit")),
-        "commit hooks wait for the outermost commit"
-    );
     tx.commit().await.unwrap();
 
     let names: Vec<String> = items_of(&db, order.id)
@@ -1166,82 +833,67 @@ async fn an_edit_inside_a_transaction_is_a_savepoint() {
         .map(|i| i.name)
         .collect();
     assert_eq!(names, ["kept"]);
-    assert_eq!(logs.hooks.take(), ["item:commit:kept"]);
 }
 
 #[tokio::test]
-async fn an_outer_rollback_undoes_a_finished_edit() {
+async fn an_outer_rollback_undoes_an_operation() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
-    let (ctx, logs) = edit_context(&db, ALL);
+    let (ctx, _) = edit_context(&db, ALL);
 
     let tx = ctx.begin().await.unwrap();
-    let mut edit = tx.repo::<Orders>().edit_relations(order.id).await.unwrap();
-    edit.has_many(Orders::ITEMS)
+    tx.repo::<Orders>()
+        .has_many(Orders::ITEMS, order.id)
         .insert(item("a"))
         .await
         .unwrap();
-    edit.finish().await.unwrap();
     tx.rollback().await.unwrap();
 
     assert!(items_of(&db, order.id).await.is_empty());
     assert_eq!(raw_order(&db, order.id).await, order);
-    assert!(
-        logs.hooks
-            .take()
-            .iter()
-            .all(|h| !h.starts_with("item:commit"))
-    );
 }
 
 #[tokio::test]
-async fn hooks_and_the_edit_context_read_without_waiting_for_the_edit() {
+async fn hooks_read_without_waiting_for_the_operation() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let (ctx, logs) = edit_context(&db, ALL);
 
     let run = async {
-        let mut edit = ctx.repo::<Orders>().edit_relations(order.id).await.unwrap();
+        let tx = ctx.begin().await.unwrap();
         // Items' before_save reads the order through the hook's Context.
-        edit.has_many(Orders::ITEMS)
+        tx.repo::<Orders>()
+            .has_many(Orders::ITEMS, order.id)
             .insert(item("a"))
             .await
             .unwrap();
-        let read = edit.context().repo::<Orders>().get(order.id).await.unwrap();
+        let read = tx.repo::<Orders>().get(order.id).await.unwrap();
         assert_eq!(read.title, "注文");
-        edit.finish().await.unwrap()
+        tx.commit().await.unwrap();
     };
     timeout(Duration::from_secs(5), run)
         .await
-        .expect("an operation waited for its own edit");
-    assert_eq!(logs.hooks.take(), ["item:add:a:注文", "item:commit:a"]);
+        .expect("an operation waited for its own transaction");
+    assert_eq!(logs.hooks.take(), ["item:add:a:注文"]);
 }
 
 // ---- single operations and declarations ----
 
 #[tokio::test]
-async fn a_single_operation_runs_in_its_own_edit() {
+async fn a_single_operation_runs_in_its_own_transaction() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
-    let (ctx, logs) = edit_context(&db, ALL);
+    let (ctx, _) = edit_context(&db, ALL);
     let orders = ctx.repo::<Orders>();
     let items = orders.has_many(Orders::ITEMS, order.id);
 
     let first = items.insert(item("a")).await.unwrap();
-    let touched = raw_order(&db, order.id).await;
-    assert!(touched.modified > order.modified);
-    let ids = orders
-        .has_many(Orders::ITEMS, order.id)
-        .only_if(orders::Column::Modified.eq(touched.modified))
-        .append(vec![Child::Update(first.id, rename("a2"))])
-        .await
-        .unwrap();
-    assert_eq!(ids, [first.id]);
-    let failed = items
-        .append(vec![Child::Insert(item("b")), Child::Insert(item("ng"))])
-        .await;
-    assert_eq!(codes(failed), [("items.1.name".to_string(), "ng")]);
+    assert_eq!(items_of(&db, order.id).await, std::slice::from_ref(&first));
+    let updated = items.update(first.id, rename("a2")).await.unwrap();
+    assert_eq!(updated.id, first.id);
+    let failed = items.insert(item("ng")).await;
+    assert_eq!(codes(failed), [("name".to_string(), "ng")]);
     orders
         .belongs_to_many(Orders::TAGS, order.id)
         .attach(vec![t1.id])
@@ -1255,8 +907,7 @@ async fn a_single_operation_runs_in_its_own_edit() {
         .collect();
     assert_eq!(names, ["a2"]);
     assert_eq!(pairs_of(&db, order.id).await.len(), 1);
-    assert!(raw_order(&db, order.id).await.modified > touched.modified);
-    assert!(logs.hooks.take().contains(&"item:commit:a".to_string()));
+    assert_eq!(raw_order(&db, order.id).await, order);
 }
 
 #[tokio::test]
@@ -1271,11 +922,11 @@ async fn a_read_only_or_unregistered_association_cannot_be_written() {
     for res in [
         orders
             .has_many(Orders::PENDING, order.id)
-            .append(vec![Child::Insert(item("b"))])
+            .insert(item("b"))
             .await,
         orders
             .has_many(UNREGISTERED, order.id)
-            .append(vec![Child::Insert(item("b"))])
+            .insert(item("b"))
             .await,
     ] {
         assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");

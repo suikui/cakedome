@@ -333,10 +333,6 @@ impl Repo for NumberedCountries {
     }
 }
 
-impl cakedome::policy::TablePolicy for NumberedCountries {}
-
-impl cakedome::policy::EntityPolicy for NumberedCountries {}
-
 #[test]
 fn new_key_can_be_overridden() {
     assert_eq!(NumberedCountries.new_key(), Some(81));

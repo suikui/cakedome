@@ -11,7 +11,7 @@ use crate::context::Context;
 use crate::key::Key;
 use crate::marshal::FieldErrors;
 use crate::registry::EntityMeta;
-use crate::repo::{GuardedRepo, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoError, RepoHandle};
 
 mod save;
 
@@ -49,11 +49,11 @@ impl From<DbErr> for PatchError {
     }
 }
 
-pub(crate) struct Marshaller<R: GuardedRepo> {
+pub(crate) struct Marshaller<R: Repo> {
     repo: Arc<R>,
 }
 
-impl<R: GuardedRepo> Marshaller<R> {
+impl<R: Repo> Marshaller<R> {
     pub(crate) fn meta<'a>(&self, ctx: &'a Context) -> Result<&'a EntityMeta, PatchError> {
         Ok(ctx
             .registry()
@@ -62,7 +62,7 @@ impl<R: GuardedRepo> Marshaller<R> {
     }
 }
 
-pub(crate) fn marshaller_of<T: GuardedRepo>(ctx: &Context) -> Option<Marshaller<T>> {
+pub(crate) fn marshaller_of<T: Repo>(ctx: &Context) -> Option<Marshaller<T>> {
     Some(Marshaller {
         repo: ctx.registry().repo::<T>()?,
     })
@@ -76,14 +76,14 @@ pub(crate) fn marshaller_of<T: GuardedRepo>(ctx: &Context) -> Option<Marshaller<
 /// p.am.note = Set(Some("added in code".into()));
 /// repo.save_patch(p).await?;
 /// ```
-pub struct Patch<R: GuardedRepo> {
+pub struct Patch<R: Repo> {
     /// The values to write (including the primary key on update). May be changed in code.
     pub am: <R::Entity as EntityTrait>::ActiveModel,
     pub(super) id: Option<Key<R>>,
     pub(super) accepted: Vec<String>,
 }
 
-impl<R: GuardedRepo> Patch<R> {
+impl<R: Repo> Patch<R> {
     /// Returns the primary key of the row being updated, or `None` for an insert.
     pub fn id(&self) -> Option<&Key<R>> {
         self.id.as_ref()
@@ -99,10 +99,8 @@ impl<R: GuardedRepo> Patch<R> {
 /// p.am.note = Set(Some("added in code".into()));
 /// let saved = repo.save_patch(p).await?;            // writes this row
 /// ```
-///
-/// The checks are the same even for an `unchecked()` handle: the mode is not inherited.
 #[async_trait]
-pub trait Patching<R: GuardedRepo> {
+pub trait Patching<R: Repo> {
     /// Converts a single row. Association keys are rejected as unknown fields.
     ///
     /// The update time column is set by the Repo, and a body with it at the top level (beside
@@ -112,10 +110,13 @@ pub trait Patching<R: GuardedRepo> {
 
     /// Saves a converted body in one transaction, checking Warnings.
     ///
-    /// On update, values equal to the current row are omitted after permission checks,
-    /// before the rules run. This includes values set on `Patch::am` in code. With no
-    /// changed columns, the rules still run but the row is not
-    /// written and the save hooks and observers are skipped.
+    /// On update, values equal to the current row are omitted after the column permissions are
+    /// checked, before `before_save`. This includes values set on `Patch::am` in code. With no
+    /// changed column, the current row is returned without calling `before_save`, the
+    /// validation, the Warnings, `after_save` or the observers.
+    ///
+    /// Otherwise the order is that of `RepoHandle::save`, with the Warnings checked after the
+    /// validation, on the values after `before_save`.
     async fn save_patch(
         &self,
         patch: Patch<R>,
@@ -140,7 +141,7 @@ pub trait Patching<R: GuardedRepo> {
 }
 
 #[async_trait]
-impl<'c, R: GuardedRepo> Patching<R> for RepoHandle<'c, R> {
+impl<'c, R: Repo> Patching<R> for RepoHandle<'c, R> {
     async fn patch(&self, id: Option<Key<R>>, body: &Json) -> Result<Patch<R>, PatchError> {
         let ctx = self.context();
         let marshaller = marshaller_of::<R>(ctx)

@@ -78,7 +78,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("duplicate", "The same row is given twice"),
     ("invalid_ref", "This value cannot be selected"),
     ("not_found", "Not found"),
-    ("incomplete", "Every row must be given exactly once"),
     (
         "invalid.parent_key",
         "Cannot be saved because the parent's {key} is empty",

@@ -8,7 +8,6 @@ use cakedome::association::{
     BelongsToOf, HasManyOf, ManyToManyOf, RelationInfo, RelationKind, SortOrder,
 };
 use cakedome::meta::{FieldKind, default_order};
-use cakedome::policy::{BasicIdentity, PermissionSet, TablePolicy};
 use cakedome::registry::Registry;
 use cakedome::repo::Repo;
 use sea_orm::{IdenStatic, Order};
@@ -320,19 +319,7 @@ fn display_field_defaults_to_the_primary_key() {
     assert_eq!(r.display_field_of::<items::Entity>(), Some("title"));
 }
 
-// ---- Policy ----
-
-#[tokio::test]
-async fn can_contain_defaults_to_true() {
-    let identity = BasicIdentity::user(1, None, PermissionSet::new(["entity.items.view"]));
-    let ctx = common::context(identity);
-    assert!(
-        DefaultRepo::<items::Entity>::new()
-            .can_contain(&ctx, "color")
-            .await
-            .unwrap()
-    );
-}
+// ---- Permissions ----
 
 #[test]
 fn has_many_reads_child_column_and_table_from_child_relation() {
@@ -762,27 +749,15 @@ impl Repo for OtherItems {
     type Entity = items::Entity;
 }
 
-impl cakedome::policy::TablePolicy for OtherItems {}
-
-impl cakedome::policy::EntityPolicy for OtherItems {}
-
 struct OtherColors;
 impl Repo for OtherColors {
     type Entity = master_colors::Entity;
 }
 
-impl cakedome::policy::TablePolicy for OtherColors {}
-
-impl cakedome::policy::EntityPolicy for OtherColors {}
-
 struct OtherItemColors;
 impl Repo for OtherItemColors {
     type Entity = setting_item_colors::Entity;
 }
-
-impl cakedome::policy::TablePolicy for OtherItemColors {}
-
-impl cakedome::policy::EntityPolicy for OtherItemColors {}
 
 #[test]
 fn verify_accepts_matching_declaration_types() {

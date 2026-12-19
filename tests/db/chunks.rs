@@ -3,9 +3,9 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::policy::{Action, EntityPolicy, TablePolicy};
+use cakedome::policy::Action;
 use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, GuardedRepo, Loaded, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Loaded, Repo, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, Set,
@@ -31,14 +31,11 @@ impl Repo for ItemsRepo {
     type Entity = order_items::Entity;
 }
 
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
-
 fn not_done() -> Condition {
     Condition::all().add(order_items::Column::Name.ne("done"))
 }
 
-/// Orders titled "hidden" are hidden by the scope. `before_find` drops those titled "skip" and
+/// Orders titled "hidden" are hidden by `row_access`. `before_find` drops those titled "skip" and
 /// orders by title descending, which a chunked read must ignore.
 struct OrdersRepo;
 
@@ -69,16 +66,11 @@ impl Repo for OrdersRepo {
         query.order_by_desc(orders::Column::Title);
         Ok(())
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
-    async fn scope(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(orders::Column::Title.ne("hidden")))
     }
 }
-
-impl EntityPolicy for OrdersRepo {}
 
 fn setup(db: &DatabaseConnection) -> Context {
     let mut r: Registry = registry();
@@ -126,7 +118,7 @@ async fn insert_orders(db: &DatabaseConnection, orders: &[(&str, &[&str])]) -> V
 
 /// Reads every page; returns the page sizes and the rows in read order. Checks that the reader
 /// keeps returning `None` at the end.
-async fn read_all<R: GuardedRepo>(
+async fn read_all<R: Repo>(
     mut chunks: cakedome::repo::Chunks<'_, R>,
 ) -> (Vec<usize>, Vec<Loaded<<R::Entity as EntityTrait>::Model>>) {
     let mut sizes = Vec::new();
@@ -219,7 +211,7 @@ async fn pages_follow_the_primary_key_for_each_key_type() {
 }
 
 #[tokio::test]
-async fn the_scope_and_before_find_conditions_stay_and_its_order_is_dropped() {
+async fn the_row_access_and_before_find_conditions_stay_and_its_order_is_dropped() {
     let db = db().await;
     let ctx = setup(&db);
     let ids = insert_orders(

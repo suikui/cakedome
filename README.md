@@ -3,7 +3,7 @@
 [日本語](README.ja.md)
 
 An ORM layer on [SeaORM](https://www.sea-ql.org/SeaORM/) that puts every read and write of an
-entity through a Repo with a Policy.
+entity through a Repo that checks permissions.
 
 Inspired by the [CakePHP](https://cakephp.org/) ORM: table classes with associations, `contain`
 for eager loading, and request data marshalled into entities with validation. The same ideas are
@@ -16,11 +16,12 @@ Claude) under the maintainer's direction.
 
 ## Features
 
-- **Every read and write goes through the Policy.** `TablePolicy` decides whether an action is
-  allowed (`can`), which rows can be seen or changed (`scope`) and which columns can be read or
-  written (`columns`). `EntityPolicy` looks at a row's values to decide whether it may be added,
-  edited or deleted. Reads and writes through `ctx.repo::<R>()` cannot skip the Policy; only a
-  handle explicitly made with `unchecked()` (for seeds and batches) does.
+- **Every read and write goes through the Repo's permissions.** `can` decides whether an action
+  is allowed, `row_access` which rows can be seen or changed and `column_access` which columns can
+  be read or written. A Repo that overrides none of them still requires `entity.<name>.<action>`.
+  `before_save` and `before_delete` refuse single rows. Nothing skips these checks: seeds and
+  batches use a `Context` with `BasicIdentity::system()`, which holds every permission string but
+  still meets the Repo's own rules.
 - **Keys.** Each entity has one `i64`, `Uuid` or `String` primary key. Foreign keys and alternate
   binding keys use the same type as the column they reference. String keys match exactly, so
   `Registry::verify_keys` checks on each connection that the key columns compare that way (on
@@ -31,14 +32,16 @@ Claude) under the maintainer's direction.
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
   `IN` query per association (`load`, `contain`) and filter across associations. Saving a row
   never writes its associations: the application calls each operation explicitly
-  (`has_many(..).append`, `belongs_to_many(..).sync`, `edit_relations` for several at once).
+  (`has_many(..).insert`, `belongs_to_many(..).sync`), in a transaction for several at once.
+  An operation on children needs only the parent's View and never writes the parent.
 - **Table lifecycles.** Each Repo names its soft-delete or activatable flag and its timestamp
   columns, which cakedome then manages; nothing is guessed from column names.
 - **JSON in and out.** Request data becomes an ActiveModel with validation errors as codes and
-  parameters (`required`, `max_length {max}`, …); rows become JSON with the Policy's columns only.
+  parameters (`required`, `max_length {max}`, …); rows become JSON with only the columns the identity may read.
   Default messages are English; pass your own table to translate them.
-- **Hooks and observers.** `before_find`, `before_save`, `after_save`, after-commit hooks and
-  observers for every change.
+- **Hooks and observers.** `before_find`, `before_save`, `after_save`, `before_delete` and
+  `after_delete`, and observers for every change. Values set in `before_save` are validated
+  before they are written.
 - **Conditional saves.** `save_if(am, Column::Version.eq(3))` locks the row and saves only while
   the condition holds, for optimistic locking or business rules such as "only drafts".
 - **SQLite, PostgreSQL and MySQL.** The test suite runs on all three.
@@ -47,12 +50,13 @@ Claude) under the maintainer's direction.
 
 cakedome does:
 
-- Runs the Policy on every read and write, and reuses `TablePolicy` answers within a `Context`.
-- Reads and writes rows through SeaORM with soft delete, timestamps, conditional saves,
-  transactions (savepoints when nested) and after-commit hooks.
+- Checks the permissions on every read and write, and reuses the answers of `can`, `row_access`
+  and `column_access` within a `Context`.
+- Reads and writes rows through SeaORM with soft delete, timestamps, conditional saves and
+  transactions (savepoints when nested).
 - Loads and filters across associations, and runs the association operations the application
-  chooses, checking ownership, permissions and conflicts. Deleting a parent that still has
-  children or links fails with `Restricted`; `begin_delete` releases them first.
+  chooses, checking ownership and permissions. Deleting a parent that still has children or
+  links fails with `Restricted`; release them first in the same transaction.
 - Turns request data into ActiveModels (type and length checks, unique and reference checks) and
   rows into JSON.
 - Checks the registrations at startup: column and Rust types, association keys, default
@@ -61,14 +65,16 @@ cakedome does:
 You write:
 
 - SeaORM entities and the database schema (migrations). cakedome does not create tables.
-- A Repo per entity (`impl Repo`, `TablePolicy` and `EntityPolicy`), or `DefaultRepo` when the
-  defaults are enough: lifecycle, managed columns, labels, defaults, unique groups, associations,
-  validation, hooks and access rules. Share your conventions with a function each Repo calls.
+- A Repo per entity (`impl Repo`), or `DefaultRepo` when the defaults are enough: lifecycle,
+  managed columns, labels, defaults, unique groups, associations, permissions, validation and
+  hooks. Share your conventions with a function each Repo calls.
 - Your user type (`impl Identity`), or `BasicIdentity` with permission strings.
 - Startup: build the `Registry`, optionally add translated messages (`set_messages`) and
   observers, then call `verify()`.
 - Per request: create a `Context` with the identity, the DB connection to use and any values your
-  Policies need (`with_extension`).
+  permission checks need (`with_extension`).
+- Transactions that group several operations: begin one, call the operations on its Repos and
+  commit. Send notifications such as mail after the commit.
 - Everything around the ORM: HTTP, authentication and sessions, mapping `RepoError` to responses,
   and a generic JSON API if you want one (`layer` has the building blocks).
 
@@ -91,6 +97,7 @@ impl OrdersRepo {
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
+#[async_trait]
 impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
@@ -101,17 +108,12 @@ impl Repo for OrdersRepo {
             .modified_column(orders::Column::Modified)
             .association(Self::CUSTOMER)
     }
-}
 
-#[async_trait]
-impl TablePolicy for OrdersRepo {
     // Logged-in users may do anything but delete.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(action != Action::Delete && ctx.identity().is_authenticated())
     }
 }
-
-impl EntityPolicy for OrdersRepo {}
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let mut registry = Registry::new(&[], &[]);
@@ -154,15 +156,14 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 `customers` and `orders` are ordinary SeaORM entities with `is_active`, `created` and `modified`
 columns; [`examples/basic.rs`](examples/basic.rs) is the complete program.
 
-See the [guide](docs/guide.md) for every step: table settings, Repos, Policies, reading, writing,
-saving request data, hooks and messages.
+See the [guide](docs/guide.md) for every step: table settings, Repos, permissions, reading,
+writing, saving request data, hooks and messages.
 
 ## Concepts
 
 | | |
 |---|---|
-| `Repo` | Per-entity configuration: labels, defaults, associations, validation and hooks |
-| `TablePolicy`, `EntityPolicy` | Who may do what, on which rows and columns |
+| `Repo` | Per-entity configuration, permissions (`can`, `row_access`, `column_access`), validation and hooks |
 | `Registry` | All Repos, built once at startup and checked with `verify()` |
 | `Context` | The identity, connection and your values of one request; `ctx.repo::<R>()` returns a `RepoHandle` |
 | `Identity` | Your user type; `BasicIdentity` checks permission strings like `entity.orders.edit` |

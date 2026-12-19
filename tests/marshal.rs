@@ -674,10 +674,6 @@ mod defined_items {
                 .default(Column::Flag, json!(true))
         }
     }
-
-    impl cakedome::policy::TablePolicy for DefinedItemsRepo {}
-
-    impl cakedome::policy::EntityPolicy for DefinedItemsRepo {}
 }
 
 #[test]

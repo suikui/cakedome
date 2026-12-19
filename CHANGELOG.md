@@ -12,8 +12,13 @@ releasing the rows that refer to it. The nested saves of 0.2.0 are removed.
 
 Each Repo now states its own table settings in `Repo::initialize`: the table rules are removed,
 and nothing is guessed from table or column names. Optimistic locking is no longer a table
-setting: the caller passes a condition to `save_if`, `save_patch_if` or `edit_relations_if`.
-See "Migrating from 0.2.0" at the end of this section.
+setting: the caller passes a condition to `save_if` or `save_patch_if`.
+
+Permissions are methods of `Repo` (`can`, `row_access`, `column_access`); `TablePolicy`,
+`EntityPolicy` and `unchecked()` are removed, and seeds and batches use the system identity
+through the same checks. The hooks are `before_find`, `before_save`, `after_save`,
+`before_delete` and `after_delete`, and the values `before_save` sets are validated before they
+are written. See "Migrating from 0.2.0" at the end of this section.
 
 ### Added
 
@@ -23,50 +28,47 @@ See "Migrating from 0.2.0" at the end of this section.
   look up direct declarations by registered Repo name.
 - `Registry::metas_for_table` returns every registered entity on a physical table, as one table
   can be served by several Repos.
-- Explicit association operations, each on the parent's current rows of one association:
-  - belongsTo: `select(target)` points the parent's foreign key at a target that can be selected
+- Explicit association operations, from `RepoHandle::belongs_to`, `has_one`, `has_many` and
+  `belongs_to_many(association, id)`, each on the current rows of one association of one row:
+  - belongsTo: `select(target)` points the row's foreign key at a target that can be selected
     (`invalid_ref` otherwise), and `clear()` sets a nullable one to NULL (`required` otherwise).
-    Both write the parent like `RelationEdit::update`, and never write the target.
-  - hasOne: `current`, `insert`, `update`, `set` (update the current row or add one), `delete`
-    and `nullify`.
-  - hasMany: `insert`, `update`, `append` (`Child::Insert` and `Child::Update`, in order, returning
-    the keys), `delete`, `delete_all`, `nullify` and `reorder`. Children an operation does not name
-    are kept.
-  - Many-to-many: `attach`, `detach`, `sync`, `update_join` and `reorder`. They write join rows
+    Both update the row itself like `update`, with its Edit permission and column access, and
+    never write the target.
+  - hasOne: `insert`, `update`, `delete` and `nullify`.
+  - hasMany: `insert`, `update`, `delete`, `delete_all` and `nullify`. Children an operation does
+    not name are kept.
+  - Many-to-many: `attach`, `detach`, `detach_all`, `sync` and `update_join`. They write join rows
     only; the targets are kept. `sync` deletes the pairs of other targets and adds the missing
-    ones, keeping the attributes and order of the pairs it keeps.
+    ones, keeping the attributes and order of the pairs it keeps. `detach_all` deletes every join
+    row of the parent, also those whose target is soft-deleted or missing.
 
-  Children and join rows are read and written through their own Repo, with its Policy, column
-  permissions, validation, hooks and observers. cakedome sets the child's foreign key and the
+  Each hasOne, hasMany and many-to-many operation runs in its own transaction (a savepoint inside
+  one). It needs only the parent's View: `can(View)`, and the parent within `row_access(View)`,
+  soft delete and `before_find`, locked with `SELECT … FOR UPDATE` (`Forbidden` or `NotFound`
+  otherwise). The parent is never written: its Edit permission, save hooks, observers and
+  `modified` are not involved. To run several operations as one, or to change the parent as well,
+  call them on the Repo of a transaction (`ctx.begin()`).
+
+  Children and join rows are read and written through their own Repo, with its permissions,
+  column access, validation, hooks and observers. cakedome sets the child's foreign key and the
   join row's two keys from the parent (`ManagedColumn` if the caller sets them); a child of another
   parent is `NotFound`. `nullify` keeps the child and sets its foreign key to NULL through the
-  child Repo; a foreign key that is not nullable is `required` under the association name, and the
-  child is not deleted instead. `delete_all`, `sync` and `reorder` run only when every row of the
-  parent is visible through the Repos' scope and `before_find` (`Forbidden` otherwise, without
-  telling which). `reorder` takes every row exactly once (`duplicate`, `not_found`, `incomplete`)
-  and numbers the order column from 1, writing only the rows whose number changes; a Repo without
-  an order column is a `Db` error. A row that a hook of an earlier row moved out of the
-  association is a `Db` error. `attach` does not count a pair hidden by the join Repo's scope or
-  `before_find`, so it adds a second pair for that target unless a unique index on the parent and
-  target columns refuses it.
-- `RepoHandle::edit_relations(id)` checks the parent's Edit policy, locks it with
-  `SELECT … FOR UPDATE`, and returns a `RelationEdit` for several operations in one transaction: `has_many`, `has_one`, `belongs_to`, `belongs_to_many`
-  and `update` for the parent's own columns. `RelationEdit::finish` advances the parent's
-  `modified` once if only its children or links changed, and commits; if any operation failed, or
-  the edit is dropped without `finish`, everything is rolled back. `insert_relations(am)` inserts
-  a new parent and returns an edit that adds its first children and links without Edit on it.
-  `edit_relations_if(id, condition)` also checks a condition on the locked parent once, after
-  `can_edit` (`Conflict` if it is false).
-- `RepoHandle::belongs_to`, `has_one`, `has_many` and `belongs_to_many(association, parent_id)`
-  run each operation in its own edit; `only_if(condition)` checks the parent like
-  `edit_relations_if`.
+  child Repo; a foreign key that is not nullable is `required`, and the child is not deleted
+  instead. `delete_all`, `detach_all` and `sync` run only when every row of the parent is visible
+  through the Repos' `row_access` and `before_find` (`Forbidden` otherwise, before anything is
+  changed, without telling which). A row that a hook of an earlier row moved out of the
+  association is a `Db` error. `attach` does not count a pair hidden by the join Repo's
+  `row_access` or `before_find`, so it adds a second pair for that target unless a unique index on
+  the parent and target columns refuses it. `attach` and `insert` do not fill the defaults of
+  `RepoConfig::default`; set a NOT NULL column such as an order column in the Repo's
+  `before_save`.
 - `RepoHandle::save_if(am, condition)` updates a row only while `condition` holds on it, such as
   `Column::Version.eq(3)`, `Column::Modified.eq(read_at)` or `Column::Status.eq("draft")`. It
-  locks the row and checks the condition in the save's transaction, after `can(Edit)`, the edit
-  scope and `can_edit`, so two saves that read the same version cannot both succeed. A false
-  condition is `Conflict` and changes nothing: no hook or observer runs. It is checked even when
-  nothing changes, and `unchecked()` keeps it. It only updates: a row without a primary key is a
-  `Db` error.
+  locks the row and checks the condition in the save's transaction, after `can(Edit)`,
+  `row_access(Edit)` and the column access and before `before_save`, so two saves that read the
+  same version cannot both succeed. A false condition is `Conflict` and changes nothing: no hook
+  or observer runs. It is checked even when nothing changes. It only updates: a row without a
+  primary key is a `Db` error.
 - `Patching::save_patch_if(patch, condition)`: `save_patch` with the condition of `save_if`. A false
   condition returns `PatchError::Conflict` with the current row, as `get` would return it.
 - `Find::lock_exclusive()` reads rows with `SELECT … FOR UPDATE` on PostgreSQL and MySQL, for
@@ -74,17 +76,13 @@ See "Migrating from 0.2.0" at the end of this section.
 - `RepoConfig` checks the type of a managed column when it is set: the flag of `soft_delete` and
   `activatable` must be Boolean, `created_column` and `modified_column` DateTime, and
   `order_column` an `Integer`. Registration panics otherwise.
-- `RepoHandle::begin_delete(id)` checks the parent's Delete policy (Edit is not needed), locks it,
-  runs `before_delete` once and returns a `RelationDelete`. It offers only operations that release
-  the rows referring to the parent: `has_many(..)` (`delete`, `delete_all`, `nullify`),
-  `has_one(..)` (`delete`, `nullify`) and `belongs_to_many(..).detach_all()`, which deletes every
-  join row of the parent, also those whose target is soft-deleted or missing.
-  `RelationDelete::finish` checks the references again and deletes the parent. A failure, or
-  dropping the deletion without `finish`, rolls back the changes to the children too.
 - `RepoError::Restricted(association)`: a row of the association still refers to the row to
   delete.
-- The message key `incomplete` ("Every row must be given exactly once"), for a `reorder` that
-  leaves a row out.
+- `Repo::can`, `row_access` and `column_access`, with defaults: the permission string
+  `entity.<repo name>.<action>`, every row and every column. A Repo that needs nothing else names
+  only its entity.
+- `prelude` exports `WriteMode`, which `before_save` takes, and sea-orm's `Condition`, which
+  `row_access` returns.
 
 - `Registry::verify_keys`: checks on a connection that every string key column (a string primary
   key, and the string columns of associations) compares and stores values exactly as Rust does,
@@ -110,7 +108,7 @@ See "Migrating from 0.2.0" at the end of this section.
   `warn_duplicates` in place of `spec`. `meta::fields_of::<E>()` takes no argument, and
   `meta::default_order` and `layer::active_filter` take the `EntityMeta`.
 - **Breaking**. A Repo that is not registered returns `NotRegistered` for every read and write,
-  also with `unchecked()`, before touching the database.
+  also for the system identity, before touching the database.
 - **Breaking**. `patch` no longer requires the `modified` value at the top of the body, and
   `save_patch` no longer compares it. A body that still sends it there is a `BadRequest`, so a
   client that relies on the check is not silently left without it; pass the value to
@@ -153,10 +151,11 @@ See "Migrating from 0.2.0" at the end of this section.
   rows that are not soft-deleted, deactivated `Activatable` rows included; a hard delete and
   `purge` count soft-deleted rows too. Declarations that share the parent column, the child or
   join table and its foreign key are checked once, under the first registered name. Neither
-  `filter`, `finder` nor any Policy narrows the check. The row is read with `SELECT … FOR UPDATE`
-  first, so a child that an edit running at the same time adds is seen. In 0.2.0 `delete` deleted
-  the children and join rows of `dependent` associations and left the others. To migrate, release
-  them with `begin_delete`.
+  `filter`, `finder` nor any permission narrows the check. The row is read with
+  `SELECT … FOR UPDATE` first, so a child that an operation running at the same time adds is
+  seen. `before_delete` runs before the check. In 0.2.0 `delete` deleted the children and join
+  rows of `dependent` associations and left the others. To migrate, release them first in the
+  same transaction.
 - **Breaking**. `Association::delete_dependents` is replaced by `check_parent_delete`, which returns
   `Restricted` while a row refers to the parent. The default finds no reference.
 - **Breaking**. `Patching::patch` converts one row. An association name in `data` is an `unknown`
@@ -166,13 +165,37 @@ See "Migrating from 0.2.0" at the end of this section.
   read-only: every association operation through it returns a `Db` error before writing. Write
   through a declaration without them. `sort` and `label` do not restrict writes.
 - **Breaking**. The relation schemas have no `save`. A hasMany has no `reorderable`, and its child
-  schema leaves out the order column, which `reorder` sets.
+  schema leaves out the order column, which the application sets.
 - Reads of target rows that decide an association (whether a target exists, is visible or
   matches the association's condition, as in `layer::selectable`, the belongsTo reference check of
   a save and the targets of `select`, `attach` and `sync`) take a shared lock as strong as the
   database's own foreign key check: `FOR KEY SHARE` on PostgreSQL, which does not hold up updates
   of the target's non-key columns, and `FOR SHARE` on MySQL.
 
+- **Breaking**. Permissions are methods of `Repo`: `TablePolicy::can`, `scope` and `columns`
+  are `Repo::can`, `row_access` and `column_access`, and every bound `R: GuardedRepo` is
+  `R: Repo`. `RepoHandle::columns()` and `layer::TargetOps::columns` are `column_access`. An
+  association is usable when the target (and the join table) may be viewed and, for belongsTo,
+  the foreign key column is readable. The answers are reused within a `Context` as before.
+- **Breaking**. A refusal of one row is an `Err(RepoError::Forbidden)` from `before_save` or
+  `before_delete`. An update that writes nothing is therefore not refused per row, and
+  `save_if` returns `Conflict` before `before_save` can refuse.
+- **Breaking**. Seeds, batches and lookups before login run with a `Context` of
+  `BasicIdentity::system()`. It passes the default `can`, while the Repo's own `can`,
+  `row_access`, `column_access`, hooks, validation and belongsTo reference checks still apply.
+  `layer::read_in` takes no `unchecked` argument.
+- **Breaking**. A save runs `can`, reads the current row (update), checks the caller's columns
+  against `column_access`, checks the condition of `save_if`, then runs `before_save`, and
+  validates (`validate`, references, unique, string keys) the values to write, the ones
+  `before_save` set included. Warnings follow, then the write, `after_save` and the observers.
+  `before_save` may fill a column the caller may not write; a caller that sends such a column is
+  refused even if the hook would overwrite it. A hook that writes a managed column, changes the
+  primary key of an update, or changes the foreign key of a child or the keys of a join row that
+  an association operation set returns `ManagedColumn` before validation; before, cakedome
+  overwrote the managed columns of an insert and wrote the other values. An update without a column to write, including a
+  `save_patch` whose values all equal the current row, runs no hook, validation or Warning.
+- **Breaking**. `Transaction` no longer runs hooks after the commit. Send notifications from the
+  application after the outermost commit.
 ### Removed
 
 - `RepoHandle::save_with` with `SaveWith` and `Nested`: the nested saves of children, join rows
@@ -187,8 +210,15 @@ See "Migrating from 0.2.0" at the end of this section.
   `prepare_fn` and `prepare_parent_fn`.
 - `Patching::patch_with` and `patch::PatchOptions`, with the nested rows of `patch` and the
   body's `associated`.
-- `MarshalOptions::association`: `patch` converts only the row itself, so a marshal hook never
-  sees a row converted for an association.
+- `MarshalOptions`, with the hooks `before_marshal` and `after_marshal`. Change the body before
+  `patch` in the application.
+- The hooks `before_rules` and `after_rules`. Set values in `before_save` and add errors in
+  `validate`.
+- The hooks `after_save_commit` and `after_delete_commit`.
+- `TablePolicy` (with `can_contain`), `EntityPolicy` (`can_add`, `can_edit`, `can_delete`) and
+  `GuardedRepo`, also from `prelude`.
+- `RepoHandle::unchecked` and `is_unchecked`, `Association::matching_condition_unchecked` and
+  `association::target_subquery_unchecked`.
 - `meta::TableRules`, `TableSpec` and `spec_for`, `Registry::spec_of`, `RepoConfig::table_spec`
   and `EntityMeta::spec`, also from `prelude`.
 - `RepoHandle::save_if_unmodified`, `RepoConfig::optimistic_lock` and
@@ -204,18 +234,16 @@ Migrating from 0.2.0:
   orders.save_with(order.into_active_model()).replace(OrdersRepo::ITEMS, rows).save().await?;
 
   // now
-  let mut edit = orders.edit_relations(order.id).await?;
-  let mut items = edit.has_many(OrdersRepo::ITEMS);
+  let tx = ctx.begin().await?;
+  let items = tx.repo::<OrdersRepo>().has_many(OrdersRepo::ITEMS, order.id);
   items.delete(dropped_id).await?;
-  let ids = items
-      .append(vec![Child::Update(kept_id, changes), Child::Insert(new_item)])
-      .await?;
-  items.reorder(ids).await?;
-  let order = edit.finish().await?;
+  items.update(kept_id, changes).await?;
+  items.insert(new_item).await?;
+  tx.commit().await?;
   ```
 
 - `replace_links`: use `sync`. It keeps the attributes and order of the pairs it keeps; set them
-  with `update_join` and `reorder`.
+  with `update_join`.
 
   ```rust
   // 0.2.0
@@ -233,10 +261,12 @@ Migrating from 0.2.0:
   orders.delete(order.id).await?;
 
   // now
-  let mut deletion = orders.begin_delete(order.id).await?;
-  deletion.has_many(OrdersRepo::ITEMS).delete_all().await?;
-  deletion.belongs_to_many(OrdersRepo::TAGS).detach_all().await?;
-  deletion.finish().await?;
+  let tx = ctx.begin().await?;
+  let orders = tx.repo::<OrdersRepo>();
+  orders.has_many(OrdersRepo::ITEMS, order.id).delete_all().await?;
+  orders.belongs_to_many(OrdersRepo::TAGS, order.id).detach_all().await?;
+  orders.delete(order.id).await?;
+  tx.commit().await?;
   ```
 
 - `TableRules`: move each table's settings into its Repo. To share conventions, write a function
@@ -287,6 +317,56 @@ Migrating from 0.2.0:
   ```
 
 - `optimistic_lock(false)`: remove it; `save_patch` no longer checks.
+- `impl TablePolicy` and `impl EntityPolicy`: delete the empty ones and move the rest into
+  `impl Repo` (add `#[async_trait]` to it). `scope` becomes `row_access` and `columns` becomes
+  `column_access`. A `can_add`, `can_edit` or `can_delete` that returned false becomes an
+  `Err(RepoError::Forbidden)` from `before_save` (by `mode` and `before`) or `before_delete`. A
+  `can_contain` override goes away: restrict the target's Repo, or choose in the application
+  which associations to offer.
+
+  ```rust
+  // 0.2.0
+  #[async_trait]
+  impl TablePolicy for OrdersRepo {
+      async fn scope(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> { .. }
+  }
+  #[async_trait]
+  impl EntityPolicy for OrdersRepo {
+      async fn can_edit(&self, _ctx: &Context, before: &orders::Model, _after: &orders::ActiveModel)
+          -> Result<bool, RepoError> { Ok(!before.confirmed) }
+  }
+
+  // now
+  #[async_trait]
+  impl Repo for OrdersRepo {
+      type Entity = orders::Entity;
+
+      async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> { .. }
+
+      async fn before_save(&self, _ctx: &Context, _am: &mut orders::ActiveModel, _mode: WriteMode,
+          before: Option<&orders::Model>) -> Result<(), RepoError> {
+          if before.is_some_and(|order| order.confirmed) {
+              return Err(RepoError::Forbidden);
+          }
+          Ok(())
+      }
+  }
+  ```
+- `ctx.repo::<R>().unchecked()`: build a `Context` with `BasicIdentity::system()` for the batch or
+  seed, and check what it is allowed to do. A Repo's own rules still apply to it, including the
+  belongsTo reference check that `unchecked()` skipped; a rule that compares `user_id()` must
+  handle the system with `is_system()`. Do not switch to the system because of a value sent by a
+  user.
+
+  ```rust
+  let system = Context::new(BasicIdentity::system(), db, AuthzMark::default(), registry);
+  let rows = system.repo::<OrdersRepo>().find().all().await?;
+  ```
+- `before_rules`: move it to `before_save`; its values are now validated. `after_rules`: add the
+  errors in `validate`. `before_marshal` and `after_marshal`: change the JSON before `patch`, or
+  the values in `before_save`. `after_save_commit` and `after_delete_commit`: run the work after
+  the application's outermost `commit` returns, and record what must roll back with the save in
+  an observer.
 
 ## [0.2.0] - 2026-12-13
 

@@ -157,9 +157,6 @@ impl cakedome::Repo for SystemColorsRepo {
     }
 }
 
-impl cakedome::policy::TablePolicy for SystemColorsRepo {}
-impl cakedome::policy::EntityPolicy for SystemColorsRepo {}
-
 #[test]
 fn extension_put_in_initialize_is_read_by_name_and_from_the_meta() {
     let mut r = common::registry();
@@ -239,9 +236,6 @@ struct PrefixedItemsRepo {
 impl cakedome::Repo for PrefixedItemsRepo {
     type Entity = items::Entity;
 }
-
-impl cakedome::policy::TablePolicy for PrefixedItemsRepo {}
-impl cakedome::policy::EntityPolicy for PrefixedItemsRepo {}
 
 impl AppTable for PrefixedItemsRepo {
     fn kind(&self) -> TableKind {

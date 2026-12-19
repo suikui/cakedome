@@ -3,7 +3,6 @@
 
 use crate::common::Conventions;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, Loaded, Repo};
 use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
@@ -39,9 +38,6 @@ impl Repo for ItemsRepo {
         e.conventions().association(Self::ORDER)
     }
 }
-
-impl TablePolicy for ItemsRepo {}
-impl EntityPolicy for ItemsRepo {}
 
 /// Registered with `binding_key(customer_id)`: the children of an order are those whose order id
 /// is the order's customer id. The `_BARE` declarations are not registered and bind to `id`.
@@ -79,9 +75,6 @@ impl Repo for OrdersRepo {
             .association(Self::TAGS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 /// Orders 1 and 2 with crossed customer ids (2 and 1). Item "x" has order 1 and tag 2, "y" order
 /// 2 and tag 1; tag "t1" is linked to order 1 and "t2" to order 2.

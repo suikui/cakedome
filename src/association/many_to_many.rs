@@ -1,9 +1,8 @@
-use crate::repo::GuardedRepo;
 use std::any::Any;
 use std::sync::Arc;
 
 use super::typed::{order_names, require_id_key};
-use super::util::{can_contain, can_view, target_subquery_of};
+use super::util::{can_view, target_subquery};
 use super::{
     Association, AssociationType, Cardinality, ManyToManyOf, RelationInfo, RelationKind,
     check_binding_key_type, check_key_type, require_target,
@@ -21,8 +20,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic, Order}
 /// keys (`foreign_key` to this entity, `target_foreign_key` to the target). Viewing the
 /// association needs view permission on the target and on `through`.
 #[async_trait]
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey> Association
-    for ManyToManyOf<S, J, T, K, TK>
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Association for ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -112,9 +110,7 @@ where
     }
 
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
-        Ok(can_view::<J>(ctx).await?
-            && can_view::<T>(ctx).await?
-            && can_contain::<S>(ctx, self.name).await?)
+        Ok(can_view::<J>(ctx).await? && can_view::<T>(ctx).await?)
     }
 
     fn association_type(&self) -> AssociationType {
@@ -130,15 +126,7 @@ where
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError> {
-        matching(self, ctx, target, false).await
-    }
-
-    async fn matching_condition_unchecked(
-        &self,
-        ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        matching(self, ctx, target, true).await
+        matching(self, ctx, target).await
     }
 
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
@@ -163,11 +151,10 @@ where
     }
 }
 
-async fn matching<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>(
+async fn matching<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey>(
     association: &ManyToManyOf<S, J, T, K, TK>,
     ctx: &Context,
     target: Condition,
-    unchecked: bool,
 ) -> Result<Condition, RepoError> {
     let (filter, _) = association.association_query(ctx).await?;
     let mut condition = Condition::all().add(target);
@@ -175,10 +162,10 @@ async fn matching<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK:
         condition = condition.add(filter);
     }
     let binding = association.target_binding_column().as_str();
-    let target = target_subquery_of::<T>(ctx, unchecked, binding, condition).await?;
+    let target = target_subquery::<T>(ctx, binding, condition).await?;
     let to_target = Condition::all()
         .add(Expr::col(Alias::new(association.target_foreign_key.as_str())).in_subquery(target));
     let column = association.foreign_key.as_str();
-    let links = target_subquery_of::<J>(ctx, unchecked, column, to_target).await?;
+    let links = target_subquery::<J>(ctx, column, to_target).await?;
     Ok(Condition::all().add(association.binding_column().in_subquery(links)))
 }

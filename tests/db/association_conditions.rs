@@ -11,9 +11,8 @@ use cakedome::association::{
 };
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, GuardedRepo, Loaded, Repo, RepoError};
+use cakedome::repo::{DefaultRepo, Loaded, Repo, RepoError};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
@@ -23,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, identity, insert_customer, insert_tag, past, system_context};
 
 type Customers = DefaultRepo<customers::Entity>;
 type Items = DefaultRepo<order_items::Entity>;
@@ -156,9 +155,6 @@ impl Repo for OrdersRepo {
             .association(Self::SORTED_ITEMS)
     }
 }
-
-impl TablePolicy for OrdersRepo {}
-impl EntityPolicy for OrdersRepo {}
 
 fn build_registry() -> Registry {
     let mut r = registry();
@@ -312,7 +308,7 @@ fn edit(data: Value) -> Value {
     json!({"data": data})
 }
 
-async fn run<R: GuardedRepo>(
+async fn run<R: Repo>(
     ctx: &Context,
     id: Option<Key<R>>,
     body: &Value,
@@ -499,7 +495,7 @@ async fn a_declaration_with_a_filter_or_a_finder_cannot_be_written() {
     let d = insert_tag(&db, "d", true).await;
     let ctx = ctx(&db);
     let repo = ctx.repo::<OrdersRepo>();
-    let unchecked = ctx.repo::<OrdersRepo>().unchecked();
+    let system = system_context(&db, build_registry());
     let new_item = || order_items::ActiveModel {
         name: Set("new".to_string()),
         ..Default::default()
@@ -509,7 +505,8 @@ async fn a_declaration_with_a_filter_or_a_finder_cannot_be_written() {
         repo.has_many(OrdersRepo::BIG_ITEMS, o.id)
             .delete_all()
             .await,
-        unchecked
+        system
+            .repo::<OrdersRepo>()
             .has_many(OrdersRepo::BIG_ITEMS, o.id)
             .delete_all()
             .await,
@@ -521,7 +518,7 @@ async fn a_declaration_with_a_filter_or_a_finder_cannot_be_written() {
             .delete(ten)
             .await,
         repo.has_many(OrdersRepo::BOTH_ITEMS, o.id)
-            .reorder(vec![ten])
+            .delete(ten)
             .await,
         repo.has_one(OrdersRepo::HUGE_ITEM, o.id).delete().await,
         repo.belongs_to_many(OrdersRepo::ACTIVE_TAGS, t.id)
@@ -619,19 +616,19 @@ async fn load_where_sorts_before_the_finder_and_ands_the_condition() {
 }
 
 #[tokio::test]
-async fn the_finder_applies_even_when_unchecked() {
+async fn the_finder_applies_to_the_system_with_its_identity() {
     let db = db().await;
     let o = order_with_items(&db, "注文").await;
-    let ctx = ctx(&db);
+    let system = system_context(&db, build_registry());
 
-    let items = ctx
+    let items = system
         .repo::<OrdersRepo>()
-        .unchecked()
         .load(std::slice::from_ref(&o), OrdersRepo::FINDER_ITEMS)
         .await
         .unwrap();
 
-    assert_eq!(item_names(&items[&o.id]), ["ten", "five"]);
+    // The system passes `finder.all_items`, and the finder still orders by seq descending.
+    assert_eq!(item_names(&items[&o.id]), ["ten", "five", "one"]);
 }
 
 #[tokio::test]

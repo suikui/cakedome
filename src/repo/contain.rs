@@ -1,6 +1,6 @@
 //! `Containable` and the nested contain `With`: load the associations of rows and attach them.
 
-use crate::repo::GuardedRepo;
+use crate::repo::Repo;
 use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -10,8 +10,7 @@ use sea_orm::{DbErr, EntityTrait};
 
 use super::{Loaded, Related, RepoError, RepoHandle};
 use crate::association::{
-    Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, ModelOf, handle_of, key_value,
-    resolve,
+    Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, ModelOf, key_value, resolve,
 };
 use crate::json::json_join_of;
 use crate::key::RowKey;
@@ -28,7 +27,7 @@ type Value = Box<dyn Any + Send + Sync>;
 /// Values are built in the order `fetch`, `fetch_loaded`, `assemble`. A nested contain (`With`)
 /// hands the target rows of all parents to its children between `fetch_loaded` and `assemble`.
 #[async_trait]
-pub trait Containable<R: GuardedRepo>: Loadable<R> + Related<ModelOf<R>> + Clone + 'static {
+pub trait Containable<R: Repo>: Loadable<R> + Related<ModelOf<R>> + Clone + 'static {
     /// Returns the target Models per row, in the order of `rows` (belongsTo has zero or one).
     async fn fetch(
         self,
@@ -88,7 +87,7 @@ fn assemble_many<M: Send + Sync + 'static>(rows: Vec<Vec<Loaded<M>>>) -> Vec<Val
 }
 
 #[async_trait]
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> Containable<S> for BelongsToOf<S, T, K>
+impl<S: Repo, T: Repo, K: RowKey> Containable<S> for BelongsToOf<S, T, K>
 where
     <S::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -120,7 +119,7 @@ where
 }
 
 #[async_trait]
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> Containable<S> for HasOf<S, T, K, C>
+impl<S: Repo, T: Repo, K: RowKey, C: Arity> Containable<S> for HasOf<S, T, K, C>
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -145,7 +144,7 @@ where
 }
 
 #[async_trait]
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey> Containable<S>
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Containable<S>
     for ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
@@ -195,7 +194,7 @@ where
 }
 
 #[async_trait]
-pub(crate) trait ErasedContain<R: GuardedRepo>: Send + Sync {
+pub(crate) trait ErasedContain<R: Repo>: Send + Sync {
     fn name(&self) -> &'static str;
 
     fn validate(&self) -> Result<(), RepoError>;
@@ -210,7 +209,7 @@ pub(crate) trait ErasedContain<R: GuardedRepo>: Send + Sync {
 pub(crate) struct Slot<A>(pub(super) A);
 
 #[async_trait]
-impl<R: GuardedRepo, A: Containable<R>> ErasedContain<R> for Slot<A> {
+impl<R: Repo, A: Containable<R>> ErasedContain<R> for Slot<A> {
     fn name(&self) -> &'static str {
         Related::<ModelOf<R>>::name(&self.0)
     }
@@ -228,7 +227,7 @@ impl<R: GuardedRepo, A: Containable<R>> ErasedContain<R> for Slot<A> {
     }
 }
 
-pub(super) fn validate_all<R: GuardedRepo>(
+pub(super) fn validate_all<R: Repo>(
     contains: &[Arc<dyn ErasedContain<R>>],
 ) -> Result<(), RepoError> {
     let mut seen = HashSet::new();
@@ -245,7 +244,7 @@ pub(super) fn validate_all<R: GuardedRepo>(
 }
 
 // Keeps the join rows already on `rows`.
-pub(super) async fn load_all<R: GuardedRepo>(
+pub(super) async fn load_all<R: Repo>(
     handle: &RepoHandle<'_, R>,
     contains: &[Arc<dyn ErasedContain<R>>],
     rows: Vec<Loaded<ModelOf<R>>>,
@@ -272,13 +271,13 @@ pub(super) async fn load_all<R: GuardedRepo>(
 ///
 /// Read it with the parent's declaration (`related(OrdersRepo::ITEMS)`); read children with
 /// `related` on the target `Loaded`.
-pub struct With<A, T: GuardedRepo> {
+pub struct With<A, T: Repo> {
     pub(super) inner: A,
     pub(super) children: Vec<Arc<dyn ErasedContain<T>>>,
     pub(super) query: LoadQuery<T>,
 }
 
-impl<A: Clone, T: GuardedRepo> Clone for With<A, T> {
+impl<A: Clone, T: Repo> Clone for With<A, T> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -288,7 +287,7 @@ impl<A: Clone, T: GuardedRepo> Clone for With<A, T> {
     }
 }
 
-impl<A, T: GuardedRepo> With<A, T> {
+impl<A, T: Repo> With<A, T> {
     /// Adds conditions (ANDed) and ordering (appended) for the target, as `load_where` does.
     pub fn query(mut self, f: impl FnOnce(LoadQuery<T>) -> LoadQuery<T>) -> Self {
         self.query = f(self.query);
@@ -302,9 +301,7 @@ impl<A, T: GuardedRepo> With<A, T> {
     }
 }
 
-impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
-    ManyToManyOf<S, J, T, K, TK>
-{
+impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK> {
     /// Contains an association of the target rows, nested.
     pub fn with<B: Containable<T>>(self, child: B) -> With<Self, T> {
         With {
@@ -325,7 +322,7 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
+impl<S: Repo, T: Repo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     /// Contains an association of the target rows, nested.
     pub fn with<B: Containable<T>>(self, child: B) -> With<Self, T> {
         With {
@@ -346,7 +343,7 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     }
 }
 
-impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> BelongsToOf<S, T, K> {
+impl<S: Repo, T: Repo, K: RowKey> BelongsToOf<S, T, K> {
     /// Contains an association of the target rows, nested.
     pub fn with<B: Containable<T>>(self, child: B) -> With<Self, T> {
         With {
@@ -367,7 +364,7 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey> BelongsToOf<S, T, K> {
     }
 }
 
-impl<M, A: Related<M>, T: GuardedRepo> Related<M> for With<A, T> {
+impl<M, A: Related<M>, T: Repo> Related<M> for With<A, T> {
     type Value = A::Value;
     type Ref<'a> = A::Ref<'a>;
 
@@ -381,7 +378,7 @@ impl<M, A: Related<M>, T: GuardedRepo> Related<M> for With<A, T> {
 }
 
 #[async_trait]
-impl<S: GuardedRepo, T: GuardedRepo, A: Loadable<S, Target = T>> Loadable<S> for With<A, T>
+impl<S: Repo, T: Repo, A: Loadable<S, Target = T>> Loadable<S> for With<A, T>
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -400,7 +397,7 @@ where
 }
 
 #[async_trait]
-impl<S: GuardedRepo, T: GuardedRepo, A> Containable<S> for With<A, T>
+impl<S: Repo, T: Repo, A> Containable<S> for With<A, T>
 where
     A: Containable<S> + Loadable<S, Target = T>,
     <T::Entity as EntityTrait>::Column: Send + Sync,
@@ -447,7 +444,7 @@ where
         let flat = if models.is_empty() {
             Vec::new()
         } else {
-            let child_handle = handle_of::<T>(handle.context(), handle.is_unchecked());
+            let child_handle = handle.context().repo::<T>();
             load_all(&child_handle, &self.children, models).await?
         };
         let mut flat = flat.into_iter();

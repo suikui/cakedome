@@ -7,7 +7,7 @@ use std::sync::Arc;
 use sea_orm::sea_query::IntoCondition;
 use sea_orm::{Condition, EntityTrait, Order};
 
-use super::{GuardedRepo, RepoError};
+use super::{Repo, RepoError};
 use crate::context::Context;
 use crate::policy::Action;
 
@@ -28,8 +28,9 @@ impl<E: EntityTrait> FindQuery<E> {
         }
     }
 
-    /// Returns why the rows are read: `View` for lists, counts, single rows and subqueries, `Edit`
-    /// before an update or touch, `Delete` before a delete.
+    /// Returns why the rows are read: `View` for lists, counts, single rows, subqueries and the
+    /// parent of an association operation, `Edit` before an update or touch, `Delete` before a
+    /// delete.
     pub fn action(&self) -> Action {
         self.action
     }
@@ -91,7 +92,7 @@ tokio::task_local! {
     static ACTIVE: Vec<TypeId>;
 }
 
-pub(super) async fn run_before_find<R: GuardedRepo>(
+pub(super) async fn run_before_find<R: Repo>(
     ctx: &Context,
     repo: &R,
     action: Action,
