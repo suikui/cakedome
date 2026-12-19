@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use sea_orm::{Condition, Order};
 
-use super::typed::{Finder, LoadQuery};
+use super::load::LoadQuery;
+use super::typed::Finder;
 use crate::context::Context;
 use crate::repo::{GuardedRepo, RepoError};
 

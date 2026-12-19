@@ -15,8 +15,7 @@ use crate::key::{Key, RowId, RowKey};
 use crate::meta::{FieldMeta, column_named};
 use crate::policy::columns::{table_readable, table_writable};
 use crate::policy::{Action, ColumnAccess};
-use crate::repo::contain::load_related;
-use crate::repo::{GuardedRepo, Loaded, Repo, RepoError, typed_decl_of};
+use crate::repo::{GuardedRepo, Loaded, Repo, RepoError, load_related, typed_decl_of};
 
 /// Operations on the target of an association, run with the target Repo type.
 #[async_trait]
