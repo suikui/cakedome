@@ -1,6 +1,7 @@
 //! Which save hooks run when a row is saved alone, and when its associations are changed with
 //! the explicit association operations.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::marshal::{FieldErrors, WriteMode};
@@ -49,7 +50,7 @@ impl Repo for Customers {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::ORDERS)
+        e.conventions().association(Self::ORDERS)
     }
 
     async fn before_save(
@@ -111,7 +112,8 @@ impl Repo for Orders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
     }
@@ -288,9 +290,9 @@ fn hooked_context(db: &DatabaseConnection, setup: Setup) -> (Context, Log, Stamp
     let log = Log::default();
     let stamps = Stamps::default();
     let mut r: Registry = registry();
-    r.add(Tags::new());
-    r.add(OrderTags);
-    r.add(Items { log: log.clone() });
+    r.add(Tags::new()).conventions();
+    r.add(OrderTags).conventions();
+    r.add(Items { log: log.clone() }).conventions();
     r.add(Customers { log: log.clone() });
     r.add(Orders {
         log: log.clone(),
@@ -421,10 +423,7 @@ async fn unchanged_patch_ignores_values_added_by_rules_without_associations() {
         },
     );
     let repo = ctx.repo::<Orders>();
-    let body = json!({
-        "data": {"title": o.title, "customer_id": c.id},
-        "modified": o.modified.to_rfc3339(),
-    });
+    let body = json!({"data": {"title": o.title, "customer_id": c.id}});
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
     let saved = repo.save_patch(patch).await.unwrap();
     assert_eq!(saved, o);
@@ -434,17 +433,17 @@ async fn unchanged_patch_ignores_values_added_by_rules_without_associations() {
 }
 
 #[tokio::test]
-async fn unchanged_patch_checks_the_lock_before_comparing_values() {
+async fn unchanged_patch_checks_the_condition_before_comparing_values() {
     let db = db().await;
     let (_, o, _) = order_with_items(&db, &[]).await;
     let (ctx, log, _) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
-    let body = json!({
-        "data": {"title": o.title},
-        "modified": (o.modified - chrono::Duration::seconds(1)).to_rfc3339(),
-    });
+    let body = json!({"data": {"title": o.title}});
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let result = repo.save_patch(patch).await;
+    let stale = o.modified - chrono::Duration::seconds(1);
+    let result = repo
+        .save_patch_if(patch, orders::Column::Modified.eq(stale))
+        .await;
     assert!(
         matches!(result, Err(PatchError::Conflict { .. })),
         "{result:?}"
@@ -459,10 +458,7 @@ async fn unchanged_patch_columns_are_omitted_from_a_partial_update() {
     let sql = record_sql(&mut db);
     let (ctx, log, _) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
-    let body = json!({
-        "data": {"title": "changed", "customer_id": c.id},
-        "modified": o.modified.to_rfc3339(),
-    });
+    let body = json!({"data": {"title": "changed", "customer_id": c.id}});
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
     let saved = repo.save_patch(patch).await.unwrap();
     let statements = sql.take();
@@ -498,11 +494,7 @@ async fn saving_only_the_order_keeps_its_items_and_runs_no_item_hooks() {
     )
     .await
     .unwrap();
-    let saved = raw_order(&db, o.id).await;
-    let body = json!({
-        "data": {"title": "patched"},
-        "modified": saved.modified.to_rfc3339(),
-    });
+    let body = json!({"data": {"title": "patched"}});
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
     repo.save_patch(patch).await.unwrap();
 
@@ -539,7 +531,7 @@ async fn association_operations_run_no_order_save_hooks_and_touch_it() {
         .sync(vec![])
         .await
         .unwrap();
-    let mut edit = repo.edit_relations(o.id, None).await.unwrap();
+    let mut edit = repo.edit_relations(o.id).await.unwrap();
     let mut item_rows = edit.has_many(Orders::ITEMS);
     item_rows.delete(items[1].id).await.unwrap();
     item_rows

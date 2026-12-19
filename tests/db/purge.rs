@@ -1,5 +1,6 @@
 //! Physical deletes regardless of the table lifecycle (`RepoHandle::purge`).
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
 use cakedome::policy::{Action, EntityPolicy, TablePolicy};
@@ -29,7 +30,7 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions().association(Self::ITEMS)
     }
 }
 
@@ -75,7 +76,7 @@ impl EntityPolicy for ScopedCustomers {}
 
 fn scoped_registry(log: &Log) -> Registry {
     let mut r = registry();
-    r.add(ScopedCustomers { log: log.clone() });
+    r.add(ScopedCustomers { log: log.clone() }).conventions();
     r
 }
 
@@ -114,7 +115,7 @@ async fn purge_removes_soft_deleted_and_active_rows() {
     let a = insert_customer(&db, "a", true).await;
     let b = insert_customer(&db, "b", true).await;
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Customers>();
     repo.delete(a.id).await.unwrap();
@@ -135,7 +136,7 @@ async fn purge_removes_a_master_row_that_delete_refuses() {
     let db = db().await;
     let tag = insert_tag(&db, "t", true).await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
     let repo = ctx.repo::<Tags>();
 
@@ -209,7 +210,7 @@ async fn purge_is_restricted_by_children_including_soft_deleted_ones() {
     let order = insert_order(&db, c.id).await;
     insert_item(&db, order.id, false).await;
     let mut r = registry();
-    r.add(Items::new());
+    r.add(Items::new()).conventions();
     r.add(OrdersRepo);
     r.verify();
     let ctx = context(

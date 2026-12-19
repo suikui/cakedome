@@ -1,5 +1,6 @@
 //! Tests that need row locks (PostgreSQL, MySQL); the SQLite counterpart is `db/sqlite_only.rs`.
 
+use crate::common::Conventions;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -29,7 +30,7 @@ const ALL: &[&str] = &["entity.customers.*"];
 
 fn full_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r
 }
 
@@ -41,8 +42,8 @@ fn rename(id: i64, name: &str) -> customers::ActiveModel {
     }
 }
 
-/// Optimistic locking reads the row with `SELECT … FOR UPDATE`, so a save queued behind an
-/// uncommitted one waits, re-reads, sees a changed `modified` and gets `Conflict`.
+/// `save_if` reads the row with `SELECT … FOR UPDATE`, so a save queued behind an uncommitted one
+/// waits, re-reads, finds its `modified` condition false and gets `Conflict`.
 #[tokio::test]
 async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
     let db = db().await;
@@ -52,7 +53,10 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
     let first = ctx.begin().await.unwrap();
     first
         .repo::<Customers>()
-        .save_if_unmodified(rename(row.id, "first"), row.modified)
+        .save_if(
+            rename(row.id, "first"),
+            customers::Column::Modified.eq(row.modified),
+        )
         .await
         .unwrap();
     // Run the second save on another connection to the same DB.
@@ -61,7 +65,10 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
         let tx = racing.begin().await.unwrap();
         let res = tx
             .repo::<Customers>()
-            .save_if_unmodified(rename(row.id, "second"), row.modified)
+            .save_if(
+                rename(row.id, "second"),
+                customers::Column::Modified.eq(row.modified),
+            )
             .await;
         tx.rollback().await.unwrap();
         res.map(|_| ())
@@ -74,6 +81,43 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     let name = raw_customer(&db, row.id).await.map(|c| c.name);
     assert_eq!(name.as_deref(), Some("first"));
+}
+
+/// A row read with `lock_exclusive` in a transaction holds back another save of it until commit.
+#[tokio::test]
+async fn a_row_read_with_lock_exclusive_holds_back_a_save_until_commit() {
+    let db = db().await;
+    let row = insert_customer(&db, "row", true).await;
+    let ctx = context(&db, identity(ALL), full_registry());
+
+    let tx = ctx.begin().await.unwrap();
+    let locked = tx
+        .repo::<Customers>()
+        .find()
+        .filter(customers::Column::Id.eq(row.id))
+        .lock_exclusive()
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(locked.len(), 1);
+    let racing = context(&db, identity(ALL), full_registry());
+    let second = tokio::spawn(async move {
+        racing
+            .repo::<Customers>()
+            .save(rename(row.id, "second"))
+            .await
+            .map(|m| m.name)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished());
+    tx.repo::<Customers>()
+        .save(rename(row.id, "first"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(second.await.unwrap().unwrap(), "second");
+    assert_eq!(raw_customer(&db, row.id).await.unwrap().name, "second");
 }
 
 /// Each `before_save` waits up to 500 ms for the other save to reach its own `before_save`.
@@ -104,7 +148,7 @@ impl Repo for Racing {
 impl TablePolicy for Racing {}
 impl EntityPolicy for Racing {}
 
-/// Runs two `save_if_unmodified` calls on the same row at once, outside any transaction.
+/// Runs two `save_if` calls on the same row at once, outside any transaction.
 async fn race(
     db: &sea_orm::DatabaseConnection,
     row: &customers::Model,
@@ -112,12 +156,12 @@ async fn race(
     let arrived = Arc::new(AtomicUsize::new(0));
     let save = |name: &'static str| {
         let mut r = registry();
-        r.add(Racing(arrived.clone()));
+        r.add(Racing(arrived.clone())).conventions();
         let ctx = context(db, identity(ALL), r);
         let (id, modified) = (row.id, row.modified);
         async move {
             ctx.repo::<Racing>()
-                .save_if_unmodified(rename(id, name), modified)
+                .save_if(rename(id, name), customers::Column::Modified.eq(modified))
                 .await
                 .map(|m| m.name)
         }
@@ -157,7 +201,7 @@ impl Repo for NotedCustomers {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES)
+        e.conventions().association(Self::NOTES)
     }
 }
 
@@ -169,7 +213,7 @@ const NOTED: &[&str] = &["entity.customers.*", "entity.customer_notes.*"];
 fn noted_context(db: &sea_orm::DatabaseConnection) -> Context {
     let mut r = registry();
     r.add(NotedCustomers);
-    r.add(Notes::new());
+    r.add(Notes::new()).conventions();
     r.verify();
     context(db, identity(NOTED), r)
 }
@@ -203,7 +247,7 @@ fn spawn_second_edit(
         let notes = racing.repo::<NotedCustomers>();
         let notes = notes.has_many(NotedCustomers::NOTES, id);
         let notes = match expected {
-            Some(expected) => notes.if_unmodified(expected),
+            Some(expected) => notes.only_if(customers::Column::Modified.eq(expected)),
             None => notes,
         };
         notes.insert(note("second")).await.map(drop)
@@ -221,7 +265,7 @@ async fn an_edit_racing_an_uncommitted_edit_waits_and_then_conflicts() {
     let first = ctx.begin().await.unwrap();
     let mut edit = first
         .repo::<NotedCustomers>()
-        .edit_relations(row.id, Some(row.modified))
+        .edit_relations_if(row.id, customers::Column::Modified.eq(row.modified))
         .await
         .unwrap();
     edit.has_many(NotedCustomers::NOTES)
@@ -252,7 +296,7 @@ async fn edits_of_one_parent_without_a_lock_check_run_one_after_the_other() {
     let first = ctx.begin().await.unwrap();
     let mut edit = first
         .repo::<NotedCustomers>()
-        .edit_relations(row.id, None)
+        .edit_relations(row.id)
         .await
         .unwrap();
     edit.has_many(NotedCustomers::NOTES)
@@ -286,7 +330,7 @@ impl Repo for ItemOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions().association(Self::ITEMS)
     }
 }
 
@@ -296,7 +340,7 @@ impl EntityPolicy for ItemOrders {}
 fn item_context(db: &sea_orm::DatabaseConnection) -> Context {
     let mut r = registry();
     r.add(ItemOrders);
-    r.add(Items::new());
+    r.add(Items::new()).conventions();
     r.verify();
     context(
         db,
@@ -333,7 +377,7 @@ async fn a_reorder_racing_an_edit_that_adds_a_child_waits_and_then_needs_it() {
     let first = ctx.begin().await.unwrap();
     let mut edit = first
         .repo::<ItemOrders>()
-        .edit_relations(order.id, None)
+        .edit_relations(order.id)
         .await
         .unwrap();
     edit.has_many(ItemOrders::ITEMS)
@@ -431,7 +475,7 @@ impl Repo for TagOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::TAGS)
+        e.conventions().association(Self::TAGS)
     }
 }
 
@@ -441,8 +485,8 @@ impl EntityPolicy for TagOrders {}
 fn tag_context(db: &sea_orm::DatabaseConnection) -> Context {
     let mut r = registry();
     r.add(TagOrders);
-    r.add(OrderTags);
-    r.add(Tags::new());
+    r.add(OrderTags).conventions();
+    r.add(Tags::new()).conventions();
     r.verify();
     context(
         db,
@@ -532,7 +576,7 @@ async fn a_parent_delete_racing_an_edit_that_adds_a_child_waits_and_then_is_rest
     let first = ctx.begin().await.unwrap();
     let mut edit = first
         .repo::<NotedCustomers>()
-        .edit_relations(row.id, None)
+        .edit_relations(row.id)
         .await
         .unwrap();
     edit.has_many(NotedCustomers::NOTES)

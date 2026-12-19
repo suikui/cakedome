@@ -1,6 +1,7 @@
 //! Default values looked up in another table (`RefBy`), the association trees of `cakedome::layer`,
 //! `load` with a declaration that does not match the registration, and anonymous identities.
 
+use crate::common::Conventions;
 use std::sync::Arc;
 
 use cakedome::Context;
@@ -50,8 +51,9 @@ async fn tag_named(
 
 fn defaults_registry(default: RefBy) -> Registry {
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     r.add(PlainItems::new())
+        .conventions()
         .default_from(order_items::Column::TagId, default);
     r
 }
@@ -135,8 +137,8 @@ async fn ref_by_is_null_without_a_visible_active_match() {
     ]);
 
     let mut r = registry();
-    r.add(Tags::new());
-    r.add(Customers::new());
+    r.add(Tags::new()).conventions();
+    r.add(Customers::new()).conventions();
     let ctx = context(&db, all, r);
     for code in ["lk_missing", "lk_inactive"] {
         let value = RefBy::new::<Tags>(master_tags::Column::Code, code)
@@ -153,7 +155,7 @@ async fn ref_by_is_null_without_a_visible_active_match() {
     );
 
     let mut r = registry();
-    r.add(ScopedTags);
+    r.add(ScopedTags).conventions();
     let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
     let by_code = |code: &'static str| RefBy::new::<ScopedTags>(master_tags::Column::Code, code);
     assert_eq!(by_code("lk_hidden").value(&ctx).await.unwrap(), Value::Null);
@@ -163,7 +165,7 @@ async fn ref_by_is_null_without_a_visible_active_match() {
     );
 
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context(&db, identity(&[]), r);
     let value = RefBy::new::<Tags>(master_tags::Column::Code, "lk_visible")
         .value(&ctx)
@@ -183,8 +185,8 @@ async fn ref_by_is_null_without_a_visible_active_match() {
 async fn ref_by_yields_uuid_and_integer_ids_with_their_json_types() {
     let db = db().await;
     let mut r = registry();
-    r.add(Documents::new());
-    r.add(Countries::new());
+    r.add(Documents::new()).conventions();
+    r.add(Countries::new()).conventions();
     let ctx = context(
         &db,
         identity(&["entity.documents.*", "entity.countries.*"]),
@@ -231,7 +233,7 @@ impl Repo for ItemsRepo {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::TAG)
+        e.conventions().association(Self::TAG)
     }
 }
 
@@ -258,7 +260,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::HIDDEN)
             .association(Self::TAGS)
@@ -277,9 +280,9 @@ impl EntityPolicy for OrdersRepo {}
 
 fn orders_registry() -> Registry {
     let mut r = registry();
-    r.add(Customers::new());
-    r.add(Tags::new());
-    r.add(OrderTags::new());
+    r.add(Customers::new()).conventions();
+    r.add(Tags::new()).conventions();
+    r.add(OrderTags::new()).conventions();
     r.add(ItemsRepo);
     r.add(OrdersRepo);
     r.verify();

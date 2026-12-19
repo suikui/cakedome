@@ -1,5 +1,6 @@
 //! Tests that only hold on SQLite; the row-lock DBs are in `db_pg/row_lock.rs`.
 
+use crate::common::Conventions;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -9,6 +10,7 @@ use cakedome::marshal::WriteMode;
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::repo::{DefaultRepo, Repo, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
+use sea_orm::ColumnTrait;
 use sea_orm::prelude::async_trait::async_trait;
 
 use crate::backend::FileDb;
@@ -22,7 +24,7 @@ const ALL: &[&str] = &["entity.customers.*"];
 
 fn full_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r
 }
 
@@ -34,8 +36,8 @@ fn rename(id: i64, name: &str) -> customers::ActiveModel {
     }
 }
 
-/// SQLite has no row locks, so `FOR UPDATE` is dropped from the optimistic-lock read. The
-/// later save cannot see uncommitted values and passes the `modified` check, but fails with a DB
+/// SQLite has no row locks, so `FOR UPDATE` is dropped from the reads of `save_if`. The later
+/// save cannot see uncommitted values and passes the `modified` condition, but fails with a DB
 /// error when it cannot take the write lock (MySQL waits for the first commit and returns `Conflict`).
 #[tokio::test]
 async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
@@ -47,13 +49,19 @@ async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
     let first = ctx.begin().await.unwrap();
     first
         .repo::<Customers>()
-        .save_if_unmodified(rename(row.id, "first"), row.modified)
+        .save_if(
+            rename(row.id, "first"),
+            customers::Column::Modified.eq(row.modified),
+        )
         .await
         .unwrap();
     let second = ctx.begin().await.unwrap();
     let res = second
         .repo::<Customers>()
-        .save_if_unmodified(rename(row.id, "second"), row.modified)
+        .save_if(
+            rename(row.id, "second"),
+            customers::Column::Modified.eq(row.modified),
+        )
         .await;
     assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
     second.rollback().await.unwrap();
@@ -91,7 +99,7 @@ impl Repo for Racing {
 impl TablePolicy for Racing {}
 impl EntityPolicy for Racing {}
 
-/// Runs two `save_if_unmodified` calls on the same row at once, outside any transaction.
+/// Runs two `save_if` calls on the same row at once, outside any transaction.
 async fn race(
     db: &sea_orm::DatabaseConnection,
     row: &customers::Model,
@@ -99,12 +107,12 @@ async fn race(
     let arrived = Arc::new(AtomicUsize::new(0));
     let save = |name: &'static str| {
         let mut r = registry();
-        r.add(Racing(arrived.clone()));
+        r.add(Racing(arrived.clone())).conventions();
         let ctx = context(db, identity(ALL), r);
         let (id, modified) = (row.id, row.modified);
         async move {
             ctx.repo::<Racing>()
-                .save_if_unmodified(rename(id, name), modified)
+                .save_if(rename(id, name), customers::Column::Modified.eq(modified))
                 .await
                 .map(|m| m.name)
         }
@@ -145,6 +153,8 @@ async fn begin_with_is_an_error_on_sqlite_and_begin_still_works() {
 }
 
 mod string_keys {
+    use crate::common::Conventions;
+
     use cakedome::association::HasManyOf;
     use cakedome::policy::{EntityPolicy, TablePolicy};
     use cakedome::registry::{Registry, RepoConfig, VerifyKeysError};
@@ -174,7 +184,8 @@ mod string_keys {
         type Entity = Entity;
 
         fn initialize(e: RepoConfig<'_, Entity>) -> RepoConfig<'_, Entity> {
-            e.association(HasManyOf::<Self, Self>::new("children", Column::Parent))
+            e.conventions()
+                .association(HasManyOf::<Self, Self>::new("children", Column::Parent))
         }
     }
     impl TablePolicy for Nodes {}

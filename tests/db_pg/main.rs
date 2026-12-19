@@ -40,8 +40,6 @@ mod isolation;
 mod keys;
 #[path = "../db/lookups.rs"]
 mod lookups;
-#[path = "../db/missing_columns.rs"]
-mod missing_columns;
 #[path = "../db/observers.rs"]
 mod observers;
 #[path = "../db/patch.rs"]
@@ -74,7 +72,11 @@ mod relation_sets;
 mod relation_single;
 #[path = "../db/relations.rs"]
 mod relations;
+#[path = "../db/repo_config.rs"]
+mod repo_config;
 mod row_lock;
+#[path = "../db/save_if.rs"]
+mod save_if;
 #[path = "../db/schema.rs"]
 mod schema;
 #[path = "../db/string_keys.rs"]

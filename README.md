@@ -32,14 +32,15 @@ Claude) under the maintainer's direction.
   `IN` query per association (`load`, `contain`) and filter across associations. Saving a row
   never writes its associations: the application calls each operation explicitly
   (`has_many(..).append`, `belongs_to_many(..).sync`, `edit_relations` for several at once).
-- **Table lifecycles.** Soft delete, activatable masters and hard delete are decided by your table
-  rules; created and modified timestamps are managed for you.
+- **Table lifecycles.** Each Repo names its soft-delete or activatable flag and its timestamp
+  columns, which cakedome then manages; nothing is guessed from column names.
 - **JSON in and out.** Request data becomes an ActiveModel with validation errors as codes and
   parameters (`required`, `max_length {max}`, …); rows become JSON with the Policy's columns only.
   Default messages are English; pass your own table to translate them.
 - **Hooks and observers.** `before_find`, `before_save`, `after_save`, after-commit hooks and
   observers for every change.
-- **Optimistic locking** with `save_if_unmodified`.
+- **Conditional saves.** `save_if(am, Column::Version.eq(3))` locks the row and saves only while
+  the condition holds, for optimistic locking or business rules such as "only drafts".
 - **SQLite, PostgreSQL and MySQL.** The test suite runs on all three.
 
 ## What cakedome does and what you write
@@ -47,7 +48,7 @@ Claude) under the maintainer's direction.
 cakedome does:
 
 - Runs the Policy on every read and write, and reuses `TablePolicy` answers within a `Context`.
-- Reads and writes rows through SeaORM with soft delete, timestamps, optimistic locking,
+- Reads and writes rows through SeaORM with soft delete, timestamps, conditional saves,
   transactions (savepoints when nested) and after-commit hooks.
 - Loads and filters across associations, and runs the association operations the application
   chooses, checking ownership, permissions and conflicts. Deleting a parent that still has
@@ -60,10 +61,9 @@ cakedome does:
 You write:
 
 - SeaORM entities and the database schema (migrations). cakedome does not create tables.
-- One `TableRules` implementation: your naming conventions decide each table's lifecycle, managed
-  columns, sort column, defaults and unique groups.
 - A Repo per entity (`impl Repo`, `TablePolicy` and `EntityPolicy`), or `DefaultRepo` when the
-  defaults are enough: labels, defaults, associations, validation, hooks and access rules.
+  defaults are enough: lifecycle, managed columns, labels, defaults, unique groups, associations,
+  validation, hooks and access rules. Share your conventions with a function each Repo calls.
 - Your user type (`impl Identity`), or `BasicIdentity` with permission strings.
 - Startup: build the `Registry`, optionally add translated messages (`set_messages`) and
   observers, then call `verify()`.
@@ -82,22 +82,6 @@ use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-// Your table rules decide each table's lifecycle and managed columns.
-struct Rules;
-
-impl TableRules for Rules {
-    fn spec(&self, _table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        Ok(TableSpec {
-            lifecycle: Lifecycle::SoftDelete,
-            active_column: has("is_active"),
-            created_column: has("created"),
-            modified_column: has("modified"),
-            ..TableSpec::plain()
-        })
-    }
-}
-
 type CustomersRepo = DefaultRepo<customers::Entity>;
 
 struct OrdersRepo;
@@ -110,8 +94,12 @@ impl OrdersRepo {
 impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
+    // Each Repo names its lifecycle and managed columns.
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.soft_delete(orders::Column::IsActive)
+            .created_column(orders::Column::Created)
+            .modified_column(orders::Column::Modified)
+            .association(Self::CUSTOMER)
     }
 }
 
@@ -126,8 +114,12 @@ impl TablePolicy for OrdersRepo {
 impl EntityPolicy for OrdersRepo {}
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
-    let mut registry = Registry::new(Rules, &[], &[]);
-    registry.add(CustomersRepo::new());
+    let mut registry = Registry::new(&[], &[]);
+    registry
+        .add(CustomersRepo::new())
+        .soft_delete(customers::Column::IsActive)
+        .created_column(customers::Column::Created)
+        .modified_column(customers::Column::Modified);
     registry.add(OrdersRepo);
     registry.verify();
     let registry = Arc::new(registry);
@@ -162,7 +154,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 `customers` and `orders` are ordinary SeaORM entities with `is_active`, `created` and `modified`
 columns; [`examples/basic.rs`](examples/basic.rs) is the complete program.
 
-See the [guide](docs/guide.md) for every step: table rules, Repos, Policies, reading, writing,
+See the [guide](docs/guide.md) for every step: table settings, Repos, Policies, reading, writing,
 saving request data, hooks and messages.
 
 ## Concepts
@@ -180,9 +172,9 @@ saving request data, hooks and messages.
 ## Database notes
 
 - On MySQL use `DATETIME(6)` for timestamp columns; `TIMESTAMP` and `DATETIME` round to seconds,
-  which breaks optimistic locking.
-- SQLite has no row locks. A concurrent `save_if_unmodified` fails with `database is locked`
-  instead of `Conflict`; it never overwrites the first save. Other saves and deletes can fail the
+  so a `save_if` on `modified` cannot tell two saves in the same second apart.
+- SQLite has no row locks. A concurrent `save_if` fails with `database is locked` instead of
+  `Conflict`; it never overwrites the first save. Other saves and deletes can fail the
   same way when another connection writes at the same time; try them again.
 
 ## Development

@@ -1,5 +1,6 @@
 //! Writing and reading UUID and integer primary keys through the DB.
 
+use crate::common::Conventions;
 use cakedome::repo::{DefaultRepo, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set};
 
@@ -13,8 +14,10 @@ type Notes = DefaultRepo<notes::Entity>;
 
 fn keys_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Documents::new());
-    r.add(Countries::new()).unique([countries::Column::Id]);
+    r.add(Documents::new()).conventions();
+    r.add(Countries::new())
+        .conventions()
+        .unique([countries::Column::Id]);
     r
 }
 
@@ -91,7 +94,9 @@ async fn assigned_key_is_inserted_and_a_second_insert_is_unique_error() {
 
 fn notes_registry() -> cakedome::registry::Registry {
     let mut r = registry();
-    r.add(Notes::new()).unique([notes::Column::Code]);
+    r.add(Notes::new())
+        .conventions()
+        .unique([notes::Column::Code]);
     r.verify();
     r
 }
@@ -111,7 +116,7 @@ async fn an_assigned_key_not_named_id_is_registered_and_unique_on_its_own_column
     let ctx = context(&db, identity(NOTES), notes_registry());
     let repo = ctx.repo::<Notes>();
     assert_eq!(
-        ctx.registry().spec_of::<notes::Entity>().uniques,
+        ctx.registry().meta_of::<notes::Entity>().unwrap().uniques,
         vec![vec!["code"]]
     );
 

@@ -29,6 +29,7 @@ impl<R: GuardedRepo> RepoHandle<'_, R> {
     /// deletion.finish().await?;
     /// ```
     pub async fn begin_delete(&self, id: Key<R>) -> Result<RelationDelete<R>, RepoError> {
+        self.context().registry().registered_meta::<R>()?;
         let tx = self.context().begin_write().await?;
         let model = self.with_context(&tx).lock_for_delete(id, false).await;
         match model {

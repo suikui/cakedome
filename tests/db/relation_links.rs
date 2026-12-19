@@ -1,5 +1,6 @@
 //! Many-to-many operations that remove or change pairs: `detach`, `sync` and `update_join`.
 
+use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,7 +45,9 @@ impl Repo for Orders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::TAGS).association(Self::BY_CUSTOMER)
+        e.conventions()
+            .association(Self::TAGS)
+            .association(Self::BY_CUSTOMER)
     }
 }
 
@@ -193,9 +196,10 @@ fn links_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) 
     r.add(Orders);
     r.add(OrderTags {
         hooks: hooks.clone(),
-    });
-    r.add(Links::new());
-    r.add(Tags);
+    })
+    .conventions();
+    r.add(Links::new()).conventions();
+    r.add(Tags).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
     (context(db, identity(patterns), r), Logs { changes, hooks })
@@ -608,7 +612,7 @@ impl Repo for BuyerOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::BUYERS)
+        e.conventions().association(Self::BUYERS)
     }
 }
 
@@ -649,8 +653,8 @@ async fn pairs_with_a_deleted_or_missing_target_are_not_pairs_of_the_association
     insert_link(&db, order.id, gone.id + 100).await;
     let mut r = registry();
     r.add(BuyerOrders);
-    r.add(Links::new());
-    r.add(Buyers::new());
+    r.add(Links::new()).conventions();
+    r.add(Buyers::new()).conventions();
     r.verify();
     let patterns = [
         "entity.orders.*",

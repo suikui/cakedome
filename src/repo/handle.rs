@@ -4,9 +4,10 @@ use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use sea_orm::sea_query::IntoCondition;
 use sea_orm::{
-    ActiveModelTrait, Condition, DbErr, IdenStatic, IntoActiveModel, QueryFilter, Value,
+    ActiveModelTrait, ActiveValue, Condition, DbErr, IdenStatic, IntoActiveModel, QueryFilter,
+    Value,
 };
 
 use super::before_find::run_before_find;
@@ -28,7 +29,7 @@ mod save;
 /// Reads and writes the rows of Repo `R`'s Entity through its Policy. Created by `ctx.repo::<R>()`.
 ///
 /// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`.
-/// - Write: `save`, `insert`, `update`, `save_if_unmodified`, `touch`, `delete`, `purge`.
+/// - Write: `save`, `insert`, `update`, `save_if`, `touch`, `delete`, `purge`.
 /// - Associations, each operation chosen by the caller: `has_many`, `has_one`, `belongs_to`,
 ///   `belongs_to_many`, `edit_relations` and `insert_relations` for several in one edit, and
 ///   `begin_delete` to release the references to a row before deleting it.
@@ -156,7 +157,7 @@ where
     /// for a missing, out-of-scope or deleted row.
     pub async fn get(&self, id: Key<R>) -> Result<E::Model, RepoError> {
         let guard = authorize::<R>(self.ctx, Action::View, self.unchecked).await?;
-        let condition = base_condition::<E>(self.ctx, &guard, Action::View).await?;
+        let condition = base_condition(self.ctx, &guard, Action::View).await?;
         let found = self
             .before_find_condition(self.ctx, &guard.repo, Action::View)
             .await?;
@@ -260,6 +261,7 @@ where
     /// fails at once with `Db` (`database is locked`) instead of waiting. Retry it, or the whole
     /// transaction it is in.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
+        registered::<R>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_without_transaction(am).await;
         tx.finish(result).await
@@ -272,6 +274,7 @@ where
     /// supplied by `new_key`. A concurrent insert after the check may still cause `Duplicate`.
     /// Like the insert path of `save`, this runs in one transaction; see `save` for its failures.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
+        registered::<R>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_row(am, None, true).await;
         tx.finish(result).await
@@ -281,8 +284,8 @@ where
     /// [`Self::save`]. Returns `NotFound` if the row is missing or outside the edit scope.
     ///
     /// Leave the primary key in `changes` unset or supply the same key. A different key,
-    /// even an `Unchanged` one, returns `ManagedColumn`. For optimistic locking use
-    /// [`Self::save_if_unmodified`].
+    /// even an `Unchanged` one, returns `ManagedColumn`. To update only while the row meets a
+    /// condition, use [`Self::save_if`].
     pub async fn update(
         &self,
         id: Key<R>,
@@ -300,26 +303,52 @@ where
         self.save(changes).await
     }
 
-    /// Updates a row only if its `modified` equals `expected_modified` (optimistic locking).
+    /// Updates a row like the update path of [`Self::save`], only if the row meets `condition`.
     ///
-    /// Updates only: a `NotSet` primary key or an Entity without `modified` is a `Db(Custom)`
-    /// error. Order: `can(Edit)`, read the row under `scope(Edit)` with `SELECT .. FOR UPDATE`
-    /// (`NotFound` if missing), `Conflict` if `modified` differs, then as the update path of
-    /// `save`, in one transaction as `save`.
+    /// `condition` is a SeaORM condition on this Entity's columns, such as
+    /// `Column::Version.eq(3)` or `Column::Status.eq("draft")`. It is ANDed to the edit scope,
+    /// so it never widens what can be updated, and `unchecked` keeps it.
     ///
-    /// The row lock holds until the save ends, also without an outer transaction. On MySQL and
-    /// PostgreSQL a concurrent save waits for the first to commit, then gets `Conflict`. SQLite has
-    /// no row lock: the later save fails with `Db` (`database is locked`) instead, and never
-    /// overwrites.
-    pub async fn save_if_unmodified(
+    /// Updates only: a `NotSet` primary key is a `Db(Custom)` error before the DB is touched; it
+    /// never inserts. Order: registration and `ManagedColumn`, `can(Edit)`, then the row is read
+    /// under `scope(Edit)`, soft delete and `before_find` with `SELECT … FOR UPDATE` (`NotFound`
+    /// if missing), `can_write` per column and `can_edit` (`Forbidden`), then `condition` is
+    /// checked against the locked row in the same transaction (`Conflict` if it does not hold),
+    /// even when no column changes. The rest is the update path of `save`: rules, validation,
+    /// hooks, `modified`, observers and the commit hook. A `Conflict` changes nothing and runs no
+    /// hook.
+    ///
+    /// Runs in one transaction as `save`. The row lock holds until that transaction ends, so on
+    /// MySQL and PostgreSQL another `save_if` of the same row waits for it, then checks its own
+    /// condition against the committed row. SQLite has no row lock: the later save fails with
+    /// `Db` (`database is locked`) instead, and never overwrites.
+    ///
+    /// ```text
+    /// let changes = products::ActiveModel {
+    ///     id: Set(42),
+    ///     price: Set(200),
+    ///     version: Set(expected + 1),
+    ///     ..Default::default()
+    /// };
+    /// let saved = repo.save_if(changes, products::Column::Version.eq(expected)).await?;
+    /// ```
+    pub async fn save_if(
         &self,
         am: E::ActiveModel,
-        expected_modified: DateTime<Utc>,
+        condition: impl IntoCondition,
     ) -> Result<E::Model, RepoError> {
+        registered::<R>(self.ctx)?;
+        if matches!(
+            am.get(crate::association::primary_column::<R>()),
+            ActiveValue::NotSet
+        ) {
+            return Err(DbErr::Custom("save_if only supports updates".to_string()).into());
+        }
+        let condition = condition.into_condition();
         let tx = self.ctx.begin_write().await?;
         let result = self
             .with_context(&tx)
-            .save_row(am, Some(expected_modified), false)
+            .save_row(am, Some(condition), false)
             .await;
         tx.finish(result).await
     }
@@ -380,15 +409,20 @@ where
             .ok_or_else(|| DbErr::Custom("to_json_one: no result".to_string()).into())
     }
 
-    /// Sets `modified` to now and returns the updated row, to advance the parent's optimistic lock
-    /// after only children changed.
+    /// Sets `modified` to now and returns the updated row, so that the parent shows a change after
+    /// only its children changed (a `save_if` on the old `modified` then fails).
     ///
     /// Checks `can(Edit)` and reads the row under `scope(Edit)` (`NotFound` if missing); skips
     /// `can_write` and `validate`. Writes nothing when there is no `modified` column.
     pub async fn touch(&self, id: Key<R>) -> Result<E::Model, RepoError> {
         let guard = authorize::<R>(self.ctx, Action::Edit, self.unchecked).await?;
-        let spec = self.ctx.registry().spec_of::<E>();
-        let condition = base_condition::<E>(self.ctx, &guard, Action::Edit).await?;
+        let modified = self
+            .ctx
+            .registry()
+            .registered_meta::<R>()?
+            .modified_column
+            .and_then(column_named::<E>);
+        let condition = base_condition(self.ctx, &guard, Action::Edit).await?;
         let found = self
             .before_find_condition(self.ctx, &guard.repo, Action::Edit)
             .await?;
@@ -400,7 +434,7 @@ where
             .one(conn.db())
             .await?
             .ok_or(RepoError::NotFound)?;
-        let Some(modified) = spec.modified_column.and_then(column_named::<E>) else {
+        let Some(modified) = modified else {
             return Ok(before);
         };
         let mut am = before.into_active_model();
@@ -434,6 +468,7 @@ where
     /// `Context::begin`). On SQLite it can fail like `save`. Commit hooks run after the outermost
     /// commit.
     pub async fn delete(&self, id: Key<R>) -> Result<(), RepoError> {
+        registered::<R>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = self
             .with_context(&tx)
@@ -451,6 +486,7 @@ where
     /// Delete hooks and observers run with `ChangeKind::Delete`. Runs in one transaction as
     /// `delete`; see `save` for its failures.
     pub async fn purge(&self, id: Key<R>) -> Result<(), RepoError> {
+        registered::<R>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = self
             .with_context(&tx)

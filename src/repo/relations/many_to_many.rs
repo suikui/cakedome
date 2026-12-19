@@ -5,10 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 
-use chrono::{DateTime, Utc};
+use sea_orm::sea_query::IntoCondition;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IdenStatic,
-    ModelTrait, QueryFilter, QuerySelect, Value,
+    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait,
+    IdenStatic, ModelTrait, QueryFilter, QuerySelect, Value,
 };
 
 use super::{
@@ -23,7 +23,7 @@ use crate::association::{ManyToManyOf, primary_column, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
-use crate::meta::{Lifecycle, active_column};
+use crate::meta::soft_delete_column;
 use crate::repo::{GuardedRepo, Repo, RepoEntity, RepoError, RepoHandle, shared_lock};
 
 impl<'c, R, E> RepoHandle<'c, R>
@@ -33,7 +33,7 @@ where
 {
     /// Returns the many-to-many operations of `association` on the row `parent_id`.
     ///
-    /// Each operation runs in its own edit: `edit_relations(parent_id, ..)`, the operation of
+    /// Each operation runs in its own edit: `edit_relations(parent_id)`, the operation of
     /// `ManyToManyEdit`, then `finish`, or a rollback and the operation's error. The handle can run
     /// any number of operations; `unchecked` and `option` carry over to the edits.
     pub fn belongs_to_many<J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>(
@@ -45,7 +45,7 @@ where
             handle: self.with_context(self.context()),
             association,
             parent_id,
-            expected: None,
+            condition: None,
         }
     }
 }
@@ -179,7 +179,7 @@ where
         let Some(parent) = links.parent.as_ref() else {
             return Ok(());
         };
-        let all = rows_of_parent::<J::Entity>(links.ctx, links.parent_column, parent)?
+        let all = rows_of_parent::<J>(links.ctx, links.parent_column, parent)?
             .all(links.ctx.repo_conn().await?.db())
             .await?;
         let mut ids: Vec<_> = all.iter().filter_map(row_key::<J>).collect();
@@ -198,7 +198,7 @@ where
         ids.sort();
         for id in ids {
             let value: Value = id.clone().into();
-            if rows_of_parent::<J::Entity>(links.ctx, links.parent_column, parent)?
+            if rows_of_parent::<J>(links.ctx, links.parent_column, parent)?
                 .filter(primary_column::<J>().eq(value))
                 .one(links.ctx.repo_conn().await?.db())
                 .await?
@@ -581,7 +581,7 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
     // `before_find` leaves one out, with a target that exists and is not soft-deleted. Locked like
     // `pairs`.
     async fn all(&self, parent: &RowId) -> Result<Vec<ModelOf<J>>, RepoError> {
-        let pairs = rows_of_parent::<J::Entity>(self.ctx, self.parent_column, parent)?
+        let pairs = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
             .all(self.ctx.repo_conn().await?.db())
             .await?;
         let targets: Vec<RowId> = pairs
@@ -604,7 +604,7 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
         value: &RowId,
     ) -> Result<(), RepoError> {
         let key: Value = id.clone().into();
-        let found = rows_of_parent::<J::Entity>(self.ctx, self.parent_column, parent)?
+        let found = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
             .filter(primary_column::<J>().eq(key))
             .filter(self.target_column.eq(Value::from(value)))
             .one(self.ctx.repo_conn().await?.db())
@@ -624,12 +624,10 @@ impl<'a, J: GuardedRepo, T: GuardedRepo, TK: RowKey> Links<'a, J, T, TK> {
         }
         keys.sort();
         keys.dedup();
-        let spec = self.ctx.registry().spec_of::<T::Entity>();
+        let soft = soft_delete_column::<T::Entity>(self.ctx.registry().registered_meta::<T>()?)?;
         let mut select = <T::Entity as EntityTrait>::find().filter(self.target_binding.is_in(keys));
-        if spec.lifecycle == Lifecycle::SoftDelete
-            && let Some(active) = active_column::<T::Entity>(&spec)?
-        {
-            select = select.filter(active.eq(true));
+        if let Some(flag) = soft {
+            select = select.filter(flag.eq(true));
         }
         let conn = self.ctx.repo_conn().await?;
         if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
@@ -742,7 +740,7 @@ pub struct ManyToManyHandle<
     handle: RepoHandle<'c, R>,
     association: ManyToManyOf<R, J, T, K, TK>,
     parent_id: Key<R>,
-    expected: Option<DateTime<Utc>>,
+    condition: Option<Condition>,
 }
 
 impl<'c, R, E, J, T, K, TK> ManyToManyHandle<'c, R, J, T, K, TK>
@@ -754,10 +752,10 @@ where
     K: RowKey,
     TK: RowKey,
 {
-    /// Makes each operation fail with `Conflict` if the parent's `modified` differs from
-    /// `expected`, as `edit_relations` does.
-    pub fn if_unmodified(mut self, expected: DateTime<Utc>) -> Self {
-        self.expected = Some(expected);
+    /// Makes each operation open its edit with `edit_relations_if`, so it fails with `Conflict`
+    /// unless the parent meets `condition` when the operation starts.
+    pub fn only_if(mut self, condition: impl IntoCondition) -> Self {
+        self.condition = Some(condition.into_condition());
         self
     }
 
@@ -811,8 +809,13 @@ where
     }
 
     async fn open(&self) -> Result<RelationEdit<R>, RepoError> {
-        self.handle
-            .edit_relations(self.parent_id.clone(), self.expected)
-            .await
+        match &self.condition {
+            Some(condition) => {
+                self.handle
+                    .edit_relations_if(self.parent_id.clone(), condition.clone())
+                    .await
+            }
+            None => self.handle.edit_relations(self.parent_id.clone()).await,
+        }
     }
 }

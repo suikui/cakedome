@@ -1,6 +1,7 @@
 //! Typed `contain` (nested `with`, `contain_default`, `query`) and the JSON of loaded rows
 //! (`to_json`, `_label`, `_joinData`).
 
+use crate::common::Conventions;
 use cakedome::Context;
 use std::any::Any;
 
@@ -59,7 +60,7 @@ impl Repo for TagsRepo {
     type Entity = master_tags::Entity;
 
     fn initialize(e: RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity> {
-        e.display_field(master_tags::Column::Name)
+        e.conventions().display_field(master_tags::Column::Name)
     }
 }
 
@@ -114,7 +115,8 @@ impl Repo for ItemsRepo {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::TAG)
+        e.conventions()
+            .association(Self::TAG)
             .display_field(order_items::Column::Name)
     }
 }
@@ -130,7 +132,8 @@ impl Repo for BillingsRepo {
     fn initialize(
         e: RepoConfig<'_, customer_billings::Entity>,
     ) -> RepoConfig<'_, customer_billings::Entity> {
-        e.display_field(customer_billings::Column::BillingName)
+        e.conventions()
+            .display_field(customer_billings::Column::BillingName)
     }
 }
 
@@ -150,7 +153,8 @@ impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::ORDERS)
+        e.conventions()
+            .association(Self::ORDERS)
             .association(Self::BILLING)
             .display_field(customers::Column::Name)
             .default_contain(["orders", "orders.tags"])
@@ -255,7 +259,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
             .display_field(orders::Column::Title)
@@ -274,7 +279,7 @@ type Tags = TagsRepo;
 fn build_registry(s: Setup) -> Registry {
     let mut r: Registry = registry();
     r.add(TagsRepo(s));
-    r.add(JunctionRepo(s));
+    r.add(JunctionRepo(s)).conventions();
     let items = r.add(ItemsRepo);
     if s.item_label_seq {
         items.display_field(order_items::Column::Seq);

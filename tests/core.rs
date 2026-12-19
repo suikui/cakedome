@@ -2,6 +2,7 @@
 
 mod common;
 
+use crate::common::Conventions;
 use cakedome::meta::column_named;
 use cakedome::policy::{
     Action, AuthzMark, BasicIdentity, EntityPolicy, PermissionSet, TablePolicy, entity_permission,
@@ -145,7 +146,7 @@ async fn default_entity_policy_allows_everything() {
 #[test]
 fn registry_knows_registered_entities_by_table_name() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<widgets::Entity>::new());
+    r.add(DefaultRepo::<widgets::Entity>::new()).conventions();
 
     assert!(r.contains::<widgets::Entity>());
     assert!(!r.contains::<links::Entity>());
@@ -157,8 +158,8 @@ fn registry_knows_registered_entities_by_table_name() {
 #[should_panic(expected = "widgets")]
 fn registering_the_same_entity_twice_panics() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<widgets::Entity>::new());
-    r.add(DefaultRepo::<widgets::Entity>::new());
+    r.add(DefaultRepo::<widgets::Entity>::new()).conventions();
+    r.add(DefaultRepo::<widgets::Entity>::new()).conventions();
 }
 
 #[test]
@@ -195,6 +196,7 @@ impl cakedome::policy::EntityPolicy for WidgetsRepo {}
 fn registering_two_repos_for_the_same_entity_panics() {
     // Registering the same Entity twice panics even with a different Repo type.
     let mut r = common::registry();
-    r.add(cakedome::repo::DefaultRepo::<widgets::Entity>::new());
-    r.add(WidgetsRepo);
+    r.add(cakedome::repo::DefaultRepo::<widgets::Entity>::new())
+        .conventions();
+    r.add(WidgetsRepo).conventions();
 }

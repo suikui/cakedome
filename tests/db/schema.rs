@@ -1,6 +1,7 @@
 //! `cakedome::schema`: the schema of an entity for the current Identity, from `RepoHandle::schema`,
 //! `RepoHandle::new_schema` and `layer::schema_for_response`, and its JSON.
 
+use crate::common::Conventions;
 use std::sync::Arc;
 
 use cakedome::Context;
@@ -39,7 +40,9 @@ impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::ORDERS).association(Self::BILLING)
+        e.conventions()
+            .association(Self::ORDERS)
+            .association(Self::BILLING)
     }
 }
 
@@ -63,7 +66,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.label("注文")
+        e.conventions()
+            .label("注文")
             .labels([
                 (orders::Column::Title, "件名"),
                 (orders::Column::CustomerId, "顧客"),
@@ -89,7 +93,7 @@ impl Repo for ItemsRepo {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.label("明細").association(Self::TAG)
+        e.conventions().label("明細").association(Self::TAG)
     }
 }
 
@@ -108,7 +112,7 @@ impl Repo for GuardedOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions().association(Self::CUSTOMER)
     }
 }
 
@@ -126,16 +130,16 @@ impl EntityPolicy for GuardedOrders {}
 fn full_registry() -> Registry {
     let mut r = registry();
     r.add(CustomersRepo);
-    r.add(Billings::new());
+    r.add(Billings::new()).conventions();
     r.add(OrdersRepo);
     r.add(ItemsRepo);
-    r.add(Tags::new());
-    r.add(OrderTags::new());
-    r.add(Countries::new());
-    r.add(DefaultRepo::<prices::Entity>::new());
-    r.add(DefaultRepo::<configs::Entity>::new());
-    r.add(DefaultRepo::<measures::Entity>::new());
-    r.add(DefaultRepo::<documents::Entity>::new());
+    r.add(Tags::new()).conventions();
+    r.add(OrderTags::new()).conventions();
+    r.add(Countries::new()).conventions();
+    r.add(DefaultRepo::<prices::Entity>::new()).conventions();
+    r.add(DefaultRepo::<configs::Entity>::new()).conventions();
+    r.add(DefaultRepo::<measures::Entity>::new()).conventions();
+    r.add(DefaultRepo::<documents::Entity>::new()).conventions();
     r.verify();
     r
 }
@@ -527,7 +531,7 @@ async fn an_explicit_contain_must_be_registered_and_usable() {
 async fn an_unregistered_repo_is_not_registered() {
     let db = db().await;
     let mut r = registry();
-    r.add(Tags::new());
+    r.add(Tags::new()).conventions();
     let ctx = context_on(&db, ALL, Arc::new(r));
 
     let res = ctx.repo::<OrdersRepo>().schema().build().await;
@@ -592,7 +596,7 @@ async fn fields_follow_the_column_policy() {
     let mut guarded = registry();
     guarded.add(GuardedOrders);
     guarded.add(CustomersRepo);
-    guarded.add(Billings::new());
+    guarded.add(Billings::new()).conventions();
     let guarded = context_on(&db, ALL, Arc::new(guarded));
 
     let schema = to_json(

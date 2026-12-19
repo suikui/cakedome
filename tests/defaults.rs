@@ -2,6 +2,7 @@
 
 mod common;
 
+use crate::common::Conventions;
 use cakedome::DefaultRepo;
 use cakedome::defaults::RefBy;
 use cakedome::registry::Registry;
@@ -47,8 +48,9 @@ mod items {
 
 fn registry(default: RefBy) -> Registry {
     let mut r = common::registry();
-    r.add(DefaultRepo::<colors::Entity>::new());
+    r.add(DefaultRepo::<colors::Entity>::new()).conventions();
     r.add(DefaultRepo::<items::Entity>::new())
+        .conventions()
         .default_from(items::Column::ColorId, default);
     r
 }
@@ -124,11 +126,13 @@ impl cakedome::policy::EntityPolicy for ColorsRepo {}
 )]
 fn verify_rejects_ref_by_whose_repo_type_is_not_the_registered_one() {
     let mut r = common::registry();
-    r.add(ColorsRepo);
-    r.add(DefaultRepo::<items::Entity>::new()).default_from(
-        items::Column::ColorId,
-        RefBy::new::<DefaultRepo<colors::Entity>>(colors::Column::Code, "red"),
-    );
+    r.add(ColorsRepo).conventions();
+    r.add(DefaultRepo::<items::Entity>::new())
+        .conventions()
+        .default_from(
+            items::Column::ColorId,
+            RefBy::new::<DefaultRepo<colors::Entity>>(colors::Column::Code, "red"),
+        );
     r.verify();
 }
 
@@ -136,9 +140,11 @@ fn verify_rejects_ref_by_whose_repo_type_is_not_the_registered_one() {
 fn verify_skips_ref_by_whose_target_is_not_registered() {
     // With no registered target there is nothing to check against; stays null at runtime.
     let mut r = common::registry();
-    r.add(DefaultRepo::<items::Entity>::new()).default_from(
-        items::Column::ColorId,
-        RefBy::new::<DefaultRepo<colors::Entity>>(colors::Column::Code, 1),
-    );
+    r.add(DefaultRepo::<items::Entity>::new())
+        .conventions()
+        .default_from(
+            items::Column::ColorId,
+            RefBy::new::<DefaultRepo<colors::Entity>>(colors::Column::Code, 1),
+        );
     r.verify();
 }

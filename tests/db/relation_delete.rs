@@ -2,14 +2,15 @@
 //! association still references the parent; `begin_delete` lets the caller clean the children up
 //! first.
 
+use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::marshal::WriteMode;
-use cakedome::meta::{Lifecycle, TableRules, TableSpec};
+use cakedome::meta::{Lifecycle, column_named};
 use cakedome::policy::{Action, EntityPolicy, TablePolicy};
-use cakedome::registry::{Registry, RepoConfig};
+use cakedome::registry::RepoConfig;
 use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
@@ -17,7 +18,6 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryOrder,
 };
 
-use crate::common::TestRules;
 use crate::entities::{
     customer_billings, customer_notes, customers, master_tags, order_items, orders,
     setting_order_tags,
@@ -43,7 +43,9 @@ impl Repo for Orders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS).association(Self::TAGS)
+        e.conventions()
+            .association(Self::ITEMS)
+            .association(Self::TAGS)
     }
 }
 
@@ -166,7 +168,8 @@ impl Repo for Customers {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES)
+        e.conventions()
+            .association(Self::NOTES)
             .association(Self::PINNED)
             .association(Self::BILLING)
     }
@@ -187,26 +190,25 @@ impl Repo for PinnedOnly {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::PINNED)
+        e.conventions().association(Self::PINNED)
     }
 }
 
 impl TablePolicy for PinnedOnly {}
 impl EntityPolicy for PinnedOnly {}
 
-/// The test rules, with the lifecycle of some tables replaced.
-struct Rules(&'static [(&'static str, Lifecycle)]);
-
-impl TableRules for Rules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let mut spec = TestRules.spec(table, columns)?;
-        if let Some((_, lifecycle)) = self.0.iter().find(|(t, _)| *t == table) {
-            spec.lifecycle = *lifecycle;
-            if *lifecycle == Lifecycle::HardDelete {
-                spec.active_column = None;
-            }
-        }
-        Ok(spec)
+/// Replaces the lifecycle of the table with the one listed for it, if any.
+fn with_lifecycle<'a, E: EntityTrait>(
+    t: RepoConfig<'a, E>,
+    lifecycles: &[(&str, Lifecycle)],
+) -> RepoConfig<'a, E> {
+    let table = E::default().table_name();
+    let flag = |name| column_named::<E>(name).expect("the flag is a column of the table");
+    match lifecycles.iter().find(|(t, _)| *t == table) {
+        None => t,
+        Some((_, Lifecycle::HardDelete)) => t.hard_delete(),
+        Some((_, Lifecycle::SoftDelete(name))) => t.soft_delete(flag(name)),
+        Some((_, Lifecycle::Activatable(name))) => t.activatable(flag(name)),
     }
 }
 
@@ -233,16 +235,20 @@ fn delete_context_with(
 ) -> Setup {
     let changes = Log::default();
     let moving = Arc::default();
-    let mut r = Registry::new(Rules(lifecycles), &[], &[]);
-    r.add(Orders);
-    r.add(Items {
-        moving: Arc::clone(&moving),
-    });
-    r.add(OrderTags);
-    r.add(Tags::new());
-    r.add(Customers);
-    r.add(Notes::new());
-    r.add(Billings::new());
+    let mut r = crate::common::registry();
+    with_lifecycle(r.add(Orders), lifecycles);
+    with_lifecycle(
+        r.add(Items {
+            moving: Arc::clone(&moving),
+        })
+        .conventions(),
+        lifecycles,
+    );
+    with_lifecycle(r.add(OrderTags).conventions(), lifecycles);
+    with_lifecycle(r.add(Tags::new()).conventions(), lifecycles);
+    with_lifecycle(r.add(Customers), lifecycles);
+    with_lifecycle(r.add(Notes::new()).conventions(), lifecycles);
+    with_lifecycle(r.add(Billings::new()).conventions(), lifecycles);
     r.observe(Changes(changes.clone()));
     r.verify();
     Setup {
@@ -381,7 +387,7 @@ async fn children_the_caller_cannot_see_still_restrict_the_delete() {
 
     let mut r = crate::common::registry();
     r.add(PinnedOnly);
-    r.add(Notes::new());
+    r.add(Notes::new()).conventions();
     r.verify();
     let pinned_only = context(&db, identity(ALL), r);
     // The note is not pinned, but the filter does not narrow the check.
@@ -419,7 +425,11 @@ async fn deactivated_children_restrict_a_soft_delete() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     insert_item(&db, order.id, "inactive", false).await;
-    let s = delete_context_with(&db, ALL, &[("order_items", Lifecycle::Activatable)]);
+    let s = delete_context_with(
+        &db,
+        ALL,
+        &[("order_items", Lifecycle::Activatable("is_active"))],
+    );
 
     let res = s.ctx.repo::<Orders>().delete(order.id).await;
 

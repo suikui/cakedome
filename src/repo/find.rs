@@ -162,7 +162,32 @@ where
         self
     }
 
-    pub(crate) fn lock_exclusive(mut self) -> Self {
+    /// Reads the rows with an exclusive row lock, for checks a service makes before writing them.
+    ///
+    /// Use it inside a transaction from `Context::begin`, with the handle of that transaction:
+    /// outside one, the lock is released when the statement ends. On PostgreSQL and MySQL the
+    /// read is `SELECT … FOR UPDATE`, and other transactions that lock or update the rows wait
+    /// until this one ends. SQLite has no row lock: nothing is locked, and a write that races
+    /// another connection fails at the write with `Db` (`database is locked`).
+    ///
+    /// Only the rows of this Repo that `all` returns are locked, also after `contain`,
+    /// `contain_default`, `with_count`, `with_exists` and in each page of `chunk_by_id`. The
+    /// contained associations and the counts are read without the lock, and `count` and
+    /// `subquery` ignore it.
+    ///
+    /// ```text
+    /// let tx = ctx.begin().await?;
+    /// let rows = tx
+    ///     .repo::<ProductsRepo>()
+    ///     .find()
+    ///     .filter(products::Column::Id.eq(42))
+    ///     .lock_exclusive()
+    ///     .all()
+    ///     .await?;
+    /// // check the rows, then save them through `tx`
+    /// tx.commit().await?;
+    /// ```
+    pub fn lock_exclusive(mut self) -> Self {
         self.lock = Some(RowLock::Exclusive);
         self
     }
@@ -344,7 +369,7 @@ where
                 }
             }
         }
-        let base = base_condition::<E>(self.ctx, &guard, Action::View).await?;
+        let base = base_condition(self.ctx, &guard, Action::View).await?;
         let found = run_before_find::<R>(
             self.ctx,
             &guard.repo,

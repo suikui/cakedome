@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::sea_query::IntoCondition;
 use sea_orm::{DbErr, EntityTrait};
 use serde_json::Value as Json;
 
@@ -15,7 +15,7 @@ use crate::repo::{GuardedRepo, RepoError, RepoHandle};
 
 mod save;
 
-/// The error of `patch` and `save_patch`.
+/// The error of `patch`, `save_patch` and `save_patch_if`.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PatchError {
@@ -23,7 +23,8 @@ pub enum PatchError {
     Repo(RepoError),
     /// Input validation errors, from both stages.
     Invalid(FieldErrors),
-    /// Optimistic-lock conflict. `current` is the current row's `data`, in the shape `get` returns.
+    /// The condition of `save_patch_if` is false. `current` is the current row's `data`, in the
+    /// shape `get` returns.
     Conflict { current: serde_json::Value },
     /// The body has a wrong shape.
     BadRequest(String),
@@ -67,7 +68,8 @@ pub(crate) fn marshaller_of<T: GuardedRepo>(ctx: &Context) -> Option<Marshaller<
     })
 }
 
-/// A converted body, not yet saved. Change `am` if needed, then pass it to `save_patch`.
+/// A converted body, not yet saved. Change `am` if needed, then pass it to `save_patch` or
+/// `save_patch_if`.
 ///
 /// ```text
 /// let mut p = repo.patch(Some(id), &body).await?;
@@ -78,7 +80,6 @@ pub struct Patch<R: GuardedRepo> {
     /// The values to write (including the primary key on update). May be changed in code.
     pub am: <R::Entity as EntityTrait>::ActiveModel,
     pub(super) id: Option<Key<R>>,
-    pub(super) expected: Option<DateTime<Utc>>,
     pub(super) accepted: Vec<String>,
 }
 
@@ -89,7 +90,8 @@ impl<R: GuardedRepo> Patch<R> {
     }
 }
 
-/// Adds `patch` and `save_patch` to `RepoHandle` (`use cakedome::patch::Patching;`).
+/// Adds `patch`, `save_patch` and `save_patch_if` to `RepoHandle`
+/// (`use cakedome::patch::Patching;`).
 ///
 /// ```text
 /// let repo = ctx.repo::<OrdersRepo>();
@@ -102,10 +104,13 @@ impl<R: GuardedRepo> Patch<R> {
 #[async_trait]
 pub trait Patching<R: GuardedRepo> {
     /// Converts a single row. Association keys are rejected as unknown fields.
+    ///
+    /// The update time column is set by the Repo, and a body with it at the top level (beside
+    /// `data`) is a `BadRequest`: to save only if the row is unchanged, pass the expected value to
+    /// `save_patch_if` as a condition.
     async fn patch(&self, id: Option<Key<R>>, body: &Json) -> Result<Patch<R>, PatchError>;
 
-    /// Saves a converted body in one transaction, checking the optimistic lock and Warnings.
-    /// On a conflict it returns `Conflict` with the current row.
+    /// Saves a converted body in one transaction, checking Warnings.
     ///
     /// On update, values equal to the current row are omitted after permission checks,
     /// before the rules run. This includes values set on `Patch::am` in code. With no
@@ -114,6 +119,23 @@ pub trait Patching<R: GuardedRepo> {
     async fn save_patch(
         &self,
         patch: Patch<R>,
+    ) -> Result<<R::Entity as EntityTrait>::Model, PatchError>;
+
+    /// Saves a converted update like `save_patch`, only if the row meets `condition`, checked as
+    /// `RepoHandle::save_if` does. The target row and the accepted Warnings come from `patch`.
+    ///
+    /// Updates only: a patch for a new row is a `Db` error. If the condition does not hold it
+    /// returns `Conflict` with the current row, read again with the View permission and column
+    /// restrictions.
+    ///
+    /// ```text
+    /// let p = repo.patch(Some(id), &body).await?;
+    /// let saved = repo.save_patch_if(p, products::Column::Version.eq(expected)).await?;
+    /// ```
+    async fn save_patch_if(
+        &self,
+        patch: Patch<R>,
+        condition: impl IntoCondition + Send,
     ) -> Result<<R::Entity as EntityTrait>::Model, PatchError>;
 }
 
@@ -139,7 +161,31 @@ impl<'c, R: GuardedRepo> Patching<R> for RepoHandle<'c, R> {
         let meta = marshaller.meta(ctx)?;
         ctx.check_usable()?;
         marshaller
-            .persist(ctx, meta, self.find_options(), patch)
+            .persist(ctx, meta, self.find_options(), patch, None)
+            .await
+    }
+
+    async fn save_patch_if(
+        &self,
+        patch: Patch<R>,
+        condition: impl IntoCondition + Send,
+    ) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
+        let ctx = self.context();
+        let marshaller = marshaller_of::<R>(ctx)
+            .ok_or_else(|| RepoError::NotRegistered(R::repo_name().to_string()))?;
+        let meta = marshaller.meta(ctx)?;
+        if patch.id.is_none() {
+            return Err(DbErr::Custom("save_patch_if only supports updates".to_string()).into());
+        }
+        ctx.check_usable()?;
+        marshaller
+            .persist(
+                ctx,
+                meta,
+                self.find_options(),
+                patch,
+                Some(condition.into_condition()),
+            )
             .await
     }
 }

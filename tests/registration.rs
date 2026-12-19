@@ -3,6 +3,7 @@
 
 mod common;
 
+use crate::common::Conventions;
 use std::any::Any;
 
 use cakedome::DefaultRepo;
@@ -239,7 +240,7 @@ type PostGroups = DefaultRepo<post_groups::Entity>;
 #[test]
 fn text_columns_keep_their_field_kind() {
     let mut r = common::registry();
-    r.add(Lines::new());
+    r.add(Lines::new()).conventions();
     let fields = r.fields_of::<lines::Entity>().unwrap();
     assert_eq!(
         fields.iter().find(|f| f.name == "note").unwrap().kind,
@@ -255,8 +256,8 @@ const POSTS: HasManyOf<Accounts, Posts> = HasManyOf::new("posts", posts::Column:
 fn bound_registry(f: impl FnOnce(&mut Registry)) -> Registry {
     let mut r = common::registry();
     f(&mut r);
-    r.add(Groups::new());
-    r.add(AccountGroups::new());
+    r.add(Groups::new()).conventions();
+    r.add(AccountGroups::new()).conventions();
     r
 }
 
@@ -267,11 +268,12 @@ fn association_lookup_preserves_names_direction_and_registration_order() {
     const PARENT: BelongsToOf<Posts, Posts> = BelongsToOf::new("parent", posts::Column::ReviewerNo);
     let mut r = common::registry();
     r.add(Posts::new())
+        .conventions()
         .association(AUTHOR)
         .association(PARENT)
         .association(REVIEWER);
-    r.add(Accounts::new()).association(POSTS);
-    r.add(Products::new());
+    r.add(Accounts::new()).conventions().association(POSTS);
+    r.add(Products::new()).conventions();
     r.verify();
 
     assert_eq!(r.associations("posts").unwrap().len(), 3);
@@ -317,11 +319,11 @@ fn managed(
     accounts: impl FnOnce(RepoConfig<'_, accounts::Entity>),
 ) -> Registry {
     let mut r = common::registry();
-    accounts(r.add(Accounts::new()));
-    r.add(Comments::new());
-    r.add(Groups::new());
-    r.add(PostGroups::new());
-    posts(r.add(Posts::new()));
+    accounts(r.add(Accounts::new()).conventions());
+    r.add(Comments::new()).conventions();
+    r.add(Groups::new()).conventions();
+    r.add(PostGroups::new()).conventions();
+    posts(r.add(Posts::new()).conventions());
     r
 }
 
@@ -388,9 +390,13 @@ fn matching_binding_keys_are_accepted() {
         .target_binding_key(groups::Column::Code);
     bound_registry(|r| {
         r.add(Accounts::new())
+            .conventions()
             .association(WRITTEN)
             .association(GROUPS);
-        r.add(Posts::new()).association(BY_KEY).association(BY_NO);
+        r.add(Posts::new())
+            .conventions()
+            .association(BY_KEY)
+            .association(BY_NO);
     })
     .verify();
 }
@@ -403,8 +409,8 @@ fn belongs_to_foreign_key_of_another_type_than_the_binding_key_panics() {
     const BAD: BelongsToOf<Posts, Accounts, i64> =
         BelongsToOf::new("bad", posts::Column::AuthorKey).binding_key(accounts::Column::EmployeeNo);
     bound_registry(|r| {
-        r.add(Accounts::new());
-        r.add(Posts::new()).association(BAD);
+        r.add(Accounts::new()).conventions();
+        r.add(Posts::new()).conventions().association(BAD);
     })
     .verify();
 }
@@ -418,8 +424,8 @@ fn belongs_to_value_type_that_does_not_match_the_binding_key_panics() {
         BelongsToOf::new("bad", posts::Column::ReviewerNo)
             .binding_key(accounts::Column::EmployeeNo);
     bound_registry(|r| {
-        r.add(Accounts::new());
-        r.add(Posts::new()).association(BAD);
+        r.add(Accounts::new()).conventions();
+        r.add(Posts::new()).conventions().association(BAD);
     })
     .verify();
 }
@@ -432,8 +438,8 @@ fn binding_key_on_a_boolean_column_panics() {
     const BAD: BelongsToOf<Posts, Accounts, i64> =
         BelongsToOf::new("bad", posts::Column::ReviewerNo).binding_key(accounts::Column::IsAdmin);
     bound_registry(|r| {
-        r.add(Accounts::new());
-        r.add(Posts::new()).association(BAD);
+        r.add(Accounts::new()).conventions();
+        r.add(Posts::new()).conventions().association(BAD);
     })
     .verify();
 }
@@ -446,8 +452,8 @@ fn binding_key_on_a_datetime_column_panics() {
     const BAD: BelongsToOf<Posts, Accounts, i64> =
         BelongsToOf::new("bad", posts::Column::ReviewerNo).binding_key(accounts::Column::JoinedAt);
     bound_registry(|r| {
-        r.add(Accounts::new());
-        r.add(Posts::new()).association(BAD);
+        r.add(Accounts::new()).conventions();
+        r.add(Posts::new()).conventions().association(BAD);
     })
     .verify();
 }
@@ -460,8 +466,8 @@ fn has_many_foreign_key_of_another_type_than_the_binding_key_panics() {
     const BAD: HasManyOf<Accounts, Posts, i64> =
         HasManyOf::new("bad", posts::Column::AuthorKey).binding_key(accounts::Column::EmployeeNo);
     bound_registry(|r| {
-        r.add(Accounts::new()).association(BAD);
-        r.add(Posts::new());
+        r.add(Accounts::new()).conventions().association(BAD);
+        r.add(Posts::new()).conventions();
     })
     .verify();
 }
@@ -474,8 +480,8 @@ fn has_many_value_type_that_does_not_match_the_binding_key_panics() {
     const BAD: HasManyOf<Accounts, Posts, i64> =
         HasManyOf::new("bad", posts::Column::AuthorKey).binding_key(accounts::Column::PublicId);
     bound_registry(|r| {
-        r.add(Accounts::new()).association(BAD);
-        r.add(Posts::new());
+        r.add(Accounts::new()).conventions().association(BAD);
+        r.add(Posts::new()).conventions();
     })
     .verify();
 }
@@ -493,7 +499,7 @@ fn many_to_many_join_column_of_another_type_than_the_binding_key_panics() {
     .binding_key(accounts::Column::EmployeeNo)
     .target_binding_key(groups::Column::Code);
     bound_registry(|r| {
-        r.add(Accounts::new()).association(BAD);
+        r.add(Accounts::new()).conventions().association(BAD);
     })
     .verify();
 }
@@ -511,7 +517,7 @@ fn many_to_many_target_join_column_of_another_type_than_the_binding_key_panics()
     .binding_key(accounts::Column::PublicId)
     .target_binding_key(groups::Column::Id);
     bound_registry(|r| {
-        r.add(Accounts::new()).association(BAD);
+        r.add(Accounts::new()).conventions().association(BAD);
     })
     .verify();
 }
@@ -529,7 +535,7 @@ fn many_to_many_target_value_type_that_does_not_match_panics() {
     .binding_key(accounts::Column::PublicId)
     .target_binding_key(groups::Column::Code);
     bound_registry(|r| {
-        r.add(Accounts::new()).association(BAD);
+        r.add(Accounts::new()).conventions().association(BAD);
     })
     .verify();
 }
@@ -549,8 +555,11 @@ fn string_binding_keys_are_accepted_on_both_sides_of_a_join() {
     .binding_key(posts::Column::Title)
     .target_binding_key(groups::Column::Label);
     let r = bound_registry(|r| {
-        r.add(Accounts::new()).association(TITLED);
-        r.add(Posts::new()).association(BY_NAME).association(LABELS);
+        r.add(Accounts::new()).conventions().association(TITLED);
+        r.add(Posts::new())
+            .conventions()
+            .association(BY_NAME)
+            .association(LABELS);
     });
     r.verify();
 }
@@ -563,8 +572,8 @@ fn an_integer_foreign_key_to_a_string_binding_key_panics() {
     const BAD: BelongsToOf<Posts, Accounts, String> =
         BelongsToOf::new("bad", posts::Column::AccountId).binding_key(accounts::Column::Username);
     bound_registry(|r| {
-        r.add(Accounts::new());
-        r.add(Posts::new()).association(BAD);
+        r.add(Accounts::new()).conventions();
+        r.add(Posts::new()).conventions().association(BAD);
     })
     .verify();
 }
@@ -577,8 +586,8 @@ fn a_text_binding_key_is_rejected() {
     const BAD: BelongsToOf<Lines, Products, String> =
         BelongsToOf::new("bad", lines::Column::Name).binding_key(products::Column::Memo);
     let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new()).association(BAD);
+    r.add(Products::new()).conventions();
+    r.add(Lines::new()).conventions().association(BAD);
     r.verify();
 }
 
@@ -594,6 +603,7 @@ struct Other(i32);
 fn extension_is_read_by_table_name_and_by_meta() {
     let mut r = common::registry();
     r.add(Products::new())
+        .conventions()
         .extension(Tag("first"))
         .extension(Other(1))
         .extension(Tag("second"));
@@ -608,32 +618,31 @@ fn extension_is_read_by_table_name_and_by_meta() {
 #[test]
 fn api_is_true_by_default_and_api_false_hides_the_entity() {
     let mut r = common::registry();
-    r.add(Products::new());
-    r.add(Lines::new()).api(false);
+    r.add(Products::new()).conventions();
+    r.add(Lines::new()).conventions().api(false);
     assert!(r.meta_of::<products::Entity>().unwrap().api);
     assert!(!r.meta_of::<lines::Entity>().unwrap().api);
 }
 
 #[test]
-fn unique_ignores_empty_and_repeated_groups_and_survives_table_spec() {
+fn unique_ignores_empty_and_repeated_groups_and_survives_other_settings() {
     let mut r = common::registry();
     r.add(Products::new())
+        .conventions()
         .unique([])
         .unique([products::Column::Name, products::Column::No])
         .unique([products::Column::Name, products::Column::No]);
     assert_eq!(
-        r.meta_of::<products::Entity>().unwrap().spec.uniques,
+        r.meta_of::<products::Entity>().unwrap().uniques,
         [vec!["name", "no"]]
     );
 
     r.add(Lines::new())
+        .conventions()
         .unique([lines::Column::Name])
-        .table_spec(|mut spec| {
-            spec.uniques = Vec::new();
-            spec
-        });
+        .hard_delete();
     assert_eq!(
-        r.meta_of::<lines::Entity>().unwrap().spec.uniques,
+        r.meta_of::<lines::Entity>().unwrap().uniques,
         [vec!["name"]]
     );
 }
@@ -641,14 +650,8 @@ fn unique_ignores_empty_and_repeated_groups_and_survives_table_spec() {
 #[test]
 fn an_empty_unique_adds_nothing() {
     let mut r = common::registry();
-    r.add(Products::new()).unique([]);
-    assert!(
-        r.meta_of::<products::Entity>()
-            .unwrap()
-            .spec
-            .uniques
-            .is_empty()
-    );
+    r.add(Products::new()).conventions().unique([]);
+    assert!(r.meta_of::<products::Entity>().unwrap().uniques.is_empty());
 }
 
 #[test]
@@ -675,13 +678,14 @@ fn association_labels_are_read_from_the_declaration() {
 
     let mut r = common::registry();
     r.add(Accounts::new())
+        .conventions()
         .association(POSTS_LABELLED)
         .association(LATEST)
         .association(GROUPS_LABELLED)
         .association(PLAIN_POSTS)
         .association(PLAIN_LATEST)
         .association(PLAIN_GROUPS);
-    r.add(Posts::new()).association(AUTHOR);
+    r.add(Posts::new()).conventions().association(AUTHOR);
 
     let label_of = |entity: &[std::sync::Arc<dyn Association>], name: &str| {
         let a = entity.iter().find(|a| a.name() == name).unwrap();
@@ -706,8 +710,9 @@ fn association_labels_are_read_from_the_declaration() {
 
 fn nested(path: &'static str) -> Registry {
     let mut r = common::registry();
-    r.add(Accounts::new()).association(POSTS);
+    r.add(Accounts::new()).conventions().association(POSTS);
     r.add(Posts::new())
+        .conventions()
         .association(AUTHOR)
         .default_contain([path]);
     r
@@ -792,6 +797,7 @@ impl Association for Ghost {
 fn default_contain_does_not_check_beyond_an_unregistered_target() {
     let mut r = common::registry();
     r.add(Posts::new())
+        .conventions()
         .add_association(Ghost)
         .default_contain(["ghost.anything"]);
     r.verify();
@@ -850,10 +856,10 @@ fn json_to_value_reports_code_message_and_values() {
 #[test]
 fn active_filter_is_some_only_for_an_activatable_table() {
     let filter =
-        layer::active_filter::<master_kinds::Entity>(&common::spec::<master_kinds::Entity>());
+        layer::active_filter::<master_kinds::Entity>(&common::meta::<master_kinds::Entity>());
     assert_eq!(filter, Some(master_kinds::Column::IsActive.eq(true)));
-    assert!(layer::active_filter::<notes::Entity>(&common::spec::<notes::Entity>()).is_none());
-    assert!(layer::active_filter::<lines::Entity>(&common::spec::<lines::Entity>()).is_none());
+    assert!(layer::active_filter::<notes::Entity>(&common::meta::<notes::Entity>()).is_none());
+    assert!(layer::active_filter::<lines::Entity>(&common::meta::<lines::Entity>()).is_none());
 }
 
 struct Fixed(&'static str);
@@ -869,6 +875,7 @@ impl DynamicDefault for Fixed {
 async fn dynamic_defaults_are_returned_in_registration_order() {
     let mut r = common::registry();
     r.add(Lines::new())
+        .conventions()
         .default_from(lines::Column::Name, Fixed("first"))
         .default_from(lines::Column::Note, Fixed("note"))
         .default_from(lines::Column::Name, Fixed("second"));
@@ -886,7 +893,7 @@ async fn dynamic_defaults_are_returned_in_registration_order() {
 #[test]
 fn repo_of_returns_the_arc_that_add_holds() {
     let mut r = common::registry();
-    let config = r.add(Products::new());
+    let config = r.add(Products::new()).conventions();
     let from_config = layer::repo_of::<Products>(&config);
     let registered = r.repo::<Products>().unwrap();
     assert!(std::sync::Arc::ptr_eq(&from_config, &registered));
@@ -955,8 +962,10 @@ fn a_matching_declaration_added_with_add_association_passes_verify() {
         .binding_key(accounts::Column::PublicId)
         .target_binding_key(groups::Column::Code);
     let mut r = bound_registry(|_| {});
-    r.add(Accounts::new()).add_association(GROUPS_OK);
-    r.add(Posts::new()).add_association(AUTHOR_OK);
+    r.add(Accounts::new())
+        .conventions()
+        .add_association(GROUPS_OK);
+    r.add(Posts::new()).conventions().add_association(AUTHOR_OK);
     r.verify();
 }
 
@@ -966,8 +975,8 @@ fn belongs_to_with_another_own_type_added_with_add_association_panics() {
     const BAD: BelongsToOf<OtherPosts, Accounts> =
         BelongsToOf::new("bad", posts::Column::AccountId);
     let mut r = bound_registry(|_| {});
-    r.add(Accounts::new());
-    r.add(Posts::new()).add_association(BAD);
+    r.add(Accounts::new()).conventions();
+    r.add(Posts::new()).conventions().add_association(BAD);
     r.verify();
 }
 
@@ -977,8 +986,8 @@ fn belongs_to_with_another_target_type_added_with_add_association_panics() {
     const BAD: BelongsToOf<Posts, OtherAccounts> =
         BelongsToOf::new("bad", posts::Column::AccountId);
     let mut r = bound_registry(|_| {});
-    r.add(Accounts::new());
-    r.add(Posts::new()).add_association(BAD);
+    r.add(Accounts::new()).conventions();
+    r.add(Posts::new()).conventions().add_association(BAD);
     r.verify();
 }
 
@@ -991,7 +1000,7 @@ fn many_to_many_with_another_join_table_type_added_with_add_association_panics()
         account_groups::Column::GroupCode,
     );
     let mut r = bound_registry(|_| {});
-    r.add(Accounts::new()).add_association(BAD);
+    r.add(Accounts::new()).conventions().add_association(BAD);
     r.verify();
 }
 
@@ -1002,7 +1011,9 @@ fn a_target_whose_primary_key_is_not_id_added_with_add_association_panics() {
         BelongsToOf::new("bad", coded_refs::Column::TargetKey);
     let mut r = common::registry();
     r.add(DefaultRepo::<coded_refs::Entity>::new())
+        .conventions()
         .add_association(BAD);
-    r.add(DefaultRepo::<coded_targets::Entity>::new());
+    r.add(DefaultRepo::<coded_targets::Entity>::new())
+        .conventions();
     r.verify();
 }

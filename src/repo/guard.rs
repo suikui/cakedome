@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use sea_orm::{ColumnTrait, Condition, EntityTrait};
+use sea_orm::{ColumnTrait, Condition};
 
 use super::{ActiveModelOf, GuardedRepo, ModelOf, RepoError};
 use crate::context::Context;
-use crate::meta::{Lifecycle, active_column};
+use crate::meta::soft_delete_column;
 use crate::policy::{Action, ColumnAccess, EntityPolicy, resolve};
 
 // When unchecked, everything is allowed and scope adds no condition. `validate` is never skipped.
@@ -98,33 +98,31 @@ pub(super) async fn authorize<R: GuardedRepo>(
     Ok(Guard { repo, unchecked })
 }
 
-// `Activatable` rows are not filtered by `is_active`: inactive rows are still targets.
-pub(super) async fn base_condition<E: EntityTrait>(
+// `Activatable` rows are not filtered by their flag: inactive rows are still targets.
+pub(super) async fn base_condition<R: GuardedRepo>(
     ctx: &Context,
-    guard: &Guard<impl GuardedRepo<Entity = E>>,
+    guard: &Guard<R>,
     action: Action,
 ) -> Result<Condition, RepoError> {
     scoped_condition(ctx, guard, action, true).await
 }
 
 // `only_active` false keeps soft-deleted rows.
-pub(super) async fn scoped_condition<E: EntityTrait>(
+pub(super) async fn scoped_condition<R: GuardedRepo>(
     ctx: &Context,
-    guard: &Guard<impl GuardedRepo<Entity = E>>,
+    guard: &Guard<R>,
     action: Action,
     only_active: bool,
 ) -> Result<Condition, RepoError> {
-    let spec = ctx.registry().spec_of::<E>();
-    let active = if only_active {
-        active_column::<E>(&spec)?
+    let meta = ctx.registry().registered_meta::<R>()?;
+    let soft = if only_active {
+        soft_delete_column::<R::Entity>(meta)?
     } else {
         None
     };
     let mut cond = Condition::all().add(guard.scope(ctx, action).await?);
-    if spec.lifecycle == Lifecycle::SoftDelete
-        && let Some(is_active) = active
-    {
-        cond = cond.add(is_active.eq(true));
+    if let Some(flag) = soft {
+        cond = cond.add(flag.eq(true));
     }
     Ok(cond)
 }

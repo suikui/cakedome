@@ -1,11 +1,12 @@
 //! Explicit association operations on one parent. Saving a row never writes its associations;
 //! the caller picks each operation.
 //!
-//! `RepoHandle::edit_relations` and `insert_relations` open a `RelationEdit`, which holds the
-//! parent for the hasMany, hasOne, belongsTo and many-to-many operations and touches it once at
-//! `finish` when only its children or links changed. `RepoHandle::has_many` and the like run one
-//! operation in its own edit. `RepoHandle::begin_delete` opens a `RelationDelete`, which releases
-//! the rows that refer to a parent before deleting it.
+//! `RepoHandle::edit_relations`, `edit_relations_if` and `insert_relations` open a
+//! `RelationEdit`, which holds the parent for the hasMany, hasOne, belongsTo and many-to-many
+//! operations and touches it once at `finish` when only its children or links changed.
+//! `RepoHandle::has_many` and the like run one operation in its own edit.
+//! `RepoHandle::begin_delete` opens a `RelationDelete`, which releases the rows that refer to a
+//! parent before deleting it.
 
 mod belongs_to;
 mod delete;
@@ -23,14 +24,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 
-use chrono::{DateTime, Utc};
-use sea_orm::sea_query::{Expr, ValueType};
+use sea_orm::sea_query::{Expr, IntoCondition};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, IdenStatic, IntoActiveModel, Iterable,
-    ModelTrait, QueryFilter, QuerySelect, Select, Value,
+    ActiveModelTrait, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic, IntoActiveModel,
+    Iterable, ModelTrait, QueryFilter, QuerySelect, Select, Value,
 };
 
-use super::guard::{authorize, base_condition};
+use super::guard::{authorize, base_condition, registered};
 use super::{FindOptions, GuardedRepo, Repo, RepoEntity, RepoError, RepoHandle};
 use crate::association::util::{ColumnOf, ModelOf, handle_of};
 use crate::association::{
@@ -41,7 +41,7 @@ use crate::context::{Context, Transaction};
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::messages::Messages;
-use crate::meta::{Lifecycle, active_column, column_named};
+use crate::meta::{column_named, soft_delete_column};
 use crate::policy::Action;
 
 impl<'c, R, E> RepoHandle<'c, R>
@@ -52,11 +52,9 @@ where
     /// Opens an edit of the associations of the existing row `id` and returns it with the row.
     ///
     /// Opens a transaction (a savepoint inside one), then checks `can(Edit)`, reads the row under
-    /// `scope(Edit)` and `before_find` with `SELECT … FOR UPDATE` (`NotFound` if missing),
-    /// returns `Conflict` if `modified` differs from `expected_modified`, and checks `can_edit`
-    /// with an ActiveModel holding only the primary key (`Forbidden`). `unchecked` skips the
-    /// Policy checks. With `expected_modified` on an Entity without `modified`, it returns a `Db`
-    /// error before touching the DB. A failed check rolls the edit back.
+    /// `scope(Edit)` and `before_find` with `SELECT … FOR UPDATE` (`NotFound` if missing), and
+    /// checks `can_edit` with an ActiveModel holding only the primary key (`Forbidden`).
+    /// `unchecked` skips the Policy checks. A failed check rolls the edit back.
     ///
     /// On MySQL and PostgreSQL a second edit of the same row waits for the first to commit. SQLite
     /// has no row lock: a write that races another connection fails with `Db` (`database is
@@ -64,31 +62,45 @@ where
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
-    /// let mut order = tx.repo::<OrdersRepo>().edit_relations(order_id, Some(modified)).await?;
+    /// let mut order = tx.repo::<OrdersRepo>().edit_relations(order_id).await?;
     /// let ids = order.has_many(OrdersRepo::ITEMS).append(rows).await?;
     /// order.belongs_to_many(OrdersRepo::TAGS).attach(tag_ids).await?;
     /// let saved = order.finish().await?;
     /// tx.commit().await?;
     /// ```
-    pub async fn edit_relations(
+    pub async fn edit_relations(&self, id: Key<R>) -> Result<RelationEdit<R>, RepoError> {
+        self.open_relations(id, None).await
+    }
+
+    /// Opens an edit like `edit_relations`, only if the row meets `condition`.
+    ///
+    /// After the checks of `edit_relations`, the locked row is checked once against `condition`
+    /// in the same transaction; if it does not hold, the edit is rolled back with `Conflict`.
+    /// Permission, scope and `NotFound` errors come first. `unchecked` keeps the condition.
+    ///
+    /// ```text
+    /// let mut order = tx
+    ///     .repo::<OrdersRepo>()
+    ///     .edit_relations_if(order_id, orders::Column::Modified.eq(read_at))
+    ///     .await?;
+    /// ```
+    pub async fn edit_relations_if(
         &self,
         id: Key<R>,
-        expected_modified: Option<DateTime<Utc>>,
+        condition: impl IntoCondition,
     ) -> Result<RelationEdit<R>, RepoError> {
-        let modified = self
-            .context()
-            .registry()
-            .spec_of::<E>()
-            .modified_column
-            .and_then(column_named::<E>);
-        if expected_modified.is_some() && modified.is_none() {
-            return Err(DbErr::Custom("the modified column does not exist".to_string()).into());
-        }
+        self.open_relations(id, Some(condition.into_condition()))
+            .await
+    }
+
+    async fn open_relations(
+        &self,
+        id: Key<R>,
+        condition: Option<Condition>,
+    ) -> Result<RelationEdit<R>, RepoError> {
+        registered::<R>(self.context())?;
         let tx = self.context().begin_write().await?;
-        let result = self
-            .with_context(&tx)
-            .lock_parent(id, expected_modified, modified)
-            .await;
+        let result = self.with_context(&tx).lock_parent(id, condition).await;
         match result {
             Ok(parent) => Ok(RelationEdit::new(tx, parent, self, false)),
             Err(e) => tx.finish(Err(e)).await,
@@ -101,6 +113,7 @@ where
     /// existing child can be updated (`Forbidden`). After `finish`, editing the row needs
     /// `can(Edit)` as usual, also in the same transaction.
     pub async fn insert_relations(&self, am: E::ActiveModel) -> Result<RelationEdit<R>, RepoError> {
+        registered::<R>(self.context())?;
         let tx = self.context().begin_write().await?;
         let result = self.with_context(&tx).save_row_written(am, true).await;
         match result {
@@ -112,29 +125,21 @@ where
     async fn lock_parent(
         &self,
         id: Key<R>,
-        expected_modified: Option<DateTime<Utc>>,
-        modified: Option<E::Column>,
+        condition: Option<Condition>,
     ) -> Result<E::Model, RepoError> {
         let ctx = self.context();
         let guard = authorize::<R>(ctx, Action::Edit, self.is_unchecked()).await?;
-        let condition = base_condition::<E>(ctx, &guard, Action::Edit).await?;
+        let scope = base_condition(ctx, &guard, Action::Edit).await?;
         let found = self
             .before_find_condition(ctx, &guard.repo, Action::Edit)
             .await?;
-        let before = E::find_by_id(id)
-            .filter(condition)
+        let before = E::find_by_id(id.clone())
+            .filter(scope)
             .filter(found)
             .lock_exclusive()
             .one(ctx.repo_conn().await?.db())
             .await?
             .ok_or(RepoError::NotFound)?;
-        if let (Some(expected), Some(column)) = (expected_modified, modified) {
-            let current = <DateTime<Utc> as ValueType>::try_from(before.get(column))
-                .map_err(|e| DbErr::Custom(e.to_string()))?;
-            if current != expected {
-                return Err(RepoError::Conflict);
-            }
-        }
         let pk = primary_column::<R>();
         let mut am = before.clone().into_active_model();
         for column in E::Column::iter() {
@@ -145,12 +150,15 @@ where
         if !guard.can_edit(ctx, &before, &am).await? {
             return Err(RepoError::Forbidden);
         }
+        if let Some(condition) = condition {
+            self.check_condition(id, condition).await?;
+        }
         Ok(before)
     }
 }
 
-/// An edit of the associations of one parent row, opened by `RepoHandle::edit_relations` or
-/// `insert_relations`.
+/// An edit of the associations of one parent row, opened by `RepoHandle::edit_relations`,
+/// `edit_relations_if` or `insert_relations`.
 ///
 /// It holds a transaction (a savepoint inside one) in which the parent is locked. Change children
 /// and links with `has_many`, `has_one` and `belongs_to_many`, the parent's own columns with
@@ -368,17 +376,15 @@ fn set_changed(repo: &str, name: &str, what: &str) -> RepoError {
     RepoError::Db(DbErr::Custom(format!("{repo}: association {name}: {what}")))
 }
 
-fn rows_of_parent<E: EntityTrait>(
+fn rows_of_parent<C: GuardedRepo>(
     ctx: &Context,
-    fk: E::Column,
+    fk: ColumnOf<C>,
     parent: &RowId,
-) -> Result<Select<E>, RepoError> {
-    let spec = ctx.registry().spec_of::<E>();
-    let mut select = E::find().filter(fk.eq(Value::from(parent)));
-    if spec.lifecycle == Lifecycle::SoftDelete
-        && let Some(active) = active_column::<E>(&spec)?
-    {
-        select = select.filter(active.eq(true));
+) -> Result<Select<C::Entity>, RepoError> {
+    let soft = soft_delete_column::<C::Entity>(ctx.registry().registered_meta::<C>()?)?;
+    let mut select = C::Entity::find().filter(fk.eq(Value::from(parent)));
+    if let Some(flag) = soft {
+        select = select.filter(flag.eq(true));
     }
     Ok(select.lock_exclusive())
 }
@@ -440,7 +446,7 @@ impl<'a, C: GuardedRepo> Positions<'a, C> {
     ) -> Result<Self, RepoError> {
         let column = ctx
             .registry()
-            .spec_of::<C::Entity>()
+            .registered_meta::<C>()?
             .order_column
             .and_then(column_named::<C::Entity>)
             .ok_or_else(|| {

@@ -1,6 +1,7 @@
 //! hasMany operations on given children and on every child of the parent: `append`, `update`,
 //! `delete`, `delete_all` and `nullify`. Children left out of an operation are kept.
 
+use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
@@ -34,7 +35,7 @@ impl Repo for Orders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions().association(Self::ITEMS)
     }
 }
 
@@ -148,7 +149,7 @@ impl Repo for Customers {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES)
+        e.conventions().association(Self::NOTES)
     }
 }
 
@@ -174,9 +175,10 @@ fn sets_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) {
     r.add(Orders);
     r.add(Items {
         hooks: hooks.clone(),
-    });
+    })
+    .conventions();
     r.add(Customers);
-    r.add(Notes::new());
+    r.add(Notes::new()).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
     (context(db, identity(patterns), r), Logs { changes, hooks })

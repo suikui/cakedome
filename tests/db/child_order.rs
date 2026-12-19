@@ -1,6 +1,7 @@
 //! The order a hasMany's children are read in, and what the schema says about it: `orderBy` is the
 //! first column children are read by.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{Association, FinderFuture, HasManyOf, LoadQuery, SortOrder};
 use cakedome::policy::{EntityPolicy, TablePolicy};
@@ -31,7 +32,7 @@ macro_rules! orders_with_items_sorted_by {
             type Entity = orders::Entity;
 
             fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-                e.association(Self::ITEMS)
+                e.conventions().association(Self::ITEMS)
             }
         }
 
@@ -67,7 +68,7 @@ async fn check<R: GuardedRepo<Entity = orders::Entity>, A: Containable<R> + Asso
     let customer = insert_customer(&db, "顧客", true).await;
     let mut r = registry();
     r.add(repo);
-    r.add(Items::new());
+    r.add(Items::new()).conventions();
     r.verify();
     let ctx = context(&db, identity(&["*"]), r);
     let handle = ctx.repo::<R>();

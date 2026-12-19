@@ -17,7 +17,7 @@ use crate::repo::{GuardedRepo, RepoEntity, RepoError};
 /// A default computed per request.
 ///
 /// It fills the initial value of a new row and fields omitted on an add. Precedence is dynamic,
-/// then fixed (`Repo::initialize`), then rules. An `Err` is returned to the caller.
+/// then fixed (`Repo::initialize`). An `Err` is returned to the caller.
 ///
 /// ```text
 /// struct NameFromUser;

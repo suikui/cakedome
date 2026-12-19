@@ -3,6 +3,7 @@
 
 mod common;
 
+use crate::common::Conventions;
 use cakedome::DefaultRepo;
 use cakedome::association::{BelongsToOf, RelationInfo, RelationKind};
 use cakedome::defaults::RefBy;
@@ -100,16 +101,17 @@ fn identity(patterns: &[&str]) -> BasicIdentity {
 
 fn registry() -> Registry {
     let mut r = Registry::new(
-        common::TestRules,
         &[
             ("master_products", "商品"),
             ("common_master_products", "共通の商品"),
         ],
         &[],
     );
-    r.add(TenantProducts::new());
-    r.add(CommonProducts);
-    r.add(Items::new()).association(COMMON_PRODUCT);
+    r.add(TenantProducts::new()).conventions();
+    r.add(CommonProducts).conventions();
+    r.add(Items::new())
+        .conventions()
+        .association(COMMON_PRODUCT);
     r
 }
 
@@ -127,8 +129,9 @@ fn name_defaults_to_the_table_name() {
 #[should_panic(expected = "master_products")]
 fn registering_two_repos_with_the_same_name_panics() {
     let mut r = common::registry();
-    r.add(TenantProducts::new());
-    r.add(DefaultRepo::<common_products::Entity>::new());
+    r.add(TenantProducts::new()).conventions();
+    r.add(DefaultRepo::<common_products::Entity>::new())
+        .conventions();
 }
 
 #[tokio::test]
@@ -225,17 +228,12 @@ fn a_table_name_finds_every_repo_on_that_table() {
 }
 
 #[test]
-fn table_rules_still_see_the_table_name() {
-    // Table rules depend on the table name (master_*), not the Repo name.
+fn shared_settings_still_see_the_table_name() {
+    // The test conventions depend on the table name (master_*), not the Repo name.
     let r = registry();
-    assert_eq!(
-        r.spec_of::<common_products::Entity>().lifecycle,
-        Lifecycle::Activatable
-    );
-    assert_eq!(
-        r.spec_of::<common_products::Entity>().uniques,
-        vec![vec!["code"]]
-    );
+    let meta = r.meta_of::<common_products::Entity>().unwrap();
+    assert_eq!(meta.lifecycle, Lifecycle::Activatable("is_active"));
+    assert_eq!(meta.uniques, vec![vec!["code"]]);
 }
 
 #[test]
@@ -244,6 +242,7 @@ fn ref_by_finds_the_target_by_repo_type() {
     // (string) and mismatch.
     let mut r = registry();
     r.add(DefaultRepo::<defaults_owner::Entity>::new())
+        .conventions()
         .default_from(
             defaults_owner::Column::CommonProductId,
             RefBy::new::<CommonProducts>(common_products::Column::Code, 5),
@@ -256,6 +255,7 @@ fn ref_by_finds_the_target_by_repo_type() {
 fn ref_by_message_uses_the_repo_name() {
     let mut r = registry();
     r.add(DefaultRepo::<defaults_owner::Entity>::new())
+        .conventions()
         .default_from(
             defaults_owner::Column::CommonProductId,
             RefBy::new::<CommonProducts>(common_products::Column::Code, "x"),

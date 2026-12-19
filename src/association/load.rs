@@ -256,7 +256,7 @@ where
             parent_column,
             &unique_ids(&parents),
             None,
-            default_order::<J::Entity>(&ctx.registry().spec_of::<J::Entity>()),
+            default_order::<J::Entity>(ctx.registry().registered_meta::<J>()?),
         )
         .await?;
         let pairs: Vec<(K, TK)> = links
@@ -469,7 +469,7 @@ async fn read_target<T: GuardedRepo, K: RowKey>(
         mut orders,
     } = query;
     orders.extend(default_order::<T::Entity>(
-        &ctx.registry().spec_of::<T::Entity>(),
+        ctx.registry().registered_meta::<T>()?,
     ));
     read_in::<T, _>(ctx, unchecked, column, ids, Some(condition), orders).await
 }

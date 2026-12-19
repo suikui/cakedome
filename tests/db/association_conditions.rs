@@ -2,6 +2,7 @@
 //! reads (`contain`, `load`, `load_where`, `matching_condition`) and for the belongsTo reference
 //! check. A hasMany, hasOne or many-to-many declaration with either one only reads.
 
+use crate::common::Conventions;
 use std::collections::HashMap;
 
 use cakedome::Context;
@@ -13,7 +14,6 @@ use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, GuardedRepo, Loaded, Repo, RepoError};
-use chrono::{DateTime, SecondsFormat, Utc};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
@@ -141,7 +141,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::USABLE_CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -161,10 +162,10 @@ impl EntityPolicy for OrdersRepo {}
 
 fn build_registry() -> Registry {
     let mut r = registry();
-    r.add(Tags::new());
-    r.add(Links::new());
-    r.add(Items::new());
-    r.add(Customers::new());
+    r.add(Tags::new()).conventions();
+    r.add(Links::new()).conventions();
+    r.add(Items::new()).conventions();
+    r.add(Customers::new()).conventions();
     r.add(OrdersRepo);
     r.verify();
     r
@@ -307,12 +308,8 @@ async fn linked_codes(db: &DatabaseConnection, order_id: i64) -> Vec<String> {
     codes
 }
 
-fn ts(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Micros, true)
-}
-
-fn edit(modified: DateTime<Utc>, data: Value) -> Value {
-    json!({"data": data, "modified": ts(modified)})
+fn edit(data: Value) -> Value {
+    json!({"data": data})
 }
 
 async fn run<R: GuardedRepo>(
@@ -760,21 +757,11 @@ async fn belongs_to_reference_check_applies_the_finder() {
     let ok = insert_customer(&db, "ok", true).await;
     let ctx = ctx(&db);
 
-    let res = run::<OrdersRepo>(
-        &ctx,
-        Some(o.id),
-        &edit(o.modified, json!({"customer_id": ng.id})),
-    )
-    .await;
+    let res = run::<OrdersRepo>(&ctx, Some(o.id), &edit(json!({"customer_id": ng.id}))).await;
     assert_eq!(invalid(res), pairs(&[("customer_id", "invalid_ref")]));
 
     // The plain belongsTo on the same column does not reject it, so the other one is the finder's.
-    let res = run::<OrdersRepo>(
-        &ctx,
-        Some(o.id),
-        &edit(o.modified, json!({"customer_id": ok.id})),
-    )
-    .await;
+    let res = run::<OrdersRepo>(&ctx, Some(o.id), &edit(json!({"customer_id": ok.id}))).await;
     assert!(res.is_ok(), "{:?}", res.err());
 }
 

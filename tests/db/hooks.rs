@@ -1,5 +1,6 @@
 //! Hook order for save/delete and transactions (post-commit hooks, rollback, savepoints).
 
+use crate::common::Conventions;
 use std::time::Duration;
 
 use cakedome::Context;
@@ -10,7 +11,7 @@ use cakedome::repo::{Repo, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{self, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
@@ -172,7 +173,7 @@ impl EntityPolicy for Hooked {}
 fn hooked(db: &DatabaseConnection) -> (Context, Log) {
     let log = Log::default();
     let mut r: Registry = registry();
-    r.add(Hooked { log: log.clone() });
+    r.add(Hooked { log: log.clone() }).conventions();
     r.verify();
     (context(db, identity(&["entity.customers.*"]), r), log)
 }
@@ -416,7 +417,8 @@ async fn an_after_save_error_outside_a_transaction_leaves_no_change() {
         repo.save(rename()).await,
         repo.update(row.id, rename()).await,
         repo.update(row.id, new_customer("after_ng")).await,
-        repo.save_if_unmodified(rename(), row.modified).await,
+        repo.save_if(rename(), customers::Column::Modified.eq(row.modified))
+            .await,
     ];
 
     for res in &results {
@@ -617,7 +619,7 @@ async fn a_before_rules_value_is_written_only_with_a_column_to_write() {
     let db = db().await;
     let c = insert_customer(&db, "initial", true).await;
     let mut r = registry();
-    r.add(NamingRules);
+    r.add(NamingRules).conventions();
     r.verify();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<NamingRules>();

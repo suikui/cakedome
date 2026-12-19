@@ -2,6 +2,7 @@
 
 mod common;
 
+use crate::common::Conventions;
 use std::collections::HashSet;
 
 use cakedome::DefaultRepo;
@@ -162,11 +163,14 @@ const ORDER_LINKED_DOCS: ManyToManyOf<Orders, OrderDocs, Docs> = ManyToManyOf::n
 );
 
 fn registry() -> Registry {
-    let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(Countries::new()).unique([countries::Column::Code]);
-    r.add(Docs::new()).association(DOC_ORDER);
-    r.add(OrderDocs::new());
+    let mut r = Registry::new(&[], &[]);
+    r.add(Countries::new())
+        .conventions()
+        .unique([countries::Column::Code]);
+    r.add(Docs::new()).conventions().association(DOC_ORDER);
+    r.add(OrderDocs::new()).conventions();
     r.add(Orders::new())
+        .conventions()
         .association(ORDER_COUNTRY)
         .association(ORDER_DOCS)
         .association(ORDER_LINKED_DOCS);
@@ -381,13 +385,12 @@ fn entity_primary_key_kinds() {
 fn only_the_declared_business_code_is_checked_for_uniqueness() {
     let r = registry();
     assert_eq!(
-        r.meta_of::<countries::Entity>().unwrap().spec.uniques,
+        r.meta_of::<countries::Entity>().unwrap().uniques,
         vec![vec!["code"]]
     );
     assert!(
         !r.meta_of::<docs::Entity>()
             .unwrap()
-            .spec
             .uniques
             .contains(&vec!["id"]),
         "UUID is generated, so not checked"
@@ -395,7 +398,6 @@ fn only_the_declared_business_code_is_checked_for_uniqueness() {
     assert!(
         !r.meta_of::<orders::Entity>()
             .unwrap()
-            .spec
             .uniques
             .contains(&vec!["id"])
     );
@@ -543,9 +545,10 @@ fn associations_connect_primary_keys_of_different_types() {
 #[test]
 #[should_panic(expected = "doc_id")]
 fn belongs_to_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(Docs::new());
+    let mut r = Registry::new(&[], &[]);
+    r.add(Docs::new()).conventions();
     r.add(BadRefs::new())
+        .conventions()
         .association(BelongsToOf::<BadRefs, Docs>::new(
             "doc",
             bad_refs::Column::DocId,
@@ -556,9 +559,12 @@ fn belongs_to_foreign_key_type_mismatch_panics() {
 #[test]
 #[should_panic(expected = "country_id")]
 fn string_foreign_key_to_integer_primary_key_panics() {
-    let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(Countries::new()).unique([countries::Column::Code]);
+    let mut r = Registry::new(&[], &[]);
+    r.add(Countries::new())
+        .conventions()
+        .unique([countries::Column::Code]);
     r.add(BadRefs::new())
+        .conventions()
         .association(BelongsToOf::<BadRefs, Countries>::new(
             "country",
             bad_refs::Column::CountryId,
@@ -569,9 +575,10 @@ fn string_foreign_key_to_integer_primary_key_panics() {
 #[test]
 #[should_panic(expected = "doc_id")]
 fn has_many_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(BadRefs::new());
+    let mut r = Registry::new(&[], &[]);
+    r.add(BadRefs::new()).conventions();
     r.add(Docs::new())
+        .conventions()
         .association(HasManyOf::<Docs, BadRefs>::new(
             "bad_refs",
             bad_refs::Column::DocId,
@@ -582,10 +589,11 @@ fn has_many_foreign_key_type_mismatch_panics() {
 #[test]
 #[should_panic(expected = "bad_refs.doc_id")]
 fn many_to_many_join_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(Docs::new());
-    r.add(BadRefs::new());
+    let mut r = Registry::new(&[], &[]);
+    r.add(Docs::new()).conventions();
+    r.add(BadRefs::new()).conventions();
     r.add(Orders::new())
+        .conventions()
         .association(ManyToManyOf::<Orders, BadRefs, Docs>::new(
             "bad_docs",
             bad_refs::Column::OrderId,
@@ -597,8 +605,8 @@ fn many_to_many_join_foreign_key_type_mismatch_panics() {
 #[test]
 #[should_panic(expected = "auto_increment")]
 fn auto_increment_on_non_integer_key_panics() {
-    let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(DefaultRepo::<auto_uuid::Entity>::new());
+    let mut r = Registry::new(&[], &[]);
+    r.add(DefaultRepo::<auto_uuid::Entity>::new()).conventions();
 }
 
 #[test]
@@ -606,6 +614,6 @@ fn auto_increment_on_non_integer_key_panics() {
     expected = "text_key: the primary key id has type text, but a string key needs a length"
 )]
 fn a_text_primary_key_panics() {
-    let mut r = Registry::new(common::TestRules, &[], &[]);
-    r.add(DefaultRepo::<text_key::Entity>::new());
+    let mut r = Registry::new(&[], &[]);
+    r.add(DefaultRepo::<text_key::Entity>::new()).conventions();
 }

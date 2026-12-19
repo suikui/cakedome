@@ -1,6 +1,7 @@
 //! `patch` and `save_patch` of one row on an Entity with associations: association keys are
 //! refused, the foreign key is checked, and conflicts report the current row.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{
     BelongsToOf, FinderFuture, HasManyOf, HasOneOf, LoadQuery, ManyToManyOf,
@@ -13,7 +14,6 @@ use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
 use cakedome::repo::{DefaultRepo, GuardedRepo, Repo, RepoError};
 use cakedome::validate::ValidationInput;
-use chrono::{DateTime, SecondsFormat, Utc};
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
@@ -49,7 +49,9 @@ impl Repo for ItemsRepo {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::TAG).association(Self::PLAIN_TAG)
+        e.conventions()
+            .association(Self::TAG)
+            .association(Self::PLAIN_TAG)
     }
 
     fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
@@ -95,7 +97,9 @@ impl Repo for CustomersRepo {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::ORDERS).association(Self::BILLING)
+        e.conventions()
+            .association(Self::ORDERS)
+            .association(Self::BILLING)
     }
 
     fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
@@ -134,7 +138,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions()
+            .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::FINDER_CUSTOMER)
             .association(Self::TAGS)
@@ -164,10 +169,10 @@ impl DynamicDefault for Untitled {
 
 fn context_for(db: &DatabaseConnection, patterns: &[&str]) -> Context {
     let mut r: Registry = registry();
-    r.add(Tags::new());
-    r.add(OrderTags::new());
+    r.add(Tags::new()).conventions();
+    r.add(OrderTags::new()).conventions();
     r.add(ItemsRepo);
-    r.add(BillingsRepo);
+    r.add(BillingsRepo).conventions();
     r.add(CustomersRepo);
     r.add(OrdersRepo)
         .default_from(orders::Column::Title, Untitled);
@@ -179,12 +184,8 @@ fn all_context(db: &DatabaseConnection) -> Context {
     context_for(db, ALL)
 }
 
-fn ts(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Micros, true)
-}
-
-fn edit(modified: DateTime<Utc>, data: Value) -> Value {
-    json!({"data": data, "modified": ts(modified)})
+fn edit(data: Value) -> Value {
+    json!({"data": data})
 }
 
 async fn run<R: GuardedRepo>(
@@ -291,15 +292,12 @@ async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
     let res = run::<OrdersRepo>(
         &ctx,
         Some(o.id),
-        &edit(
-            o.modified,
-            json!({
-                "title": "変更",
-                "items": [{"name": "a"}],
-                "tags": [tag.id],
-                "customer": {"id": c.id, "name": "別名"},
-            }),
-        ),
+        &edit(json!({
+            "title": "変更",
+            "items": [{"name": "a"}],
+            "tags": [tag.id],
+            "customer": {"id": c.id, "name": "別名"},
+        })),
     )
     .await;
     assert_eq!(
@@ -313,7 +311,7 @@ async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
     let res = run::<CustomersRepo>(
         &ctx,
         Some(c.id),
-        &edit(c.modified, json!({"billing": {"billing_name": "請求先"}})),
+        &edit(json!({"billing": {"billing_name": "請求先"}})),
     )
     .await;
     assert_eq!(invalid(res), pairs(&[("billing", "unknown")]));
@@ -387,7 +385,7 @@ async fn patch_exposes_the_id_and_needs_a_registered_repo() {
     let ctx = all_context(&db);
     let patch = ctx
         .repo::<OrdersRepo>()
-        .patch(Some(o.id), &edit(o.modified, json!({"title": "変更"})))
+        .patch(Some(o.id), &edit(json!({"title": "変更"})))
         .await
         .unwrap();
     let elsewhere = context(&db, identity(ALL), registry());
@@ -417,10 +415,10 @@ async fn patch_exposes_the_id_and_needs_a_registered_repo() {
 #[test]
 fn a_target_key_is_read_from_json_for_a_typed_association() {
     let mut r: Registry = registry();
-    r.add(Tags::new());
-    r.add(OrderTags::new());
+    r.add(Tags::new()).conventions();
+    r.add(OrderTags::new()).conventions();
     r.add(ItemsRepo);
-    r.add(BillingsRepo);
+    r.add(BillingsRepo).conventions();
     r.add(CustomersRepo);
     r.add(OrdersRepo);
     r.verify();
@@ -439,7 +437,7 @@ fn a_target_key_is_read_from_json_for_a_typed_association() {
     );
 }
 
-// ---- optimistic lock conflicts ----
+// ---- conflicts of save_patch_if ----
 
 #[derive(Clone, Copy)]
 enum Probe {
@@ -462,7 +460,9 @@ impl Repo for ProbeCustomers {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::BILLING).default_contain(["billing"])
+        e.conventions()
+            .association(Self::BILLING)
+            .default_contain(["billing"])
     }
 }
 
@@ -506,14 +506,14 @@ async fn stale_save(
     let c = insert_customer(db, name, true).await;
     insert_billing(db, c.id, "請求先").await;
     let mut r: Registry = registry();
-    r.add(BillingsRepo);
+    r.add(BillingsRepo).conventions();
     r.add(ProbeCustomers { probe });
     r.verify();
     let ctx = context(db, identity(ALL), r);
     let repo = ctx.repo::<ProbeCustomers>();
     let stale = past() - chrono::Duration::seconds(1);
     let patch = repo
-        .patch(Some(c.id), &edit(stale, json!({"name": "変更"})))
+        .patch(Some(c.id), &edit(json!({"name": "変更"})))
         .await
         .unwrap();
     if drop_billings {
@@ -521,7 +521,8 @@ async fn stale_save(
             .await
             .unwrap();
     }
-    repo.save_patch(patch).await
+    repo.save_patch_if(patch, customers::Column::Modified.eq(stale))
+        .await
 }
 
 #[tokio::test]
@@ -585,13 +586,9 @@ async fn a_dynamic_default_fills_an_omitted_column_on_add_only() {
     .await
     .unwrap();
     let other = insert_customer(&db, "別の顧客", true).await;
-    let edited = run::<OrdersRepo>(
-        &ctx,
-        Some(sent.id),
-        &edit(sent.modified, json!({"customer_id": other.id})),
-    )
-    .await
-    .unwrap();
+    let edited = run::<OrdersRepo>(&ctx, Some(sent.id), &edit(json!({"customer_id": other.id})))
+        .await
+        .unwrap();
 
     assert_eq!(omitted.title, "無題");
     assert_eq!(sent.title, "指定");

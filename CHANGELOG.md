@@ -8,8 +8,12 @@ All notable changes to this project are documented in this file. The format is b
 
 Saving a row no longer writes its associations. The application calls an explicit operation for
 each change to children, join rows or a belongsTo foreign key, and deletes a parent only after
-releasing the rows that refer to it. The nested saves of 0.2.0 are removed; see "Migrating from
-0.2.0" at the end of this section.
+releasing the rows that refer to it. The nested saves of 0.2.0 are removed.
+
+Each Repo now states its own table settings in `Repo::initialize`: the table rules are removed,
+and nothing is guessed from table or column names. Optimistic locking is no longer a table
+setting: the caller passes a condition to `save_if`, `save_patch_if` or `edit_relations_if`.
+See "Migrating from 0.2.0" at the end of this section.
 
 ### Added
 
@@ -45,15 +49,31 @@ releasing the rows that refer to it. The nested saves of 0.2.0 are removed; see 
   association is a `Db` error. `attach` does not count a pair hidden by the join Repo's scope or
   `before_find`, so it adds a second pair for that target unless a unique index on the parent and
   target columns refuses it.
-- `RepoHandle::edit_relations(id, expected)` checks the parent's Edit policy, locks it with
-  `SELECT … FOR UPDATE`, checks `modified` once (`Conflict`), and returns a `RelationEdit` for
-  several operations in one transaction: `has_many`, `has_one`, `belongs_to`, `belongs_to_many`
+- `RepoHandle::edit_relations(id)` checks the parent's Edit policy, locks it with
+  `SELECT … FOR UPDATE`, and returns a `RelationEdit` for several operations in one transaction: `has_many`, `has_one`, `belongs_to`, `belongs_to_many`
   and `update` for the parent's own columns. `RelationEdit::finish` advances the parent's
   `modified` once if only its children or links changed, and commits; if any operation failed, or
   the edit is dropped without `finish`, everything is rolled back. `insert_relations(am)` inserts
   a new parent and returns an edit that adds its first children and links without Edit on it.
+  `edit_relations_if(id, condition)` also checks a condition on the locked parent once, after
+  `can_edit` (`Conflict` if it is false).
 - `RepoHandle::belongs_to`, `has_one`, `has_many` and `belongs_to_many(association, parent_id)`
-  run each operation in its own edit, with `if_unmodified` for optimistic locking.
+  run each operation in its own edit; `only_if(condition)` checks the parent like
+  `edit_relations_if`.
+- `RepoHandle::save_if(am, condition)` updates a row only while `condition` holds on it, such as
+  `Column::Version.eq(3)`, `Column::Modified.eq(read_at)` or `Column::Status.eq("draft")`. It
+  locks the row and checks the condition in the save's transaction, after `can(Edit)`, the edit
+  scope and `can_edit`, so two saves that read the same version cannot both succeed. A false
+  condition is `Conflict` and changes nothing: no hook or observer runs. It is checked even when
+  nothing changes, and `unchecked()` keeps it. It only updates: a row without a primary key is a
+  `Db` error.
+- `Patching::save_patch_if(patch, condition)`: `save_patch` with the condition of `save_if`. A false
+  condition returns `PatchError::Conflict` with the current row, as `get` would return it.
+- `Find::lock_exclusive()` reads rows with `SELECT … FOR UPDATE` on PostgreSQL and MySQL, for
+  checks that must hold until the transaction (`Context::begin`) ends. SQLite has no row lock.
+- `RepoConfig` checks the type of a managed column when it is set: the flag of `soft_delete` and
+  `activatable` must be Boolean, `created_column` and `modified_column` DateTime, and
+  `order_column` an `Integer`. Registration panics otherwise.
 - `RepoHandle::begin_delete(id)` checks the parent's Delete policy (Edit is not needed), locks it,
   runs `before_delete` once and returns a `RelationDelete`. It offers only operations that release
   the rows referring to the parent: `has_many(..)` (`delete`, `delete_all`, `nullify`),
@@ -79,6 +99,22 @@ releasing the rows that refer to it. The nested saves of 0.2.0 are removed; see 
 
 ### Changed
 
+- **Breaking**. `Registry::new(entity_labels, labels)` no longer takes table rules. A Repo
+  manages only the columns its `initialize` names: without settings a table has no managed
+  column and deletes physically, even with columns such as `is_active` or `modified`. Among
+  `hard_delete`, `soft_delete` and `activatable`, and for each managed column, the last setting
+  wins, and a flag set before `hard_delete` is no longer managed. `unique` and `warn_duplicate`
+  groups add up, and labels and defaults stay whatever the order of the settings.
+- **Breaking**. `Lifecycle::SoftDelete` and `Activatable` hold their flag column. `EntityMeta`
+  has `lifecycle`, `created_column`, `modified_column`, `order_column`, `uniques` and
+  `warn_duplicates` in place of `spec`. `meta::fields_of::<E>()` takes no argument, and
+  `meta::default_order` and `layer::active_filter` take the `EntityMeta`.
+- **Breaking**. A Repo that is not registered returns `NotRegistered` for every read and write,
+  also with `unchecked()`, before touching the database.
+- **Breaking**. `patch` no longer requires the `modified` value at the top of the body, and
+  `save_patch` no longer compares it. A body that still sends it there is a `BadRequest`, so a
+  client that relies on the check is not silently left without it; pass the value to
+  `save_patch_if`. `save_patch` never returns `Conflict`.
 - Changing the primary key in a Repo hook during an update now returns `ManagedColumn` before
   writing to a row that did not pass the edit checks.
 
@@ -153,6 +189,10 @@ releasing the rows that refer to it. The nested saves of 0.2.0 are removed; see 
   body's `associated`.
 - `MarshalOptions::association`: `patch` converts only the row itself, so a marshal hook never
   sees a row converted for an association.
+- `meta::TableRules`, `TableSpec` and `spec_for`, `Registry::spec_of`, `RepoConfig::table_spec`
+  and `EntityMeta::spec`, also from `prelude`.
+- `RepoHandle::save_if_unmodified`, `RepoConfig::optimistic_lock` and
+  `EntityMeta::optimistic_lock`. Use `save_if` and `save_patch_if`.
 
 Migrating from 0.2.0:
 
@@ -164,7 +204,7 @@ Migrating from 0.2.0:
   orders.save_with(order.into_active_model()).replace(OrdersRepo::ITEMS, rows).save().await?;
 
   // now
-  let mut edit = orders.edit_relations(order.id, Some(order.modified)).await?;
+  let mut edit = orders.edit_relations(order.id).await?;
   let mut items = edit.has_many(OrdersRepo::ITEMS);
   items.delete(dropped_id).await?;
   let ids = items
@@ -198,6 +238,55 @@ Migrating from 0.2.0:
   deletion.belongs_to_many(OrdersRepo::TAGS).detach_all().await?;
   deletion.finish().await?;
   ```
+
+- `TableRules`: move each table's settings into its Repo. To share conventions, write a function
+  and call it first in each `initialize`; settings after it override it. Check that every soft
+  delete and activatable table keeps its flag, or `delete` becomes physical.
+
+  ```rust
+  // 0.2.0
+  let mut registry = Registry::new(AppRules, ENTITY_LABELS, LABELS);
+
+  // now
+  fn timestamps<E: EntityTrait>(t: RepoConfig<'_, E>, created: E::Column, modified: E::Column)
+      -> RepoConfig<'_, E> {
+      t.created_column(created).modified_column(modified)
+  }
+
+  impl Repo for OrdersRepo {
+      type Entity = orders::Entity;
+
+      fn initialize(t: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+          use orders::Column::*;
+          timestamps(t, Created, Modified).soft_delete(IsActive)
+      }
+  }
+
+  let mut registry = Registry::new(ENTITY_LABELS, LABELS);
+  ```
+
+- `save_if_unmodified(am, t)`: `save_if(am, Column::Modified.eq(t))`. Pass the value as read from
+  the database. A version column works the same way; set its next value yourself.
+- The optimistic lock of `patch`: take the value out of the body before `patch` and pass it to
+  `save_patch_if`. 0.2.0 also cut it to microseconds, as the database stores it.
+
+  ```rust
+  // 0.2.0: {"data": {..}, "modified": "2026-12-01T09:00:00.123456Z"}
+  let saved = repo.save_patch(repo.patch(Some(id), &body).await?).await?;
+
+  // now
+  let expected = body
+      .as_object_mut()
+      .and_then(|b| b.remove("modified"))
+      .and_then(|v| v.as_str().and_then(|s| s.parse::<DateTime<Utc>>().ok()));
+  let patch = repo.patch(Some(id), &body).await?;
+  let saved = match expected {
+      Some(t) => repo.save_patch_if(patch, orders::Column::Modified.eq(t)).await?,
+      None => repo.save_patch(patch).await?,
+  };
+  ```
+
+- `optimistic_lock(false)`: remove it; `save_patch` no longer checks.
 
 ## [0.2.0] - 2026-12-13
 

@@ -1,6 +1,7 @@
 //! `Context::begin_with`: the isolation level decides whether an aggregate sees a row another
 //! connection committed after the parents were read. MySQL and PostgreSQL only.
 
+use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
@@ -71,7 +72,7 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::PENDING)
+        e.conventions().association(Self::PENDING)
     }
 }
 
@@ -109,7 +110,8 @@ async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
     r.add(ItemsRepo {
         interrupt,
         log: log.clone(),
-    });
+    })
+    .conventions();
     r.add(OrdersRepo);
     r.verify();
     let ctx = context(

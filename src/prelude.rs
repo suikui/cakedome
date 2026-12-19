@@ -7,7 +7,7 @@ pub use crate::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, Sor
 pub use crate::context::{Context, Transaction};
 pub use crate::key::{Key, RowId};
 pub use crate::marshal::FieldErrors;
-pub use crate::meta::{Lifecycle, TableRules, TableSpec};
+pub use crate::meta::Lifecycle;
 pub use crate::patch::Patching;
 pub use crate::policy::{Action, ColumnAccess, EntityPolicy, Identity, TablePolicy};
 pub use crate::registry::{Registry, RepoConfig};

@@ -1,8 +1,7 @@
 //! The save stages: read the body, convert the input, persist.
 
 use crate::repo::GuardedRepo;
-use chrono::{DateTime, SubsecRound, Utc};
-use sea_orm::{ActiveModelTrait, DbErr};
+use sea_orm::{ActiveModelTrait, Condition};
 use serde_json::{Map, Value as Json};
 
 use super::{Marshaller, Patch, PatchError};
@@ -18,7 +17,6 @@ use crate::repo::RepoEntity;
 use crate::repo::RepoError;
 pub(super) struct SaveBody {
     data: Map<String, Json>,
-    expected: Option<DateTime<Utc>>,
     accepted: Vec<String>,
 }
 
@@ -43,11 +41,15 @@ where
             .get("data")
             .and_then(Json::as_object)
             .ok_or_else(|| PatchError::BadRequest("data is not an object".into()))?;
-        let modified = ctx.registry().spec_of::<E>().modified_column;
-        let expected = match (id, modified) {
-            (Some(_), Some(_)) if meta.optimistic_lock => Some(parse_modified(body, modified)?),
-            _ => None,
-        };
+        // Refused rather than ignored, so a client still sending the expected time does not
+        // silently lose its check.
+        if let Some(key) = meta.modified_column
+            && body.get(key).is_some()
+        {
+            return Err(PatchError::BadRequest(format!(
+                "{key} at the top level is not read; pass the expected value to save_patch_if"
+            )));
+        }
         let mode = if id.is_some() {
             WriteMode::Edit
         } else {
@@ -78,11 +80,7 @@ where
                 })?,
         };
 
-        Ok(SaveBody {
-            data,
-            expected,
-            accepted,
-        })
+        Ok(SaveBody { data, accepted })
     }
 
     pub(super) async fn marshal(
@@ -92,11 +90,7 @@ where
         id: Option<&Key<R>>,
         body: SaveBody,
     ) -> Result<Patch<R>, PatchError> {
-        let SaveBody {
-            data,
-            expected,
-            accepted,
-        } = body;
+        let SaveBody { data, accepted } = body;
         let mode = if id.is_some() {
             WriteMode::Edit
         } else {
@@ -142,7 +136,6 @@ where
         Ok(Patch {
             am,
             id: id.cloned(),
-            expected,
             accepted,
         })
     }
@@ -153,23 +146,20 @@ where
         meta: &EntityMeta,
         options: &FindOptions,
         patch: Patch<R>,
+        condition: Option<Condition>,
     ) -> Result<E::Model, PatchError> {
-        let Patch {
-            am,
-            id,
-            expected,
-            accepted,
-        } = patch;
+        let Patch { am, id, accepted } = patch;
+        let conditional = condition.is_some();
         let tx = ctx.begin_write().await?;
         let written = tx
             .repo::<R>()
             .with_find_options(options.clone())
             .accepting_warnings(accepted)
-            .save_patch_row(am, expected, id.is_none())
+            .save_patch_row(am, condition, id.is_none())
             .await;
         match (tx.finish(written).await, id) {
             (Ok(model), _) => Ok(model),
-            (Err(RepoError::Conflict), Some(id)) => {
+            (Err(RepoError::Conflict), Some(id)) if conditional => {
                 Err(self.conflict(ctx, meta, options, id).await)
             }
             (Err(e), _) => Err(e.into()),
@@ -221,14 +211,4 @@ where
             current: Json::Object(data),
         }
     }
-}
-
-// An Entity without the column gets the Repo's error.
-fn parse_modified(body: &Json, modified_column: Option<&str>) -> Result<DateTime<Utc>, PatchError> {
-    let key = modified_column
-        .ok_or_else(|| DbErr::Custom("the modified column does not exist".to_string()))?;
-    let bad = || PatchError::BadRequest(format!("{key} is required (an RFC 3339 string)"));
-    let s = body.get(key).and_then(Json::as_str).ok_or_else(bad)?;
-    let t = DateTime::parse_from_rfc3339(s).map_err(|_| bad())?;
-    Ok(t.with_timezone(&Utc).trunc_subsecs(6))
 }

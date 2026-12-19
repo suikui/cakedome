@@ -1,5 +1,6 @@
 //! Where `before_find` (adds conditions before reading) applies, and the re-entry error.
 
+use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
@@ -80,7 +81,7 @@ impl EntityPolicy for Looping {}
 fn hiding(db: &DatabaseConnection) -> (Context, Log) {
     let log = Log::default();
     let mut r = registry();
-    r.add(Hiding { log: log.clone() });
+    r.add(Hiding { log: log.clone() }).conventions();
     (context(db, identity(&["entity.customers.*"]), r), log)
 }
 
@@ -147,7 +148,7 @@ async fn options_reach_before_find() {
 async fn reading_the_same_entity_inside_before_find_is_an_error() {
     let db = db().await;
     let mut r = registry();
-    r.add(Looping);
+    r.add(Looping).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
 
     let res = ctx.repo::<Looping>().find().all().await;
@@ -238,7 +239,9 @@ impl Repo for BfOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER).association(Self::ITEMS)
+        e.conventions()
+            .association(Self::CUSTOMER)
+            .association(Self::ITEMS)
     }
 }
 
@@ -301,10 +304,12 @@ fn bf_context(db: &DatabaseConnection) -> (Context, Calls) {
     let mut r = registry();
     r.add(BfCustomers {
         calls: calls.clone(),
-    });
+    })
+    .conventions();
     r.add(BfOrders);
-    r.add(BfItems);
-    r.add(DefaultRepo::<master_tags::Entity>::new());
+    r.add(BfItems).conventions();
+    r.add(DefaultRepo::<master_tags::Entity>::new())
+        .conventions();
     r.verify();
     (context(db, identity(BF_ALL), r), calls)
 }
@@ -394,7 +399,7 @@ async fn before_find_orders_other_than_desc_are_ascending() {
         insert_customer(&db, name, true).await;
     }
     let mut r = registry();
-    r.add(FieldOrdered);
+    r.add(FieldOrdered).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
 
     let rows = ctx.repo::<FieldOrdered>().find().all().await.unwrap();
@@ -550,7 +555,7 @@ async fn the_unique_check_ignores_before_find() {
     let db = db().await;
     insert_tag(&db, "dup_hidden", true).await;
     let mut r = registry();
-    r.add(BfTags);
+    r.add(BfTags).conventions();
     let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
 
     let saved = ctx
@@ -592,7 +597,9 @@ impl Repo for OptOrders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS).association(Self::TAGS)
+        e.conventions()
+            .association(Self::ITEMS)
+            .association(Self::TAGS)
     }
 
     async fn before_find(
@@ -639,9 +646,9 @@ impl EntityPolicy for OptItems {}
 fn opt_context(db: &DatabaseConnection) -> Context {
     let mut r = registry();
     r.add(OptOrders);
-    r.add(OptItems);
-    r.add(crate::relation_edit::OrderTags);
-    r.add(OptTags::new());
+    r.add(OptItems).conventions();
+    r.add(crate::relation_edit::OrderTags).conventions();
+    r.add(OptTags::new()).conventions();
     r.verify();
     context(
         db,
@@ -698,7 +705,7 @@ async fn save_patch_reads_the_row_with_the_handle_options() {
     let c = insert_customer(&db, "c", true).await;
     let o = bf_order(&db, c.id, "mine").await;
     let ctx = opt_context(&db);
-    let body = json!({"data": {"title": "x"}, "modified": o.modified.to_rfc3339()});
+    let body = json!({"data": {"title": "x"}});
     let other = ctx.repo::<OptOrders>().option(OnlyTitle("other"));
     let mine = ctx.repo::<OptOrders>().option(OnlyTitle("mine"));
 
@@ -787,7 +794,7 @@ async fn association_operations_read_the_parent_with_the_handle_options() {
             .belongs_to_many(OptOrders::TAGS, o.id)
             .sync(vec![tag.id])
             .await,
-        other.edit_relations(o.id, None).await.map(|_| ()),
+        other.edit_relations(o.id).await.map(|_| ()),
     ];
     let untouched = (
         active_item_names(&db, o.id).await,
@@ -824,7 +831,7 @@ async fn an_edit_can_change_the_filtered_title_and_then_add_an_item() {
     let ctx = opt_context(&db);
     let repo = ctx.repo::<OptOrders>().option(OnlyTitle("mine"));
 
-    let mut edit = repo.edit_relations(o.id, None).await.unwrap();
+    let mut edit = repo.edit_relations(o.id).await.unwrap();
     edit.update(orders::ActiveModel {
         title: Set("renamed".to_string()),
         ..Default::default()

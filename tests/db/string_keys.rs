@@ -1,6 +1,7 @@
 //! String primary and association keys. A row belongs to a key only when the two are equal in Rust,
 //! so `Registry::verify_keys` refuses a DB whose key columns compare or store strings another way.
 
+use crate::common::Conventions;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -213,7 +214,9 @@ impl Repo for Regions {
     type Entity = regions::Entity;
 
     fn initialize(e: RepoConfig<'_, regions::Entity>) -> RepoConfig<'_, regions::Entity> {
-        e.association(Self::SHOPS).association(Self::LANGUAGES)
+        e.conventions()
+            .association(Self::SHOPS)
+            .association(Self::LANGUAGES)
     }
 
     async fn after_save_commit(
@@ -245,7 +248,8 @@ impl Repo for Shops {
     type Entity = shops::Entity;
 
     fn initialize(e: RepoConfig<'_, shops::Entity>) -> RepoConfig<'_, shops::Entity> {
-        e.association(Self::REGION)
+        e.conventions()
+            .association(Self::REGION)
             .association(Self::LANGUAGE)
             .association(Self::SEALS)
     }
@@ -339,12 +343,12 @@ async fn string_key_db() -> TestDb {
 
 fn string_registry(log: &Log) -> Registry {
     let mut r = registry();
-    r.add(Languages::new());
-    r.add(Links::new());
-    r.add(Seals);
+    r.add(Languages::new()).conventions();
+    r.add(Links::new()).conventions();
+    r.add(Seals).conventions();
     r.add(Shops);
     r.add(Regions { log: log.clone() });
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r.verify();
     r
 }
@@ -1053,7 +1057,7 @@ async fn generated_string_keys_are_checked_before_the_insert() {
     let db = string_key_db().await;
     for (key, code) in [("", "required"), ("1234567890 ", "max_length")] {
         let mut r = registry();
-        r.add(NumberedRegions(key));
+        r.add(NumberedRegions(key)).conventions();
         r.verify();
         let ctx = verified(&db, r).await;
         let row = regions::ActiveModel {
@@ -1072,7 +1076,7 @@ async fn generated_string_keys_are_checked_before_the_insert() {
 async fn a_repo_that_assigns_its_keys_can_refuse_them_from_the_body() {
     let db = string_key_db().await;
     let mut r = registry();
-    r.add(NumberedRegions("R-1"));
+    r.add(NumberedRegions("R-1")).conventions();
     r.verify();
     let ctx = verified(&db, r).await;
     let repo = ctx.repo::<NumberedRegions>();
@@ -1212,10 +1216,7 @@ async fn an_unverified_connection_refuses_every_read_and_write() {
             .sync(vec![])
             .await,
     ));
-    results.push((
-        "edit_relations",
-        repo.edit_relations(id(), None).await.map(drop),
-    ));
+    results.push(("edit_relations", repo.edit_relations(id()).await.map(drop)));
     results.push(("begin_delete", repo.begin_delete(id()).await.map(drop)));
     results.push((
         "an integer key of the same registry",
@@ -1279,7 +1280,7 @@ async fn a_registry_without_string_keys_is_verified_without_a_query() {
     let seen = queries.clone();
     db.set_metric_callback(move |info| seen.push(info.statement.sql.clone()));
     let mut r = registry();
-    r.add(Customers::new());
+    r.add(Customers::new()).conventions();
     r.verify();
 
     let connection: Connection = r.verify_keys(&db).await.unwrap();
@@ -1462,7 +1463,7 @@ async fn a_table_in_another_schema_is_checked_there() {
 
     type Qualified = DefaultRepo<qualified::Entity>;
     let mut r = registry();
-    r.add(Qualified::new());
+    r.add(Qualified::new()).conventions();
     r.verify();
     let ctx = verified(&db, r).await;
     let row = qualified::ActiveModel {
@@ -1486,7 +1487,7 @@ async fn a_table_in_another_schema_is_checked_there() {
         .await
         .unwrap();
         let mut r = registry();
-        r.add(Qualified::new());
+        r.add(Qualified::new()).conventions();
         r.verify();
         let Err(VerifyKeysError::Columns(problems)) = r.verify_keys(&db).await else {
             panic!("expected the unique index in the attached database to be refused");

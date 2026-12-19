@@ -5,13 +5,13 @@ use crate::repo::GuardedRepo;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, Value,
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Value,
 };
 
 use super::util::{ColumnOf, primary_column, row_id_of, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
-use crate::meta::{active_column, active_filter};
+use crate::meta::{active_filter, soft_delete_column};
 use crate::policy::{Action, resolve};
 use crate::repo::{RepoError, shared_lock};
 
@@ -52,7 +52,7 @@ pub(crate) async fn selectable_by<R: GuardedRepo, K: RowKey>(
     if let Some(extra) = extra {
         find = find.filter(extra);
     }
-    if let Some(active) = active_filter::<R::Entity>(&ctx.registry().spec_of::<R::Entity>()) {
+    if let Some(active) = active_filter::<R::Entity>(ctx.registry().registered_meta::<R>()?) {
         find = find.filter(active);
     }
     Ok(!find.all().await?.is_empty())
@@ -116,7 +116,7 @@ pub(super) async fn restrict<R: GuardedRepo>(
     physical: bool,
 ) -> Result<(), RepoError> {
     let mut query = R::Entity::find().filter(fk.eq(Value::from(parent)));
-    if !physical && let Some(alive) = not_soft_deleted::<R::Entity>(ctx)? {
+    if !physical && let Some(alive) = not_soft_deleted::<R>(ctx)? {
         query = query.filter(alive);
     }
     if query
@@ -130,13 +130,9 @@ pub(super) async fn restrict<R: GuardedRepo>(
     Ok(())
 }
 
-fn not_soft_deleted<E: sea_orm::EntityTrait>(
+fn not_soft_deleted<R: GuardedRepo>(
     ctx: &Context,
-) -> Result<Option<sea_orm::sea_query::SimpleExpr>, DbErr> {
-    let spec = ctx.registry().spec_of::<E>();
-    let active = active_column::<E>(&spec)?;
-    if spec.lifecycle != crate::meta::Lifecycle::SoftDelete {
-        return Ok(None);
-    }
-    Ok(active.map(|c| c.eq(true)))
+) -> Result<Option<sea_orm::sea_query::SimpleExpr>, RepoError> {
+    let meta = ctx.registry().registered_meta::<R>()?;
+    Ok(soft_delete_column::<R::Entity>(meta)?.map(|c| c.eq(true)))
 }

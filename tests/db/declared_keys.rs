@@ -1,6 +1,7 @@
 //! A contained association takes its keys from the registered declaration, also when the caller
 //! passes another declaration of the same name and type (whose keys are not part of the type).
 
+use crate::common::Conventions;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::policy::{EntityPolicy, TablePolicy};
 use cakedome::registry::{Registry, RepoConfig};
@@ -35,7 +36,7 @@ impl Repo for ItemsRepo {
     type Entity = order_items::Entity;
 
     fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
-        e.association(Self::ORDER)
+        e.conventions().association(Self::ORDER)
     }
 }
 
@@ -72,7 +73,8 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions()
+            .association(Self::ITEMS)
             .association(Self::ITEM)
             .association(Self::TAGS)
     }
@@ -132,8 +134,8 @@ async fn setup(db: &DatabaseConnection) -> cakedome::Context {
         .unwrap();
     }
     let mut r: Registry = registry();
-    r.add(Tags::new());
-    r.add(Links::new());
+    r.add(Tags::new()).conventions();
+    r.add(Links::new()).conventions();
     r.add(ItemsRepo);
     r.add(OrdersRepo);
     r.verify();

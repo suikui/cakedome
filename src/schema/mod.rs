@@ -320,6 +320,6 @@ pub(crate) async fn build_schema<R: GuardedRepo>(
         },
         fields,
         relations: schemas,
-        permissions: permissions_of(ctx, &*ops_of::<R>(), &meta.spec).await?,
+        permissions: permissions_of(ctx, &*ops_of::<R>(), meta.lifecycle).await?,
     })
 }

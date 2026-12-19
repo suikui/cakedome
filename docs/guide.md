@@ -16,7 +16,7 @@ Each entity is an ordinary SeaORM entity (`DeriveEntityModel`, with an empty `Re
 Associations are declared on the Repos instead.
 
 1. [Setup](#1-setup)
-2. [Table rules](#2-table-rules)
+2. [Table settings](#2-table-settings)
 3. [Repos](#3-repos)
 4. [Policies](#4-policies)
 5. [Registry and Context](#5-registry-and-context)
@@ -45,47 +45,40 @@ use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 ```
 
-## 2. Table rules
+## 2. Table settings
 
-cakedome knows no naming conventions. One `TableRules` implementation turns each table's name and
-columns into a `TableSpec`:
+cakedome guesses nothing from table or column names. Each Repo names its managed columns in
+`Repo::initialize`, or on the `RepoConfig` that `Registry::add` returns. A table without settings
+has no managed column, and `delete` removes its rows.
 
-| `TableSpec` field | Meaning |
+| Setting | Meaning |
 |---|---|
-| `lifecycle` | `SoftDelete` (delete sets the active flag to false), `Activatable` (rows are deactivated, never deleted) or `HardDelete` |
-| `active_column` | The active flag; required unless `HardDelete` |
-| `created_column`, `modified_column` | Timestamps cakedome sets; `modified` is also used by optimistic locking |
-| `order_column` | An `i32` column that keeps the order of children and join rows, written by `reorder` |
-| `defaults` | Defaults for omitted columns on an add |
-| `uniques` | Column groups checked for uniqueness before saving |
-| `warn_duplicates` | Column groups that raise a Warning when duplicated |
+| `soft_delete(column)` | `delete` sets the Boolean flag to false; reads see only rows where it is true |
+| `activatable(column)` | Rows are deactivated with the flag, never deleted; inactive rows are still read |
+| `hard_delete()` | `delete` removes the row (the default) |
+| `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update |
+| `order_column(column)` | An `i32` column that keeps the order of children and join rows, written by `reorder` |
+
+The last of `soft_delete`, `activatable` and `hard_delete` wins, and so does the last setting of
+each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
+a column does not fit its role: the flag must be Boolean, the time columns DateTime and the order
+column `Integer`.
+
+Share your conventions with a function that each Repo calls first, so that the Repo's own
+settings come after it:
 
 ```rust
-struct AppRules;
-
-impl TableRules for AppRules {
-    fn spec(&self, table: &str, columns: &[&'static str]) -> Result<TableSpec, String> {
-        let has = |name: &str| columns.iter().find(|c| **c == name).copied();
-        let active_column = has("is_active");
-        let lifecycle = match active_column {
-            None => Lifecycle::HardDelete,
-            Some(_) if table.starts_with("master_") => Lifecycle::Activatable,
-            Some(_) => Lifecycle::SoftDelete,
-        };
-        Ok(TableSpec {
-            lifecycle,
-            active_column,
-            created_column: has("created"),
-            modified_column: has("modified"),
-            order_column: has("seq"),
-            ..TableSpec::plain()
-        })
-    }
+fn tracked<E: EntityTrait>(
+    e: RepoConfig<'_, E>,
+    flag: E::Column,
+    created: E::Column,
+    modified: E::Column,
+) -> RepoConfig<'_, E> {
+    e.soft_delete(flag)
+        .created_column(created)
+        .modified_column(modified)
 }
 ```
-
-Return `Err` to stop at startup when a table breaks your conventions. A single table can override
-the result with `RepoConfig::table_spec`.
 
 The order column can have any name (`seq` is only this example's convention). A join table without
 one keeps no order, and its links are read in key order.
@@ -119,7 +112,9 @@ impl Repo for OrdersRepo {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.label("Order")
+        use orders::Column::{Created, IsActive, Modified};
+        tracked(e, IsActive, Created, Modified)
+            .label("Order")
             .field(orders::Column::Title, |f| f.label("Title"))
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -200,8 +195,6 @@ Other settings in `initialize`:
 | `unique([columns])`, `warn_duplicate([columns])` | Unique checks and duplicate Warnings |
 | `default_contain([names])` | Associations loaded by `get_detail` and `contain_default` |
 | `display_field(column)` | The column used as a row's label |
-| `optimistic_lock(false)` | Do not check `modified` on saves from request data |
-| `table_spec(\|spec\| ..)` | Override the table rules for this entity |
 | `skip_observer(name)` | Skip an observer for this entity |
 | `extension(value)` | Attach your own value, read with `Registry::extension` |
 
@@ -214,9 +207,10 @@ impl Repo for NotesRepo {
     fn initialize(
         e: RepoConfig<'_, customer_notes::Entity>,
     ) -> RepoConfig<'_, customer_notes::Entity> {
-        e.default(customer_notes::Column::Body, json!("(empty)"))
+        e.created_column(customer_notes::Column::Created)
+            .modified_column(customer_notes::Column::Modified)
+            .default(customer_notes::Column::Body, json!("(empty)"))
             .default_from(customer_notes::Column::CustomerId, CurrentUserId)
-            .optimistic_lock(false)
     }
 }
 
@@ -278,11 +272,26 @@ Identities: implement `Identity` on your user type (`user_id`, `has_permission`)
 Build the registry once at startup:
 
 ```rust
-let mut registry = Registry::new(AppRules, &[("orders", "Order")], &[("title", "Title")]);
-registry.add(CustomersRepo::new());
-registry.add(OrderItemsRepo::new());
-registry.add(OrderTagsRepo);
-registry.add(TagsRepo::new());
+let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
+tracked(
+    registry.add(CustomersRepo::new()),
+    customers::Column::IsActive,
+    customers::Column::Created,
+    customers::Column::Modified,
+);
+tracked(
+    registry.add(OrderItemsRepo::new()),
+    order_items::Column::IsActive,
+    order_items::Column::Created,
+    order_items::Column::Modified,
+)
+.order_column(order_items::Column::Seq);
+registry
+    .add(OrderTagsRepo)
+    .order_column(setting_order_tags::Column::Seq);
+registry
+    .add(TagsRepo::new())
+    .activatable(master_tags::Column::IsActive);
 registry.add(OrdersRepo);
 registry.add(NotesRepo);
 registry.observe(AuditLog);
@@ -379,7 +388,9 @@ let item = order_items::ActiveModel {
     seq: Set(1),
     ..Default::default()
 };
-let mut edit = orders.edit_relations(order.id, Some(order.modified)).await?;
+let mut edit = orders
+    .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
+    .await?;
 let ids = edit
     .has_many(OrdersRepo::ITEMS)
     .append(vec![Child::Insert(item)])
@@ -414,15 +425,16 @@ tags.attach(vec![tag.id]).await?;
   (`Forbidden` otherwise). `reorder` takes every id exactly once (`duplicate`, `not_found`,
   `incomplete`) and numbers the order column from 1.
 - A handle such as `orders.has_many(..)` runs each operation in its own transaction;
-  `.if_unmodified(modified)` adds the optimistic lock.
-- `edit_relations(id, Some(modified))` locks the parent and checks `modified` once (`Conflict`).
+  `.only_if(condition)` checks the parent first, like `edit_relations_if`.
+- `edit_relations(id)` locks the parent. `edit_relations_if(id, condition)` also checks a
+  condition on it once, after the permission checks (`Conflict` if it is false).
   `edit.update(changes)` changes the parent's own columns. `finish` advances the parent's
   `modified` once when only children or links changed, and commits. If an operation failed,
   `finish` rolls the whole edit back, and so does dropping the edit without `finish`.
 - `insert_relations(am)` inserts a new parent and returns an edit that adds its first children and
   links without Edit on the new row.
 
-Transactions and optimistic locking:
+Transactions and conditional saves:
 
 ```rust
 let tx = ctx.begin().await?;
@@ -430,10 +442,20 @@ let current = tx.repo::<OrdersRepo>().get(order.id).await?;
 let mut am = current.clone().into_active_model();
 am.title = Set("Second".into());
 tx.repo::<OrdersRepo>()
-    .save_if_unmodified(am, current.modified)
+    .save_if(am, orders::Column::Modified.eq(current.modified))
     .await?; // Conflict if someone saved in between
 tx.commit().await?;
 ```
+
+`save_if(am, condition)` updates a row only while the condition holds on it. It locks the row,
+runs the usual permission and scope checks, then checks the condition in the same transaction. A
+false condition is `Conflict`: nothing changes and no hook or observer runs. The condition can be
+a version column (`Column::Version.eq(read)`, with the next version set in `am`), the `modified`
+value read from the database, a business rule such as `Column::Status.eq("draft")`, or several of
+them with `Condition::all()`. `save` and `update` check no condition.
+
+For checks of your own, `find().lock_exclusive()` reads rows with `SELECT … FOR UPDATE` until the
+transaction ends (SQLite has no row lock).
 
 Dropping a `Transaction` without `commit` rolls back. Nested `begin` uses a savepoint.
 
@@ -504,10 +526,7 @@ changes to the children are rolled back too. The tags themselves are kept.
 saves it in one transaction:
 
 ```rust
-let body = json!({
-    "data": {"title": "Third"},
-    "modified": current_modified.to_rfc3339(),
-});
+let body = json!({"data": {"title": "Third"}});
 let patch = orders.patch(Some(order.id), &body).await?;
 let saved = orders.save_patch(patch).await?;
 ```
@@ -515,14 +534,27 @@ let saved = orders.save_patch(patch).await?;
 | Key | Meaning |
 |---|---|
 | `data` | Column values of the one row |
-| `modified` | The `modified` value read before editing; required on updates while the optimistic lock is on |
 | `acceptWarnings` | Warning keys the user has accepted |
+
+To save only if the row is unchanged, pass a condition to `save_patch_if`. It is checked like
+`save_if`, and a false one returns `Conflict { current }` with the current row:
+
+```rust
+let patch = orders.patch(Some(order.id), &body).await?;
+let saved = orders
+    .save_patch_if(patch, orders::Column::Modified.eq(read_at))
+    .await?;
+```
+
+`patch` does not read a `modified` key at the top level of the body: a body with one is a
+`BadRequest`, so a client that still sends it does not silently lose its check. Take the value out
+of the body and pass it as the condition.
 
 `patch` converts one row. An association name in `data` is an `unknown` field error, and a body
 with `associated` is a `BadRequest`. Save the associations with the operations of
 [section 7](#7-writing), after the row or in the same `edit_relations`.
 
-On updates, `save_patch` checks the optimistic lock and permissions, then drops input
+On updates, `save_patch` checks permissions (and `save_patch_if` its condition), then drops input
 values equal to the current row before running the rules. If the form sends only unchanged
 values, the rules still run, but there is no UPDATE, change to `modified`, or observer
 notification. In code, `save` honors an explicit `Set` even when the value is unchanged.
@@ -535,8 +567,8 @@ notification. In code, `save` honors an explicit `Set` even when the value is un
 **When to reload the parent.** The row returned by `save_patch`, `edit.update` or `finish` is not
 read again after every hook has run. For example, if an item's `after_save` updates the order
 total in a separate write after `edit.update`, the order returned by `finish` can still carry the
-old total and `modified`. Using that timestamp for the next edit can cause a conflict even without
-another user editing the order.
+old total and `modified`. Using that timestamp as the condition of the next edit can cause a
+conflict even without another user editing the order.
 
 If the application needs the latest values, reload the order after saving with
 `let current = orders.get(saved.id).await?;`. This read uses the usual view permissions and

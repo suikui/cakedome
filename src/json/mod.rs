@@ -198,7 +198,7 @@ where
     ) -> Map<String, Json> {
         let id = row_key::<R>(model);
         to_json::<E>(&meta.fields, model, |f| {
-            if f.primary_key || meta.spec.modified_column == Some(f.name) {
+            if f.primary_key || meta.modified_column == Some(f.name) {
                 return true;
             }
             column_named::<E>(f.name).is_some()
@@ -207,10 +207,6 @@ where
                     .as_ref()
                     .is_some_and(|id| readability.row_readable(f.name, id))
         })
-    }
-
-    fn active_filter(ctx: &Context) -> Option<sea_orm::sea_query::SimpleExpr> {
-        meta::active_filter::<E>(&ctx.registry().spec_of::<E>())
     }
 
     fn flatten<'v>(
@@ -496,10 +492,10 @@ where
             .find()
             .for_association()
             .filter(col.eq(sql_value));
-        if let Some(active) = Self::active_filter(ctx) {
+        if let Some(active) = meta::active_filter::<E>(meta) {
             find = find.filter(active);
         }
-        for (column, order) in default_order::<E>(&meta.spec) {
+        for (column, order) in default_order::<E>(meta) {
             find = find.order_by(column, order);
         }
         let rows = find.limit(1).all().await?;

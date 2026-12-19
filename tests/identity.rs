@@ -84,7 +84,7 @@ fn context(identity: impl Identity) -> Context {
         identity,
         DatabaseConnection::default(),
         AuthzMark::default(),
-        Arc::new(Registry::new(common::TestRules, &[], &[])),
+        Arc::new(Registry::new(&[], &[])),
     )
 }
 
@@ -149,7 +149,7 @@ fn context_is_built_from_a_shared_identity() {
         shared.clone(),
         DatabaseConnection::default(),
         AuthzMark::default(),
-        Arc::new(Registry::new(common::TestRules, &[], &[])),
+        Arc::new(Registry::new(&[], &[])),
     );
     assert!(std::ptr::addr_eq(ctx.identity(), &*shared), "not cloned");
     assert!(ctx.identity_as::<AppUser>().is_some());
@@ -159,7 +159,7 @@ fn context_is_built_from_a_shared_identity() {
         anonymous,
         DatabaseConnection::default(),
         AuthzMark::default(),
-        Arc::new(Registry::new(common::TestRules, &[], &[])),
+        Arc::new(Registry::new(&[], &[])),
     );
     assert!(ctx.identity_as::<AppUser>().is_none());
     assert!(!ctx.identity().is_authenticated());

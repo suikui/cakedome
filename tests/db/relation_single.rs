@@ -1,6 +1,7 @@
 //! hasOne and belongsTo operations: the one current row of a hasOne, and the row a belongsTo
 //! points at.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, FinderFuture, HasOneOf, LoadQuery};
 use cakedome::marshal::FieldErrors;
@@ -82,7 +83,9 @@ impl Repo for Customers {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::BILLING).association(Self::NOTE)
+        e.conventions()
+            .association(Self::BILLING)
+            .association(Self::NOTE)
     }
 }
 
@@ -102,8 +105,8 @@ fn single_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log) 
     let changes = Log::default();
     let mut r = registry();
     r.add(Customers);
-    r.add(Billings);
-    r.add(Notes::new());
+    r.add(Billings).conventions();
+    r.add(Notes::new()).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
     (context(db, identity(patterns), r), changes)
@@ -531,7 +534,7 @@ impl Repo for Orders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::CUSTOMER)
+        e.conventions().association(Self::CUSTOMER)
     }
 }
 
@@ -552,7 +555,7 @@ impl Repo for OwnedNotes {
     fn initialize(
         e: RepoConfig<'_, customer_notes::Entity>,
     ) -> RepoConfig<'_, customer_notes::Entity> {
-        e.association(Self::OWNER)
+        e.conventions().association(Self::OWNER)
     }
 }
 
@@ -564,7 +567,7 @@ fn belongs_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log)
     let mut r = registry();
     r.add(Orders);
     r.add(OwnedNotes);
-    r.add(People);
+    r.add(People).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
     (context(db, identity(patterns), r), changes)
@@ -580,7 +583,7 @@ async fn select_points_the_parent_at_a_chosen_row() {
     let orders_repo = ctx.repo::<Orders>();
 
     let mut edit = orders_repo
-        .edit_relations(order.id, Some(order.modified))
+        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
         .await
         .unwrap();
     let chosen = edit

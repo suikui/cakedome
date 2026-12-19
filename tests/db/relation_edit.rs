@@ -1,6 +1,7 @@
 //! Explicit association operations on one parent: `edit_relations`, `insert_relations`, the
 //! single-operation handles, hasMany `insert` / `append` and many-to-many `attach`.
 
+use crate::common::Conventions;
 use std::time::Duration;
 
 use cakedome::Context;
@@ -52,7 +53,8 @@ impl Repo for Orders {
     type Entity = orders::Entity;
 
     fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions()
+            .association(Self::ITEMS)
             .association(Self::TAGS)
             .association(Self::PENDING)
     }
@@ -183,7 +185,7 @@ impl Repo for Tags {
     type Entity = master_tags::Entity;
 
     fn initialize(e: RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity> {
-        e.association(Self::ITEMS)
+        e.conventions().association(Self::ITEMS)
     }
 }
 
@@ -203,7 +205,7 @@ impl Repo for Customers {
     type Entity = customers::Entity;
 
     fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
-        e.association(Self::NOTES)
+        e.conventions().association(Self::NOTES)
     }
 }
 
@@ -245,11 +247,11 @@ fn edit_registry() -> (Registry, Logs) {
     let changes = Log::default();
     let mut r = registry();
     r.add(Orders { log: hooks.clone() });
-    r.add(Items { log: hooks.clone() });
-    r.add(OrderTags);
+    r.add(Items { log: hooks.clone() }).conventions();
+    r.add(OrderTags).conventions();
     r.add(Tags);
     r.add(Customers);
-    r.add(Notes::new());
+    r.add(Notes::new()).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
     (r, Logs { hooks, changes })
@@ -421,7 +423,7 @@ async fn an_edit_adds_children_and_links_then_touches_the_parent_once() {
 
     let mut edit = ctx
         .repo::<Orders>()
-        .edit_relations(order.id, Some(order.modified))
+        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
         .await
         .unwrap();
     let ids = edit
@@ -483,7 +485,7 @@ async fn an_edit_without_changes_writes_nothing() {
 
     let mut edit = ctx
         .repo::<Orders>()
-        .edit_relations(order.id, Some(order.modified))
+        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
         .await
         .unwrap();
     let ids = edit
@@ -526,7 +528,7 @@ async fn updating_the_parent_in_the_edit_replaces_the_touch() {
 
     let mut edit = ctx
         .repo::<Orders>()
-        .edit_relations(order.id, Some(order.modified))
+        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
         .await
         .unwrap();
     edit.has_many(Orders::ITEMS)
@@ -569,18 +571,20 @@ async fn a_stale_modified_is_a_conflict_even_without_changes() {
     let orders = ctx.repo::<Orders>();
 
     assert!(matches!(
-        orders.edit_relations(order.id, Some(stale)).await,
+        orders
+            .edit_relations_if(order.id, orders::Column::Modified.eq(stale))
+            .await,
         Err(RepoError::Conflict)
     ));
     let single = orders
         .has_many(Orders::ITEMS, order.id)
-        .if_unmodified(stale)
+        .only_if(orders::Column::Modified.eq(stale))
         .append(vec![Child::Insert(item("a"))])
         .await;
     assert!(matches!(single, Err(RepoError::Conflict)), "{single:?}");
     let attached = orders
         .belongs_to_many(Orders::TAGS, order.id)
-        .if_unmodified(stale)
+        .only_if(orders::Column::Modified.eq(stale))
         .attach(Vec::new())
         .await;
     assert!(matches!(attached, Err(RepoError::Conflict)), "{attached:?}");
@@ -591,7 +595,7 @@ async fn a_stale_modified_is_a_conflict_even_without_changes() {
 }
 
 #[tokio::test]
-async fn optimistic_locking_needs_a_modified_column_and_no_column_means_no_touch() {
+async fn an_edit_of_a_parent_without_a_modified_column_does_not_touch_it() {
     let mut db = db().await;
     let tag = insert_tag(&db, "t1", true).await;
     let order = insert_order(&db, "注文").await;
@@ -599,11 +603,7 @@ async fn optimistic_locking_needs_a_modified_column_and_no_column_means_no_touch
     let (ctx, _logs) = edit_context(&db, ALL);
     let tags = ctx.repo::<Tags>();
 
-    let locked = tags.edit_relations(tag.id, Some(past())).await;
-    assert!(matches!(locked, Err(RepoError::Db(_))), "{locked:?}");
-    assert!(writes(&sql.take()).is_empty());
-
-    let mut edit = tags.edit_relations(tag.id, None).await.unwrap();
+    let mut edit = tags.edit_relations(tag.id).await.unwrap();
     let mut am = item("a");
     am.order_id = Set(order.id);
     edit.has_many(Tags::ITEMS)
@@ -631,7 +631,7 @@ async fn editing_needs_edit_on_the_parent_and_its_can_edit() {
         .collect();
     let (ctx, _) = edit_context(&db, &view_only);
     assert!(matches!(
-        ctx.repo::<Orders>().edit_relations(order.id, None).await,
+        ctx.repo::<Orders>().edit_relations(order.id).await,
         Err(RepoError::Forbidden)
     ));
     let single = ctx
@@ -643,7 +643,7 @@ async fn editing_needs_edit_on_the_parent_and_its_can_edit() {
 
     let (ctx, _) = edit_context(&db, ALL);
     assert!(matches!(
-        ctx.repo::<Orders>().edit_relations(locked.id, None).await,
+        ctx.repo::<Orders>().edit_relations(locked.id).await,
         Err(RepoError::Forbidden)
     ));
     assert!(items_of(&db, order.id).await.is_empty());
@@ -659,7 +659,7 @@ async fn a_missing_or_deleted_parent_is_not_found() {
 
     for id in [order.id, order.id + 100] {
         assert!(matches!(
-            ctx.repo::<Orders>().edit_relations(id, None).await,
+            ctx.repo::<Orders>().edit_relations(id).await,
             Err(RepoError::NotFound)
         ));
     }
@@ -677,11 +677,7 @@ async fn children_are_checked_through_their_own_repo() {
         .collect();
     let (ctx, logs) = edit_context(&db, &no_item_add);
 
-    let mut edit = ctx
-        .repo::<Orders>()
-        .edit_relations(order.id, None)
-        .await
-        .unwrap();
+    let mut edit = ctx.repo::<Orders>().edit_relations(order.id).await.unwrap();
     let added = edit
         .has_many(Orders::ITEMS)
         .append(vec![Child::Insert(item("a"))])
@@ -1058,7 +1054,7 @@ async fn after_finish_a_new_parent_needs_edit_like_any_other() {
         .unwrap();
     let saved = edit.finish().await.unwrap();
     assert!(matches!(
-        tx.repo::<Orders>().edit_relations(saved.id, None).await,
+        tx.repo::<Orders>().edit_relations(saved.id).await,
         Err(RepoError::Forbidden)
     ));
     let single = tx
@@ -1082,7 +1078,7 @@ async fn a_failed_operation_rolls_back_the_whole_edit() {
 
     let mut edit = ctx
         .repo::<Orders>()
-        .edit_relations(order.id, Some(order.modified))
+        .edit_relations_if(order.id, orders::Column::Modified.eq(order.modified))
         .await
         .unwrap();
     let res = edit
@@ -1115,11 +1111,7 @@ async fn dropping_an_edit_rolls_it_back() {
     let order = insert_order(&db, "注文").await;
     let (ctx, logs) = edit_context(&db, ALL);
 
-    let mut edit = ctx
-        .repo::<Orders>()
-        .edit_relations(order.id, None)
-        .await
-        .unwrap();
+    let mut edit = ctx.repo::<Orders>().edit_relations(order.id).await.unwrap();
     edit.has_many(Orders::ITEMS)
         .insert(item("a"))
         .await
@@ -1143,11 +1135,7 @@ async fn an_edit_inside_a_transaction_is_a_savepoint() {
     let (ctx, logs) = edit_context(&db, ALL);
 
     let tx = ctx.begin().await.unwrap();
-    let mut failed = tx
-        .repo::<Orders>()
-        .edit_relations(order.id, None)
-        .await
-        .unwrap();
+    let mut failed = tx.repo::<Orders>().edit_relations(order.id).await.unwrap();
     failed
         .has_many(Orders::ITEMS)
         .insert(item("dropped"))
@@ -1157,11 +1145,7 @@ async fn an_edit_inside_a_transaction_is_a_savepoint() {
     assert_eq!(codes(res), [("name".to_string(), "ng")]);
     assert!(is_finish_error(&failed.finish().await));
 
-    let mut kept = tx
-        .repo::<Orders>()
-        .edit_relations(order.id, None)
-        .await
-        .unwrap();
+    let mut kept = tx.repo::<Orders>().edit_relations(order.id).await.unwrap();
     kept.has_many(Orders::ITEMS)
         .insert(item("kept"))
         .await
@@ -1192,11 +1176,7 @@ async fn an_outer_rollback_undoes_a_finished_edit() {
     let (ctx, logs) = edit_context(&db, ALL);
 
     let tx = ctx.begin().await.unwrap();
-    let mut edit = tx
-        .repo::<Orders>()
-        .edit_relations(order.id, None)
-        .await
-        .unwrap();
+    let mut edit = tx.repo::<Orders>().edit_relations(order.id).await.unwrap();
     edit.has_many(Orders::ITEMS)
         .insert(item("a"))
         .await
@@ -1221,11 +1201,7 @@ async fn hooks_and_the_edit_context_read_without_waiting_for_the_edit() {
     let (ctx, logs) = edit_context(&db, ALL);
 
     let run = async {
-        let mut edit = ctx
-            .repo::<Orders>()
-            .edit_relations(order.id, None)
-            .await
-            .unwrap();
+        let mut edit = ctx.repo::<Orders>().edit_relations(order.id).await.unwrap();
         // Items' before_save reads the order through the hook's Context.
         edit.has_many(Orders::ITEMS)
             .insert(item("a"))
@@ -1257,7 +1233,7 @@ async fn a_single_operation_runs_in_its_own_edit() {
     assert!(touched.modified > order.modified);
     let ids = orders
         .has_many(Orders::ITEMS, order.id)
-        .if_unmodified(touched.modified)
+        .only_if(orders::Column::Modified.eq(touched.modified))
         .append(vec![Child::Update(first.id, rename("a2"))])
         .await
         .unwrap();

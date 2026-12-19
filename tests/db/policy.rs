@@ -1,5 +1,6 @@
 //! Per-row Policy (`EntityPolicy`) and `unchecked()`, which skips it.
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{Action, ColumnAccess, EntityPolicy, TablePolicy};
@@ -53,7 +54,7 @@ async fn can_edit_decides_per_row() {
     let locked = insert_customer(&db, "a_locked", true).await;
     let open = insert_customer(&db, "a_open", true).await;
     let mut r = registry();
-    r.add(Guarded);
+    r.add(Guarded).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
 
@@ -70,7 +71,7 @@ async fn can_edit_is_checked_even_if_nothing_changes() {
     let db = db().await;
     let locked = insert_customer(&db, "a_locked", true).await;
     let mut r = registry();
-    r.add(Guarded);
+    r.add(Guarded).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
 
     let res = ctx
@@ -89,10 +90,10 @@ async fn unchanged_patch_still_checks_row_and_column_permissions() {
     let db = db().await;
     let c = insert_customer(&db, "a_locked", true).await;
     let mut r = registry();
-    r.add(Guarded);
+    r.add(Guarded).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
-    let body = json!({"data": {"name": c.name}, "modified": c.modified.to_rfc3339()});
+    let body = json!({"data": {"name": c.name}});
     let patch = repo.patch(Some(c.id), &body).await.unwrap();
     let result = repo.save_patch(patch).await;
     assert!(
@@ -101,10 +102,10 @@ async fn unchanged_patch_still_checks_row_and_column_permissions() {
     );
 
     let mut r = registry();
-    r.add(Columned);
+    r.add(Columned).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Columned>();
-    let body = json!({"data": {}, "modified": c.modified.to_rfc3339()});
+    let body = json!({"data": {}});
     let mut patch = repo.patch(Some(c.id), &body).await.unwrap();
     patch.am.name = Set(c.name.clone());
     let result = repo.save_patch(patch).await;
@@ -120,7 +121,7 @@ async fn unchecked_skips_permission_scope_and_entity_policy() {
     let outside = insert_customer(&db, "b_outside", true).await;
     let locked = insert_customer(&db, "a_locked", true).await;
     let mut r = registry();
-    r.add(Guarded);
+    r.add(Guarded).conventions();
     let ctx = context(&db, identity(&[]), r);
     let repo = ctx.repo::<Guarded>().unchecked();
 
@@ -154,7 +155,7 @@ impl EntityPolicy for Columned {}
 async fn can_answers_the_table_policy_without_marking() {
     let db = db().await;
     let mut r = registry();
-    r.add(Guarded);
+    r.add(Guarded).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
     let repo = ctx.repo::<Guarded>();
 
@@ -167,7 +168,7 @@ async fn can_answers_the_table_policy_without_marking() {
 async fn columns_return_the_table_policy_columns() {
     let db = db().await;
     let mut r = registry();
-    r.add(Columned);
+    r.add(Columned).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
 
     let access = ctx.repo::<Columned>().columns().await.unwrap();
@@ -183,7 +184,7 @@ async fn columns_return_the_table_policy_columns() {
 async fn can_and_columns_skip_the_policy_when_unchecked() {
     let db = db().await;
     let mut r = registry();
-    r.add(Columned);
+    r.add(Columned).conventions();
     let ctx = context(&db, identity(&[]), r);
     let repo = ctx.repo::<Columned>().unchecked();
 

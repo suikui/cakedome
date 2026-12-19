@@ -1,5 +1,6 @@
 //! Application values on the Context (`with_extension` / `extension`).
 
+use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::marshal::WriteMode;
 use cakedome::policy::{Action, EntityPolicy, TablePolicy};
@@ -61,7 +62,8 @@ async fn policies_read_application_values_from_the_context() {
     let mut r = registry();
     r.add(Customers {
         log: Log::default(),
-    });
+    })
+    .conventions();
     let ctx = context(&db, identity(&[]), r).with_extension(ReadOnly(true));
     let repo = ctx.repo::<Customers>();
 
@@ -76,7 +78,7 @@ async fn transactions_and_after_commit_hooks_see_the_values() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();
-    r.add(Customers { log: log.clone() });
+    r.add(Customers { log: log.clone() }).conventions();
     let ctx = context(&db, identity(&[]), r).with_extension(Locale("ja"));
 
     let tx = ctx.begin().await.unwrap();
@@ -107,7 +109,8 @@ async fn adding_a_value_starts_a_fresh_policy_cache() {
     let mut r = registry();
     r.add(Customers {
         log: Log::default(),
-    });
+    })
+    .conventions();
     let ctx = context(&db, identity(&[]), r);
     assert!(ctx.repo::<Customers>().can(Action::Add).await.unwrap());
 
@@ -156,7 +159,7 @@ async fn commit_hook_errors_are_not_returned_and_later_hooks_still_run() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();
-    r.add(FailingCommit { log: log.clone() });
+    r.add(FailingCommit { log: log.clone() }).conventions();
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<FailingCommit>();
 

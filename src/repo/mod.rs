@@ -71,7 +71,7 @@ pub enum RepoError {
     /// There are Warnings the caller has not accepted.
     #[error("there are warnings to accept")]
     Warnings(Vec<Warning>),
-    /// `modified` changed since the row was read (`save_if_unmodified`).
+    /// The row does not meet the condition of `save_if`, `edit_relations_if` or `only_if`.
     #[error("conflict with another update")]
     Conflict,
     /// A unique constraint was violated, e.g. by a concurrent insert.
@@ -232,7 +232,7 @@ pub trait Repo: Send + Sync + 'static {
 
     /// Second-stage input validation (business rules). Does nothing by default.
     ///
-    /// `RepoHandle::save` and `save_if_unmodified` call it after `can_add`/`can_edit` and before
+    /// `RepoHandle::save` and `save_if` call it after `can_add`/`can_edit` and before
     /// writing, also when `unchecked`. Add field errors with `errors.add(field, code, message)`;
     /// any error makes the save fail with `RepoError::Validation`.
     fn validate(&self, _input: &ValidationInput<'_, Self::Entity>, _errors: &mut FieldErrors) {}
