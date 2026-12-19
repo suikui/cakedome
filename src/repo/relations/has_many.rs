@@ -6,22 +6,20 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, DbErr, EntityTrait, IdenStatic, QueryFilter,
-    QuerySelect, Select, Value,
+    ActiveModelTrait, ActiveValue, ColumnTrait, DbErr, EntityTrait, IdenStatic, QueryFilter, Value,
 };
 
-use super::{Positions, RelationEdit, in_given_order, not_writable, validation};
+use super::{
+    Positions, RelationEdit, in_given_order, rows_of_parent, set_changed, validation, writable,
+};
 use crate::association::util::{
     ColumnOf, ModelOf, handle_of, left_the_association, require_parent, row_id_of,
     strip_same_values,
 };
-use crate::association::{
-    Arity, Association, HasManyOf, HasOf, RelationCondition, primary_column, resolve, row_key,
-};
+use crate::association::{Arity, HasManyOf, HasOf, primary_column, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
-use crate::meta::{Lifecycle, active_column};
 use crate::repo::{GuardedRepo, Repo, RepoEntity, RepoError, RepoHandle};
 
 /// A child row for hasMany operations: a new row, or an existing child's key and changes.
@@ -275,7 +273,11 @@ where
         }
         // Delete hooks may have added or moved children.
         if !children.all(&parent).await?.is_empty() {
-            return Err(children.set_changed("the rows changed while being deleted"));
+            return Err(set_changed(
+                children.repo,
+                children.name,
+                "the rows changed while being deleted",
+            ));
         }
         Ok(())
     }
@@ -346,7 +348,6 @@ pub(super) struct Children<'a, C: GuardedRepo> {
     binding_key: Option<&'static str>,
     fk: ColumnOf<C>,
     pub(super) pk: ColumnOf<C>,
-    filter: RelationCondition,
     pub(super) parent: Option<RowId>,
 }
 
@@ -358,14 +359,7 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
         parent: &ModelOf<R>,
     ) -> Result<Self, RepoError> {
         let name = association.name();
-        let registered = resolve::<R, HasOf<R, C, K, A>>(ctx, name)?;
-        let info = Association::info(registered);
-        if info.filtered || info.finder {
-            return Err(not_writable::<R>(name));
-        }
-        if !unchecked && !Association::usable(registered, ctx).await? {
-            return Err(RepoError::Forbidden);
-        }
+        let (registered, info) = writable::<R, HasOf<R, C, K, A>>(ctx, unchecked, name).await?;
         Ok(Self {
             ctx,
             unchecked,
@@ -374,7 +368,6 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
             binding_key: info.binding_key,
             fk: registered.foreign_key(),
             pk: primary_column::<C>(),
-            filter: registered.relation_condition(),
             parent: row_id_of(parent, registered.binding_column()),
         })
     }
@@ -396,13 +389,6 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
             has_input,
             errors,
         )
-    }
-
-    fn set_changed(&self, what: &str) -> RepoError {
-        RepoError::Db(DbErr::Custom(format!(
-            "{}: association {}: {what}",
-            self.repo, self.name
-        )))
     }
 
     fn check_columns(&self, rows: &[Child<C>]) -> Result<(), RepoError> {
@@ -499,9 +485,6 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
         if let Some(ids) = only {
             find = find.filter(self.pk.is_in(ids.iter().cloned()));
         }
-        if let Some(condition) = self.filter.condition(self.ctx).await? {
-            find = find.filter(condition);
-        }
         Ok(find
             .all()
             .await?
@@ -523,35 +506,17 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
     // Every child of the parent, read from the table itself so that neither the child Repo's
     // scope nor its `before_find` leaves one out. Locked like `current`.
     pub(super) async fn all(&self, parent: &RowId) -> Result<HashSet<Key<C>>, RepoError> {
-        let rows = self
-            .every_child(parent)
-            .await?
+        let rows = rows_of_parent::<C::Entity>(self.ctx, self.fk, parent)?
             .all(self.ctx.repo_conn().await?.db())
             .await?;
         Ok(rows.iter().filter_map(row_key::<C>).collect())
-    }
-
-    async fn every_child(&self, parent: &RowId) -> Result<Select<C::Entity>, RepoError> {
-        let spec = self.ctx.registry().spec_of::<C::Entity>();
-        let mut select = <C::Entity as EntityTrait>::find().filter(self.fk.eq(Value::from(parent)));
-        if spec.lifecycle == Lifecycle::SoftDelete
-            && let Some(active) = active_column::<C::Entity>(&spec)?
-        {
-            select = select.filter(active.eq(true));
-        }
-        if let Some(condition) = self.filter.condition(self.ctx).await? {
-            select = select.filter(condition);
-        }
-        Ok(select.lock_exclusive())
     }
 
     // Rows are written one by one from a list read first, and a hook of an earlier row may have
     // moved `id` to another parent: it must not be written then.
     async fn check_still_child(&self, parent: &RowId, id: &Key<C>) -> Result<(), RepoError> {
         let key: Value = id.clone().into();
-        let found = self
-            .every_child(parent)
-            .await?
+        let found = rows_of_parent::<C::Entity>(self.ctx, self.fk, parent)?
             .filter(self.pk.eq(key))
             .one(self.ctx.repo_conn().await?.db())
             .await?;
@@ -637,7 +602,11 @@ impl<'a, C: GuardedRepo> Children<'a, C> {
         am.try_set(self.fk, Value::from(parent).as_null())?;
         let (row, _) = self.handle().save_row_written(am, false).await?;
         if row_id_of(&row, self.fk).is_some() {
-            return Err(self.set_changed("the foreign key was not cleared"));
+            return Err(set_changed(
+                self.repo,
+                self.name,
+                "the foreign key was not cleared",
+            ));
         }
         Ok(())
     }

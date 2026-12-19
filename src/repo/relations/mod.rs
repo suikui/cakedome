@@ -27,18 +27,21 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, ValueType};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, IdenStatic, IntoActiveModel, Iterable,
-    ModelTrait, QueryFilter, QuerySelect, Value,
+    ModelTrait, QueryFilter, QuerySelect, Select, Value,
 };
 
 use super::guard::{authorize, base_condition};
 use super::{FindOptions, GuardedRepo, Repo, RepoEntity, RepoError, RepoHandle};
 use crate::association::util::{ColumnOf, ModelOf, handle_of};
-use crate::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, primary_column, row_key};
+use crate::association::{
+    Association, BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, RelationInfo, primary_column,
+    resolve, row_key,
+};
 use crate::context::{Context, Transaction};
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::messages::Messages;
-use crate::meta::column_named;
+use crate::meta::{Lifecycle, active_column, column_named};
 use crate::policy::Action;
 
 impl<'c, R, E> RepoHandle<'c, R>
@@ -343,6 +346,41 @@ fn not_writable<R: GuardedRepo>(name: &str) -> RepoError {
         "{}: association {name} has a filter or a finder and cannot be written",
         <R as Repo>::repo_name()
     )))
+}
+
+async fn writable<'c, R: GuardedRepo, D: Association>(
+    ctx: &'c Context,
+    unchecked: bool,
+    name: &str,
+) -> Result<(&'c D, RelationInfo), RepoError> {
+    let registered = resolve::<R, D>(ctx, name)?;
+    let info = Association::info(registered);
+    if info.filtered || info.finder {
+        return Err(not_writable::<R>(name));
+    }
+    if !unchecked && !Association::usable(registered, ctx).await? {
+        return Err(RepoError::Forbidden);
+    }
+    Ok((registered, info))
+}
+
+fn set_changed(repo: &str, name: &str, what: &str) -> RepoError {
+    RepoError::Db(DbErr::Custom(format!("{repo}: association {name}: {what}")))
+}
+
+fn rows_of_parent<E: EntityTrait>(
+    ctx: &Context,
+    fk: E::Column,
+    parent: &RowId,
+) -> Result<Select<E>, RepoError> {
+    let spec = ctx.registry().spec_of::<E>();
+    let mut select = E::find().filter(fk.eq(Value::from(parent)));
+    if spec.lifecycle == Lifecycle::SoftDelete
+        && let Some(active) = active_column::<E>(&spec)?
+    {
+        select = select.filter(active.eq(true));
+    }
+    Ok(select.lock_exclusive())
 }
 
 fn validation(errors: FieldErrors) -> Result<(), RepoError> {

@@ -237,10 +237,6 @@ impl<S: GuardedRepo, T: GuardedRepo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
         read_query_of::<T>(ctx, self.filter, self.finder, self.sort).await
     }
 
-    pub(crate) fn relation_condition(&self) -> RelationCondition {
-        RelationCondition::of::<T>(self.filter, self.finder)
-    }
-
     /// Returns the name of the association.
     pub const fn name(&self) -> &'static str {
         self.name
@@ -394,10 +390,6 @@ impl<S: GuardedRepo, J: GuardedRepo, T: GuardedRepo, K: RowKey, TK: RowKey>
 
     pub(crate) async fn read_query(&self, ctx: &Context) -> Result<QueryParts<T>, RepoError> {
         read_query_of::<T>(ctx, self.filter, self.finder, self.sort).await
-    }
-
-    pub(crate) fn relation_condition(&self) -> RelationCondition {
-        RelationCondition::of::<T>(self.filter, self.finder)
     }
 
     /// Returns the name of the association.
