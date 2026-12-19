@@ -1,39 +1,46 @@
-//! `RepoConfig`, the registration settings of an entity, and `FieldConfig` for one field.
+//! `DomeConfig`, the registration settings of an entity, and `FieldConfig` for one field.
 
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use sea_orm::{EntityTrait, IdenStatic};
 use serde_json::Value;
 
-use super::{EntityMeta, Entry, Registry};
+use super::Dome;
 use crate::association::{Association, Declaration};
 use crate::defaults::DynamicDefault;
 use crate::json::LABEL_KEY;
 use crate::meta::{FieldMeta, Lifecycle, column_named};
-use crate::repo::{MAX_CONTAIN_DEPTH, Repo};
+use crate::registry::{EntityMeta, Entry, Registry};
+use crate::repo::MAX_CONTAIN_DEPTH;
 
-/// Settings of a registered entity, returned by `Registry::add` and received by `Repo::initialize`.
+/// Settings of a registered entity, returned by `Registry::add` and received by `Dome::initialize`.
 /// Methods chain.
 ///
 /// Takes columns and associations by their `E` types and changes `EntityMeta` through its `set_*`
 /// methods.
-pub struct RepoConfig<'a, E: EntityTrait> {
-    pub(super) registry: &'a mut Registry,
-    pub(super) _entity: PhantomData<fn() -> E>,
+pub struct DomeConfig<'a, E: EntityTrait> {
+    registry: &'a mut Registry,
+    _entity: PhantomData<fn() -> E>,
 }
 
-impl<E: EntityTrait> RepoConfig<'_, E> {
+impl<'a, E: EntityTrait> DomeConfig<'a, E> {
+    pub(crate) fn new(registry: &'a mut Registry) -> Self {
+        Self {
+            registry,
+            _entity: PhantomData,
+        }
+    }
+}
+
+impl<E: EntityTrait> DomeConfig<'_, E> {
     fn meta(&mut self) -> &mut EntityMeta {
         &mut self.entry().meta
     }
 
     fn entry(&mut self) -> &mut Entry {
-        self.registry
-            .entries
-            .get_mut(&TypeId::of::<E>())
-            .expect("registered by add()")
+        self.registry.entry_mut::<E>()
     }
 
     /// Sets the display name of the entity.
@@ -50,8 +57,8 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
         self
     }
 
-    pub(crate) fn repo_of<R: Repo<Entity = E>>(&self) -> Arc<R> {
-        self.registry.repo::<R>().expect("registered by add()")
+    pub(crate) fn dome_of<D: Dome<Entity = E>>(&self) -> Arc<D> {
+        self.registry.dome::<D>().expect("registered by add()")
     }
 
     /// Sets whether generic layers (such as a JSON API) expose the entity (default true).
@@ -92,12 +99,12 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     /// #     pub enum Relation {}
     /// #     impl ActiveModelBehavior for ActiveModel {}
     /// # }
-    /// # use cakedome::DefaultRepo;
+    /// # use cakedome::DefaultDome;
     /// # use cakedome::meta::Lifecycle;
     /// # use cakedome::registry::Registry;
     /// let mut registry = Registry::new(&[], &[]);
     /// registry
-    ///     .add(DefaultRepo::<customers::Entity>::new())
+    ///     .add(DefaultDome::<customers::Entity>::new())
     ///     .activatable(customers::Column::IsActive);
     /// assert_eq!(
     ///     registry.meta_of::<customers::Entity>().unwrap().lifecycle,
@@ -132,11 +139,11 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     /// #     pub enum Relation {}
     /// #     impl ActiveModelBehavior for ActiveModel {}
     /// # }
-    /// # use cakedome::DefaultRepo;
+    /// # use cakedome::DefaultDome;
     /// # use cakedome::registry::Registry;
     /// let mut registry = Registry::new(&[], &[]);
     /// registry
-    ///     .add(DefaultRepo::<customers::Entity>::new())
+    ///     .add(DefaultDome::<customers::Entity>::new())
     ///     .activatable(orders::Column::IsActive);
     /// ```
     pub fn activatable(mut self, column: E::Column) -> Self {
@@ -261,7 +268,7 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     /// ```text
     /// .association(Self::CUSTOMER)
     /// ```
-    pub fn association<D: Declaration<E>>(self, declaration: D) -> Self {
+    pub fn association<A: Declaration<E>>(self, declaration: A) -> Self {
         declaration.register(self)
     }
 
@@ -278,7 +285,7 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     /// Adds an association, for an app's own association kinds.
     ///
     /// Built-in declarations are added with `association`. When a built-in declaration is added
-    /// here instead, `Registry::verify` still checks that its Repo types match the registered ones.
+    /// here instead, `Registry::verify` still checks that its Dome types match the registered ones.
     ///
     /// Panics if the name is reserved, equals a column name or duplicates a registered association.
     pub fn add_association(mut self, association: impl Association) -> Self {
@@ -330,7 +337,7 @@ impl<E: EntityTrait> RepoConfig<'_, E> {
     }
 }
 
-/// Settings of one field, received by the closure of `RepoConfig::field`.
+/// Settings of one field, received by the closure of `DomeConfig::field`.
 pub struct FieldConfig(FieldMeta);
 
 impl FieldConfig {

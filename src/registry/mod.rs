@@ -1,20 +1,17 @@
-//! Registration of entities and the Repo (config, permissions, validation) that serves each.
-//! `EntityMeta` holds the static information, read-only after startup; `RepoConfig` writes it
-//! during `Repo::initialize` with typed columns and associations, so mistakes fail to compile.
+//! Registration of entities and the Dome (config, permissions, validation) that serves each.
+//! `EntityMeta` holds the static information, read-only after startup; `DomeConfig` writes it
+//! during `Dome::initialize` with typed columns and associations, so mistakes fail to compile.
 
-mod config;
 mod entity_meta;
 mod string_keys;
 
 use crate::messages::Messages;
-pub use config::{FieldConfig, RepoConfig};
 pub use entity_meta::EntityMeta;
 pub(crate) use string_keys::StringKeys;
 pub use string_keys::{KeyColumnProblem, VerifyKeysError};
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
 use sea_orm::{DatabaseConnection, EntityName, EntityTrait, PrimaryKeyTrait};
@@ -22,39 +19,40 @@ use sea_orm::{DatabaseConnection, EntityName, EntityTrait, PrimaryKeyTrait};
 use crate::association::Association;
 use crate::context::Connection;
 use crate::defaults::DynamicDefault;
+use crate::dome::{Dome, DomeConfig};
 use crate::key::{Key, KeyKind, RowKey};
 use crate::meta::{FieldKind, FieldMeta};
 use crate::observer::ChangeObserver;
-use crate::repo::{Repo, RepoError, TypedDecl, typed_decl_of};
+use crate::repo::{RepoError, TypedDecl, typed_decl_of};
 
-/// The Repo type used by a typed declaration, compared by `verify` with the registered Repo type.
+/// The Dome type used by a typed declaration, compared by `verify` with the registered Dome type.
 #[derive(Clone, Copy)]
-pub(crate) struct RepoType {
+pub(crate) struct DomeType {
     entity: TypeId,
-    repo: TypeId,
+    dome: TypeId,
     name: &'static str,
 }
 
-impl RepoType {
-    pub(crate) fn of<R: Repo>() -> Self {
+impl DomeType {
+    pub(crate) fn of<D: Dome>() -> Self {
         Self {
-            entity: TypeId::of::<R::Entity>(),
-            repo: TypeId::of::<R>(),
-            name: std::any::type_name::<R>(),
+            entity: TypeId::of::<D::Entity>(),
+            dome: TypeId::of::<D>(),
+            name: std::any::type_name::<D>(),
         }
     }
 }
 
-/// The registration of one entity; the Repo is held type-erased.
-struct Entry {
-    meta: EntityMeta,
-    /// An `Arc<R>` boxed as `dyn Any`.
-    repo: Box<dyn Any + Send + Sync>,
-    dynamic_defaults: Vec<(&'static str, Arc<dyn DynamicDefault>)>,
-    /// The registered Repo type, compared by `verify` with the types of typed declarations.
-    repo_type: RepoType,
-    skipped_observers: Vec<&'static str>,
-    /// The DB table of the entity; the Repo name may differ.
+/// The registration of one entity; the Dome is held type-erased.
+pub(crate) struct Entry {
+    pub(crate) meta: EntityMeta,
+    /// An `Arc<D>` boxed as `dyn Any`.
+    dome: Box<dyn Any + Send + Sync>,
+    pub(crate) dynamic_defaults: Vec<(&'static str, Arc<dyn DynamicDefault>)>,
+    /// The registered Dome type, compared by `verify` with the types of typed declarations.
+    dome_type: DomeType,
+    pub(crate) skipped_observers: Vec<&'static str>,
+    /// The DB table of the entity; the Dome name may differ.
     schema_name: Option<String>,
     table_name: &'static str,
 }
@@ -75,14 +73,14 @@ pub struct Registry {
 impl Registry {
     /// Creates a registry from two label dictionaries; pass `&[]` for none.
     ///
-    /// `entity_labels` maps Repo names to entity labels (precedence: `Repo::initialize`'s `label`,
-    /// this dictionary, the Repo name). `labels` maps column names to field labels (precedence:
-    /// explicit in `Repo::initialize`, this dictionary, the column name), also for foreign key
+    /// `entity_labels` maps Dome names to entity labels (precedence: `Dome::initialize`'s `label`,
+    /// this dictionary, the Dome name). `labels` maps column names to field labels (precedence:
+    /// explicit in `Dome::initialize`, this dictionary, the column name), also for foreign key
     /// columns.
     ///
     /// ```text
     /// let mut registry = Registry::new(ENTITY_LABELS, BASE_LABELS);
-    /// registry.add(customers::CustomersRepo);
+    /// registry.add(customers::CustomersDome);
     /// registry.verify();
     /// ```
     pub fn new(entity_labels: &[(&str, &str)], labels: &[(&str, &str)]) -> Self {
@@ -114,42 +112,42 @@ impl Registry {
         &self.messages
     }
 
-    /// Registers a Repo and returns its `RepoConfig` after applying `R::initialize` once.
+    /// Registers a Dome and returns its `DomeConfig` after applying `D::initialize` once.
     ///
     /// The entity starts with no managed column: hard delete, no time or order columns, no
     /// defaults and no `unique` or `warn_duplicate` group except the string primary key's.
     /// `initialize` and the returned config set them.
     ///
     /// The returned config can be chained further (for example in tests that need a different
-    /// setup). Panics if the entity or the Repo name is registered twice, a column type is
+    /// setup). Panics if the entity or the Dome name is registered twice, a column type is
     /// unsupported or `auto_increment` is set on a non-integer key.
     ///
     /// ```text
-    /// registry.add(OrdersRepo);
-    /// registry.add(CustomersRepo { credit_cap: config.credit_cap });
-    /// registry.add(DefaultRepo::<master_colors::Entity>::new());
+    /// registry.add(OrdersDome);
+    /// registry.add(CustomersDome { credit_cap: config.credit_cap });
+    /// registry.add(DefaultDome::<master_colors::Entity>::new());
     /// ```
-    pub fn add<R: Repo>(&mut self, repo: R) -> RepoConfig<'_, R::Entity> {
+    pub fn add<D: Dome>(&mut self, dome: D) -> DomeConfig<'_, D::Entity> {
         self.string_keys = OnceLock::new();
-        let name = <R as Repo>::repo_name().to_string();
+        let name = <D as Dome>::dome_name().to_string();
         if self.entries.values().any(|e| e.meta.name == name)
-            && !self.entries.contains_key(&TypeId::of::<R::Entity>())
+            && !self.entries.contains_key(&TypeId::of::<D::Entity>())
         {
-            panic!("a Repo with the same name is registered twice: {name}");
+            panic!("a Dome with the same name is registered twice: {name}");
         }
-        let repo = Arc::new(repo);
-        let key = <Key<R> as RowKey>::KIND;
+        let dome = Arc::new(dome);
+        let key = <Key<D> as RowKey>::KIND;
         if key != KeyKind::BigInteger
-            && <<R::Entity as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::auto_increment()
+            && <<D::Entity as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::auto_increment()
         {
             panic!(
                 "{}: the primary key is {} but auto_increment is set (auto_increment is only for big_integer)",
-                <R::Entity as Default>::default().table_name(),
+                <D::Entity as Default>::default().table_name(),
                 key.as_str()
             );
         }
         let mut meta =
-            EntityMeta::new::<R::Entity>(&name, key, &self.base_entity_labels, &self.base_labels);
+            EntityMeta::new::<D::Entity>(&name, key, &self.base_entity_labels, &self.base_labels);
         if key == KeyKind::String
             && let Some(primary) = meta.fields.iter().find(|f| f.primary_key)
             && !matches!(primary.kind, FieldKind::String { .. })
@@ -167,28 +165,25 @@ impl Registry {
         {
             meta.add_unique(vec![primary]);
         }
-        let table = <R::Entity as Default>::default();
+        let table = <D::Entity as Default>::default();
         let entry = Entry {
             meta,
-            repo: Box::new(repo.clone()),
+            dome: Box::new(dome.clone()),
             dynamic_defaults: Vec::new(),
-            repo_type: RepoType::of::<R>(),
+            dome_type: DomeType::of::<D>(),
             skipped_observers: Vec::new(),
             schema_name: table.schema_name().map(str::to_string),
             table_name: table.table_name(),
         };
         if self
             .entries
-            .insert(TypeId::of::<R::Entity>(), entry)
+            .insert(TypeId::of::<D::Entity>(), entry)
             .is_some()
         {
             panic!("an Entity is registered twice: {name}");
         }
-        self.order.push(TypeId::of::<R::Entity>());
-        R::initialize(RepoConfig {
-            registry: self,
-            _entity: PhantomData,
-        })
+        self.order.push(TypeId::of::<D::Entity>());
+        D::initialize(DomeConfig::new(self))
     }
 
     /// Registers an observer for saves and deletes, called in registration order.
@@ -219,13 +214,13 @@ impl Registry {
         self.entries.get(&TypeId::of::<E>()).map(|e| &e.meta)
     }
 
-    /// Returns the static information of `R`'s entity, or `NotRegistered` naming the Repo.
-    pub(crate) fn registered_meta<R: Repo>(&self) -> Result<&EntityMeta, RepoError> {
-        self.meta_of::<R::Entity>()
-            .ok_or_else(|| RepoError::NotRegistered(<R as Repo>::repo_name().to_string()))
+    /// Returns the static information of `D`'s entity, or `NotRegistered` naming the Dome.
+    pub(crate) fn registered_meta<D: Dome>(&self) -> Result<&EntityMeta, RepoError> {
+        self.meta_of::<D::Entity>()
+            .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))
     }
 
-    /// Returns the static information of the entity with this Repo name, or `None`.
+    /// Returns the static information of the entity with this Dome name, or `None`.
     pub fn meta(&self, name: &str) -> Option<&EntityMeta> {
         self.entries
             .values()
@@ -241,8 +236,8 @@ impl Registry {
     }
 
     /// Returns the static information of every entity on this physical table (the schema name is
-    /// not compared), in registration order. One table can be served by several Repos; use `meta`
-    /// to look one up by its Repo name.
+    /// not compared), in registration order. One table can be served by several Domes; use `meta`
+    /// to look one up by its Dome name.
     pub fn metas_for_table(&self, table: &str) -> impl Iterator<Item = &EntityMeta> {
         self.order
             .iter()
@@ -266,13 +261,13 @@ impl Registry {
         self.meta_of::<E>().map(|m| m.relations.as_slice())
     }
 
-    /// Returns direct associations in registration order, or `None` for an unknown Repo name.
+    /// Returns direct associations in registration order, or `None` for an unknown Dome name.
     /// Registry lookups describe declarations. They do not check the caller's permissions.
     pub fn associations(&self, source: &str) -> Option<&[Arc<dyn Association>]> {
         self.meta(source).map(|m| m.relations.as_slice())
     }
 
-    /// Looks up a declaration by the source Repo name and the association name.
+    /// Looks up a declaration by the source Dome name and the association name.
     pub fn association(&self, source: &str, name: &str) -> Option<&dyn Association> {
         self.associations(source)?
             .iter()
@@ -280,7 +275,7 @@ impl Registry {
             .map(Arc::as_ref)
     }
 
-    /// Iterates over all direct declarations from one Repo name to another, in registration order.
+    /// Iterates over all direct declarations from one Dome name to another, in registration order.
     pub fn associations_between(
         &self,
         source: &str,
@@ -293,7 +288,7 @@ impl Registry {
             .map(Arc::as_ref)
     }
 
-    /// Iterates over the sources and declarations targeting this Repo name, in Repo and
+    /// Iterates over the sources and declarations targeting this Dome name, in Dome and
     /// association registration order. Includes self-references and never infers inverse links.
     pub fn incoming_associations(
         &self,
@@ -320,8 +315,8 @@ impl Registry {
     /// It checks that association targets are registered (with the table name in the message),
     /// that hasMany children have the foreign key column, the second and later levels of
     /// `default_contain`, dynamic defaults (`DynamicDefault::verify`), `skip_observer` names, and
-    /// that the Repo types of typed declarations (including those added with
-    /// `RepoConfig::add_association`) match the registered Repo types.
+    /// that the Dome types of typed declarations (including those added with
+    /// `DomeConfig::add_association`) match the registered Dome types.
     ///
     /// It does not use the DB. With string keys, call `verify_keys` on the connection as well.
     pub fn verify(&self) {
@@ -409,16 +404,16 @@ impl Registry {
             .get_or_init(|| Arc::new(StringKeys::of(self)))
     }
 
-    /// Panics if the Repo type `R` declared by an association differs from the one registered for
+    /// Panics if the Dome type `D` declared by an association differs from the one registered for
     /// its Entity. An unregistered Entity is not checked.
-    pub(crate) fn check_declared_repo<R: Repo>(&self, table: &str, association: &str, role: &str) {
-        let declared = RepoType::of::<R>();
+    pub(crate) fn check_declared_dome<D: Dome>(&self, table: &str, association: &str, role: &str) {
+        let declared = DomeType::of::<D>();
         if let Some(registered) = self.entries.get(&declared.entity)
-            && registered.repo_type.repo != declared.repo
+            && registered.dome_type.dome != declared.dome
         {
             panic!(
-                "{table}: association {association}: {role} type {} differs from the registered Repo type {}",
-                declared.name, registered.repo_type.name
+                "{table}: association {association}: {role} type {} differs from the registered Dome type {}",
+                declared.name, registered.dome_type.name
             );
         }
     }
@@ -451,27 +446,33 @@ impl Registry {
         self.entries.contains_key(&TypeId::of::<E>())
     }
 
-    /// Returns the registered name (Repo name) of `E`, or `None`.
+    /// Returns the registered name (Dome name) of `E`, or `None`.
     pub fn name_of<E: EntityTrait>(&self) -> Option<&str> {
         self.meta_of::<E>().map(|m| m.name.as_str())
     }
 
-    /// Returns the registered Repo `R` as the type it was added with (so its startup settings can
-    /// be read), or `None` if `R::Entity` is unregistered or registered with another Repo type.
+    /// Returns the registered Dome `D` as the type it was added with (so its startup settings can
+    /// be read), or `None` if `D::Entity` is unregistered or registered with another Dome type.
     ///
-    /// `RepoHandle` turns `None` into `NotRegistered`.
-    pub fn repo<R: Repo>(&self) -> Option<Arc<R>> {
-        let e = self.entries.get(&TypeId::of::<R::Entity>())?;
-        e.repo.downcast_ref::<Arc<R>>().cloned()
+    /// `Repo` turns `None` into `NotRegistered`.
+    pub fn dome<D: Dome>(&self) -> Option<Arc<D>> {
+        let e = self.entries.get(&TypeId::of::<D::Entity>())?;
+        e.dome.downcast_ref::<Arc<D>>().cloned()
     }
 
-    pub(crate) fn typed_decl<R: Repo>(&self, name: &str) -> Option<Arc<dyn TypedDecl<R>>> {
+    pub(crate) fn entry_mut<E: EntityTrait>(&mut self) -> &mut Entry {
+        self.entries
+            .get_mut(&TypeId::of::<E>())
+            .expect("registered by add()")
+    }
+
+    pub(crate) fn typed_decl<D: Dome>(&self, name: &str) -> Option<Arc<dyn TypedDecl<D>>> {
         let relation = self
-            .meta_of::<R::Entity>()?
+            .meta_of::<D::Entity>()?
             .relations
             .iter()
             .find(|a| a.name() == name)?;
-        typed_decl_of::<R>(relation.as_ref())
+        typed_decl_of::<D>(relation.as_ref())
     }
 
     pub(crate) fn dynamic_defaults<E: EntityTrait>(

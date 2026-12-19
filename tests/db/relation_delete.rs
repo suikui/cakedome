@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::meta::{Lifecycle, column_named};
 use cakedome::policy::Action;
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
@@ -39,10 +39,10 @@ impl Orders {
     );
 }
 
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -57,7 +57,7 @@ struct Items {
 }
 
 #[async_trait]
-impl Repo for Items {
+impl Dome for Items {
     type Entity = order_items::Entity;
 
     async fn before_find(
@@ -114,7 +114,7 @@ impl Repo for Items {
 struct OrderTags;
 
 #[async_trait]
-impl Repo for OrderTags {
+impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
 
     async fn before_save(
@@ -131,9 +131,9 @@ impl Repo for OrderTags {
     }
 }
 
-type Tags = DefaultRepo<master_tags::Entity>;
-type Notes = DefaultRepo<customer_notes::Entity>;
-type Billings = DefaultRepo<customer_billings::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Notes = DefaultDome<customer_notes::Entity>;
+type Billings = DefaultDome<customer_billings::Entity>;
 
 fn pinned() -> Condition {
     Condition::all().add(customer_notes::Column::Body.eq("pinned"))
@@ -152,10 +152,10 @@ impl Customers {
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
-impl Repo for Customers {
+impl Dome for Customers {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::NOTES)
             .association(Self::PINNED)
@@ -171,19 +171,19 @@ impl PinnedOnly {
         HasManyOf::new("pinned", customer_notes::Column::CustomerId).filter(pinned);
 }
 
-impl Repo for PinnedOnly {
+impl Dome for PinnedOnly {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::PINNED)
     }
 }
 
 /// Replaces the lifecycle of the table with the one listed for it, if any.
 fn with_lifecycle<'a, E: EntityTrait>(
-    t: RepoConfig<'a, E>,
+    t: DomeConfig<'a, E>,
     lifecycles: &[(&str, Lifecycle)],
-) -> RepoConfig<'a, E> {
+) -> DomeConfig<'a, E> {
     let table = E::default().table_name();
     let flag = |name| column_named::<E>(name).expect("the flag is a column of the table");
     match lifecycles.iter().find(|(t, _)| *t == table) {

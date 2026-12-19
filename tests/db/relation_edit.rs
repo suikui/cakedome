@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
@@ -25,7 +26,7 @@ use crate::entities::{
 };
 use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
 
-type Notes = DefaultRepo<customer_notes::Entity>;
+type Notes = DefaultDome<customer_notes::Entity>;
 
 /// Logs its save hooks; `before_save` refuses to edit an order titled "locked".
 struct Orders {
@@ -48,10 +49,10 @@ impl Orders {
 }
 
 #[async_trait]
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -91,7 +92,7 @@ struct Items {
 }
 
 #[async_trait]
-impl Repo for Items {
+impl Dome for Items {
     type Entity = order_items::Entity;
 
     fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
@@ -130,7 +131,7 @@ impl Repo for Items {
 pub(crate) struct OrderTags;
 
 #[async_trait]
-impl Repo for OrderTags {
+impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
 
     async fn before_save(
@@ -153,10 +154,10 @@ impl Tags {
     const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::TagId);
 }
 
-impl Repo for Tags {
+impl Dome for Tags {
     type Entity = master_tags::Entity;
 
-    fn initialize(e: RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity> {
+    fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
         e.conventions().association(Self::ITEMS)
     }
 }
@@ -170,10 +171,10 @@ impl Customers {
             .binding_key(customers::Column::AccountNo);
 }
 
-impl Repo for Customers {
+impl Dome for Customers {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::NOTES)
     }
 }
@@ -506,7 +507,7 @@ async fn a_missing_or_deleted_parent_is_not_found() {
 }
 
 #[tokio::test]
-async fn children_are_checked_through_their_own_repo() {
+async fn children_are_checked_through_their_own_dome() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let no_item_add: Vec<&str> = ALL

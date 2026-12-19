@@ -11,22 +11,23 @@ use super::{ContainTree, JsonFor};
 use crate::association::util::read_in;
 use crate::association::{Association, primary_column, row_key};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::{FieldMeta, column_named};
 use crate::policy::columns::{table_readable, table_writable};
 use crate::policy::{Action, ColumnAccess};
-use crate::repo::{Loaded, Repo, RepoError, load_related, typed_decl_of};
+use crate::repo::{Loaded, RepoError, load_related, typed_decl_of};
 
-/// Operations on the target of an association, run with the target Repo type.
+/// Operations on the target of an association, run with the target Dome type.
 #[async_trait]
 pub trait TargetOps: Send + Sync {
-    /// Registered name of the target (`Repo::repo_name`).
+    /// Registered name of the target (`Dome::dome_name`).
     fn name(&self) -> &'static str;
 
-    /// The target's `Repo::can` (no authorization mark).
+    /// The target's `Dome::can` (no authorization mark).
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError>;
 
-    /// The target's column access (`Repo::column_access`), type-erased.
+    /// The target's column access (`Dome::column_access`), type-erased.
     async fn column_access(&self, ctx: &Context) -> Result<Arc<dyn NamedColumns>, RepoError>;
 
     /// Reads target rows by id and returns their JSON, keyed by id.
@@ -91,32 +92,32 @@ impl<C: ColumnTrait> DynColumn for ColumnOf<C> {
     }
 }
 
-struct OpsFor<R>(PhantomData<fn() -> R>);
+struct OpsFor<D>(PhantomData<fn() -> D>);
 
-/// The operations of Repo `R`.
-pub fn ops_of<R: Repo>() -> Arc<dyn TargetOps> {
-    Arc::new(OpsFor::<R>(PhantomData))
+/// The operations of Dome `D`.
+pub fn ops_of<D: Dome>() -> Arc<dyn TargetOps> {
+    Arc::new(OpsFor::<D>(PhantomData))
 }
 
-/// The operations of the target of `relation`; `S` is the Repo that owns the association.
+/// The operations of the target of `relation`; `S` is the Dome that owns the association.
 ///
 /// `None` when `S` is not the owner or the association has no typed contain.
-pub fn target_ops<S: Repo>(relation: &dyn Association) -> Option<Arc<dyn TargetOps>> {
+pub fn target_ops<S: Dome>(relation: &dyn Association) -> Option<Arc<dyn TargetOps>> {
     typed_decl_of::<S>(relation).map(|d| d.target_ops())
 }
 
 #[async_trait]
-impl<R: Repo> TargetOps for OpsFor<R> {
+impl<D: Dome> TargetOps for OpsFor<D> {
     fn name(&self) -> &'static str {
-        <R as Repo>::repo_name()
+        <D as Dome>::dome_name()
     }
 
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
-        ctx.repo::<R>().can(action).await
+        ctx.repo::<D>().can(action).await
     }
 
     async fn column_access(&self, ctx: &Context) -> Result<Arc<dyn NamedColumns>, RepoError> {
-        let access: Arc<dyn NamedColumns> = ctx.repo::<R>().column_access().await?;
+        let access: Arc<dyn NamedColumns> = ctx.repo::<D>().column_access().await?;
         Ok(access)
     }
 
@@ -126,33 +127,33 @@ impl<R: Repo> TargetOps for OpsFor<R> {
         ids: &[RowId],
         tree: &ContainTree,
     ) -> Result<HashMap<RowId, Map<String, Json>>, RepoError> {
-        let ids: Vec<Key<R>> = ids.iter().filter_map(Key::<R>::from_row_id).collect();
+        let ids: Vec<Key<D>> = ids.iter().filter_map(Key::<D>::from_row_id).collect();
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let json = JsonFor::<R>::of(ctx)?;
+        let json = JsonFor::<D>::of(ctx)?;
         let meta = json.meta(ctx)?;
-        let models = read_in::<R, _>(ctx, primary_column::<R>(), &ids, None, Vec::new()).await?;
+        let models = read_in::<D, _>(ctx, primary_column::<D>(), &ids, None, Vec::new()).await?;
         let loaded = if tree.nodes.is_empty() {
             models.into_iter().map(Loaded::from).collect()
         } else {
-            load_related::<R>(ctx, &tree.names(), models).await?
+            load_related::<D>(ctx, &tree.names(), models).await?
         };
         let refs: Vec<&Loaded<_>> = loaded.iter().collect();
         let rows = json.loaded_rows(ctx, meta, &refs, None, tree).await?;
         Ok(loaded
             .iter()
             .zip(rows)
-            .filter_map(|(l, row)| Some((row_key::<R>(l.model())?.into_row_id(), row)))
+            .filter_map(|(l, row)| Some((row_key::<D>(l.model())?.into_row_id(), row)))
             .collect())
     }
 
     fn target_of(&self, relation: &dyn Association) -> Option<Arc<dyn TargetOps>> {
-        target_ops::<R>(relation)
+        target_ops::<D>(relation)
     }
 
     fn column(&self, name: &str) -> Option<Box<dyn DynColumn>> {
-        let column = column_named::<R::Entity>(name)?;
+        let column = column_named::<D::Entity>(name)?;
         Some(Box::new(ColumnOf(column)))
     }
 }

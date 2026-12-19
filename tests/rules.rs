@@ -1,9 +1,10 @@
-//! Table settings: cakedome acts only on what the Repo sets, not on column names. Verified with
+//! Table settings: cakedome acts only on what the Dome sets, not on column names. Verified with
 //! other column names (`inserted_at`, `alive`, `position`...). No DB.
 
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
+use cakedome::dome::DomeConfig;
 use cakedome::meta::{FieldMeta, Lifecycle, default_order, fields_of};
-use cakedome::registry::{EntityMeta, Registry, RepoConfig};
+use cakedome::registry::{EntityMeta, Registry};
 use sea_orm::{IdenStatic, Order};
 use serde_json::json;
 
@@ -31,7 +32,7 @@ mod widgets {
 
 /// The app's shared settings with other column names: `alive` is the soft-delete flag, `position`
 /// the sort order.
-fn odd(t: RepoConfig<'_, widgets::Entity>) -> RepoConfig<'_, widgets::Entity> {
+fn odd(t: DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity> {
     t.soft_delete(widgets::Column::Alive)
         .created_column(widgets::Column::InsertedAt)
         .modified_column(widgets::Column::UpdatedAt)
@@ -40,7 +41,7 @@ fn odd(t: RepoConfig<'_, widgets::Entity>) -> RepoConfig<'_, widgets::Entity> {
 }
 
 /// `odd` with `title` as the display field.
-fn titled(t: RepoConfig<'_, widgets::Entity>) -> RepoConfig<'_, widgets::Entity> {
+fn titled(t: DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity> {
     odd(t).display_field(widgets::Column::Title)
 }
 
@@ -50,10 +51,10 @@ fn registry() -> Registry {
 
 /// The meta of `widgets` registered with `f` applied after `add`.
 fn meta_with(
-    f: impl FnOnce(RepoConfig<'_, widgets::Entity>) -> RepoConfig<'_, widgets::Entity>,
+    f: impl FnOnce(DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity>,
 ) -> EntityMeta {
     let mut r = registry();
-    f(r.add(DefaultRepo::<widgets::Entity>::new()));
+    f(r.add(DefaultDome::<widgets::Entity>::new()));
     r.verify();
     r.meta_of::<widgets::Entity>().unwrap().clone()
 }
@@ -91,7 +92,7 @@ fn fields_follow_the_settings() {
 }
 
 #[test]
-fn a_repo_without_settings_has_no_managed_fields() {
+fn a_dome_without_settings_has_no_managed_fields() {
     let fs = fields_of::<widgets::Entity>();
 
     assert!(
@@ -123,7 +124,7 @@ fn the_registry_keeps_the_settings_of_registered_entities_only() {
     let mut r = registry();
     assert!(r.meta_of::<widgets::Entity>().is_none());
 
-    odd(r.add(DefaultRepo::<widgets::Entity>::new()));
+    odd(r.add(DefaultDome::<widgets::Entity>::new()));
     assert_eq!(
         r.meta_of::<widgets::Entity>().unwrap().lifecycle,
         Lifecycle::SoftDelete("alive")
@@ -169,7 +170,7 @@ fn display_field_defaults_to_the_primary_key() {
 
     assert_eq!(
         meta.display_field, "id",
-        "primary key unless the Repo sets one, even with a title column"
+        "primary key unless the Dome sets one, even with a title column"
     );
 }
 

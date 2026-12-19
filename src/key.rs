@@ -1,5 +1,5 @@
-//! Primary key types: `RowKey` for typed layers, `RowId` for type-erased layers, `Key<R>` for a
-//! Repo.
+//! Primary key types: `RowKey` for typed layers, `RowId` for type-erased layers, `Key<D>` for a
+//! Dome.
 
 use std::fmt::{self, Debug};
 use std::hash::Hash;
@@ -7,7 +7,7 @@ use std::hash::Hash;
 use sea_orm::sea_query::{Nullable, ValueType};
 use sea_orm::{EntityTrait, PrimaryKeyTrait};
 
-use crate::repo::Repo;
+use crate::dome::Dome;
 
 /// The kind of a primary key type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,5 +226,5 @@ impl From<uuid::Uuid> for RowId {
     }
 }
 
-/// The primary key type of Repo `R`.
-pub type Key<R> = <<<R as Repo>::Entity as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;
+/// The primary key type of Dome `D`.
+pub type Key<D> = <<<D as Dome>::Entity as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;

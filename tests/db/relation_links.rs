@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use cakedome::Context;
 use cakedome::association::ManyToManyOf;
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::policy::{Action, BasicIdentity};
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
@@ -41,10 +41,10 @@ impl Orders {
     .target_binding_key::<i64>(orders::Column::CustomerId);
 }
 
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::TAGS)
             .association(Self::BY_CUSTOMER)
@@ -67,7 +67,7 @@ struct OrderTags {
 }
 
 #[async_trait]
-impl Repo for OrderTags {
+impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
 
     fn validate(
@@ -148,13 +148,13 @@ impl Repo for OrderTags {
     }
 }
 
-type Links = DefaultRepo<order_tag_links::Entity>;
+type Links = DefaultDome<order_tag_links::Entity>;
 
 /// Tags: `row_access(View)` hides the code "hidden".
 struct Tags;
 
 #[async_trait]
-impl Repo for Tags {
+impl Dome for Tags {
     type Entity = master_tags::Entity;
 
     async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
@@ -541,7 +541,7 @@ async fn changing_pairs_needs_the_join_table_permissions() {
 
 // ---- targets that are gone ----
 
-type Buyers = DefaultRepo<customers::Entity>;
+type Buyers = DefaultDome<customers::Entity>;
 
 /// Orders linked to customers (soft delete) through `order_tag_links.tag_id`, so that a target
 /// can be soft-deleted.
@@ -555,10 +555,10 @@ impl BuyerOrders {
     );
 }
 
-impl Repo for BuyerOrders {
+impl Dome for BuyerOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::BUYERS)
     }
 }

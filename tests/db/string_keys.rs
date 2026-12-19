@@ -8,11 +8,12 @@ use std::sync::{Arc, OnceLock};
 use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::context::Connection;
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::key::RowId;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess};
-use cakedome::registry::{Registry, RepoConfig, VerifyKeysError};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::{Registry, VerifyKeysError};
+use cakedome::repo::RepoError;
 use cakedome::schema::Schema;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -190,9 +191,9 @@ mod qualified {
 
 static OTHER_SCHEMA: OnceLock<String> = OnceLock::new();
 
-type Languages = DefaultRepo<languages::Entity>;
-type Links = DefaultRepo<region_languages::Entity>;
-type Customers = DefaultRepo<customers::Entity>;
+type Languages = DefaultDome<languages::Entity>;
+type Links = DefaultDome<region_languages::Entity>;
+type Customers = DefaultDome<customers::Entity>;
 
 struct Regions;
 
@@ -206,10 +207,10 @@ impl Regions {
     .target_binding_key::<String>(languages::Column::Code);
 }
 
-impl Repo for Regions {
+impl Dome for Regions {
     type Entity = regions::Entity;
 
-    fn initialize(e: RepoConfig<'_, regions::Entity>) -> RepoConfig<'_, regions::Entity> {
+    fn initialize(e: DomeConfig<'_, regions::Entity>) -> DomeConfig<'_, regions::Entity> {
         e.conventions()
             .association(Self::SHOPS)
             .association(Self::LANGUAGES)
@@ -226,10 +227,10 @@ impl Shops {
     const SEALS: HasManyOf<Self, Seals> = HasManyOf::new("seals", seals::Column::ShopId);
 }
 
-impl Repo for Shops {
+impl Dome for Shops {
     type Entity = shops::Entity;
 
-    fn initialize(e: RepoConfig<'_, shops::Entity>) -> RepoConfig<'_, shops::Entity> {
+    fn initialize(e: DomeConfig<'_, shops::Entity>) -> DomeConfig<'_, shops::Entity> {
         e.conventions()
             .association(Self::REGION)
             .association(Self::LANGUAGE)
@@ -242,7 +243,7 @@ struct Seals;
 
 static SEAL_NUMBER: AtomicU32 = AtomicU32::new(1);
 
-impl Repo for Seals {
+impl Dome for Seals {
     type Entity = seals::Entity;
 
     fn new_key(&self) -> Option<String> {
@@ -257,7 +258,7 @@ impl Repo for Seals {
 struct NumberedRegions(&'static str);
 
 #[async_trait]
-impl Repo for NumberedRegions {
+impl Dome for NumberedRegions {
     type Entity = regions::Entity;
 
     fn new_key(&self) -> Option<String> {
@@ -603,7 +604,7 @@ async fn pages_by_a_string_key_return_every_row_once() {
 }
 
 #[tokio::test]
-async fn a_missing_key_is_required_unless_the_repo_assigns_one() {
+async fn a_missing_key_is_required_unless_the_dome_assigns_one() {
     let (_db, ctx) = setup().await;
     let without_id = regions::ActiveModel {
         id: NotSet,
@@ -980,7 +981,7 @@ async fn children_with_a_string_key_are_found_by_the_exact_key() {
 }
 
 #[tokio::test]
-async fn the_key_of_a_new_child_comes_from_the_repo() {
+async fn the_key_of_a_new_child_comes_from_the_dome() {
     let (db, ctx) = setup().await;
     let shop = insert_shop(&db, "JP", "shop").await;
     insert_seal(&db, "A", shop.id).await;
@@ -1057,7 +1058,7 @@ async fn generated_string_keys_are_checked_before_the_insert() {
 }
 
 #[tokio::test]
-async fn a_repo_that_assigns_its_keys_can_refuse_them_from_the_body() {
+async fn a_dome_that_assigns_its_keys_can_refuse_them_from_the_body() {
     let db = string_key_db().await;
     let mut r = registry();
     r.add(NumberedRegions("R-1")).conventions();
@@ -1446,7 +1447,7 @@ async fn a_table_in_another_schema_is_checked_there() {
     OTHER_SCHEMA.set(schema).unwrap();
     create(&db, qualified::Entity, exact(backend)).await;
 
-    type Qualified = DefaultRepo<qualified::Entity>;
+    type Qualified = DefaultDome<qualified::Entity>;
     let mut r = registry();
     r.add(Qualified::new()).conventions();
     r.verify();

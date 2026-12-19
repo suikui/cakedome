@@ -135,7 +135,7 @@ impl StringKeys {
             return None;
         };
         let column = KeyColumn {
-            entity: entry.repo_type.entity,
+            entity: entry.dome_type.entity,
             schema: entry.schema_name.clone(),
             table: entry.table_name,
             name: field.name,

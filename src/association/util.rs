@@ -12,20 +12,21 @@ use sea_orm::{
 use serde_json::Value as Json;
 
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::meta::column_named;
 use crate::policy::{Action, resolve};
-use crate::repo::{Repo, RepoError, typed_decl_of};
+use crate::repo::{RepoError, typed_decl_of};
 
 use super::Association;
 
-pub(crate) type ModelOf<R> = <<R as Repo>::Entity as EntityTrait>::Model;
-pub(crate) type ColumnOf<R> = <<R as Repo>::Entity as EntityTrait>::Column;
+pub(crate) type ModelOf<D> = <<D as Dome>::Entity as EntityTrait>::Model;
+pub(crate) type ColumnOf<D> = <<D as Dome>::Entity as EntityTrait>::Column;
 
-/// Returns the primary key column of `R`.
-pub fn primary_column<R: Repo>() -> ColumnOf<R> {
-    <<R::Entity as EntityTrait>::PrimaryKey as Iterable>::iter()
+/// Returns the primary key column of `D`.
+pub fn primary_column<D: Dome>() -> ColumnOf<D> {
+    <<D::Entity as EntityTrait>::PrimaryKey as Iterable>::iter()
         .next()
         .expect("the entity has a primary key")
         .into_column()
@@ -58,33 +59,33 @@ pub(crate) fn row_id_of_value(value: Value) -> Option<RowId> {
 }
 
 /// Returns the primary key of `model`.
-pub fn row_key<R: Repo>(model: &ModelOf<R>) -> Option<Key<R>> {
-    key_value(model, primary_column::<R>())
+pub fn row_key<D: Dome>(model: &ModelOf<D>) -> Option<Key<D>> {
+    key_value(model, primary_column::<D>())
 }
 
 // Found just before a row is written: a hook of an earlier row moved it out of the association.
-pub(crate) fn left_the_association(repo: &str, name: &str) -> RepoError {
+pub(crate) fn left_the_association(dome: &str, name: &str) -> RepoError {
     RepoError::Db(DbErr::Custom(format!(
-        "{repo}: association {name}: a row left the association before it was written"
+        "{dome}: association {name}: a row left the association before it was written"
     )))
 }
 
-/// Reads the rows of `R` with `column IN ids AND condition` in one query, in `orders` order.
+/// Reads the rows of `D` with `column IN ids AND condition` in one query, in `orders` order.
 ///
-/// `R`'s `can(View)`, `row_access` and soft delete apply. Reads nothing for empty `ids`. The
+/// `D`'s `can(View)`, `row_access` and soft delete apply. Reads nothing for empty `ids`. The
 /// caller supplies the complete order; no default order is added.
-pub async fn read_in<R: Repo, K: RowKey>(
+pub async fn read_in<D: Dome, K: RowKey>(
     ctx: &Context,
-    column: ColumnOf<R>,
+    column: ColumnOf<D>,
     ids: &[K],
     condition: Option<Condition>,
-    orders: Vec<(ColumnOf<R>, Order)>,
-) -> Result<Vec<ModelOf<R>>, RepoError> {
+    orders: Vec<(ColumnOf<D>, Order)>,
+) -> Result<Vec<ModelOf<D>>, RepoError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let mut find = ctx
-        .repo::<R>()
+        .repo::<D>()
         .find()
         .for_association()
         .filter(column.is_in(ids.iter().cloned()));
@@ -119,8 +120,8 @@ pub(crate) fn link_order<P: RowKey, T: RowKey>(
 }
 
 /// Builds the subquery `SELECT column FROM target WHERE condition` without running it.
-/// The target Repo's `find()` adds its `row_access` and soft delete (`for_association`).
-pub async fn target_subquery<T: Repo>(
+/// The target's `Repo::find()` adds its `row_access` and soft delete (`for_association`).
+pub async fn target_subquery<T: Dome>(
     ctx: &Context,
     column: &str,
     condition: Condition,
@@ -134,18 +135,18 @@ pub async fn target_subquery<T: Repo>(
         .await
 }
 
-pub(crate) fn own_column<R: Repo>(name: &str) -> Result<ColumnOf<R>, DbErr> {
-    column_named::<R::Entity>(name).ok_or_else(|| {
+pub(crate) fn own_column<D: Dome>(name: &str) -> Result<ColumnOf<D>, DbErr> {
+    column_named::<D::Entity>(name).ok_or_else(|| {
         DbErr::Custom(format!(
             "{}: column {name} does not exist",
-            <R as Repo>::repo_name()
+            <D as Dome>::dome_name()
         ))
     })
 }
 
-pub(crate) async fn can_view<R: Repo>(ctx: &Context) -> Result<bool, RepoError> {
-    match ctx.registry().repo::<R>() {
-        Some(repo) => resolve::can(ctx, &*repo, Action::View).await,
+pub(crate) async fn can_view<D: Dome>(ctx: &Context) -> Result<bool, RepoError> {
+    match ctx.registry().dome::<D>() {
+        Some(dome) => resolve::can(ctx, &*dome, Action::View).await,
         None => Ok(false),
     }
 }
@@ -170,12 +171,12 @@ pub(crate) fn require_parent(
     parent_id
 }
 
-pub(crate) fn strip_same_values<R: Repo>(
-    am: &mut <R::Entity as EntityTrait>::ActiveModel,
-    now: &ModelOf<R>,
+pub(crate) fn strip_same_values<D: Dome>(
+    am: &mut <D::Entity as EntityTrait>::ActiveModel,
+    now: &ModelOf<D>,
 ) -> bool {
-    let pk = primary_column::<R>();
-    for c in ColumnOf::<R>::iter() {
+    let pk = primary_column::<D>();
+    for c in ColumnOf::<D>::iter() {
         if c.as_str() == pk.as_str() {
             continue;
         }
@@ -185,12 +186,12 @@ pub(crate) fn strip_same_values<R: Repo>(
             am.not_set(c);
         }
     }
-    ColumnOf::<R>::iter()
+    ColumnOf::<D>::iter()
         .any(|c| c.as_str() != pk.as_str() && matches!(am.get(c), ActiveValue::Set(_)))
 }
 
 /// Reads a JSON value as the target primary key of the association `relation` of `S`.
 /// `None` if the association is not typed or the value cannot be read.
-pub fn target_id_from_json<S: Repo>(relation: &dyn Association, value: &Json) -> Option<RowId> {
+pub fn target_id_from_json<S: Dome>(relation: &dyn Association, value: &Json) -> Option<RowId> {
     typed_decl_of::<S>(relation)?.target_id_from_json(value)
 }

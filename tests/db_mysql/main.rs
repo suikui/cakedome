@@ -26,6 +26,8 @@ mod chunks;
 mod contain;
 #[path = "../db/declared_keys.rs"]
 mod declared_keys;
+#[path = "../db/dome_config.rs"]
+mod dome_config;
 #[path = "../db/edge_cases.rs"]
 mod edge_cases;
 #[path = "../db/extensions.rs"]
@@ -76,8 +78,6 @@ mod relation_sets;
 mod relation_single;
 #[path = "../db/relations.rs"]
 mod relations;
-#[path = "../db/repo_config.rs"]
-mod repo_config;
 #[path = "../db_pg/row_lock.rs"]
 mod row_lock;
 #[path = "../db/save_if.rs"]

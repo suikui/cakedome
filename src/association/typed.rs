@@ -1,5 +1,5 @@
 //! Typed association declarations (`BelongsToOf`, `HasManyOf`, `HasOneOf`, `ManyToManyOf`). Declare
-//! each as a const on its Repo and list it with `RepoConfig::association`; foreign keys are typed
+//! each as a const on its Dome and list it with `DomeConfig::association`; foreign keys are typed
 //! `Column`s, so mixing them up does not compile.
 
 use std::fmt;
@@ -15,9 +15,9 @@ use super::load::{LoadQuery, QueryParts, query_of, read_query_of};
 use super::util::{ColumnOf, primary_column};
 use super::{Arity, Many, One, RelationCondition, SortOrder};
 use crate::context::Context;
+use crate::dome::{Dome, DomeConfig};
 use crate::key::{Key, RowKey};
-use crate::registry::RepoConfig;
-use crate::repo::{Repo, RepoError};
+use crate::repo::RepoError;
 
 pub(super) type Marker<X> = PhantomData<fn() -> X>;
 
@@ -27,13 +27,13 @@ pub(super) type Marker<X> = PhantomData<fn() -> X>;
 /// `.binding_key` when pointing at a non-primary-key column.
 ///
 /// There is no `.label`: the label of a belongsTo is the label of its foreign key field
-/// (`RepoConfig::field`), so the association and the field cannot disagree.
+/// (`DomeConfig::field`), so the association and the field cannot disagree.
 ///
 /// ```text
-/// const CUSTOMER: BelongsToOf<OrdersRepo, CustomersRepo> =
+/// const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 ///     BelongsToOf::new("customer", orders::Column::CustomerId);
 /// ```
-pub struct BelongsToOf<S: Repo, T: Repo, K: RowKey = Key<T>> {
+pub struct BelongsToOf<S: Dome, T: Dome, K: RowKey = Key<T>> {
     pub(super) name: &'static str,
     pub(super) foreign_key: <S::Entity as EntityTrait>::Column,
     pub(super) binding_key: Option<<T::Entity as EntityTrait>::Column>,
@@ -44,9 +44,9 @@ pub struct BelongsToOf<S: Repo, T: Repo, K: RowKey = Key<T>> {
 /// A typed declaration of an association whose target holds the foreign key (hasMany, hasOne).
 /// Write it with the aliases `HasManyOf` and `HasOneOf`.
 ///
-/// `S` is the parent Repo, `T` the child Repo, `K` the value type of the parent column the foreign
+/// `S` is the parent Dome, `T` the child Dome, `K` the value type of the parent column the foreign
 /// key points at (default: the primary key type) and `C` is `Many` or `One`.
-pub struct HasOf<S: Repo, T: Repo, K: RowKey, C: Arity> {
+pub struct HasOf<S: Dome, T: Dome, K: RowKey, C: Arity> {
     pub(super) name: &'static str,
     pub(super) foreign_key: <T::Entity as EntityTrait>::Column,
     pub(super) binding_key: Option<<S::Entity as EntityTrait>::Column>,
@@ -60,7 +60,7 @@ pub struct HasOf<S: Repo, T: Repo, K: RowKey, C: Arity> {
 /// A typed hasMany declaration: a parent row has zero or more children.
 ///
 /// ```text
-/// const ITEMS: HasManyOf<OrdersRepo, OrderItemsRepo> =
+/// const ITEMS: HasManyOf<OrdersDome, OrderItemsDome> =
 ///     HasManyOf::new("items", order_items::Column::OrderId);
 /// ```
 pub type HasManyOf<S, T, K = Key<S>> = HasOf<S, T, K, Many>;
@@ -70,15 +70,15 @@ pub type HasOneOf<S, T, K = Key<S>> = HasOf<S, T, K, One>;
 
 /// A typed many-to-many declaration through a join table.
 ///
-/// `S` is this Repo, `J` the join table Repo and `T` the target Repo. The two join table columns
+/// `S` is this Dome, `J` the join table Dome and `T` the target Dome. The two join table columns
 /// point at `S` and at `T`. `K` and `TK` are the value types on each side (default: primary key
 /// types); `.binding_key` and `.target_binding_key` point the join table at other columns.
 ///
 /// ```text
-/// const TAGS: ManyToManyOf<OrdersRepo, SettingOrderTagsRepo, MasterTagsRepo> = ManyToManyOf::new(
+/// const TAGS: ManyToManyOf<OrdersDome, SettingOrderTagsDome, MasterTagsDome> = ManyToManyOf::new(
 ///     "tags", setting_order_tags::Column::OrderId, setting_order_tags::Column::TagId);
 /// ```
-pub struct ManyToManyOf<S: Repo, J: Repo, T: Repo, K: RowKey = Key<S>, TK: RowKey = Key<T>> {
+pub struct ManyToManyOf<S: Dome, J: Dome, T: Dome, K: RowKey = Key<S>, TK: RowKey = Key<T>> {
     pub(super) name: &'static str,
     pub(super) foreign_key: <J::Entity as EntityTrait>::Column,
     pub(super) target_foreign_key: <J::Entity as EntityTrait>::Column,
@@ -91,7 +91,7 @@ pub struct ManyToManyOf<S: Repo, J: Repo, T: Repo, K: RowKey = Key<S>, TK: RowKe
     _types: Marker<(S, T, K, TK)>,
 }
 
-impl<S: Repo, T: Repo> BelongsToOf<S, T> {
+impl<S: Dome, T: Dome> BelongsToOf<S, T> {
     /// Creates the declaration from the name (used in `contain`) and the own foreign key.
     pub const fn new(name: &'static str, foreign_key: <S::Entity as EntityTrait>::Column) -> Self {
         Self {
@@ -104,7 +104,7 @@ impl<S: Repo, T: Repo> BelongsToOf<S, T> {
     }
 }
 
-impl<S: Repo, T: Repo, K: RowKey> BelongsToOf<S, T, K> {
+impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
     /// Points the foreign key at a non-primary-key column of the target. `K2` is the value type of
     /// both columns; `Registry::verify` checks it.
     ///
@@ -154,7 +154,7 @@ impl<S: Repo, T: Repo, K: RowKey> BelongsToOf<S, T, K> {
     }
 }
 
-impl<S: Repo, T: Repo, C: Arity> HasOf<S, T, Key<S>, C> {
+impl<S: Dome, T: Dome, C: Arity> HasOf<S, T, Key<S>, C> {
     /// Creates the declaration from the name and the child's foreign key column.
     pub const fn new(name: &'static str, foreign_key: <T::Entity as EntityTrait>::Column) -> Self {
         Self {
@@ -170,7 +170,7 @@ impl<S: Repo, T: Repo, C: Arity> HasOf<S, T, Key<S>, C> {
     }
 }
 
-impl<S: Repo, T: Repo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     /// Points the child foreign key at a non-primary-key column of the parent. `K2` is the value
     /// type of both columns; `Registry::verify` checks it.
     ///
@@ -244,7 +244,7 @@ impl<S: Repo, T: Repo, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     }
 }
 
-impl<S: Repo, T: Repo, K: RowKey> HasManyOf<S, T, K> {
+impl<S: Dome, T: Dome, K: RowKey> HasManyOf<S, T, K> {
     /// Sets the order of the children, placed before the child's default order when reading.
     ///
     /// It only orders reads, and the declaration stays writable.
@@ -257,7 +257,7 @@ impl<S: Repo, T: Repo, K: RowKey> HasManyOf<S, T, K> {
     }
 }
 
-impl<S: Repo, J: Repo, T: Repo> ManyToManyOf<S, J, T> {
+impl<S: Dome, J: Dome, T: Dome> ManyToManyOf<S, J, T> {
     /// Creates the declaration from the name and the join table columns to `S` and to the target.
     pub const fn new(
         name: &'static str,
@@ -279,7 +279,7 @@ impl<S: Repo, J: Repo, T: Repo> ManyToManyOf<S, J, T> {
     }
 }
 
-impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK> {
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK> {
     /// Points the join table at a non-primary-key column of this entity.
     ///
     /// Both columns must use the same key type, `i64`, `Uuid` or `String`. String columns also need
@@ -391,7 +391,7 @@ impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, 
     }
 
     pub(crate) fn through(&self) -> &'static str {
-        <J as Repo>::repo_name()
+        <J as Dome>::dome_name()
     }
 
     pub(crate) fn foreign_key(&self) -> <J::Entity as EntityTrait>::Column {
@@ -404,53 +404,53 @@ impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, 
 }
 
 // `derive` would require `Clone`/`Copy` of the type parameters; columns are always `Copy`.
-impl<S: Repo, T: Repo, K: RowKey> Clone for BelongsToOf<S, T, K> {
+impl<S: Dome, T: Dome, K: RowKey> Clone for BelongsToOf<S, T, K> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S: Repo, T: Repo, K: RowKey> Copy for BelongsToOf<S, T, K> {}
+impl<S: Dome, T: Dome, K: RowKey> Copy for BelongsToOf<S, T, K> {}
 
-impl<S: Repo, T: Repo, K: RowKey, C: Arity> Clone for HasOf<S, T, K, C> {
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Clone for HasOf<S, T, K, C> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S: Repo, T: Repo, K: RowKey, C: Arity> Copy for HasOf<S, T, K, C> {}
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Copy for HasOf<S, T, K, C> {}
 
-impl<S: Repo, T: Repo, K: RowKey, C: Arity> fmt::Debug for HasOf<S, T, K, C> {
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> fmt::Debug for HasOf<S, T, K, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(C::NAME)
             .field("name", &self.name)
             .field("foreign_key", &self.foreign_key.as_str())
             .field("binding_key", &self.binding_key.map(|c| c.as_str()))
-            .field("target", &<T as Repo>::repo_name())
+            .field("target", &<T as Dome>::dome_name())
             .finish()
     }
 }
 
-impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Clone for ManyToManyOf<S, J, T, K, TK> {
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Clone for ManyToManyOf<S, J, T, K, TK> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Copy for ManyToManyOf<S, J, T, K, TK> {}
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Copy for ManyToManyOf<S, J, T, K, TK> {}
 
-impl<S: Repo, T: Repo, K: RowKey> fmt::Debug for BelongsToOf<S, T, K> {
+impl<S: Dome, T: Dome, K: RowKey> fmt::Debug for BelongsToOf<S, T, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BelongsToOf")
             .field("name", &self.name)
             .field("foreign_key", &self.foreign_key.as_str())
             .field("binding_key", &self.binding_key.map(|c| c.as_str()))
-            .field("target", &<T as Repo>::repo_name())
+            .field("target", &<T as Dome>::dome_name())
             .finish()
     }
 }
 
-impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> fmt::Debug for ManyToManyOf<S, J, T, K, TK> {
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> fmt::Debug for ManyToManyOf<S, J, T, K, TK> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ManyToManyOf")
             .field("name", &self.name)
@@ -461,52 +461,52 @@ impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> fmt::Debug for ManyToMany
                 "target_binding_key",
                 &self.target_binding_key.map(|c| c.as_str()),
             )
-            .field("target", &<T as Repo>::repo_name())
-            .field("through", &<J as Repo>::repo_name())
+            .field("target", &<T as Dome>::dome_name())
+            .field("through", &<J as Dome>::dome_name())
             .finish()
     }
 }
 
-/// A declaration that `RepoConfig::association` accepts for the Entity `E`.
+/// A declaration that `DomeConfig::association` accepts for the Entity `E`.
 ///
-/// Implemented for the declaration types with `S: Repo<Entity = E>`, so a declaration of
+/// Implemented for the declaration types with `S: Dome<Entity = E>`, so a declaration of
 /// another Entity does not compile.
 pub trait Declaration<E: EntityTrait> {
     /// Registers the association in `config`.
-    fn register(self, config: RepoConfig<'_, E>) -> RepoConfig<'_, E>;
+    fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E>;
 }
 
-impl<E: EntityTrait, S: Repo<Entity = E>, T: Repo, K: RowKey> Declaration<E>
+impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: RowKey> Declaration<E>
     for BelongsToOf<S, T, K>
 where
     <S::Entity as EntityTrait>::Column: Send + Sync,
 {
-    fn register(self, config: RepoConfig<'_, E>) -> RepoConfig<'_, E> {
-        let table = <S as Repo>::repo_name();
+    fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
+        let table = <S as Dome>::dome_name();
         require_id_key::<T>(table, self.name, "target");
         config.add_association(self)
     }
 }
 
-impl<E: EntityTrait, S: Repo<Entity = E>, T: Repo, K: RowKey, C: Arity> Declaration<E>
+impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: RowKey, C: Arity> Declaration<E>
     for HasOf<S, T, K, C>
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
 {
-    fn register(self, config: RepoConfig<'_, E>) -> RepoConfig<'_, E> {
-        let table = <S as Repo>::repo_name();
+    fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
+        let table = <S as Dome>::dome_name();
         require_id_key::<S>(table, self.name, "parent");
         config.add_association(self)
     }
 }
 
-impl<E: EntityTrait, S: Repo<Entity = E>, J: Repo, T: Repo, K: RowKey, TK: RowKey> Declaration<E>
+impl<E: EntityTrait, S: Dome<Entity = E>, J: Dome, T: Dome, K: RowKey, TK: RowKey> Declaration<E>
     for ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
-    fn register(self, config: RepoConfig<'_, E>) -> RepoConfig<'_, E> {
-        let table = <S as Repo>::repo_name();
+    fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
+        let table = <S as Dome>::dome_name();
         require_id_key::<S>(table, self.name, "parent");
         require_id_key::<T>(table, self.name, "target");
         config.add_association(self)
@@ -526,8 +526,8 @@ pub(super) fn order_names<C: ColumnTrait>(orders: Vec<(C, Order)>) -> Vec<(&'sta
         .collect()
 }
 
-pub(super) fn require_id_key<R: Repo>(table: &str, name: &str, what: &str) {
-    let mut keys = <<R::Entity as EntityTrait>::PrimaryKey as Iterable>::iter();
+pub(super) fn require_id_key<D: Dome>(table: &str, name: &str, what: &str) {
+    let mut keys = <<D::Entity as EntityTrait>::PrimaryKey as Iterable>::iter();
     let is_id = match (keys.next(), keys.next()) {
         (Some(key), None) => key.into_column().as_str() == "id",
         _ => false,

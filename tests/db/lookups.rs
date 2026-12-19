@@ -7,11 +7,12 @@ use std::sync::Arc;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::defaults::{DynamicDefault, RefBy};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::layer::{self, ContainTree, JsonFor};
 use cakedome::patch::Patching;
 use cakedome::policy::{Action, BasicIdentity};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
@@ -23,12 +24,12 @@ use crate::entities::{
 };
 use crate::support::{context, db, identity, insert_customer, past};
 
-type Tags = DefaultRepo<master_tags::Entity>;
-type Customers = DefaultRepo<customers::Entity>;
-type OrderTags = DefaultRepo<setting_order_tags::Entity>;
-type Documents = DefaultRepo<documents::Entity>;
-type Countries = DefaultRepo<countries::Entity>;
-type PlainItems = DefaultRepo<order_items::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type OrderTags = DefaultDome<setting_order_tags::Entity>;
+type Documents = DefaultDome<documents::Entity>;
+type Countries = DefaultDome<countries::Entity>;
+type PlainItems = DefaultDome<order_items::Entity>;
 
 async fn tag_named(
     db: &DatabaseConnection,
@@ -107,7 +108,7 @@ async fn ref_by_takes_the_first_active_row_in_the_default_order() {
 struct ScopedTags;
 
 #[async_trait]
-impl Repo for ScopedTags {
+impl Dome for ScopedTags {
     type Entity = master_tags::Entity;
 
     async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
@@ -174,7 +175,7 @@ async fn ref_by_is_null_without_a_visible_active_match() {
         .value(&ctx)
         .await
         .unwrap();
-    assert_eq!(value, Value::Null, "the target Repo is not registered");
+    assert_eq!(value, Value::Null, "the target Dome is not registered");
 }
 
 #[tokio::test]
@@ -219,26 +220,26 @@ async fn ref_by_yields_uuid_and_integer_ids_with_their_json_types() {
 
 // ---- trees, load and identities ----
 
-struct ItemsRepo;
+struct ItemsDome;
 
-impl ItemsRepo {
+impl ItemsDome {
     const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
 }
 
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions().association(Self::TAG)
     }
 }
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId);
     const TAGS: ManyToManyOf<Self, OrderTags, Tags> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
@@ -246,10 +247,10 @@ impl OrdersRepo {
     );
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -263,8 +264,8 @@ fn orders_registry() -> Registry {
     r.add(Customers::new()).conventions();
     r.add(Tags::new()).conventions();
     r.add(OrderTags::new()).conventions();
-    r.add(ItemsRepo);
-    r.add(OrdersRepo);
+    r.add(ItemsDome);
+    r.add(OrdersDome);
     r.verify();
     r
 }
@@ -422,16 +423,16 @@ async fn the_typed_default_contain_stops_where_default_contain_tree_does() {
         let ctx = context(&db, identity(patterns), orders_registry());
         let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
         let tree = layer::default_contain_tree(&ctx, meta).await.unwrap();
-        let detail = ctx.repo::<OrdersRepo>().get_detail(order.id).await.unwrap();
+        let detail = ctx.repo::<OrdersDome>().get_detail(order.id).await.unwrap();
 
         let mut typed = Vec::new();
-        if let Ok(items) = detail.related(OrdersRepo::ITEMS) {
+        if let Ok(items) = detail.related(OrdersDome::ITEMS) {
             typed.push("items");
-            if items.iter().all(|i| i.related(ItemsRepo::TAG).is_ok()) {
+            if items.iter().all(|i| i.related(ItemsDome::TAG).is_ok()) {
                 typed.push("items.tag");
             }
         }
-        if detail.related(OrdersRepo::CUSTOMER).is_ok() {
+        if detail.related(OrdersDome::CUSTOMER).is_ok() {
             typed.push("customer");
         }
         assert_eq!(paths(&tree), typed, "{patterns:?}");
@@ -454,7 +455,7 @@ async fn contain_tree_insert_shares_a_path_and_names_drive_a_typed_load() {
     assert_eq!(tree.nodes[0].children.nodes.len(), 1);
 
     let mut datas = vec![Map::new()];
-    JsonFor::<OrdersRepo>::attach_typed(&ctx, vec![order], &mut datas, &tree)
+    JsonFor::<OrdersDome>::attach_typed(&ctx, vec![order], &mut datas, &tree)
         .await
         .unwrap();
     let items = datas[0]["items"].as_array().unwrap();
@@ -470,7 +471,7 @@ async fn json_for_new_builds_the_same_row_json_as_to_json_one() {
     let (order, _) = order_with_tagged_item(&db).await;
     let ctx = context(&db, identity(ALL), orders_registry());
     let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
-    let json_for = JsonFor::new(ctx.registry().repo::<OrdersRepo>().unwrap());
+    let json_for = JsonFor::new(ctx.registry().dome::<OrdersDome>().unwrap());
 
     let readability = json_for
         .row_readability(&ctx, meta, std::slice::from_ref(&order))
@@ -478,7 +479,7 @@ async fn json_for_new_builds_the_same_row_json_as_to_json_one() {
         .unwrap();
     let data = json_for.data_json(meta, &order, &readability);
 
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
     let read = repo.get(order.id).await.unwrap();
     let out = repo.to_json_one(&read.into()).await.unwrap();
     assert_eq!(Value::Object(data), out);
@@ -489,10 +490,10 @@ async fn load_with_a_declaration_that_does_not_match_the_registration_is_a_db_er
     let db = db().await;
     let (order, _) = order_with_tagged_item(&db).await;
     let ctx = context(&db, identity(ALL), orders_registry());
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
     let rows = std::slice::from_ref(&order);
 
-    let unknown: BelongsToOf<OrdersRepo, Customers> =
+    let unknown: BelongsToOf<OrdersDome, Customers> =
         BelongsToOf::new("ghost", orders::Column::CustomerId);
     match repo.load(rows, unknown).await {
         Err(RepoError::Db(e)) => assert!(
@@ -503,7 +504,7 @@ async fn load_with_a_declaration_that_does_not_match_the_registration_is_a_db_er
         other => panic!("expected Db: {:?}", other.err()),
     }
 
-    let other_kind: HasManyOf<OrdersRepo, ItemsRepo> =
+    let other_kind: HasManyOf<OrdersDome, ItemsDome> =
         HasManyOf::new("customer", order_items::Column::OrderId);
     match repo.load(rows, other_kind).await {
         Err(RepoError::Db(e)) => {
@@ -519,8 +520,8 @@ async fn many_to_many_load_of_no_rows_is_empty() {
     let ctx = context(&db, identity(ALL), orders_registry());
 
     let loaded = ctx
-        .repo::<OrdersRepo>()
-        .load(&[], OrdersRepo::TAGS)
+        .repo::<OrdersDome>()
+        .load(&[], OrdersDome::TAGS)
         .await
         .unwrap();
 

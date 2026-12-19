@@ -2,7 +2,9 @@
 
 [English](README.md)
 
-[SeaORM](https://www.sea-ql.org/SeaORM/) の上の ORM の層です。Entity の読み書きを、すべて権限を確かめる Repo に通します。
+[SeaORM](https://www.sea-ql.org/SeaORM/) の上の ORM の層です。Entity の読み書きを、すべて権限の判定に通します。
+
+`Dome` は1つの Entity を覆い、その設定・権限・検証・フックを持ちます。Entity の行の読み書きは、`ctx.repo::<D>()` が返す `Repo` を経て、すべて Dome を通ります。
 
 [CakePHP](https://cakephp.org/) の ORM に着想を得ています。関連を持つテーブルのクラス、`contain` での関連の読み込み、リクエストの値を検証しながら Entity にすることを、型付きの宣言で Rust に書き直しました。
 
@@ -12,10 +14,10 @@
 
 ## 特徴
 
-- **読み書きは、必ず Repo の権限の判定を通ります。** `can` は操作をしてよいか、`row_access` はどの行を見たり変えたりできるか、`column_access` はどの列を読み書きできるかを決めます。どれも書かない Repo でも、`entity.<名前>.<操作>` の権限を求めます。1行ごとの拒否は `before_save`・`before_delete` に書きます。判定を省く方法はありません。シードやバッチは `BasicIdentity::system()` の `Context` で動かします。システムはすべての権限の文字列を持ちますが、Repo の独自の決まりは効きます。
+- **読み書きは、必ず Dome の権限の判定を通ります。** `can` は操作をしてよいか、`row_access` はどの行を見たり変えたりできるか、`column_access` はどの列を読み書きできるかを決めます。どれも書かない Dome でも、`entity.<名前>.<操作>` の権限を求めます。1行ごとの拒否は `before_save`・`before_delete` に書きます。判定を省く方法はありません。シードやバッチは `BasicIdentity::system()` の `Context` で動かします。システムはすべての権限の文字列を持ちますが、Dome の独自の決まりは効きます。
 - **キー。** 主キーは `i64`・`Uuid`・`String` のどれかの1列です。外部キーとその参照先（`binding_key` を含む）には同じ型を使います。文字列のキーは完全一致で比べるので、`Registry::verify_keys` で、キーの列が同じ比べ方をするかを接続ごとに検査します（MySQL では、照合順序が `utf8mb4_0900_bin` の `VARCHAR`）。SQLite で文字列キーを使う場合は、cakedome の `sqlite` feature を有効にし、列と主キー・一意索引の該当列に組み込みの `BINARY` を使います。
 - **型付きの関連。** `BelongsToOf`・`HasManyOf`・`HasOneOf`・`ManyToManyOf` を、型付きの列で定数として宣言します。外部キーを間違えるとコンパイルが通りません。関連ごとに `IN` の1回のクエリで読み（`load`・`contain`）、関連をまたいで絞り込みます。行を保存しても関連には書き込みません。関連の操作は、アプリが1つずつ呼びます（`has_many(..).insert`・`belongs_to_many(..).sync`）。まとめるときはトランザクションの中で呼びます。子の操作に要るのは親の閲覧の権限だけで、親は書きません。
-- **テーブルの扱い方。** 論理削除・有効無効のフラグと作成・更新日時の列を、各 Repo が指定し、cakedome が管理します。列の名前からは推測しません。
+- **テーブルの扱い方。** 論理削除・有効無効のフラグと作成・更新日時の列を、各 Dome が指定し、cakedome が管理します。列の名前からは推測しません。
 - **JSON の入出力。** リクエストの値を ActiveModel にし、検証のエラーをコードと値（`required`、`max_length {max}` など）で返します。行は、読める列だけの JSON にします。既定の文言は英語で、表を渡せば訳せます。
 - **フックと observer。** `before_find`・`before_save`・`after_save`・`before_delete`・`after_delete` と、すべての変更で呼ぶ observer。`before_save` で入れた値も、書く前に検証します。
 - **条件付きの保存。** `save_if(am, Column::Version.eq(3))` は行をロックし、条件が成り立つときだけ保存します。楽観ロックにも、「下書きの間だけ」のような業務の条件にも使えます。
@@ -34,7 +36,7 @@ cakedome がすること:
 アプリが書くこと:
 
 - SeaORM の Entity と、DB の表（migration）。cakedome は表を作りません。
-- Entity ごとの Repo（`impl Repo`）。既定でよければ `DefaultRepo`。削除の方式・cakedome が入れる列・ラベル・既定値・一意の組・関連・権限・検証・フックを書きます。共通の決まりは、各 Repo から呼ぶ関数にまとめます。
+- Entity ごとの Dome（`impl Dome`）。既定でよければ `DefaultDome`。削除の方式・cakedome が入れる列・ラベル・既定値・一意の組・関連・権限・検証・フックを書きます。共通の決まりは、各 Dome から呼ぶ関数にまとめます。
 - ユーザーの型（`impl Identity`）。または、権限の文字列で判定する `BasicIdentity`。
 - 起動のとき: `Registry` を作り、必要なら訳した文言（`set_messages`）と observer を足して、`verify()` を呼びます。
 - リクエストごと: Identity、使う DB の接続、権限の判定が読む値（`with_extension`）を持つ `Context` を作ります。
@@ -51,21 +53,21 @@ use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-type CustomersRepo = DefaultRepo<customers::Entity>;
+type CustomersDome = DefaultDome<customers::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    // Each Repo names its lifecycle and managed columns.
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.soft_delete(orders::Column::IsActive)
             .created_column(orders::Column::Created)
             .modified_column(orders::Column::Modified)
@@ -81,11 +83,11 @@ impl Repo for OrdersRepo {
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let mut registry = Registry::new(&[], &[]);
     registry
-        .add(CustomersRepo::new())
+        .add(CustomersDome::new())
         .soft_delete(customers::Column::IsActive)
         .created_column(customers::Column::Created)
         .modified_column(customers::Column::Modified);
-    registry.add(OrdersRepo);
+    registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
@@ -94,13 +96,13 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let ctx = Context::new(identity, db, AuthzMark::default(), registry);
 
     let customer = ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .save(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
-    let orders = ctx.repo::<OrdersRepo>();
+    let orders = ctx.repo::<OrdersDome>();
     orders
         .save(orders::ActiveModel {
             customer_id: Set(customer.id),
@@ -109,7 +111,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
         })
         .await?;
 
-    let rows = orders.find().contain(OrdersRepo::CUSTOMER).all().await?;
+    let rows = orders.find().contain(OrdersDome::CUSTOMER).all().await?;
     let json = orders.to_json(&rows).await?; // [{"id": 1, "title": …, "customer": {…}}]
     println!("{}", serde_json::to_string_pretty(&json).unwrap());
     Ok(())
@@ -118,15 +120,16 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
 `customers` と `orders` は、`is_active`・`created`・`modified` の列を持つ、ふつうの SeaORM の Entity です。[`examples/basic.rs`](examples/basic.rs) が、そのまま動く完全なプログラムです。
 
-使い方の手順（テーブルの設定・Repo・権限・読む・書く・リクエストの値の保存・フック・文言）は [使い方](docs/guide.ja.md) にあります。
+使い方の手順（テーブルの設定・Dome・権限・読む・書く・リクエストの値の保存・フック・文言）は [使い方](docs/guide.ja.md) にあります。
 
 ## 主な型
 
 | | |
 |---|---|
-| `Repo` | Entity ごとの設定・権限（`can`・`row_access`・`column_access`）・検証・フック |
-| `Registry` | すべての Repo。起動のときに1回作り、`verify()` で確かめる |
-| `Context` | 1つのリクエストの Identity・接続・アプリの値。`ctx.repo::<R>()` が `RepoHandle` を返す |
+| `Dome` | Entity ごとの設定・権限（`can`・`row_access`・`column_access`）・検証・フック |
+| `Repo` | Dome の Entity の行を、その権限を通して読み書きする。`ctx.repo::<D>()` が返す |
+| `Registry` | すべての Dome。起動のときに1回作り、`verify()` で確かめる |
+| `Context` | 1つのリクエストの Identity・接続・アプリの値。`ctx.repo::<D>()` が `Repo` を返す |
 | `Identity` | アプリのユーザーの型。`BasicIdentity` は `entity.orders.edit` のような権限の文字列で判定する |
 | `AuthzMark` | 操作が認可を通ったことの印。リクエストの処理の側で確かめられる |
 | `layer` | ORM の上に層（JSON の API など）を作るための部品 |

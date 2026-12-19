@@ -1,11 +1,12 @@
-//! Physical deletes regardless of the table lifecycle (`RepoHandle::purge`).
+//! Physical deletes regardless of the table lifecycle (`Repo::purge`).
 
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::policy::Action;
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
@@ -18,20 +19,20 @@ use crate::support::{
     Log, context, db, identity, insert_customer, insert_tag, past, raw_customer, system_context,
 };
 
-type Customers = DefaultRepo<customers::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
-type Items = DefaultRepo<order_items::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Items = DefaultDome<order_items::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::ITEMS)
     }
 }
@@ -42,7 +43,7 @@ struct ScopedCustomers {
 }
 
 #[async_trait]
-impl Repo for ScopedCustomers {
+impl Dome for ScopedCustomers {
     type Entity = customers::Entity;
 
     async fn before_delete(
@@ -211,14 +212,14 @@ async fn purge_is_restricted_by_children_including_soft_deleted_ones() {
     insert_item(&db, order.id, false).await;
     let mut r = registry();
     r.add(Items::new()).conventions();
-    r.add(OrdersRepo);
+    r.add(OrdersDome);
     r.verify();
     let ctx = context(
         &db,
         identity(&["entity.orders.*", "entity.order_items.*"]),
         r,
     );
-    let orders = ctx.repo::<OrdersRepo>();
+    let orders = ctx.repo::<OrdersDome>();
 
     let res = orders.purge(order.id).await;
     assert!(

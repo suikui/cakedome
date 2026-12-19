@@ -4,11 +4,12 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{PatchError, Patching};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use cakedome::validate::{ValidationInput, Warning};
 use std::sync::{Arc, Mutex};
 
@@ -25,7 +26,7 @@ use crate::entities::{customers, master_tags, order_items, orders, setting_order
 use crate::relation_edit::OrderTags;
 use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 type Stamps = Arc<Mutex<Vec<DateTime<Utc>>>>;
 
 const ALL: &[&str] = &[
@@ -45,10 +46,10 @@ impl Customers {
 }
 
 #[async_trait]
-impl Repo for Customers {
+impl Dome for Customers {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::ORDERS)
     }
 
@@ -94,10 +95,10 @@ impl Orders {
 }
 
 #[async_trait]
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -172,7 +173,7 @@ struct Items {
 }
 
 #[async_trait]
-impl Repo for Items {
+impl Dome for Items {
     type Entity = order_items::Entity;
 
     fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {

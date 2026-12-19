@@ -1,16 +1,17 @@
 //! Writing and reading UUID and integer primary keys through the DB.
 
 use crate::common::Conventions;
-use cakedome::repo::{DefaultRepo, RepoError};
+use cakedome::dome::DefaultDome;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
 
 use crate::common::registry;
 use crate::entities::{countries, documents, notes};
 use crate::support::{context, db, identity};
 
-type Documents = DefaultRepo<documents::Entity>;
-type Countries = DefaultRepo<countries::Entity>;
-type Notes = DefaultRepo<notes::Entity>;
+type Documents = DefaultDome<documents::Entity>;
+type Countries = DefaultDome<countries::Entity>;
+type Notes = DefaultDome<notes::Entity>;
 
 fn keys_registry() -> cakedome::registry::Registry {
     let mut r = registry();

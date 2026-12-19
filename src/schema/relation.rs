@@ -5,9 +5,10 @@ use super::permission::permissions_of;
 use super::{EntityRef, NestedEntityInfo, NestedSchema, RelationSchema, ThroughRef};
 use crate::association::{Association, AssociationType};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::json::{TargetOps, target_ops};
 use crate::registry::EntityMeta;
-use crate::repo::{Repo, RepoError};
+use crate::repo::RepoError;
 
 /// The result of `nested_schema`.
 struct NestedSchemaParts {
@@ -18,7 +19,7 @@ struct NestedSchemaParts {
 
 /// Builds one entry of `relations` from the association and the registration of its target;
 /// `None` when the target or the join table is not registered.
-pub(super) async fn relation_schema<R: Repo>(
+pub(super) async fn relation_schema<D: Dome>(
     ctx: &Context,
     owner: &EntityMeta,
     relation: &dyn Association,
@@ -44,7 +45,7 @@ pub(super) async fn relation_schema<R: Repo>(
             }))
         }
         kind @ (AssociationType::OneToMany | AssociationType::OneToOne) => {
-            let Some(ops) = target_ops::<R>(relation) else {
+            let Some(ops) = target_ops::<D>(relation) else {
                 return Ok(None);
             };
             let drops_order = kind == AssociationType::OneToMany;

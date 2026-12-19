@@ -30,11 +30,11 @@
 //! #     pub enum Relation {}
 //! #     impl ActiveModelBehavior for ActiveModel {}
 //! # }
-//! # use cakedome::DefaultRepo;
+//! # use cakedome::DefaultDome;
 //! # use cakedome::association::BelongsToOf;
-//! # type CustomersRepo = DefaultRepo<customers::Entity>;
-//! # type OrdersRepo = DefaultRepo<orders::Entity>;
-//! const CUSTOMER: BelongsToOf<OrdersRepo, CustomersRepo> =
+//! # type CustomersDome = DefaultDome<customers::Entity>;
+//! # type OrdersDome = DefaultDome<orders::Entity>;
+//! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", orders::Column::CustomerId);
 //! ```
 //!
@@ -64,11 +64,11 @@
 //! #     pub enum Relation {}
 //! #     impl ActiveModelBehavior for ActiveModel {}
 //! # }
-//! # use cakedome::DefaultRepo;
+//! # use cakedome::DefaultDome;
 //! # use cakedome::association::BelongsToOf;
-//! # type CustomersRepo = DefaultRepo<customers::Entity>;
-//! # type OrdersRepo = DefaultRepo<orders::Entity>;
-//! const CUSTOMER: BelongsToOf<OrdersRepo, CustomersRepo> =
+//! # type CustomersDome = DefaultDome<customers::Entity>;
+//! # type OrdersDome = DefaultDome<orders::Entity>;
+//! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", customers::Column::Id);
 //! ```
 
@@ -135,9 +135,9 @@ pub struct RelationInfo {
     /// Name used in `contain`.
     pub name: &'static str,
     pub kind: RelationKind,
-    /// Name of the target Repo.
+    /// Name of the target Dome.
     pub target: &'static str,
-    /// Join table Repo name (many-to-many).
+    /// Join table Dome name (many-to-many).
     pub through: Option<&'static str>,
     /// Own column (belongsTo), child column (hasMany) or join table column to this entity.
     pub foreign_key: &'static str,
@@ -181,7 +181,7 @@ pub enum Cardinality {
 ///
 /// The Registry holds it as `Arc<dyn Association>`. An application can add its own kind by
 /// implementing this trait with `Declaration`, `Related`, `Loadable` and `Containable`, and
-/// registering through `RepoConfig::add_association`; `target_subquery`, `repo::typed_contain` and
+/// registering through `DomeConfig::add_association`; `target_subquery`, `repo::typed_contain` and
 /// `LoadQuery::into_parts` help with the pieces.
 #[async_trait]
 pub trait Association: Send + Sync + fmt::Debug + 'static {

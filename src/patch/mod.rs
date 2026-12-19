@@ -8,10 +8,11 @@ use sea_orm::{DbErr, EntityTrait};
 use serde_json::Value as Json;
 
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::Key;
 use crate::marshal::FieldErrors;
 use crate::registry::EntityMeta;
-use crate::repo::{Repo, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoError};
 
 mod save;
 
@@ -49,22 +50,22 @@ impl From<DbErr> for PatchError {
     }
 }
 
-pub(crate) struct Marshaller<R: Repo> {
-    repo: Arc<R>,
+pub(crate) struct Marshaller<D: Dome> {
+    dome: Arc<D>,
 }
 
-impl<R: Repo> Marshaller<R> {
+impl<D: Dome> Marshaller<D> {
     pub(crate) fn meta<'a>(&self, ctx: &'a Context) -> Result<&'a EntityMeta, PatchError> {
         Ok(ctx
             .registry()
-            .meta_of::<R::Entity>()
-            .ok_or_else(|| RepoError::NotRegistered(R::repo_name().to_string()))?)
+            .meta_of::<D::Entity>()
+            .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?)
     }
 }
 
-pub(crate) fn marshaller_of<T: Repo>(ctx: &Context) -> Option<Marshaller<T>> {
+pub(crate) fn marshaller_of<T: Dome>(ctx: &Context) -> Option<Marshaller<T>> {
     Some(Marshaller {
-        repo: ctx.registry().repo::<T>()?,
+        dome: ctx.registry().dome::<T>()?,
     })
 }
 
@@ -76,37 +77,37 @@ pub(crate) fn marshaller_of<T: Repo>(ctx: &Context) -> Option<Marshaller<T>> {
 /// p.am.note = Set(Some("added in code".into()));
 /// repo.save_patch(p).await?;
 /// ```
-pub struct Patch<R: Repo> {
+pub struct Patch<D: Dome> {
     /// The values to write (including the primary key on update). May be changed in code.
-    pub am: <R::Entity as EntityTrait>::ActiveModel,
-    pub(super) id: Option<Key<R>>,
+    pub am: <D::Entity as EntityTrait>::ActiveModel,
+    pub(super) id: Option<Key<D>>,
     pub(super) accepted: Vec<String>,
 }
 
-impl<R: Repo> Patch<R> {
+impl<D: Dome> Patch<D> {
     /// Returns the primary key of the row being updated, or `None` for an insert.
-    pub fn id(&self) -> Option<&Key<R>> {
+    pub fn id(&self) -> Option<&Key<D>> {
         self.id.as_ref()
     }
 }
 
-/// Adds `patch`, `save_patch` and `save_patch_if` to `RepoHandle`
+/// Adds `patch`, `save_patch` and `save_patch_if` to `Repo`
 /// (`use cakedome::patch::Patching;`).
 ///
 /// ```text
-/// let repo = ctx.repo::<OrdersRepo>();
+/// let repo = ctx.repo::<OrdersDome>();
 /// let mut p = repo.patch(Some(id), &body).await?;   // does not save
 /// p.am.note = Set(Some("added in code".into()));
 /// let saved = repo.save_patch(p).await?;            // writes this row
 /// ```
 #[async_trait]
-pub trait Patching<R: Repo> {
+pub trait Patching<D: Dome> {
     /// Converts a single row. Association keys are rejected as unknown fields.
     ///
     /// The update time column is set by the Repo, and a body with it at the top level (beside
     /// `data`) is a `BadRequest`: to save only if the row is unchanged, pass the expected value to
     /// `save_patch_if` as a condition.
-    async fn patch(&self, id: Option<Key<R>>, body: &Json) -> Result<Patch<R>, PatchError>;
+    async fn patch(&self, id: Option<Key<D>>, body: &Json) -> Result<Patch<D>, PatchError>;
 
     /// Saves a converted body in one transaction, checking Warnings.
     ///
@@ -115,15 +116,15 @@ pub trait Patching<R: Repo> {
     /// changed column, the current row is returned without calling `before_save`, the
     /// validation, the Warnings, `after_save` or the observers.
     ///
-    /// Otherwise the order is that of `RepoHandle::save`, with the Warnings checked after the
+    /// Otherwise the order is that of `Repo::save`, with the Warnings checked after the
     /// validation, on the values after `before_save`.
     async fn save_patch(
         &self,
-        patch: Patch<R>,
-    ) -> Result<<R::Entity as EntityTrait>::Model, PatchError>;
+        patch: Patch<D>,
+    ) -> Result<<D::Entity as EntityTrait>::Model, PatchError>;
 
     /// Saves a converted update like `save_patch`, only if the row meets `condition`, checked as
-    /// `RepoHandle::save_if` does. The target row and the accepted Warnings come from `patch`.
+    /// `Repo::save_if` does. The target row and the accepted Warnings come from `patch`.
     ///
     /// Updates only: a patch for a new row is a `Db` error. If the condition does not hold it
     /// returns `Conflict` with the current row, read again with the View permission and column
@@ -135,17 +136,17 @@ pub trait Patching<R: Repo> {
     /// ```
     async fn save_patch_if(
         &self,
-        patch: Patch<R>,
+        patch: Patch<D>,
         condition: impl IntoCondition + Send,
-    ) -> Result<<R::Entity as EntityTrait>::Model, PatchError>;
+    ) -> Result<<D::Entity as EntityTrait>::Model, PatchError>;
 }
 
 #[async_trait]
-impl<'c, R: Repo> Patching<R> for RepoHandle<'c, R> {
-    async fn patch(&self, id: Option<Key<R>>, body: &Json) -> Result<Patch<R>, PatchError> {
+impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
+    async fn patch(&self, id: Option<Key<D>>, body: &Json) -> Result<Patch<D>, PatchError> {
         let ctx = self.context();
-        let marshaller = marshaller_of::<R>(ctx)
-            .ok_or_else(|| RepoError::NotRegistered(R::repo_name().to_string()))?;
+        let marshaller = marshaller_of::<D>(ctx)
+            .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
         let meta = marshaller.meta(ctx)?;
         ctx.check_usable()?;
         let read = marshaller.read_body(ctx, meta, id.as_ref(), body).await?;
@@ -154,11 +155,11 @@ impl<'c, R: Repo> Patching<R> for RepoHandle<'c, R> {
 
     async fn save_patch(
         &self,
-        patch: Patch<R>,
-    ) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
+        patch: Patch<D>,
+    ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
         let ctx = self.context();
-        let marshaller = marshaller_of::<R>(ctx)
-            .ok_or_else(|| RepoError::NotRegistered(R::repo_name().to_string()))?;
+        let marshaller = marshaller_of::<D>(ctx)
+            .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
         let meta = marshaller.meta(ctx)?;
         ctx.check_usable()?;
         marshaller
@@ -168,12 +169,12 @@ impl<'c, R: Repo> Patching<R> for RepoHandle<'c, R> {
 
     async fn save_patch_if(
         &self,
-        patch: Patch<R>,
+        patch: Patch<D>,
         condition: impl IntoCondition + Send,
-    ) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
+    ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
         let ctx = self.context();
-        let marshaller = marshaller_of::<R>(ctx)
-            .ok_or_else(|| RepoError::NotRegistered(R::repo_name().to_string()))?;
+        let marshaller = marshaller_of::<D>(ctx)
+            .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
         let meta = marshaller.meta(ctx)?;
         if patch.id.is_none() {
             return Err(DbErr::Custom("save_patch_if only supports updates".to_string()).into());

@@ -1,6 +1,6 @@
 //! Column and table information: `column_named`, `Lifecycle`, `FieldMeta` built from column
-//! definitions (`fields_of`) and the default order. The Repo names the managed columns in
-//! `Repo::initialize`: cakedome guesses nothing from table or column names.
+//! definitions (`fields_of`) and the default order. The Dome names the managed columns in
+//! `Dome::initialize`: cakedome guesses nothing from table or column names.
 
 use sea_orm::sea_query::{SimpleExpr, StringLen};
 use sea_orm::{
@@ -70,9 +70,9 @@ pub(crate) fn resolve_groups<E: EntityTrait>(
         .collect()
 }
 
-/// How a table deletes rows, set by `RepoConfig::hard_delete`, `soft_delete` and `activatable`.
+/// How a table deletes rows, set by `DomeConfig::hard_delete`, `soft_delete` and `activatable`.
 ///
-/// The flag column is the one the Repo names; nothing is guessed from column names.
+/// The flag column is the one the Dome names; nothing is guessed from column names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifecycle {
     /// No flag; delete is physical. The default.
@@ -156,7 +156,7 @@ pub struct FieldMeta {
     /// Whether NULL is allowed.
     pub nullable: bool,
     pub primary_key: bool,
-    /// Set by the Repo: the created/modified columns and the soft-delete flag.
+    /// Written only by the Repo: the created/modified columns and the soft-delete flag.
     pub managed: bool,
     /// The soft-delete flag: left out of output, schema and initial values, and `read_only` on
     /// input.
@@ -172,7 +172,7 @@ pub struct FieldMeta {
 /// The kind comes from the column type: `String(N)` or `Char(Some(n))` to `String`, `Text`,
 /// `Integer`, `BigInteger`, `Uuid`, `Boolean`, `Date`, `TimestampWithTimeZone` to `DateTime`,
 /// `Double`, `Json` or `JsonBinary` to `Json`, `Decimal(Some((p, s)))` to `Decimal`. `managed` and
-/// `internal` are false and `default` is `None`; registration sets them from `RepoConfig`.
+/// `internal` are false and `default` is `None`; registration sets them from `DomeConfig`.
 ///
 /// Panics naming `table.column` for an unsupported type, a string without a length or a
 /// `Decimal(None)`, so a misconfiguration surfaces at startup. Use `column_type =

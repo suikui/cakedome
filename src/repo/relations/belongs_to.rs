@@ -9,24 +9,25 @@ use crate::association::reference::{binding_values, matching_by, selectable};
 use crate::association::util::{ColumnOf, ModelOf};
 use crate::association::{Association, BelongsToOf, RelationCondition, primary_column, resolve};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::policy::Action;
 use crate::repo::guard::{authorize, registered};
-use crate::repo::{Repo, RepoEntity, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoEntity, RepoError};
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     /// Returns the belongsTo operations of `association` on the row `id`, which holds the foreign
     /// key.
-    pub fn belongs_to<T: Repo, K: RowKey>(
+    pub fn belongs_to<T: Dome, K: RowKey>(
         &self,
-        association: BelongsToOf<R, T, K>,
-        id: Key<R>,
-    ) -> BelongsToHandle<'c, R, T, K> {
+        association: BelongsToOf<D, T, K>,
+        id: Key<D>,
+    ) -> BelongsToHandle<'c, D, T, K> {
         BelongsToHandle {
             handle: self.with_context(self.context()),
             association,
@@ -35,25 +36,25 @@ where
     }
 }
 
-/// The belongsTo operations of one association on one row, from `RepoHandle::belongs_to`. They
-/// only set the row's foreign key; add or change the target row through its own Repo first.
+/// The belongsTo operations of one association on one row, from `Repo::belongs_to`. They
+/// only set the row's foreign key; add or change the target row through its own Dome first.
 ///
 /// The declaration must match the registered one (`Db` error), and the association must be
-/// `usable` (`Forbidden`). The row is updated like `RepoHandle::update`, in its own transaction (a
+/// `usable` (`Forbidden`). The row is updated like `Repo::update`, in its own transaction (a
 /// savepoint inside one): its `can(Edit)`, `row_access(Edit)` and `before_find` (`NotFound` if
 /// missing), the column permission of the foreign key, validation (the reference check
 /// included), hooks and observers apply. The target row is never changed.
-pub struct BelongsToHandle<'c, R: Repo, T: Repo, K: RowKey> {
-    handle: RepoHandle<'c, R>,
-    association: BelongsToOf<R, T, K>,
-    id: Key<R>,
+pub struct BelongsToHandle<'c, D: Dome, T: Dome, K: RowKey> {
+    handle: Repo<'c, D>,
+    association: BelongsToOf<D, T, K>,
+    id: Key<D>,
 }
 
-impl<'c, R, E, T, K> BelongsToHandle<'c, R, T, K>
+impl<'c, D, E, T, K> BelongsToHandle<'c, D, T, K>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
-    T: Repo,
+    T: Dome,
     K: RowKey,
 {
     /// Points the row at the target `target` and returns the row: its foreign key gets the
@@ -62,12 +63,12 @@ where
     ///
     /// A target that is missing, does not match the association's `finder`, or is not
     /// `selectable` is `invalid_ref` under `name`.
-    pub async fn select(&self, target: Key<T>) -> Result<ModelOf<R>, RepoError> {
+    pub async fn select(&self, target: Key<T>) -> Result<ModelOf<D>, RepoError> {
         let ctx = self.handle.context();
-        registered::<R>(ctx)?;
+        registered::<D>(ctx)?;
         let tx = ctx.begin_write().await?;
         let result = async {
-            authorize::<R>(&tx, Action::Edit).await?;
+            authorize::<D>(&tx, Action::Edit).await?;
             let reference = Reference::open(&tx, self.association).await?;
             let Some(value) = reference.target_value(target.into_row_id()).await? else {
                 return Err(reference.error("invalid_ref"));
@@ -80,12 +81,12 @@ where
 
     /// Sets the row's foreign key to NULL and returns the row. Writes nothing if it is already
     /// NULL. A foreign key that is not nullable is `required` under `name`.
-    pub async fn clear(&self) -> Result<ModelOf<R>, RepoError> {
+    pub async fn clear(&self) -> Result<ModelOf<D>, RepoError> {
         let ctx = self.handle.context();
-        registered::<R>(ctx)?;
+        registered::<D>(ctx)?;
         let tx = ctx.begin_write().await?;
         let result = async {
-            authorize::<R>(&tx, Action::Edit).await?;
+            authorize::<D>(&tx, Action::Edit).await?;
             let reference = Reference::open(&tx, self.association).await?;
             if !reference.fk.def().is_null() {
                 return Err(reference.error("required"));
@@ -96,16 +97,16 @@ where
         tx.finish(result).await
     }
 
-    // Updates the foreign key like `RepoHandle::update`, but writes nothing if it already has
+    // Updates the foreign key like `Repo::update`, but writes nothing if it already has
     // `value`.
     async fn set_key(
         &self,
         ctx: &Context,
-        fk: ColumnOf<R>,
+        fk: ColumnOf<D>,
         value: Value,
-    ) -> Result<ModelOf<R>, RepoError> {
+    ) -> Result<ModelOf<D>, RepoError> {
         let mut changes = <E::ActiveModel as ActiveModelTrait>::default();
-        changes.try_set(primary_column::<R>(), self.id.clone().into())?;
+        changes.try_set(primary_column::<D>(), self.id.clone().into())?;
         changes.try_set(fk, value)?;
         self.handle
             .with_context(ctx)
@@ -115,20 +116,20 @@ where
 }
 
 // The registered declaration of a belongsTo.
-struct Reference<'a, R: Repo, T: Repo, K: RowKey> {
+struct Reference<'a, D: Dome, T: Dome, K: RowKey> {
     ctx: &'a Context,
     name: &'static str,
-    fk: ColumnOf<R>,
+    fk: ColumnOf<D>,
     binding: ColumnOf<T>,
     binds: bool,
     condition: RelationCondition,
     _key: PhantomData<fn() -> K>,
 }
 
-impl<'a, R: Repo, T: Repo, K: RowKey> Reference<'a, R, T, K> {
-    async fn open(ctx: &'a Context, association: BelongsToOf<R, T, K>) -> Result<Self, RepoError> {
+impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
+    async fn open(ctx: &'a Context, association: BelongsToOf<D, T, K>) -> Result<Self, RepoError> {
         let name = association.name();
-        let registered = resolve::<R, BelongsToOf<R, T, K>>(ctx, name)?;
+        let registered = resolve::<D, BelongsToOf<D, T, K>>(ctx, name)?;
         if !Association::usable(registered, ctx).await? {
             return Err(RepoError::Forbidden);
         }

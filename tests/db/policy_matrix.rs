@@ -1,4 +1,4 @@
-//! Every public read and write operation against every way a Repo can refuse it, in one table.
+//! Every public read and write operation against every way a Dome can refuse it, in one table.
 //!
 //! Each row names an operation, what is denied and the expected outcome. One test runs all rows
 //! and reports every row that differs.
@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome};
 use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{Action, ColumnAccess};
-use cakedome::repo::{DefaultRepo, Loaded, Repo, RepoError};
+use cakedome::repo::{Loaded, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
@@ -21,7 +22,7 @@ use crate::common::registry;
 use crate::entities::{master_tags, order_items, order_tag_links, orders};
 use crate::support::{context, db, identity, insert_tag, past};
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 /// What a case refuses.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,14 +54,14 @@ fn own_with(kind: Deny, action: Action) -> Deny {
     }
 }
 
-struct OrdersRepo {
+struct OrdersDome {
     deny: Deny,
     title: String,
 }
 
-impl OrdersRepo {
-    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
-    const TAGS: ManyToManyOf<Self, LinksRepo, Tags> = ManyToManyOf::new(
+impl OrdersDome {
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId);
+    const TAGS: ManyToManyOf<Self, LinksDome, Tags> = ManyToManyOf::new(
         "tags",
         order_tag_links::Column::OrderId,
         order_tag_links::Column::TagId,
@@ -68,12 +69,12 @@ impl OrdersRepo {
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
     fn initialize(
-        e: cakedome::registry::RepoConfig<'_, orders::Entity>,
-    ) -> cakedome::registry::RepoConfig<'_, orders::Entity> {
+        e: cakedome::dome::DomeConfig<'_, orders::Entity>,
+    ) -> cakedome::dome::DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -128,10 +129,10 @@ impl Repo for OrdersRepo {
     }
 }
 
-struct ItemsRepo(Deny);
+struct ItemsDome(Deny);
 
 #[async_trait]
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
     async fn can(&self, _ctx: &Context, action: Action) -> Result<bool, RepoError> {
@@ -139,10 +140,10 @@ impl Repo for ItemsRepo {
     }
 }
 
-struct LinksRepo(Deny);
+struct LinksDome(Deny);
 
 #[async_trait]
-impl Repo for LinksRepo {
+impl Dome for LinksDome {
     type Entity = order_tag_links::Entity;
 
     async fn can(&self, _ctx: &Context, action: Action) -> Result<bool, RepoError> {
@@ -300,12 +301,12 @@ fn new_item() -> order_items::ActiveModel {
 async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
     let s = seed(db).await;
     let mut r = registry();
-    r.add(OrdersRepo {
+    r.add(OrdersDome {
         deny,
         title: s.title.clone(),
     });
-    r.add(ItemsRepo(deny)).conventions();
-    r.add(LinksRepo(deny)).conventions();
+    r.add(ItemsDome(deny)).conventions();
+    r.add(LinksDome(deny)).conventions();
     r.add(Tags::new()).conventions();
     r.verify();
     let ctx = context(
@@ -318,7 +319,7 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
         ]),
         r,
     );
-    let repo = ctx.repo::<OrdersRepo>();
+    let repo = ctx.repo::<OrdersDome>();
     let id = s.order.id;
     let title = orders::Column::Title.eq(s.title.as_str());
     let add_am = || orders::ActiveModel {
@@ -354,13 +355,13 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
         Op::Contain => match repo
             .find()
             .filter(title)
-            .contain(OrdersRepo::ITEMS)
+            .contain(OrdersDome::ITEMS)
             .all()
             .await
         {
             Err(e) => failure(e),
             Ok(rows) if rows.is_empty() => Outcome::Empty,
-            Ok(rows) => match rows[0].related(OrdersRepo::ITEMS) {
+            Ok(rows) => match rows[0].related(OrdersDome::ITEMS) {
                 Ok(items) if items.len() == 1 => Outcome::Ok,
                 Ok(items) => Outcome::Other(format!("{} items", items.len())),
                 Err(_) => Outcome::Dropped,
@@ -369,14 +370,14 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
         Op::ContainDefault => match repo.find().filter(title).contain_default().all().await {
             Err(e) => failure(e),
             Ok(rows) if rows.is_empty() => Outcome::Empty,
-            Ok(rows) => match rows[0].related(OrdersRepo::ITEMS) {
+            Ok(rows) => match rows[0].related(OrdersDome::ITEMS) {
                 Ok(items) if items.len() == 1 => Outcome::Ok,
                 Ok(items) => Outcome::Other(format!("{} items", items.len())),
                 Err(_) => Outcome::Dropped,
             },
         },
         Op::Load => match repo
-            .load(std::slice::from_ref(&s.order), OrdersRepo::ITEMS)
+            .load(std::slice::from_ref(&s.order), OrdersDome::ITEMS)
             .await
         {
             Err(e) => failure(e),
@@ -401,7 +402,7 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
         Op::EditWithChildren => {
             let edited = async {
                 let tx = ctx.begin().await?;
-                let in_tx = tx.repo::<OrdersRepo>();
+                let in_tx = tx.repo::<OrdersDome>();
                 in_tx
                     .update(
                         id,
@@ -412,7 +413,7 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
                     )
                     .await?;
                 in_tx
-                    .has_many(OrdersRepo::ITEMS, id)
+                    .has_many(OrdersDome::ITEMS, id)
                     .insert(new_item())
                     .await?;
                 tx.commit().await?;
@@ -421,34 +422,34 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
             done(edited.await)
         }
         Op::InsertItem => done(
-            repo.has_many(OrdersRepo::ITEMS, id)
+            repo.has_many(OrdersDome::ITEMS, id)
                 .insert(new_item())
                 .await,
         ),
-        Op::DeleteItem => done(repo.has_many(OrdersRepo::ITEMS, id).delete(s.item.id).await),
-        Op::DeleteAllItems => done(repo.has_many(OrdersRepo::ITEMS, id).delete_all().await),
+        Op::DeleteItem => done(repo.has_many(OrdersDome::ITEMS, id).delete(s.item.id).await),
+        Op::DeleteAllItems => done(repo.has_many(OrdersDome::ITEMS, id).delete_all().await),
         Op::AttachTags => done(
-            repo.belongs_to_many(OrdersRepo::TAGS, id)
+            repo.belongs_to_many(OrdersDome::TAGS, id)
                 .attach(vec![s.tag_b])
                 .await,
         ),
         Op::DetachTags => done(
-            repo.belongs_to_many(OrdersRepo::TAGS, id)
+            repo.belongs_to_many(OrdersDome::TAGS, id)
                 .detach(vec![s.tag_a])
                 .await,
         ),
         Op::SyncTags => done(
-            repo.belongs_to_many(OrdersRepo::TAGS, id)
+            repo.belongs_to_many(OrdersDome::TAGS, id)
                 .sync(vec![s.tag_b])
                 .await,
         ),
         Op::DeleteWithChildren => {
             let deleted = async {
                 let tx = ctx.begin().await?;
-                let in_tx = tx.repo::<OrdersRepo>();
-                in_tx.has_many(OrdersRepo::ITEMS, id).delete_all().await?;
+                let in_tx = tx.repo::<OrdersDome>();
+                in_tx.has_many(OrdersDome::ITEMS, id).delete_all().await?;
                 in_tx
-                    .belongs_to_many(OrdersRepo::TAGS, id)
+                    .belongs_to_many(OrdersDome::TAGS, id)
                     .detach_all()
                     .await?;
                 in_tx.delete(id).await?;

@@ -1,4 +1,4 @@
-//! `RepoHandle`, the entry point for reading, saving and deleting rows through a Repo.
+//! `Repo`, the entry point for reading, saving and deleting rows through a Dome.
 
 use std::any::Any;
 use std::marker::PhantomData;
@@ -12,10 +12,11 @@ use sea_orm::{
 
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition, registered};
-use super::{Find, FindOptions, Loaded, Repo, RepoEntity, RepoError};
+use super::{Find, FindOptions, Loaded, RepoEntity, RepoError};
 use crate::association::{LoadQuery, Loadable};
 use crate::clock;
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::Key;
 use crate::meta::column_named;
 use crate::policy::resolve as policy_resolve;
@@ -26,8 +27,8 @@ mod delete;
 mod notify;
 mod save;
 
-/// Reads and writes the rows of Repo `R`'s Entity through its permissions. Created by
-/// `ctx.repo::<R>()`.
+/// Reads and writes the rows of Dome `D`'s Entity through its permissions. Created by
+/// `ctx.repo::<D>()`.
 ///
 /// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`.
 /// - Write: `save`, `insert`, `update`, `save_if`, `touch`, `delete`, `purge`.
@@ -35,35 +36,35 @@ mod save;
 ///   `belongs_to_many`. Run several in one transaction begun with `Context::begin`.
 /// - Authorization: `check`, `can`, `column_access`.
 /// - Modes: `option` passes a value to `before_find`.
-pub struct RepoHandle<'c, R: Repo> {
+pub struct Repo<'c, D: Dome> {
     ctx: &'c Context,
-    // Ties `R` to the handle. `fn() -> R` keeps `Send`/`Sync` independent of `R`.
-    _repo: PhantomData<fn() -> R>,
+    // Ties `D` to the `Repo`. `fn() -> D` keeps `Send`/`Sync` independent of `D`.
+    _dome: PhantomData<fn() -> D>,
     // Set only when saving from request data; `None` skips Warning checks.
     accepted_warnings: Option<Vec<String>>,
     options: FindOptions,
 }
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     pub(crate) fn new(ctx: &'c Context) -> Self {
         Self {
             ctx,
-            _repo: PhantomData,
+            _dome: PhantomData,
             accepted_warnings: None,
             options: FindOptions::default(),
         }
     }
 
     /// Passes a value to `before_find`, looked up by type. It reaches `get`, the reads before
-    /// updates and deletes, and any `find` made from this handle.
+    /// updates and deletes, and any `find` made from this `Repo`.
     ///
     /// The reads before updates include the parent row read by the association operations and
     /// `save_patch`. Associated rows (children, belongsTo targets, join rows and many-to-many
-    /// targets) are read through their own Repo without these values.
+    /// targets) are read through their own Dome without these values.
     pub fn option<T: Any + Send + Sync>(mut self, value: T) -> Self {
         self.options.insert(value);
         self
@@ -77,10 +78,10 @@ where
         Self { options, ..self }
     }
 
-    pub(crate) fn with_context<'t>(&self, ctx: &'t Context) -> RepoHandle<'t, R> {
-        RepoHandle {
+    pub(crate) fn with_context<'t>(&self, ctx: &'t Context) -> Repo<'t, D> {
+        Repo {
             ctx,
-            _repo: PhantomData,
+            _dome: PhantomData,
             accepted_warnings: self.accepted_warnings.clone(),
             options: self.options.clone(),
         }
@@ -89,10 +90,10 @@ where
     pub(super) async fn before_find_condition(
         &self,
         ctx: &Context,
-        repo: &R,
+        dome: &D,
         action: Action,
     ) -> Result<Condition, RepoError> {
-        Ok(run_before_find::<R>(ctx, repo, action, &self.options, true)
+        Ok(run_before_find::<D>(ctx, dome, action, &self.options, true)
             .await?
             .condition)
     }
@@ -110,7 +111,7 @@ where
     }
 
     /// Starts a query. The permissions are checked when `all` or `count` runs.
-    pub fn find(&self) -> Find<'c, R> {
+    pub fn find(&self) -> Find<'c, D> {
         Find {
             ctx: self.ctx,
             condition: Condition::all(),
@@ -132,11 +133,11 @@ where
     ///
     /// Returns `Forbidden` (`Unauthenticated` if not logged in) without permission, and `NotFound`
     /// for a missing or deleted row or one outside `row_access(View)`.
-    pub async fn get(&self, id: Key<R>) -> Result<E::Model, RepoError> {
-        let guard = authorize::<R>(self.ctx, Action::View).await?;
+    pub async fn get(&self, id: Key<D>) -> Result<E::Model, RepoError> {
+        let guard = authorize::<D>(self.ctx, Action::View).await?;
         let condition = base_condition(self.ctx, &guard, Action::View).await?;
         let found = self
-            .before_find_condition(self.ctx, &guard.repo, Action::View)
+            .before_find_condition(self.ctx, &guard.dome, Action::View)
             .await?;
         let model = E::find_by_id(id)
             .filter(condition)
@@ -148,8 +149,8 @@ where
     }
 
     /// Reads one row like `get` and contains the associations of `default_contain`.
-    pub async fn get_detail(&self, id: Key<R>) -> Result<super::Loaded<E::Model>, RepoError> {
-        let column = crate::association::primary_column::<R>();
+    pub async fn get_detail(&self, id: Key<D>) -> Result<super::Loaded<E::Model>, RepoError> {
+        let column = crate::association::primary_column::<D>();
         self.find()
             .filter(sea_orm::ColumnTrait::eq(&column, id))
             .contain_default()
@@ -164,17 +165,17 @@ where
     ///
     /// belongsTo returns target id to model (rows with a null foreign key are skipped); hasMany and
     /// many-to-many return parent id to `Vec` in the target's default order. Targets are read
-    /// through their own Repo, so its `can(View)`, `row_access` and soft delete apply (inactive
+    /// through their own Dome, so its `can(View)`, `row_access` and soft delete apply (inactive
     /// `Activatable` rows are read). Returns `Db` if the declaration does not match the registry.
     /// Returns an empty map without a query if `rows` is empty. For belongsTo, the foreign key
     /// column must be readable (`Forbidden` otherwise).
     ///
     /// ```text
-    /// let orders = ctx.repo::<OrdersRepo>().find().filter(..).all().await?;
-    /// let items: HashMap<Key<OrdersRepo>, Vec<order_items::Model>> =
-    ///     ctx.repo::<OrdersRepo>().load(&orders, OrdersRepo::ITEMS).await?;
+    /// let orders = ctx.repo::<OrdersDome>().find().filter(..).all().await?;
+    /// let items: HashMap<Key<OrdersDome>, Vec<order_items::Model>> =
+    ///     ctx.repo::<OrdersDome>().load(&orders, OrdersDome::ITEMS).await?;
     /// ```
-    pub async fn load<A: Loadable<R>>(
+    pub async fn load<A: Loadable<D>>(
         &self,
         rows: &[E::Model],
         association: A,
@@ -194,7 +195,7 @@ where
     ///   omitted.
     ///
     /// ```text
-    /// let items = ctx.repo::<OrdersRepo>().load_where(&orders, OrdersRepo::ITEMS, |q| {
+    /// let items = ctx.repo::<OrdersDome>().load_where(&orders, OrdersDome::ITEMS, |q| {
     ///     q.filter(order_items::Column::Quantity.gte(5))
     ///         .order_by_desc(order_items::Column::Quantity)
     /// }).await?;
@@ -206,7 +207,7 @@ where
         query: F,
     ) -> Result<A::Output, RepoError>
     where
-        A: Loadable<R>,
+        A: Loadable<D>,
         F: FnOnce(LoadQuery<A::Target>) -> LoadQuery<A::Target>,
     {
         association.load(self, rows, query(LoadQuery::new())).await
@@ -228,7 +229,7 @@ where
     ///   nor the validation; otherwise it runs `before_save` and the validation, then sets
     ///   `modified`.
     ///
-    /// The validation sees the values after `before_save`: `Repo::validate`, belongsTo targets
+    /// The validation sees the values after `before_save`: `Dome::validate`, belongsTo targets
     /// (`invalid_ref`), unique groups and string keys. Errors are returned together as
     /// `Validation` and nothing is written. For a caller-chosen primary key on insert, use
     /// `insert`.
@@ -242,7 +243,7 @@ where
     /// fails at once with `Db` (`database is locked`) instead of waiting. Retry it, or the whole
     /// transaction it is in.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        registered::<R>(self.ctx)?;
+        registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_without_transaction(am).await;
         tx.finish(result).await
@@ -255,7 +256,7 @@ where
     /// supplied by `new_key`. A concurrent insert after the check may still cause `Duplicate`.
     /// Like the insert path of `save`, this runs in one transaction; see `save` for its failures.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        registered::<R>(self.ctx)?;
+        registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = self.with_context(&tx).save_row(am, None, true).await;
         tx.finish(result).await
@@ -269,10 +270,10 @@ where
     /// condition, use [`Self::save_if`].
     pub async fn update(
         &self,
-        id: Key<R>,
+        id: Key<D>,
         mut changes: E::ActiveModel,
     ) -> Result<E::Model, RepoError> {
-        let pk = crate::association::primary_column::<R>();
+        let pk = crate::association::primary_column::<D>();
         let key: Value = id.into();
         match changes.get(pk).into_value() {
             Some(value) if value != key => {
@@ -318,9 +319,9 @@ where
         am: E::ActiveModel,
         condition: impl IntoCondition,
     ) -> Result<E::Model, RepoError> {
-        registered::<R>(self.ctx)?;
+        registered::<D>(self.ctx)?;
         if matches!(
-            am.get(crate::association::primary_column::<R>()),
+            am.get(crate::association::primary_column::<D>()),
             ActiveValue::NotSet
         ) {
             return Err(DbErr::Custom("save_if only supports updates".to_string()).into());
@@ -338,27 +339,27 @@ where
     ///
     /// For operations that read or write no row, such as a "new" form.
     pub async fn check(&self, action: Action) -> Result<(), RepoError> {
-        authorize::<R>(self.ctx, action).await?;
+        authorize::<D>(self.ctx, action).await?;
         Ok(())
     }
 
-    /// Returns whether `action` is allowed in this Context (`Repo::can`), e.g. to show a button.
+    /// Returns whether `action` is allowed in this Context (`Dome::can`), e.g. to show a button.
     ///
-    /// Does not mark the request as authorized. Returns `NotRegistered` if the Repo is not
+    /// Does not mark the request as authorized. Returns `NotRegistered` if the Dome is not
     /// registered.
     pub async fn can(&self, action: Action) -> Result<bool, RepoError> {
-        let repo = registered::<R>(self.ctx)?;
-        policy_resolve::can(self.ctx, &*repo, action).await
+        let dome = registered::<D>(self.ctx)?;
+        policy_resolve::can(self.ctx, &*dome, action).await
     }
 
     /// Returns the readable and writable columns and the per-row hiding conditions
-    /// (`Repo::column_access`), without checking `can`.
+    /// (`Dome::column_access`), without checking `can`.
     ///
-    /// Does not mark the request as authorized. Returns `NotRegistered` if the Repo is not
+    /// Does not mark the request as authorized. Returns `NotRegistered` if the Dome is not
     /// registered.
     pub async fn column_access(&self) -> Result<Arc<ColumnAccess<E>>, RepoError> {
-        let repo = registered::<R>(self.ctx)?;
-        policy_resolve::column_access(self.ctx, &*repo).await
+        let dome = registered::<D>(self.ctx)?;
+        policy_resolve::column_access(self.ctx, &*dome).await
     }
 
     /// Converts rows to JSON as the current Identity may see them.
@@ -370,7 +371,7 @@ where
         &self,
         rows: &[Loaded<E::Model>],
     ) -> Result<Vec<serde_json::Value>, RepoError> {
-        crate::json::loaded_to_json::<R>(self.ctx, rows).await
+        crate::json::loaded_to_json::<D>(self.ctx, rows).await
     }
 
     /// Converts one row like `to_json`.
@@ -379,7 +380,7 @@ where
         row: &Loaded<E::Model>,
     ) -> Result<serde_json::Value, RepoError> {
         let mut rows =
-            crate::json::loaded_to_json::<R>(self.ctx, std::slice::from_ref(row)).await?;
+            crate::json::loaded_to_json::<D>(self.ctx, std::slice::from_ref(row)).await?;
         rows.pop()
             .ok_or_else(|| DbErr::Custom("to_json_one: no result".to_string()).into())
     }
@@ -389,17 +390,17 @@ where
     ///
     /// Checks `can(Edit)` and reads the row under `row_access(Edit)` (`NotFound` if missing); skips
     /// `can_write` and `validate`. Writes nothing when there is no `modified` column.
-    pub async fn touch(&self, id: Key<R>) -> Result<E::Model, RepoError> {
-        let guard = authorize::<R>(self.ctx, Action::Edit).await?;
+    pub async fn touch(&self, id: Key<D>) -> Result<E::Model, RepoError> {
+        let guard = authorize::<D>(self.ctx, Action::Edit).await?;
         let modified = self
             .ctx
             .registry()
-            .registered_meta::<R>()?
+            .registered_meta::<D>()?
             .modified_column
             .and_then(column_named::<E>);
         let condition = base_condition(self.ctx, &guard, Action::Edit).await?;
         let found = self
-            .before_find_condition(self.ctx, &guard.repo, Action::Edit)
+            .before_find_condition(self.ctx, &guard.dome, Action::Edit)
             .await?;
         // Keep the read and update together, after the permission methods and before_find, which
         // can call other Repos.
@@ -438,9 +439,9 @@ where
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
-    /// let orders = tx.repo::<OrdersRepo>();
-    /// orders.has_many(OrdersRepo::ITEMS, 42).delete_all().await?;
-    /// orders.belongs_to_many(OrdersRepo::TAGS, 42).detach_all().await?;
+    /// let orders = tx.repo::<OrdersDome>();
+    /// orders.has_many(OrdersDome::ITEMS, 42).delete_all().await?;
+    /// orders.belongs_to_many(OrdersDome::TAGS, 42).detach_all().await?;
     /// orders.delete(42).await?;
     /// tx.commit().await?;
     /// ```
@@ -452,8 +453,8 @@ where
     /// observer leaves no change. A failed delete inside a transaction rolls back only its
     /// savepoint, and the outer transaction can go on unless it was lost (see
     /// `Context::begin`). On SQLite it can fail like `save`.
-    pub async fn delete(&self, id: Key<R>) -> Result<(), RepoError> {
-        registered::<R>(self.ctx)?;
+    pub async fn delete(&self, id: Key<D>) -> Result<(), RepoError> {
+        registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = self
             .with_context(&tx)
@@ -470,8 +471,8 @@ where
     /// child or join row and returns `Restricted` while any row refers to this one, soft-deleted
     /// rows included. Delete hooks and observers run with `ChangeKind::Delete`. Runs in one
     /// transaction as `delete`; see `save` for its failures.
-    pub async fn purge(&self, id: Key<R>) -> Result<(), RepoError> {
-        registered::<R>(self.ctx)?;
+    pub async fn purge(&self, id: Key<D>) -> Result<(), RepoError> {
+        registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = self
             .with_context(&tx)

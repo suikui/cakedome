@@ -1,21 +1,22 @@
 //! Notifying the change observers of a saved or deleted row.
 
-use super::RepoHandle;
+use super::Repo;
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowKey};
 use crate::observer::{Change, ChangeKind};
-use crate::repo::{Repo, RepoEntity, RepoError};
+use crate::repo::{RepoEntity, RepoError};
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     pub(super) async fn notify(
         &self,
         ctx: &Context,
         kind: ChangeKind,
-        id: Key<R>,
+        id: Key<D>,
         before: Option<&E::Model>,
         after: Option<&E::Model>,
     ) -> Result<(), RepoError> {

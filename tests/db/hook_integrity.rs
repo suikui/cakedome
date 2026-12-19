@@ -5,9 +5,10 @@ use crate::common::Conventions;
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
@@ -20,7 +21,7 @@ use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
 const ALL: &[&str] = &["entity.*"];
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 /// Moves every item it saves to the order `to`.
 struct MovingItems {
@@ -28,10 +29,10 @@ struct MovingItems {
 }
 
 #[async_trait]
-impl Repo for MovingItems {
+impl Dome for MovingItems {
     type Entity = order_items::Entity;
 
-    fn initialize(t: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(t: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         t.conventions()
     }
 
@@ -54,7 +55,7 @@ struct MovingPairs {
 }
 
 #[async_trait]
-impl Repo for MovingPairs {
+impl Dome for MovingPairs {
     type Entity = order_tag_links::Entity;
 
     async fn before_save(
@@ -87,10 +88,10 @@ impl Orders {
 }
 
 #[async_trait]
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(t: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions()
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -288,10 +289,10 @@ async fn a_hook_cannot_move_a_new_pair_to_another_parent() {
 struct UntaggingItems;
 
 #[async_trait]
-impl Repo for UntaggingItems {
+impl Dome for UntaggingItems {
     type Entity = order_items::Entity;
 
-    fn initialize(t: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(t: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         t.conventions()
     }
 
@@ -315,10 +316,10 @@ impl TaggedTags {
 }
 
 #[async_trait]
-impl Repo for TaggedTags {
+impl Dome for TaggedTags {
     type Entity = master_tags::Entity;
 
-    fn initialize(t: RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity> {
+    fn initialize(t: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
         t.conventions().association(Self::ITEMS)
     }
 }
@@ -353,10 +354,10 @@ struct Stamping {
 }
 
 #[async_trait]
-impl Repo for Stamping {
+impl Dome for Stamping {
     type Entity = customers::Entity;
 
-    fn initialize(t: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions()
     }
 

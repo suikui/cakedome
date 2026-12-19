@@ -1,6 +1,6 @@
 //! Per-row counts of a hasMany or hasOne association, read for `with_count` and `with_exists`.
 
-use crate::repo::Repo;
+use crate::dome::Dome;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,23 +17,23 @@ use crate::key::{Key, KeyKind, RowKey};
 /// Counts the rows of a hasMany or hasOne association per parent row, for `with_count` and
 /// `with_exists`.
 #[async_trait]
-pub(super) trait ErasedAggregate<R: Repo>: Send + Sync {
+pub(super) trait ErasedAggregate<D: Dome>: Send + Sync {
     /// Returns the number of visible children per row, in the order of `rows`.
     async fn counts(
         &self,
         ctx: &Context,
-        rows: &[Loaded<ModelOf<R>>],
+        rows: &[Loaded<ModelOf<D>>],
     ) -> Result<Vec<u64>, RepoError>;
 }
 
 #[async_trait]
-impl<R: Repo, T: Repo, K: RowKey, C: Arity> ErasedAggregate<R> for HasOf<R, T, K, C> {
+impl<D: Dome, T: Dome, K: RowKey, C: Arity> ErasedAggregate<D> for HasOf<D, T, K, C> {
     async fn counts(
         &self,
         ctx: &Context,
-        rows: &[Loaded<ModelOf<R>>],
+        rows: &[Loaded<ModelOf<D>>],
     ) -> Result<Vec<u64>, RepoError> {
-        let registered = resolve::<R, Self>(ctx, self.name())?;
+        let registered = resolve::<D, Self>(ctx, self.name())?;
         let binding = registered.binding_column();
         let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r.model(), binding)).collect();
         if keys.iter().all(Option::is_none) {
@@ -46,7 +46,7 @@ impl<R: Repo, T: Repo, K: RowKey, C: Arity> ErasedAggregate<R> for HasOf<R, T, K
             find = find.filter(condition);
         }
         let children = find.subquery(foreign_key).await?;
-        let primary = primary_column::<R>();
+        let primary = primary_column::<D>();
         let ids: Vec<DbValue> = rows
             .iter()
             .zip(&keys)
@@ -64,7 +64,7 @@ impl<R: Repo, T: Repo, K: RowKey, C: Arity> ErasedAggregate<R> for HasOf<R, T, K
         statement
             .column((parent.clone(), primary))
             .expr(Expr::cust("COUNT(*)"))
-            .from_as(R::Entity::default().table_ref(), parent.clone())
+            .from_as(D::Entity::default().table_ref(), parent.clone())
             .join_subquery(
                 JoinType::InnerJoin,
                 children,
@@ -73,11 +73,11 @@ impl<R: Repo, T: Repo, K: RowKey, C: Arity> ErasedAggregate<R> for HasOf<R, T, K
             )
             .and_where(Expr::col((parent.clone(), primary)).is_in(ids))
             .group_by_col((parent, primary));
-        let counts = counts_by_id::<Key<R>>(ctx, &statement).await?;
+        let counts = counts_by_id::<Key<D>>(ctx, &statement).await?;
         Ok(rows
             .iter()
             .map(|row| {
-                row_key::<R>(row.model())
+                row_key::<D>(row.model())
                     .and_then(|id| counts.get(&id))
                     .copied()
                     .unwrap_or(0)
@@ -111,15 +111,15 @@ async fn counts_by_id<K: RowKey>(
 }
 
 /// One aggregate statement, shared by `with_count` and `with_exists` on the same declaration.
-pub(super) struct Aggregate<R: Repo> {
+pub(super) struct Aggregate<D: Dome> {
     pub(super) name: &'static str,
     pub(super) declaration: TypeId,
-    pub(super) aggregate: Arc<dyn ErasedAggregate<R>>,
+    pub(super) aggregate: Arc<dyn ErasedAggregate<D>>,
     pub(super) count: bool,
     pub(super) exists: bool,
 }
 
-impl<R: Repo> Clone for Aggregate<R> {
+impl<D: Dome> Clone for Aggregate<D> {
     fn clone(&self) -> Self {
         Self {
             name: self.name,

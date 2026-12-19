@@ -3,7 +3,7 @@
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::association::{BelongsToOf, HasManyOf, RelationKind};
 use cakedome::meta::Lifecycle;
 
@@ -65,13 +65,13 @@ mod items {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Colors = DefaultRepo<master_colors::Entity>;
-type Items = DefaultRepo<items::Entity>;
+type Colors = DefaultDome<master_colors::Entity>;
+type Items = DefaultDome<items::Entity>;
 
 #[test]
 fn meta_collects_the_static_information_of_an_entity() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<master_colors::Entity>::new())
+    r.add(DefaultDome::<master_colors::Entity>::new())
         .conventions()
         .label("色")
         .display_field(master_colors::Column::Name)
@@ -80,7 +80,7 @@ fn meta_collects_the_static_information_of_an_entity() {
             items::Column::ColorId,
         ))
         .default_contain(["items"]);
-    r.add(DefaultRepo::<items::Entity>::new())
+    r.add(DefaultDome::<items::Entity>::new())
         .conventions()
         .label("品目")
         .display_field(items::Column::Title)
@@ -110,7 +110,7 @@ fn meta_collects_the_static_information_of_an_entity() {
 #[test]
 fn meta_can_be_looked_up_by_table_name() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<master_colors::Entity>::new())
+    r.add(DefaultDome::<master_colors::Entity>::new())
         .conventions()
         .label("色");
 
@@ -122,7 +122,7 @@ fn meta_can_be_looked_up_by_table_name() {
 #[test]
 fn accessors_read_the_same_meta() {
     let mut r = common::registry();
-    r.add(DefaultRepo::<items::Entity>::new())
+    r.add(DefaultDome::<items::Entity>::new())
         .conventions()
         .label("品目")
         .display_field(items::Column::Title);
@@ -145,14 +145,14 @@ enum TableKind {
     Business,
 }
 
-struct SystemColorsRepo;
+struct SystemColorsDome;
 
-impl cakedome::Repo for SystemColorsRepo {
+impl cakedome::Dome for SystemColorsDome {
     type Entity = master_colors::Entity;
 
     fn initialize(
-        e: cakedome::registry::RepoConfig<'_, master_colors::Entity>,
-    ) -> cakedome::registry::RepoConfig<'_, master_colors::Entity> {
+        e: cakedome::dome::DomeConfig<'_, master_colors::Entity>,
+    ) -> cakedome::dome::DomeConfig<'_, master_colors::Entity> {
         e.conventions().extension(TableKind::System)
     }
 }
@@ -160,7 +160,7 @@ impl cakedome::Repo for SystemColorsRepo {
 #[test]
 fn extension_put_in_initialize_is_read_by_name_and_from_the_meta() {
     let mut r = common::registry();
-    r.add(SystemColorsRepo);
+    r.add(SystemColorsDome);
     r.add(Items::new()).conventions();
 
     assert_eq!(
@@ -191,7 +191,7 @@ fn extension_put_in_initialize_is_read_by_name_and_from_the_meta() {
 #[test]
 fn extension_can_be_put_after_add_and_the_same_type_is_replaced() {
     let mut r = common::registry();
-    r.add(SystemColorsRepo);
+    r.add(SystemColorsDome);
     r.add(Items::new())
         .conventions()
         .extension(TableKind::Business);
@@ -219,7 +219,7 @@ trait AppTable: Send + Sync {
     fn export_name(&self) -> String;
 }
 
-impl AppTable for SystemColorsRepo {
+impl AppTable for SystemColorsDome {
     fn kind(&self) -> TableKind {
         TableKind::System
     }
@@ -229,15 +229,15 @@ impl AppTable for SystemColorsRepo {
     }
 }
 
-struct PrefixedItemsRepo {
+struct PrefixedItemsDome {
     prefix: &'static str,
 }
 
-impl cakedome::Repo for PrefixedItemsRepo {
+impl cakedome::Dome for PrefixedItemsDome {
     type Entity = items::Entity;
 }
 
-impl AppTable for PrefixedItemsRepo {
+impl AppTable for PrefixedItemsDome {
     fn kind(&self) -> TableKind {
         TableKind::Business
     }
@@ -248,18 +248,18 @@ impl AppTable for PrefixedItemsRepo {
 }
 
 #[test]
-fn registered_repo_is_taken_out_by_its_type() {
+fn registered_dome_is_taken_out_by_its_type() {
     let mut r = common::registry();
-    r.add(PrefixedItemsRepo { prefix: "tenant_" }).conventions();
+    r.add(PrefixedItemsDome { prefix: "tenant_" }).conventions();
 
-    let repo = r.repo::<PrefixedItemsRepo>().unwrap();
+    let dome = r.dome::<PrefixedItemsDome>().unwrap();
     assert_eq!(
-        repo.export_name(),
+        dome.export_name(),
         "tenant_items",
         "keeps the fields it was registered with"
     );
     assert!(
-        r.repo::<Items>().is_none(),
+        r.dome::<Items>().is_none(),
         "None when looked up by a different type"
     );
 }
@@ -269,11 +269,11 @@ fn trait_object_in_the_extension_is_called_by_name() {
     use std::sync::Arc;
 
     let mut r = common::registry();
-    r.add(SystemColorsRepo)
-        .extension::<Arc<dyn AppTable>>(Arc::new(SystemColorsRepo));
-    r.add(PrefixedItemsRepo { prefix: "tenant_" }).conventions();
-    // A Repo with fields is stored as the same instance that was registered.
-    let items: Arc<dyn AppTable> = r.repo::<PrefixedItemsRepo>().unwrap();
+    r.add(SystemColorsDome)
+        .extension::<Arc<dyn AppTable>>(Arc::new(SystemColorsDome));
+    r.add(PrefixedItemsDome { prefix: "tenant_" }).conventions();
+    // A Dome with fields is stored as the same instance that was registered.
+    let items: Arc<dyn AppTable> = r.dome::<PrefixedItemsDome>().unwrap();
     r.set_extension::<items::Entity, _>(items);
 
     let names: Vec<String> = r

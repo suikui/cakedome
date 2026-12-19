@@ -9,9 +9,10 @@ use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, ManyToManyOf,
     RelationInfo, RelationKind,
 };
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::ColumnAccess;
-use cakedome::registry::{EntityMeta, Registry, RepoConfig};
-use cakedome::repo::{Containable, Loaded, NotLoaded, Repo, RepoError};
+use cakedome::registry::{EntityMeta, Registry};
+use cakedome::repo::{Containable, Loaded, NotLoaded, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, Set};
 use serde_json::{Value, json};
@@ -33,7 +34,7 @@ const ALL: &[&str] = &[
     "entity.master_tags.*",
 ];
 
-/// Switches that change the Repos of one test.
+/// Switches that change the Domes of one test.
 #[derive(Clone, Copy, Default)]
 struct Setup {
     /// `customers.email` is unreadable at table level.
@@ -54,13 +55,13 @@ struct Setup {
     custom_default: bool,
 }
 
-struct TagsRepo(Setup);
+struct TagsDome(Setup);
 
 #[async_trait]
-impl Repo for TagsRepo {
+impl Dome for TagsDome {
     type Entity = master_tags::Entity;
 
-    fn initialize(e: RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity> {
+    fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
         e.conventions().display_field(master_tags::Column::Name)
     }
 
@@ -79,10 +80,10 @@ impl Repo for TagsRepo {
     }
 }
 
-struct JunctionRepo(Setup);
+struct JunctionDome(Setup);
 
 #[async_trait]
-impl Repo for JunctionRepo {
+impl Dome for JunctionDome {
     type Entity = setting_order_tags::Entity;
 
     async fn column_access(
@@ -97,49 +98,49 @@ impl Repo for JunctionRepo {
     }
 }
 
-struct ItemsRepo;
+struct ItemsDome;
 
-impl ItemsRepo {
-    const TAG: BelongsToOf<Self, TagsRepo> = BelongsToOf::new("tag", order_items::Column::TagId);
+impl ItemsDome {
+    const TAG: BelongsToOf<Self, TagsDome> = BelongsToOf::new("tag", order_items::Column::TagId);
 }
 
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions()
             .association(Self::TAG)
             .display_field(order_items::Column::Name)
     }
 }
 
-struct BillingsRepo;
+struct BillingsDome;
 
-impl Repo for BillingsRepo {
+impl Dome for BillingsDome {
     type Entity = customer_billings::Entity;
 
     fn initialize(
-        e: RepoConfig<'_, customer_billings::Entity>,
-    ) -> RepoConfig<'_, customer_billings::Entity> {
+        e: DomeConfig<'_, customer_billings::Entity>,
+    ) -> DomeConfig<'_, customer_billings::Entity> {
         e.conventions()
             .display_field(customer_billings::Column::BillingName)
     }
 }
 
-struct CustomersRepo(Setup);
+struct CustomersDome(Setup);
 
-impl CustomersRepo {
-    const ORDERS: HasManyOf<Self, OrdersRepo> =
+impl CustomersDome {
+    const ORDERS: HasManyOf<Self, OrdersDome> =
         HasManyOf::new("orders", orders::Column::CustomerId);
-    const BILLING: HasOneOf<Self, BillingsRepo> =
+    const BILLING: HasOneOf<Self, BillingsDome> =
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
 #[async_trait]
-impl Repo for CustomersRepo {
+impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::ORDERS)
             .association(Self::BILLING)
@@ -227,23 +228,23 @@ impl Association for CustomAssociation {
     }
 }
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
-    const TAGS: ManyToManyOf<Self, JunctionRepo, TagsRepo> = ManyToManyOf::new(
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId);
+    const TAGS: ManyToManyOf<Self, JunctionDome, TagsDome> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
     );
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -253,21 +254,21 @@ impl Repo for OrdersRepo {
     }
 }
 
-type Customers = CustomersRepo;
-type Items = ItemsRepo;
-type Orders = OrdersRepo;
-type Tags = TagsRepo;
+type Customers = CustomersDome;
+type Items = ItemsDome;
+type Orders = OrdersDome;
+type Tags = TagsDome;
 
 fn build_registry(s: Setup) -> Registry {
     let mut r: Registry = registry();
-    r.add(TagsRepo(s));
-    r.add(JunctionRepo(s)).conventions();
-    let items = r.add(ItemsRepo);
+    r.add(TagsDome(s));
+    r.add(JunctionDome(s)).conventions();
+    let items = r.add(ItemsDome);
     if s.item_label_seq {
         items.display_field(order_items::Column::Seq);
     }
-    r.add(BillingsRepo);
-    let c = r.add(CustomersRepo(s));
+    r.add(BillingsDome);
+    let c = r.add(CustomersDome(s));
     let c = if s.hidden_email_column {
         c.hidden(customers::Column::Email)
     } else {
@@ -282,7 +283,7 @@ fn build_registry(s: Setup) -> Registry {
         c.add_association(CustomAssociation)
             .default_contain(["orders", "custom"]);
     }
-    r.add(OrdersRepo);
+    r.add(OrdersDome);
     r.verify();
     r
 }
@@ -395,7 +396,7 @@ fn tag_codes(items: &[Loaded<order_items::Model>]) -> Vec<String> {
     items
         .iter()
         .map(|i| {
-            i.related(ItemsRepo::TAG)
+            i.related(ItemsDome::TAG)
                 .unwrap()
                 .map(|t| t.code.clone())
                 .unwrap_or_else(|| "-".to_string())
@@ -411,12 +412,12 @@ fn tag_code_list(tags: &[Loaded<master_tags::Model>]) -> Vec<&str> {
     tags.iter().map(|t| t.code.as_str()).collect()
 }
 
-async fn read_order<A: Containable<OrdersRepo>>(
+async fn read_order<A: Containable<OrdersDome>>(
     ctx: &Context,
     id: i64,
     contain: A,
 ) -> Loaded<orders::Model> {
-    ctx.repo::<OrdersRepo>()
+    ctx.repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(id))
         .contain(contain)
@@ -450,17 +451,17 @@ async fn nested_belongs_to_attaches_the_tag_and_none_when_absent() {
         .find()
         .filter(orders::Column::Id.is_in([o1.id, o2.id]))
         .order_by_asc(orders::Column::Id)
-        .contain(OrdersRepo::ITEMS.with(ItemsRepo::TAG))
+        .contain(OrdersDome::ITEMS.with(ItemsDome::TAG))
         .all()
         .await
         .unwrap();
 
     assert_eq!(
-        tag_codes(rows[0].related(OrdersRepo::ITEMS).unwrap()),
+        tag_codes(rows[0].related(OrdersDome::ITEMS).unwrap()),
         ["a", "-"]
     );
     assert_eq!(
-        tag_codes(rows[1].related(OrdersRepo::ITEMS).unwrap()),
+        tag_codes(rows[1].related(OrdersDome::ITEMS).unwrap()),
         ["b"]
     );
 }
@@ -482,27 +483,27 @@ async fn three_levels_and_two_associations_on_one_level() {
         .find()
         .filter(customers::Column::Id.eq(c.id))
         .contain(
-            CustomersRepo::ORDERS
-                .with(OrdersRepo::ITEMS.with(ItemsRepo::TAG))
-                .with(OrdersRepo::TAGS),
+            CustomersDome::ORDERS
+                .with(OrdersDome::ITEMS.with(ItemsDome::TAG))
+                .with(OrdersDome::TAGS),
         )
         .all()
         .await
         .unwrap();
 
-    let orders = rows[0].related(CustomersRepo::ORDERS).unwrap();
+    let orders = rows[0].related(CustomersDome::ORDERS).unwrap();
     let ids: Vec<i64> = orders.iter().map(|o| o.id).collect();
     assert_eq!(ids, [o1.id, o2.id]);
     assert_eq!(
-        tag_codes(orders[0].related(OrdersRepo::ITEMS).unwrap()),
+        tag_codes(orders[0].related(OrdersDome::ITEMS).unwrap()),
         ["a"]
     );
     assert_eq!(
-        tag_code_list(orders[0].related(OrdersRepo::TAGS).unwrap()),
+        tag_code_list(orders[0].related(OrdersDome::TAGS).unwrap()),
         ["b"]
     );
-    assert!(orders[1].related(OrdersRepo::ITEMS).unwrap().is_empty());
-    assert!(orders[1].related(OrdersRepo::TAGS).unwrap().is_empty());
+    assert!(orders[1].related(OrdersDome::ITEMS).unwrap().is_empty());
+    assert!(orders[1].related(OrdersDome::TAGS).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -518,16 +519,16 @@ async fn belongs_to_target_gets_its_own_nested_association() {
         .find()
         .filter(orders::Column::Id.is_in([o1.id, o2.id]))
         .order_by_asc(orders::Column::Id)
-        .contain(OrdersRepo::CUSTOMER.with(CustomersRepo::ORDERS))
+        .contain(OrdersDome::CUSTOMER.with(CustomersDome::ORDERS))
         .all()
         .await
         .unwrap();
 
     assert_eq!(rows.len(), 2);
     for row in &rows {
-        let customer = row.related(OrdersRepo::CUSTOMER).unwrap().unwrap();
+        let customer = row.related(OrdersDome::CUSTOMER).unwrap().unwrap();
         let ids: Vec<i64> = customer
-            .related(CustomersRepo::ORDERS)
+            .related(CustomersDome::ORDERS)
             .unwrap()
             .iter()
             .map(|o| o.id)
@@ -542,17 +543,17 @@ async fn a_level_without_with_is_not_loaded() {
     let ctx = ctx(&db);
     let o = full_order(&db, "nl").await;
 
-    let row = read_order(&ctx, o.id, OrdersRepo::ITEMS).await;
+    let row = read_order(&ctx, o.id, OrdersDome::ITEMS).await;
 
-    let items = row.related(OrdersRepo::ITEMS).unwrap();
-    let err = items[0].related(ItemsRepo::TAG).unwrap_err();
+    let items = row.related(OrdersDome::ITEMS).unwrap();
+    let err = items[0].related(ItemsDome::TAG).unwrap_err();
     assert_eq!(err, NotLoaded { name: "tag" });
     assert_eq!(
         err.to_string(),
         "association tag was not loaded (not contained)"
     );
     assert!(matches!(RepoError::from(err), RepoError::Db(_)));
-    assert_eq!(row.related(OrdersRepo::TAGS).unwrap_err().name, "tags");
+    assert_eq!(row.related(OrdersDome::TAGS).unwrap_err().name, "tags");
 }
 
 #[tokio::test]
@@ -569,7 +570,7 @@ async fn nested_target_needs_view_permission_which_the_system_has() {
         .repo::<Orders>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::ITEMS.with(ItemsRepo::TAG))
+        .contain(OrdersDome::ITEMS.with(ItemsDome::TAG))
         .all()
         .await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
@@ -579,12 +580,12 @@ async fn nested_target_needs_view_permission_which_the_system_has() {
         .repo::<Orders>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::ITEMS.with(ItemsRepo::TAG))
+        .contain(OrdersDome::ITEMS.with(ItemsDome::TAG))
         .all()
         .await
         .unwrap();
     assert_eq!(
-        tag_codes(rows[0].related(OrdersRepo::ITEMS).unwrap()),
+        tag_codes(rows[0].related(OrdersDome::ITEMS).unwrap()),
         ["perm_a", "-"]
     );
 }
@@ -599,7 +600,7 @@ async fn containing_the_same_association_twice_is_an_error() {
         .repo::<Orders>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::ITEMS.with(ItemsRepo::TAG).with(ItemsRepo::TAG))
+        .contain(OrdersDome::ITEMS.with(ItemsDome::TAG).with(ItemsDome::TAG))
         .all()
         .await;
     assert!(is_db_error(&nested), "{nested:?}");
@@ -608,8 +609,8 @@ async fn containing_the_same_association_twice_is_an_error() {
         .repo::<Orders>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::ITEMS)
-        .contain(OrdersRepo::ITEMS)
+        .contain(OrdersDome::ITEMS)
+        .contain(OrdersDome::ITEMS)
         .all()
         .await;
     assert!(is_db_error(&top), "{top:?}");
@@ -627,15 +628,15 @@ async fn get_detail_loads_every_default_including_nested() {
 
     assert_eq!(d.id, o.id);
     assert_eq!(
-        d.related(OrdersRepo::CUSTOMER).unwrap().unwrap().name,
+        d.related(OrdersDome::CUSTOMER).unwrap().unwrap().name,
         "gd_顧客"
     );
     // "items" and "items.tag" are both listed; the items are read once and carry the tags.
-    let items = d.related(OrdersRepo::ITEMS).unwrap();
+    let items = d.related(OrdersDome::ITEMS).unwrap();
     assert_eq!(item_names(items), ["明細1", "明細2"]);
     assert_eq!(tag_codes(items), ["gd_a", "-"]);
     assert_eq!(
-        tag_code_list(d.related(OrdersRepo::TAGS).unwrap()),
+        tag_code_list(d.related(OrdersDome::TAGS).unwrap()),
         ["gd_b"]
     );
 }
@@ -674,11 +675,11 @@ async fn levels_the_viewer_cannot_use_are_dropped_silently() {
         Setup::default(),
     );
     let d = ctx.repo::<Orders>().get_detail(o.id).await.unwrap();
-    assert!(d.related(OrdersRepo::CUSTOMER).unwrap().is_some());
-    let items = d.related(OrdersRepo::ITEMS).unwrap();
+    assert!(d.related(OrdersDome::CUSTOMER).unwrap().is_some());
+    let items = d.related(OrdersDome::ITEMS).unwrap();
     assert_eq!(items.len(), 2);
-    assert_eq!(items[0].related(ItemsRepo::TAG).unwrap_err().name, "tag");
-    assert_eq!(d.related(OrdersRepo::TAGS).unwrap_err().name, "tags");
+    assert_eq!(items[0].related(ItemsDome::TAG).unwrap_err().name, "tag");
+    assert_eq!(d.related(OrdersDome::TAGS).unwrap_err().name, "tags");
 
     // No view of the join table drops the many-to-many only.
     let ctx = ctx_with(
@@ -693,10 +694,10 @@ async fn levels_the_viewer_cannot_use_are_dropped_silently() {
     );
     let d = ctx.repo::<Orders>().get_detail(o.id).await.unwrap();
     assert_eq!(
-        tag_codes(d.related(OrdersRepo::ITEMS).unwrap()),
+        tag_codes(d.related(OrdersDome::ITEMS).unwrap()),
         ["drop_a", "-"]
     );
-    assert_eq!(d.related(OrdersRepo::TAGS).unwrap_err().name, "tags");
+    assert_eq!(d.related(OrdersDome::TAGS).unwrap_err().name, "tags");
 
     // A level below an unusable one goes with it, even if its own target is viewable.
     let ctx = ctx_with(
@@ -709,8 +710,8 @@ async fn levels_the_viewer_cannot_use_are_dropped_silently() {
         Setup::default(),
     );
     let d = ctx.repo::<Orders>().get_detail(o.id).await.unwrap();
-    assert_eq!(d.related(OrdersRepo::ITEMS).unwrap_err().name, "items");
-    assert!(d.related(OrdersRepo::CUSTOMER).unwrap().is_some());
+    assert_eq!(d.related(OrdersDome::ITEMS).unwrap_err().name, "items");
+    assert!(d.related(OrdersDome::CUSTOMER).unwrap().is_some());
 }
 
 #[tokio::test]
@@ -722,11 +723,11 @@ async fn the_system_keeps_every_level() {
     let d = system.repo::<Orders>().get_detail(o.id).await.unwrap();
 
     assert_eq!(
-        tag_codes(d.related(OrdersRepo::ITEMS).unwrap()),
+        tag_codes(d.related(OrdersDome::ITEMS).unwrap()),
         ["sys_a", "-"]
     );
-    assert_eq!(d.related(OrdersRepo::TAGS).unwrap().len(), 1);
-    assert!(d.related(OrdersRepo::CUSTOMER).unwrap().is_some());
+    assert_eq!(d.related(OrdersDome::TAGS).unwrap().len(), 1);
+    assert!(d.related(OrdersDome::CUSTOMER).unwrap().is_some());
 }
 
 #[tokio::test]
@@ -746,11 +747,11 @@ async fn find_contain_default_applies_to_every_row() {
         .await
         .unwrap();
     assert_eq!(
-        tag_codes(rows[0].related(OrdersRepo::ITEMS).unwrap()),
+        tag_codes(rows[0].related(OrdersDome::ITEMS).unwrap()),
         ["fd1_a", "-"]
     );
     assert_eq!(
-        tag_codes(rows[1].related(OrdersRepo::ITEMS).unwrap()),
+        tag_codes(rows[1].related(OrdersDome::ITEMS).unwrap()),
         ["fd2_a", "-"]
     );
 
@@ -762,15 +763,15 @@ async fn find_contain_default_applies_to_every_row() {
         .all()
         .await
         .unwrap();
-    let orders = customers[0].related(CustomersRepo::ORDERS).unwrap();
+    let orders = customers[0].related(CustomersDome::ORDERS).unwrap();
     assert_eq!(orders.len(), 1);
     assert_eq!(
-        tag_code_list(orders[0].related(OrdersRepo::TAGS).unwrap()),
+        tag_code_list(orders[0].related(OrdersDome::TAGS).unwrap()),
         ["fd1_b"]
     );
     // The customers' default has no items.
-    assert!(orders[0].related(OrdersRepo::ITEMS).is_err());
-    assert!(customers[0].related(CustomersRepo::BILLING).is_err());
+    assert!(orders[0].related(OrdersDome::ITEMS).is_err());
+    assert!(customers[0].related(CustomersDome::BILLING).is_err());
 }
 
 #[tokio::test]
@@ -785,17 +786,17 @@ async fn explicit_contain_adds_to_the_default_but_not_twice() {
         .find()
         .filter(customers::Column::Id.eq(o.customer_id))
         .contain_default()
-        .contain(CustomersRepo::BILLING)
+        .contain(CustomersDome::BILLING)
         .all()
         .await
         .unwrap();
     assert_eq!(
-        customers[0].related(CustomersRepo::ORDERS).unwrap().len(),
+        customers[0].related(CustomersDome::ORDERS).unwrap().len(),
         1
     );
     assert_eq!(
         customers[0]
-            .related(CustomersRepo::BILLING)
+            .related(CustomersDome::BILLING)
             .unwrap()
             .unwrap()
             .billing_name,
@@ -807,7 +808,7 @@ async fn explicit_contain_adds_to_the_default_but_not_twice() {
         .find()
         .filter(customers::Column::Id.eq(o.customer_id))
         .contain_default()
-        .contain(CustomersRepo::ORDERS)
+        .contain(CustomersDome::ORDERS)
         .all()
         .await;
     assert!(is_db_error(&res), "{res:?}");
@@ -816,20 +817,20 @@ async fn explicit_contain_adds_to_the_default_but_not_twice() {
         .repo::<Orders>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::CUSTOMER)
+        .contain(OrdersDome::CUSTOMER)
         .contain_default()
         .all()
         .await;
     assert!(is_db_error(&res), "{res:?}");
 
-    // A Repo without `default_contain` adds nothing, so an explicit contain is the only one.
+    // A Dome without `default_contain` adds nothing, so an explicit contain is the only one.
     let items = ctx
         .repo::<Items>()
         .find()
         .filter(order_items::Column::OrderId.eq(o.id))
         .order_by_asc(order_items::Column::Seq)
         .contain_default()
-        .contain(ItemsRepo::TAG)
+        .contain(ItemsDome::TAG)
         .all()
         .await
         .unwrap();
@@ -843,7 +844,7 @@ async fn explicit_contain_adds_to_the_default_but_not_twice() {
         .all()
         .await
         .unwrap();
-    assert_eq!(bare[0].related(ItemsRepo::TAG).unwrap_err().name, "tag");
+    assert_eq!(bare[0].related(ItemsDome::TAG).unwrap_err().name, "tag");
 }
 
 #[tokio::test]
@@ -891,7 +892,7 @@ async fn has_many_takes_a_condition_and_an_order() {
     let row = read_order(
         &ctx,
         o.id,
-        OrdersRepo::ITEMS.query(|q| {
+        OrdersDome::ITEMS.query(|q| {
             q.filter(order_items::Column::Seq.gte(5))
                 .order_by_desc(order_items::Column::Seq)
         }),
@@ -899,7 +900,7 @@ async fn has_many_takes_a_condition_and_an_order() {
     .await;
 
     assert_eq!(
-        item_names(row.related(OrdersRepo::ITEMS).unwrap()),
+        item_names(row.related(OrdersDome::ITEMS).unwrap()),
         ["z", "x"]
     );
 }
@@ -915,24 +916,24 @@ async fn query_and_with_combine_in_either_order() {
     item(&db, o.id, "大", 9, Some(a.id), true).await;
 
     let check = |row: &Loaded<orders::Model>| {
-        let items = row.related(OrdersRepo::ITEMS).unwrap();
+        let items = row.related(OrdersDome::ITEMS).unwrap();
         assert_eq!(item_names(items), ["大"]);
         assert_eq!(tag_codes(items), ["a"]);
     };
     let row = read_order(
         &ctx,
         o.id,
-        OrdersRepo::ITEMS
+        OrdersDome::ITEMS
             .query(|q| q.filter(order_items::Column::Seq.gte(5)))
-            .with(ItemsRepo::TAG),
+            .with(ItemsDome::TAG),
     )
     .await;
     check(&row);
     let row = read_order(
         &ctx,
         o.id,
-        OrdersRepo::ITEMS
-            .with(ItemsRepo::TAG)
+        OrdersDome::ITEMS
+            .with(ItemsDome::TAG)
             .query(|q| q.filter(order_items::Column::Seq.gte(5))),
     )
     .await;
@@ -944,15 +945,15 @@ async fn query_and_with_combine_in_either_order() {
         .find()
         .filter(customers::Column::Id.eq(c.id))
         .contain(
-            CustomersRepo::ORDERS
-                .with(OrdersRepo::ITEMS.query(|q| q.filter(order_items::Column::Seq.lt(5)))),
+            CustomersDome::ORDERS
+                .with(OrdersDome::ITEMS.query(|q| q.filter(order_items::Column::Seq.lt(5)))),
         )
         .all()
         .await
         .unwrap();
-    let orders = customers[0].related(CustomersRepo::ORDERS).unwrap();
+    let orders = customers[0].related(CustomersDome::ORDERS).unwrap();
     assert_eq!(
-        item_names(orders[0].related(OrdersRepo::ITEMS).unwrap()),
+        item_names(orders[0].related(OrdersDome::ITEMS).unwrap()),
         ["小"]
     );
 }
@@ -971,7 +972,7 @@ async fn query_twice_ands_the_conditions_and_appends_the_order() {
     let row = read_order(
         &ctx,
         o.id,
-        OrdersRepo::ITEMS
+        OrdersDome::ITEMS
             .query(|q| {
                 q.filter(order_items::Column::Seq.gte(4))
                     .order_by_desc(order_items::Column::Seq)
@@ -984,7 +985,7 @@ async fn query_twice_ands_the_conditions_and_appends_the_order() {
     .await;
 
     assert_eq!(
-        item_names(row.related(OrdersRepo::ITEMS).unwrap()),
+        item_names(row.related(OrdersDome::ITEMS).unwrap()),
         ["c", "b"]
     );
 }
@@ -1001,11 +1002,11 @@ async fn a_query_cannot_widen_the_target_row_access() {
     let row = read_order(
         &ctx,
         o.id,
-        OrdersRepo::ITEMS.query(|q| q.filter(order_items::Column::IsActive.eq(false))),
+        OrdersDome::ITEMS.query(|q| q.filter(order_items::Column::IsActive.eq(false))),
     )
     .await;
 
-    assert!(row.related(OrdersRepo::ITEMS).unwrap().is_empty());
+    assert!(row.related(OrdersDome::ITEMS).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1018,18 +1019,18 @@ async fn belongs_to_is_none_when_the_condition_does_not_match() {
     let hit = read_order(
         &ctx,
         o.id,
-        OrdersRepo::CUSTOMER.query(|q| q.filter(customers::Column::Name.eq("顧客"))),
+        OrdersDome::CUSTOMER.query(|q| q.filter(customers::Column::Name.eq("顧客"))),
     )
     .await;
-    assert!(hit.related(OrdersRepo::CUSTOMER).unwrap().is_some());
+    assert!(hit.related(OrdersDome::CUSTOMER).unwrap().is_some());
 
     let miss = read_order(
         &ctx,
         o.id,
-        OrdersRepo::CUSTOMER.query(|q| q.filter(customers::Column::Name.eq("別の名前"))),
+        OrdersDome::CUSTOMER.query(|q| q.filter(customers::Column::Name.eq("別の名前"))),
     )
     .await;
-    assert!(miss.related(OrdersRepo::CUSTOMER).unwrap().is_none());
+    assert!(miss.related(OrdersDome::CUSTOMER).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1045,16 +1046,16 @@ async fn many_to_many_takes_a_condition_and_an_order_over_the_join_order() {
     link(&db, o.id, a.id, 2, None).await;
     link(&db, o.id, d.id, 3, None).await;
 
-    let plain = read_order(&ctx, o.id, OrdersRepo::TAGS).await;
+    let plain = read_order(&ctx, o.id, OrdersDome::TAGS).await;
     assert_eq!(
-        tag_code_list(plain.related(OrdersRepo::TAGS).unwrap()),
+        tag_code_list(plain.related(OrdersDome::TAGS).unwrap()),
         ["b", "a", "c"]
     );
 
     let row = read_order(
         &ctx,
         o.id,
-        OrdersRepo::TAGS.query(|q| {
+        OrdersDome::TAGS.query(|q| {
             q.filter(master_tags::Column::Code.ne("b"))
                 .order_by_desc(master_tags::Column::Code)
         }),
@@ -1062,7 +1063,7 @@ async fn many_to_many_takes_a_condition_and_an_order_over_the_join_order() {
     .await;
 
     assert_eq!(
-        tag_code_list(row.related(OrdersRepo::TAGS).unwrap()),
+        tag_code_list(row.related(OrdersDome::TAGS).unwrap()),
         ["c", "a"]
     );
 }
@@ -1081,7 +1082,7 @@ async fn load_applies_the_query_of_the_declaration() {
         .repo::<Orders>()
         .load(
             std::slice::from_ref(&o),
-            OrdersRepo::ITEMS.query(|q| {
+            OrdersDome::ITEMS.query(|q| {
                 q.filter(order_items::Column::Seq.gte(5))
                     .order_by_desc(order_items::Column::Seq)
             }),
@@ -1117,9 +1118,9 @@ async fn json_of_a_row_with_nested_associations() {
         .repo::<Orders>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::CUSTOMER)
-        .contain(OrdersRepo::ITEMS.with(ItemsRepo::TAG))
-        .contain(OrdersRepo::TAGS)
+        .contain(OrdersDome::CUSTOMER)
+        .contain(OrdersDome::ITEMS.with(ItemsDome::TAG))
+        .contain(OrdersDome::TAGS)
         .all()
         .await
         .unwrap()
@@ -1176,7 +1177,7 @@ async fn json_of_has_one_leaves_out_the_foreign_key() {
         .find()
         .filter(customers::Column::Id.is_in([with.id, without.id]))
         .order_by_asc(customers::Column::Id)
-        .contain(CustomersRepo::BILLING)
+        .contain(CustomersDome::BILLING)
         .all()
         .await
         .unwrap();
@@ -1209,7 +1210,7 @@ async fn json_of_get_detail_and_of_many_rows() {
         .find()
         .filter(orders::Column::Id.is_in([o1.id, o2.id]))
         .order_by_asc(orders::Column::Id)
-        .contain(OrdersRepo::ITEMS)
+        .contain(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
@@ -1285,7 +1286,7 @@ async fn columns_readable_only_for_matching_rows_and_labels_that_fall_back_to_th
     let secret = insert_tag(&db, "secret", true).await;
     link(&db, o.id, shown.id, 1, None).await;
     link(&db, o.id, secret.id, 2, None).await;
-    let row = read_order(&ctx, o.id, OrdersRepo::TAGS).await;
+    let row = read_order(&ctx, o.id, OrdersDome::TAGS).await;
     let json = ctx.repo::<Orders>().to_json_one(&row).await.unwrap();
     assert_eq!(json["tags"][0]["name"], "shown の名前");
     assert_eq!(json["tags"][0]["_label"], "shown の名前");
@@ -1304,7 +1305,7 @@ async fn hidden_columns_are_never_output() {
     };
     let ctx = ctx_with(&db, &["*"], setup);
 
-    let row = read_order(&ctx, o.id, OrdersRepo::CUSTOMER).await;
+    let row = read_order(&ctx, o.id, OrdersDome::CUSTOMER).await;
     let json = ctx.repo::<Orders>().to_json_one(&row).await.unwrap();
     assert_eq!(json["customer"]["name"], "顧客");
     assert!(json["customer"].get("email").is_none(), "{json}");
@@ -1336,8 +1337,8 @@ async fn label_is_empty_for_null_and_the_text_of_a_number() {
         .repo::<Orders>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::CUSTOMER)
-        .contain(OrdersRepo::ITEMS)
+        .contain(OrdersDome::CUSTOMER)
+        .contain(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap()
@@ -1366,7 +1367,7 @@ async fn many_to_many_json_carries_the_join_row_of_each_parent() {
         .find()
         .filter(orders::Column::Id.is_in([o1.id, o2.id]))
         .order_by_asc(orders::Column::Id)
-        .contain(OrdersRepo::TAGS)
+        .contain(OrdersDome::TAGS)
         .all()
         .await
         .unwrap();
@@ -1405,7 +1406,7 @@ async fn join_data_follows_the_column_access_of_the_join_table() {
     };
     let ctx = ctx_with(&db, ALL, setup);
 
-    let row = read_order(&ctx, o.id, OrdersRepo::TAGS).await;
+    let row = read_order(&ctx, o.id, OrdersDome::TAGS).await;
     let json = ctx.repo::<Orders>().to_json_one(&row).await.unwrap();
 
     let join = &json["tags"][0]["_joinData"];
@@ -1423,9 +1424,9 @@ async fn join_data_is_the_join_row_only_when_read_through_the_many_to_many() {
     let t = insert_tag(&db, "t", true).await;
     let l = link(&db, o.id, t.id, 4, Some("型付き")).await;
 
-    let row = read_order(&ctx, o.id, OrdersRepo::TAGS).await;
-    let tags = row.related(OrdersRepo::TAGS).unwrap();
-    let join = tags[0].join_data(OrdersRepo::TAGS).unwrap();
+    let row = read_order(&ctx, o.id, OrdersDome::TAGS).await;
+    let tags = row.related(OrdersDome::TAGS).unwrap();
+    let join = tags[0].join_data(OrdersDome::TAGS).unwrap();
     assert_eq!(join, &l);
 
     let plain = ctx
@@ -1436,7 +1437,7 @@ async fn join_data_is_the_join_row_only_when_read_through_the_many_to_many() {
         .all()
         .await
         .unwrap();
-    assert!(plain[0].join_data(OrdersRepo::TAGS).is_none());
+    assert!(plain[0].join_data(OrdersDome::TAGS).is_none());
 }
 
 // ---- Loaded ----
@@ -1451,9 +1452,9 @@ async fn loaded_gives_back_the_model_and_debug_lists_the_associations_by_name() 
         .repo::<Orders>()
         .find()
         .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersRepo::TAGS)
-        .contain(OrdersRepo::CUSTOMER)
-        .contain(OrdersRepo::ITEMS)
+        .contain(OrdersDome::TAGS)
+        .contain(OrdersDome::CUSTOMER)
+        .contain(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap()

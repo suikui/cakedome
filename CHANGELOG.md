@@ -6,15 +6,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
-Saving a row no longer writes its associations. The application calls an explicit operation for
-each change to children, join rows or a belongsTo foreign key, and deletes a parent only after
-releasing the rows that refer to it. The nested saves of 0.2.0 are removed.
+The trait that defines an Entity is renamed from `Repo` to `Dome`, and the entry point `RepoHandle`,
+returned by `ctx.repo::<D>()`, is renamed to `Repo`. Saving a row no longer writes its associations.
+The application calls an explicit operation for each change to children, join rows or a belongsTo
+foreign key, and deletes a parent only after releasing the rows that refer to it. The nested saves
+of 0.2.0 are removed.
 
-Each Repo now states its own table settings in `Repo::initialize`: the table rules are removed,
+Each Dome now states its own table settings in `Dome::initialize`: the table rules are removed,
 and nothing is guessed from table or column names. Optimistic locking is no longer a table
 setting: the caller passes a condition to `save_if` or `save_patch_if`.
 
-Permissions are methods of `Repo` (`can`, `row_access`, `column_access`); `TablePolicy`,
+Permissions are methods of `Dome` (`can`, `row_access`, `column_access`); `TablePolicy`,
 `EntityPolicy` and `unchecked()` are removed, and seeds and batches use the system identity
 through the same checks. The hooks are `before_find`, `before_save`, `after_save`,
 `before_delete` and `after_delete`, and the values `before_save` sets are validated before they
@@ -22,13 +24,13 @@ are written. See "Migrating from 0.2.0" at the end of this section.
 
 ### Added
 
-- `RepoHandle::update(id, changes)` edits an existing row, with the same edit policy, validation
+- `Repo::update(id, changes)` edits an existing row, with the same edit policy, validation
   and hooks as `save`. The key in the changes can be omitted or match the supplied key.
 - `Registry::associations`, `association`, `associations_between` and `incoming_associations`
-  look up direct declarations by registered Repo name.
+  look up direct declarations by registered Dome name.
 - `Registry::metas_for_table` returns every registered entity on a physical table, as one table
-  can be served by several Repos.
-- Explicit association operations, from `RepoHandle::belongs_to`, `has_one`, `has_many` and
+  can be served by several Domes.
+- Explicit association operations, from `Repo::belongs_to`, `has_one`, `has_many` and
   `belongs_to_many(association, id)`, each on the current rows of one association of one row:
   - belongsTo: `select(target)` points the row's foreign key at a target that can be selected
     (`invalid_ref` otherwise), and `clear()` sets a nullable one to NULL (`required` otherwise).
@@ -49,20 +51,19 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   `modified` are not involved. To run several operations as one, or to change the parent as well,
   call them on the Repo of a transaction (`ctx.begin()`).
 
-  Children and join rows are read and written through their own Repo, with its permissions,
-  column access, validation, hooks and observers. cakedome sets the child's foreign key and the
-  join row's two keys from the parent (`ManagedColumn` if the caller sets them); a child of another
-  parent is `NotFound`. `nullify` keeps the child and sets its foreign key to NULL through the
-  child Repo; a foreign key that is not nullable is `required`, and the child is not deleted
+  Children and join rows are read and written through their own Repo, with the permissions, column
+  access, validation, hooks and observers of their Dome. cakedome sets the child's foreign key and
+  the join row's two keys from the parent (`ManagedColumn` if the caller sets them); a child of
+  another parent is `NotFound`. `nullify` keeps the child and sets its foreign key to NULL through
+  the child Repo; a foreign key that is not nullable is `required`, and the child is not deleted
   instead. `delete_all`, `detach_all` and `sync` run only when every row of the parent is visible
-  through the Repos' `row_access` and `before_find` (`Forbidden` otherwise, before anything is
-  changed, without telling which). A row that a hook of an earlier row moved out of the
-  association is a `Db` error. `attach` does not count a pair hidden by the join Repo's
-  `row_access` or `before_find`, so it adds a second pair for that target unless a unique index on
-  the parent and target columns refuses it. `attach` and `insert` do not fill the defaults of
-  `RepoConfig::default`; set a NOT NULL column such as an order column in the Repo's
-  `before_save`.
-- `RepoHandle::save_if(am, condition)` updates a row only while `condition` holds on it, such as
+  through the Domes' `row_access` and `before_find` (`Forbidden` otherwise, before anything is
+  changed, without telling which). A row that a hook of an earlier row moved out of the association
+  is a `Db` error. `attach` does not count a pair hidden by the join Dome's `row_access` or
+  `before_find`, so it adds a second pair for that target unless a unique index on the parent and
+  target columns refuses it. `attach` and `insert` do not fill the defaults of
+  `DomeConfig::default`; set a NOT NULL column such as an order column in the Dome's `before_save`.
+- `Repo::save_if(am, condition)` updates a row only while `condition` holds on it, such as
   `Column::Version.eq(3)`, `Column::Modified.eq(read_at)` or `Column::Status.eq("draft")`. It
   locks the row and checks the condition in the save's transaction, after `can(Edit)`,
   `row_access(Edit)` and the column access and before `before_save`, so two saves that read the
@@ -73,13 +74,13 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   condition returns `PatchError::Conflict` with the current row, as `get` would return it.
 - `Find::lock_exclusive()` reads rows with `SELECT … FOR UPDATE` on PostgreSQL and MySQL, for
   checks that must hold until the transaction (`Context::begin`) ends. SQLite has no row lock.
-- `RepoConfig` checks the type of a managed column when it is set: the flag of `soft_delete` and
+- `DomeConfig` checks the type of a managed column when it is set: the flag of `soft_delete` and
   `activatable` must be Boolean, `created_column` and `modified_column` DateTime, and
   `order_column` an `Integer`. Registration panics otherwise.
 - `RepoError::Restricted(association)`: a row of the association still refers to the row to
   delete.
-- `Repo::can`, `row_access` and `column_access`, with defaults: the permission string
-  `entity.<repo name>.<action>`, every row and every column. A Repo that needs nothing else names
+- `Dome::can`, `row_access` and `column_access`, with defaults: the permission string
+  `entity.<dome name>.<action>`, every row and every column. A Dome that needs nothing else names
   only its entity.
 - `prelude` exports `WriteMode`, which `before_save` takes, and sea-orm's `Condition`, which
   `row_access` returns.
@@ -97,8 +98,35 @@ are written. See "Migrating from 0.2.0" at the end of this section.
 
 ### Changed
 
+- **Breaking**. The definition of an Entity and the entry point to its rows are renamed. The trait
+  an application implements for each Entity (configuration, permissions, validation and hooks) is
+  `Dome`, and the type that `ctx.repo::<D>()` and `tx.repo::<D>()` return, which reads and writes
+  the rows, is `Repo`:
+
+  | 0.2.0 | Now |
+  |---|---|
+  | `Repo` (the trait) | `Dome` |
+  | `RepoHandle` | `Repo` |
+  | `DefaultRepo` | `DefaultDome` |
+  | `RepoConfig` | `DomeConfig` |
+  | `Repo::repo_name` | `Dome::dome_name` |
+  | `Registry::repo` | `Registry::dome` |
+  | `layer::repo_of` | `layer::dome_of` |
+
+  `Dome`, `DefaultDome`, `DomeConfig` and `FieldConfig` are in the new module `cakedome::dome`;
+  the paths `cakedome::registry::RepoConfig` and `cakedome::registry::FieldConfig` are gone. `Repo`
+  stays in `cakedome::repo`. `Dome`, `DefaultDome` and `Repo` are also at the crate root, and
+  `Dome`, `DefaultDome`, `DomeConfig` and `Repo` in `prelude`. Error and panic messages that named
+  the definition say "Dome" instead of "Repo", such as "a Dome with the same name is registered
+  twice" and "is registered with a Dome of a different type".
+
+  Unchanged: `ctx.repo` and `tx.repo` (only the returned type is renamed), `RepoError`,
+  `PatchError::Repo`, `RepoEntity`, `HasManyHandle`, `HasOneHandle`, `BelongsToHandle`,
+  `ManyToManyHandle`, `HasManyOf`, `HasOneOf`, `BelongsToOf`, `ManyToManyOf`, `Key<D>` and
+  `Registry::add`. The permission strings (`entity.<name>.<action>`), the schema and the JSON are
+  the same, and so is the behavior.
 - **Breaking**. `Registry::new(entity_labels, labels)` no longer takes table rules. A Repo
-  manages only the columns its `initialize` names: without settings a table has no managed
+  manages only the columns its Dome's `initialize` names: without settings a table has no managed
   column and deletes physically, even with columns such as `is_active` or `modified`. Among
   `hard_delete`, `soft_delete` and `activatable`, and for each managed column, the last setting
   wins, and a flag set before `hard_delete` is no longer managed. `unique` and `warn_duplicate`
@@ -107,13 +135,13 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   has `lifecycle`, `created_column`, `modified_column`, `order_column`, `uniques` and
   `warn_duplicates` in place of `spec`. `meta::fields_of::<E>()` takes no argument, and
   `meta::default_order` and `layer::active_filter` take the `EntityMeta`.
-- **Breaking**. A Repo that is not registered returns `NotRegistered` for every read and write,
-  also for the system identity, before touching the database.
+- **Breaking**. The Repo of a Dome that is not registered returns `NotRegistered` for every read
+  and write, also for the system identity, before touching the database.
 - **Breaking**. `patch` no longer requires the `modified` value at the top of the body, and
   `save_patch` no longer compares it. A body that still sends it there is a `BadRequest`, so a
   client that relies on the check is not silently left without it; pass the value to
   `save_patch_if`. `save_patch` never returns `Conflict`.
-- Changing the primary key in a Repo hook during an update now returns `ManagedColumn` before
+- Changing the primary key in a Dome hook during an update now returns `ManagedColumn` before
   writing to a row that did not pass the edit checks.
 
 - **Breaking**. A registry with a string key needs a verified connection: every read and write of
@@ -145,7 +173,7 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   `ctx.conn()` separately.
 - Single saves and deletes now read and write in one transaction, so on SQLite they can fail with
   `database is locked` when another connection writes at the same time. Try them again.
-- **Breaking**. `RepoHandle::delete` and `purge` never change children or join rows. While a row
+- **Breaking**. `Repo::delete` and `purge` never change children or join rows. While a row
   of a registered hasMany, hasOne or many-to-many still refers to the row, they return
   `RepoError::Restricted` with the association name and delete nothing. A soft delete counts the
   rows that are not soft-deleted, deactivated `Activatable` rows included; a hard delete and
@@ -172,16 +200,17 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   database's own foreign key check: `FOR KEY SHARE` on PostgreSQL, which does not hold up updates
   of the target's non-key columns, and `FOR SHARE` on MySQL.
 
-- **Breaking**. Permissions are methods of `Repo`: `TablePolicy::can`, `scope` and `columns`
-  are `Repo::can`, `row_access` and `column_access`, and every bound `R: GuardedRepo` is
-  `R: Repo`. `RepoHandle::columns()` and `layer::TargetOps::columns` are `column_access`. An
-  association is usable when the target (and the join table) may be viewed and, for belongsTo,
-  the foreign key column is readable. The answers are reused within a `Context` as before.
+- **Breaking**. Permissions are methods of `Dome`: `TablePolicy::can`, `scope` and `columns`
+  are `Dome::can`, `row_access` and `column_access`, and every bound `R: GuardedRepo` is
+  `D: Dome`. `RepoHandle::columns()` (now `Repo`) and `layer::TargetOps::columns` are
+  `column_access`. An association is usable when the target (and the join table) may be viewed
+  and, for belongsTo, the foreign key column is readable. The answers are reused within a
+  `Context` as before.
 - **Breaking**. A refusal of one row is an `Err(RepoError::Forbidden)` from `before_save` or
   `before_delete`. An update that writes nothing is therefore not refused per row, and
   `save_if` returns `Conflict` before `before_save` can refuse.
 - **Breaking**. Seeds, batches and lookups before login run with a `Context` of
-  `BasicIdentity::system()`. It passes the default `can`, while the Repo's own `can`,
+  `BasicIdentity::system()`. It passes the default `can`, while the Dome's own `can`,
   `row_access`, `column_access`, hooks, validation and belongsTo reference checks still apply.
   `layer::read_in` takes no `unchecked` argument.
 - **Breaking**. A save runs `can`, reads the current row (update), checks the caller's columns
@@ -226,6 +255,23 @@ are written. See "Migrating from 0.2.0" at the end of this section.
 
 Migrating from 0.2.0:
 
+- The renames, in this order; a name left over fails to compile:
+  1. Replace the word `Repo` with `Dome`, except in `PatchError::Repo`. This renames
+     `impl Repo for`, the `use` lines, bounds such as `R: Repo` and `Repo<Entity = E>`, and
+     `<X as Repo>::`; `RepoError`, `RepoEntity`, `RepoHandle` and `ctx.repo` are other words and
+     stay. Then rename `RepoConfig` to `DomeConfig`, `DefaultRepo` to `DefaultDome`, `repo_name`
+     to `dome_name` and `layer::repo_of` to `layer::dome_of`, and `Registry::repo` to
+     `Registry::dome` where it is called on a `Registry` (`ctx.repo` has the same shape and
+     stays). Write the paths `cakedome::registry::RepoConfig` and
+     `cakedome::registry::FieldConfig` as `cakedome::dome::DomeConfig` and
+     `cakedome::dome::FieldConfig`.
+  2. Replace `RepoHandle` with `Repo`. Done before step 1, it would leave `Repo` naming both the
+     definition and the entry point, so step 1 could no longer replace the word.
+  3. Optionally, rename your types `XxxRepo` to `XxxDome`, and type parameters `R: Dome` to
+     `D: Dome`.
+
+  The examples below keep the 0.2.0 names on the 0.2.0 side and use the new ones on the other.
+
 - `save_with(..).replace(ITEMS, rows)`: name what happens to each child. A child left out is no
   longer deleted unless you delete it.
 
@@ -235,7 +281,7 @@ Migrating from 0.2.0:
 
   // now
   let tx = ctx.begin().await?;
-  let items = tx.repo::<OrdersRepo>().has_many(OrdersRepo::ITEMS, order.id);
+  let items = tx.repo::<OrdersDome>().has_many(OrdersDome::ITEMS, order.id);
   items.delete(dropped_id).await?;
   items.update(kept_id, changes).await?;
   items.insert(new_item).await?;
@@ -250,7 +296,7 @@ Migrating from 0.2.0:
   orders.replace_links(OrdersRepo::TAGS, &order, vec![5, 8]).await?;
 
   // now
-  orders.belongs_to_many(OrdersRepo::TAGS, order.id).sync(vec![5, 8]).await?;
+  orders.belongs_to_many(OrdersDome::TAGS, order.id).sync(vec![5, 8]).await?;
   ```
 
 - `dependent(true)`: remove it from the declaration and release the rows before the parent is
@@ -262,14 +308,14 @@ Migrating from 0.2.0:
 
   // now
   let tx = ctx.begin().await?;
-  let orders = tx.repo::<OrdersRepo>();
-  orders.has_many(OrdersRepo::ITEMS, order.id).delete_all().await?;
-  orders.belongs_to_many(OrdersRepo::TAGS, order.id).detach_all().await?;
+  let orders = tx.repo::<OrdersDome>();
+  orders.has_many(OrdersDome::ITEMS, order.id).delete_all().await?;
+  orders.belongs_to_many(OrdersDome::TAGS, order.id).detach_all().await?;
   orders.delete(order.id).await?;
   tx.commit().await?;
   ```
 
-- `TableRules`: move each table's settings into its Repo. To share conventions, write a function
+- `TableRules`: move each table's settings into its Dome. To share conventions, write a function
   and call it first in each `initialize`; settings after it override it. Check that every soft
   delete and activatable table keeps its flag, or `delete` becomes physical.
 
@@ -278,15 +324,15 @@ Migrating from 0.2.0:
   let mut registry = Registry::new(AppRules, ENTITY_LABELS, LABELS);
 
   // now
-  fn timestamps<E: EntityTrait>(t: RepoConfig<'_, E>, created: E::Column, modified: E::Column)
-      -> RepoConfig<'_, E> {
+  fn timestamps<E: EntityTrait>(t: DomeConfig<'_, E>, created: E::Column, modified: E::Column)
+      -> DomeConfig<'_, E> {
       t.created_column(created).modified_column(modified)
   }
 
-  impl Repo for OrdersRepo {
+  impl Dome for OrdersDome {
       type Entity = orders::Entity;
 
-      fn initialize(t: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+      fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
           use orders::Column::*;
           timestamps(t, Created, Modified).soft_delete(IsActive)
       }
@@ -318,10 +364,10 @@ Migrating from 0.2.0:
 
 - `optimistic_lock(false)`: remove it; `save_patch` no longer checks.
 - `impl TablePolicy` and `impl EntityPolicy`: delete the empty ones and move the rest into
-  `impl Repo` (add `#[async_trait]` to it). `scope` becomes `row_access` and `columns` becomes
+  `impl Dome` (add `#[async_trait]` to it). `scope` becomes `row_access` and `columns` becomes
   `column_access`. A `can_add`, `can_edit` or `can_delete` that returned false becomes an
   `Err(RepoError::Forbidden)` from `before_save` (by `mode` and `before`) or `before_delete`. A
-  `can_contain` override goes away: restrict the target's Repo, or choose in the application
+  `can_contain` override goes away: restrict the target's Dome, or choose in the application
   which associations to offer.
 
   ```rust
@@ -338,7 +384,7 @@ Migrating from 0.2.0:
 
   // now
   #[async_trait]
-  impl Repo for OrdersRepo {
+  impl Dome for OrdersDome {
       type Entity = orders::Entity;
 
       async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> { .. }
@@ -353,14 +399,14 @@ Migrating from 0.2.0:
   }
   ```
 - `ctx.repo::<R>().unchecked()`: build a `Context` with `BasicIdentity::system()` for the batch or
-  seed, and check what it is allowed to do. A Repo's own rules still apply to it, including the
+  seed, and check what it is allowed to do. A Dome's own rules still apply to it, including the
   belongsTo reference check that `unchecked()` skipped; a rule that compares `user_id()` must
   handle the system with `is_system()`. Do not switch to the system because of a value sent by a
   user.
 
   ```rust
   let system = Context::new(BasicIdentity::system(), db, AuthzMark::default(), registry);
-  let rows = system.repo::<OrdersRepo>().find().all().await?;
+  let rows = system.repo::<OrdersDome>().find().all().await?;
   ```
 - `before_rules`: move it to `before_save`; its values are now validated. `after_rules`: add the
   errors in `validate`. `before_marshal` and `after_marshal`: change the JSON before `patch`, or

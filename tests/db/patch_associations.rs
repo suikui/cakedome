@@ -7,12 +7,13 @@ use cakedome::association::{
     BelongsToOf, FinderFuture, HasManyOf, HasOneOf, LoadQuery, ManyToManyOf,
 };
 use cakedome::defaults::DynamicDefault;
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::marshal::FieldErrors;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{Action, ColumnAccess};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
@@ -29,26 +30,26 @@ use crate::entities::{
 };
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
-type Tags = DefaultRepo<master_tags::Entity>;
-type OrderTags = DefaultRepo<setting_order_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type OrderTags = DefaultDome<setting_order_tags::Entity>;
 
 fn is_ng(value: &sea_orm::ActiveValue<String>) -> bool {
     matches!(value, Set(v) if v == "ng")
 }
 
-struct ItemsRepo;
+struct ItemsDome;
 
-impl ItemsRepo {
+impl ItemsDome {
     const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
     // Same column as `TAG` but without `save`.
     const PLAIN_TAG: BelongsToOf<Self, Tags> =
         BelongsToOf::new("plain_tag", order_items::Column::TagId);
 }
 
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions()
             .association(Self::TAG)
             .association(Self::PLAIN_TAG)
@@ -61,10 +62,10 @@ impl Repo for ItemsRepo {
     }
 }
 
-struct BillingsRepo;
+struct BillingsDome;
 
 #[async_trait]
-impl Repo for BillingsRepo {
+impl Dome for BillingsDome {
     type Entity = customer_billings::Entity;
 
     fn validate(
@@ -78,19 +79,19 @@ impl Repo for BillingsRepo {
     }
 }
 
-struct CustomersRepo;
+struct CustomersDome;
 
-impl CustomersRepo {
-    const ORDERS: HasManyOf<Self, OrdersRepo> =
+impl CustomersDome {
+    const ORDERS: HasManyOf<Self, OrdersDome> =
         HasManyOf::new("orders", orders::Column::CustomerId);
-    const BILLING: HasOneOf<Self, BillingsRepo> =
+    const BILLING: HasOneOf<Self, BillingsDome> =
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
-impl Repo for CustomersRepo {
+impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::ORDERS)
             .association(Self::BILLING)
@@ -105,18 +106,18 @@ impl Repo for CustomersRepo {
 
 fn not_blocked<'a>(
     _ctx: &'a Context,
-    query: LoadQuery<CustomersRepo>,
-) -> FinderFuture<'a, CustomersRepo> {
+    query: LoadQuery<CustomersDome>,
+) -> FinderFuture<'a, CustomersDome> {
     Box::pin(async move { Ok(query.filter(customers::Column::Name.ne("blocked"))) })
 }
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    const ITEMS: HasManyOf<Self, ItemsRepo> = HasManyOf::new("items", order_items::Column::OrderId);
-    const FINDER_CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId);
+    const FINDER_CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("finder_customer", orders::Column::CustomerId).finder(not_blocked);
     const TAGS: ManyToManyOf<Self, OrderTags, Tags> = ManyToManyOf::new(
         "tags",
@@ -125,10 +126,10 @@ impl OrdersRepo {
     );
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -159,10 +160,10 @@ fn context_for(db: &DatabaseConnection, patterns: &[&str]) -> Context {
     let mut r: Registry = registry();
     r.add(Tags::new()).conventions();
     r.add(OrderTags::new()).conventions();
-    r.add(ItemsRepo);
-    r.add(BillingsRepo).conventions();
-    r.add(CustomersRepo);
-    r.add(OrdersRepo)
+    r.add(ItemsDome);
+    r.add(BillingsDome).conventions();
+    r.add(CustomersDome);
+    r.add(OrdersDome)
         .default_from(orders::Column::Title, Untitled);
     r.verify();
     context(db, identity(patterns), r)
@@ -176,12 +177,12 @@ fn edit(data: Value) -> Value {
     json!({"data": data})
 }
 
-async fn run<R: Repo>(
+async fn run<D: Dome>(
     ctx: &Context,
-    id: Option<Key<R>>,
+    id: Option<Key<D>>,
     body: &Value,
-) -> Result<<R::Entity as EntityTrait>::Model, PatchError> {
-    let repo = ctx.repo::<R>();
+) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+    let repo = ctx.repo::<D>();
     let patch = repo.patch(id, body).await?;
     repo.save_patch(patch).await
 }
@@ -277,7 +278,7 @@ async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
     let tag = insert_tag(&db, "t", true).await;
     let ctx = all_context(&db);
 
-    let res = run::<OrdersRepo>(
+    let res = run::<OrdersDome>(
         &ctx,
         Some(o.id),
         &edit(json!({
@@ -296,7 +297,7 @@ async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
             ("tags", "unknown")
         ])
     );
-    let res = run::<CustomersRepo>(
+    let res = run::<CustomersDome>(
         &ctx,
         Some(c.id),
         &edit(json!({"billing": {"billing_name": "請求先"}})),
@@ -318,9 +319,9 @@ async fn accept_warnings_must_be_an_array_of_strings() {
     let ctx = all_context(&db);
     let body = |accept: Value| json!({"data": {"customer_id": c.id, "title": "注文"}, "acceptWarnings": accept});
 
-    let bad = run::<OrdersRepo>(&ctx, None, &body(json!("x"))).await;
-    let bad_item = run::<OrdersRepo>(&ctx, None, &body(json!([1]))).await;
-    let ok = run::<OrdersRepo>(&ctx, None, &body(json!(["a.b"]))).await;
+    let bad = run::<OrdersDome>(&ctx, None, &body(json!("x"))).await;
+    let bad_item = run::<OrdersDome>(&ctx, None, &body(json!([1]))).await;
+    let ok = run::<OrdersDome>(&ctx, None, &body(json!(["a.b"]))).await;
 
     assert!(matches!(bad, Err(PatchError::BadRequest(_))), "{bad:?}");
     assert!(
@@ -340,9 +341,9 @@ async fn the_foreign_key_must_point_at_a_row_the_caller_can_choose() {
     let no_view = context_for(&db, &["entity.orders.*"]);
     let body = |customer_id: i64| json!({"data": {"title": "注文", "customer_id": customer_id}});
 
-    let by_finder = run::<OrdersRepo>(&ctx, None, &body(blocked.id)).await;
-    let without_view = run::<OrdersRepo>(&no_view, None, &body(fine.id)).await;
-    let allowed = run::<OrdersRepo>(&ctx, None, &body(fine.id)).await;
+    let by_finder = run::<OrdersDome>(&ctx, None, &body(blocked.id)).await;
+    let without_view = run::<OrdersDome>(&no_view, None, &body(fine.id)).await;
+    let allowed = run::<OrdersDome>(&ctx, None, &body(fine.id)).await;
 
     assert_eq!(invalid(by_finder), pairs(&[("customer_id", "invalid_ref")]));
     let mut without_view = invalid(without_view);
@@ -357,10 +358,10 @@ async fn the_foreign_key_must_point_at_a_row_the_caller_can_choose() {
 }
 
 #[tokio::test]
-async fn patch_exposes_the_id_and_needs_a_registered_repo() {
+async fn patch_exposes_the_id_and_needs_a_registered_dome() {
     struct Stray;
 
-    impl Repo for Stray {
+    impl Dome for Stray {
         type Entity = crate::entities::logs::Entity;
     }
 
@@ -369,14 +370,14 @@ async fn patch_exposes_the_id_and_needs_a_registered_repo() {
     let o = insert_order(&db, c.id, "注文").await;
     let ctx = all_context(&db);
     let patch = ctx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .patch(Some(o.id), &edit(json!({"title": "変更"})))
         .await
         .unwrap();
     let elsewhere = context(&db, identity(ALL), registry());
 
     assert_eq!(patch.id(), Some(&o.id));
-    let unregistered = elsewhere.repo::<OrdersRepo>().save_patch(patch).await;
+    let unregistered = elsewhere.repo::<OrdersDome>().save_patch(patch).await;
     let stray = ctx
         .repo::<Stray>()
         .patch(None, &json!({"data": {"message": "x"}}))
@@ -402,10 +403,10 @@ fn a_target_key_is_read_from_json_for_a_typed_association() {
     let mut r: Registry = registry();
     r.add(Tags::new()).conventions();
     r.add(OrderTags::new()).conventions();
-    r.add(ItemsRepo);
-    r.add(BillingsRepo).conventions();
-    r.add(CustomersRepo);
-    r.add(OrdersRepo);
+    r.add(ItemsDome);
+    r.add(BillingsDome).conventions();
+    r.add(CustomersDome);
+    r.add(OrdersDome);
     r.verify();
     let relations = r.relations_of::<orders::Entity>().unwrap();
     let customer = relations.iter().find(|a| a.name() == "customer").unwrap();
@@ -413,11 +414,11 @@ fn a_target_key_is_read_from_json_for_a_typed_association() {
     use cakedome::key::RowId;
     use cakedome::layer::target_id_from_json;
     assert_eq!(
-        target_id_from_json::<OrdersRepo>(customer.as_ref(), &json!(5)),
+        target_id_from_json::<OrdersDome>(customer.as_ref(), &json!(5)),
         Some(RowId::Int(5))
     );
     assert_eq!(
-        target_id_from_json::<OrdersRepo>(customer.as_ref(), &json!("x")),
+        target_id_from_json::<OrdersDome>(customer.as_ref(), &json!("x")),
         None
     );
 }
@@ -436,15 +437,15 @@ struct ProbeCustomers {
 }
 
 impl ProbeCustomers {
-    const BILLING: HasOneOf<Self, BillingsRepo> =
+    const BILLING: HasOneOf<Self, BillingsDome> =
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
 #[async_trait]
-impl Repo for ProbeCustomers {
+impl Dome for ProbeCustomers {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::BILLING)
             .default_contain(["billing"])
@@ -482,7 +483,7 @@ async fn stale_save(
     let c = insert_customer(db, name, true).await;
     insert_billing(db, c.id, "請求先").await;
     let mut r: Registry = registry();
-    r.add(BillingsRepo).conventions();
+    r.add(BillingsDome).conventions();
     r.add(ProbeCustomers { probe });
     r.verify();
     let ctx = context(db, identity(ALL), r);
@@ -545,10 +546,10 @@ async fn a_dynamic_default_fills_an_omitted_column_on_add_only() {
     let c = insert_customer(&db, "顧客", true).await;
     let ctx = all_context(&db);
 
-    let omitted = run::<OrdersRepo>(&ctx, None, &json!({"data": {"customer_id": c.id}}))
+    let omitted = run::<OrdersDome>(&ctx, None, &json!({"data": {"customer_id": c.id}}))
         .await
         .unwrap();
-    let sent = run::<OrdersRepo>(
+    let sent = run::<OrdersDome>(
         &ctx,
         None,
         &json!({"data": {"customer_id": c.id, "title": "指定"}}),
@@ -556,7 +557,7 @@ async fn a_dynamic_default_fills_an_omitted_column_on_add_only() {
     .await
     .unwrap();
     let other = insert_customer(&db, "別の顧客", true).await;
-    let edited = run::<OrdersRepo>(&ctx, Some(sent.id), &edit(json!({"customer_id": other.id})))
+    let edited = run::<OrdersDome>(&ctx, Some(sent.id), &edit(json!({"customer_id": other.id})))
         .await
         .unwrap();
 

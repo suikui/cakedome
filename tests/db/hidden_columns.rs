@@ -4,10 +4,11 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::BelongsToOf;
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::layer;
 use cakedome::policy::ColumnAccess;
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
@@ -16,15 +17,15 @@ use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 /// Orders shown by a title that is hidden from everyone.
 struct HiddenTitleOrders;
 
-impl Repo for HiddenTitleOrders {
+impl Dome for HiddenTitleOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .display_field(orders::Column::Title)
             .hidden(orders::Column::Title)
@@ -35,10 +36,10 @@ impl Repo for HiddenTitleOrders {
 struct UnreadableTitleOrders;
 
 #[async_trait]
-impl Repo for UnreadableTitleOrders {
+impl Dome for UnreadableTitleOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().display_field(orders::Column::Title)
     }
 
@@ -54,10 +55,10 @@ impl HiddenTagItems {
     const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
 }
 
-impl Repo for HiddenTagItems {
+impl Dome for HiddenTagItems {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions()
             .hidden(order_items::Column::TagId)
             .association(Self::TAG)
@@ -73,10 +74,10 @@ impl RowHiddenTagItems {
 }
 
 #[async_trait]
-impl Repo for RowHiddenTagItems {
+impl Dome for RowHiddenTagItems {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions()
             .association(Self::TAG)
             .default_contain(["tag"])

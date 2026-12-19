@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
+use cakedome::dome::DefaultDome;
 use cakedome::key::{Key, KeyKind, RowId, RowKey};
-use cakedome::repo::DefaultRepo;
 use serde_json::json;
 
 mod widgets {
@@ -29,8 +29,8 @@ fn i64_kind_is_big_integer() {
 }
 
 #[test]
-fn repo_key_type_is_the_entity_primary_key_type() {
-    let id: Key<DefaultRepo<widgets::Entity>> = 5_i64;
+fn dome_key_type_is_the_entity_primary_key_type() {
+    let id: Key<DefaultDome<widgets::Entity>> = 5_i64;
     assert_eq!(id, 5);
 }
 

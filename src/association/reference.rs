@@ -1,7 +1,7 @@
 //! Checks that a row may be chosen as the target of a foreign key, and bulk helpers that work
 //! without the target's permissions.
 
-use crate::repo::Repo;
+use crate::dome::Dome;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
@@ -17,33 +17,33 @@ use crate::repo::{RepoError, shared_lock};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
-/// False without `can(View)` on `R`; otherwise the row must be within `row_access` and soft delete,
-/// and active if `R` is Activatable. The row is read with a shared lock as strong as the database's
+/// False without `can(View)` on `D`; otherwise the row must be within `row_access` and soft delete,
+/// and active if `D` is Activatable. The row is read with a shared lock as strong as the database's
 /// own foreign key check takes (`FOR KEY SHARE` on PostgreSQL, `FOR SHARE` on MySQL, none on
 /// SQLite), so that MySQL sees a row committed after the first read of the transaction.
-pub async fn selectable<R: Repo>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
-    selectable_by::<R, Key<R>>(ctx, primary_column::<R>(), id, None).await
+pub async fn selectable<D: Dome>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
+    selectable_by::<D, Key<D>>(ctx, primary_column::<D>(), id, None).await
 }
 
 /// A `value` that is not a `K` counts as not found.
-pub(crate) async fn selectable_by<R: Repo, K: RowKey>(
+pub(crate) async fn selectable_by<D: Dome, K: RowKey>(
     ctx: &Context,
-    column: ColumnOf<R>,
+    column: ColumnOf<D>,
     value: &RowId,
     extra: Option<Condition>,
 ) -> Result<bool, RepoError> {
     let Some(id) = K::from_row_id(value) else {
         return Ok(false);
     };
-    let viewable = match ctx.registry().repo::<R>() {
-        Some(repo) => resolve::can(ctx, &*repo, Action::View).await?,
+    let viewable = match ctx.registry().dome::<D>() {
+        Some(dome) => resolve::can(ctx, &*dome, Action::View).await?,
         None => false,
     };
     if !viewable {
         return Ok(false);
     }
     let mut find = ctx
-        .repo::<R>()
+        .repo::<D>()
         .find()
         .for_association()
         .filter(column.eq(id))
@@ -52,7 +52,7 @@ pub(crate) async fn selectable_by<R: Repo, K: RowKey>(
     if let Some(extra) = extra {
         find = find.filter(extra);
     }
-    if let Some(active) = active_filter::<R::Entity>(ctx.registry().registered_meta::<R>()?) {
+    if let Some(active) = active_filter::<D::Entity>(ctx.registry().registered_meta::<D>()?) {
         find = find.filter(active);
     }
     Ok(!find.all().await?.is_empty())
@@ -63,9 +63,9 @@ pub(crate) async fn selectable_by<R: Repo, K: RowKey>(
 /// Permissions and soft delete are deliberately skipped: the condition alone defines which rows are
 /// related, so the targets an association operation accepts do not depend on the viewer. Read with
 /// a shared lock like `selectable`.
-pub(crate) async fn matching_by<R: Repo, K: RowKey>(
+pub(crate) async fn matching_by<D: Dome, K: RowKey>(
     ctx: &Context,
-    column: ColumnOf<R>,
+    column: ColumnOf<D>,
     ids: &[RowId],
     filter: Condition,
 ) -> Result<HashSet<RowId>, RepoError> {
@@ -74,7 +74,7 @@ pub(crate) async fn matching_by<R: Repo, K: RowKey>(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut select = R::Entity::find().filter(column.is_in(ids)).filter(filter);
+    let mut select = D::Entity::find().filter(column.is_in(ids)).filter(filter);
     let conn = ctx.repo_conn().await?;
     if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
         select = select.lock(lock);
@@ -84,17 +84,17 @@ pub(crate) async fn matching_by<R: Repo, K: RowKey>(
 }
 
 // Read with a shared lock like `selectable`.
-pub(crate) async fn binding_values<R: Repo>(
+pub(crate) async fn binding_values<D: Dome>(
     ctx: &Context,
-    column: ColumnOf<R>,
+    column: ColumnOf<D>,
     ids: &[RowId],
 ) -> Result<HashMap<RowId, RowId>, RepoError> {
     ctx.check_usable()?;
-    let ids: Vec<Key<R>> = ids.iter().filter_map(Key::<R>::from_row_id).collect();
+    let ids: Vec<Key<D>> = ids.iter().filter_map(Key::<D>::from_row_id).collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut select = R::Entity::find().filter(primary_column::<R>().is_in(ids));
+    let mut select = D::Entity::find().filter(primary_column::<D>().is_in(ids));
     let conn = ctx.repo_conn().await?;
     if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
         select = select.lock(lock);
@@ -102,21 +102,21 @@ pub(crate) async fn binding_values<R: Repo>(
     let rows = select.all(conn.db()).await?;
     Ok(rows
         .iter()
-        .filter_map(|m| Some((row_key::<R>(m)?.into_row_id(), row_id_of(m, column)?)))
+        .filter_map(|m| Some((row_key::<D>(m)?.into_row_id(), row_id_of(m, column)?)))
         .collect())
 }
 
 // A locking read sees the latest rows even in an older MySQL snapshot. A single reference
 // suffices. In particular no join to the target, finder or permission can hide a reference.
-pub(super) async fn restrict<R: Repo>(
+pub(super) async fn restrict<D: Dome>(
     ctx: &Context,
     name: &str,
-    fk: ColumnOf<R>,
+    fk: ColumnOf<D>,
     parent: &RowId,
     physical: bool,
 ) -> Result<(), RepoError> {
-    let mut query = R::Entity::find().filter(fk.eq(Value::from(parent)));
-    if !physical && let Some(alive) = not_soft_deleted::<R>(ctx)? {
+    let mut query = D::Entity::find().filter(fk.eq(Value::from(parent)));
+    if !physical && let Some(alive) = not_soft_deleted::<D>(ctx)? {
         query = query.filter(alive);
     }
     if query
@@ -130,9 +130,9 @@ pub(super) async fn restrict<R: Repo>(
     Ok(())
 }
 
-fn not_soft_deleted<R: Repo>(
+fn not_soft_deleted<D: Dome>(
     ctx: &Context,
 ) -> Result<Option<sea_orm::sea_query::SimpleExpr>, RepoError> {
-    let meta = ctx.registry().registered_meta::<R>()?;
-    Ok(soft_delete_column::<R::Entity>(meta)?.map(|c| c.eq(true)))
+    let meta = ctx.registry().registered_meta::<D>()?;
+    Ok(soft_delete_column::<D::Entity>(meta)?.map(|c| c.eq(true)))
 }

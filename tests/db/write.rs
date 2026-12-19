@@ -1,7 +1,8 @@
 //! Save and delete: managed columns, soft vs hard delete, uniqueness, conditional saves.
 
 use crate::common::Conventions;
-use cakedome::repo::{DefaultRepo, RepoError};
+use cakedome::dome::DefaultDome;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait};
 
@@ -11,9 +12,9 @@ use crate::support::{
     assert_between, context, db, identity, insert_customer, insert_tag, past, raw_customer,
 };
 
-type Customers = DefaultRepo<customers::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
-type Logs = DefaultRepo<logs::Entity>;
+type Customers = DefaultDome<customers::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
+type Logs = DefaultDome<logs::Entity>;
 
 fn full_registry() -> cakedome::registry::Registry {
     let mut r = registry();

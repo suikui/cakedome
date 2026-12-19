@@ -4,10 +4,10 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, FinderFuture, HasOneOf, LoadQuery};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::FieldErrors;
 use cakedome::policy::Action;
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
@@ -26,7 +26,7 @@ use crate::support::{Log, context, db, identity, insert_customer, past, raw_cust
 struct Billings;
 
 #[async_trait]
-impl Repo for Billings {
+impl Dome for Billings {
     type Entity = customer_billings::Entity;
 
     fn validate(
@@ -62,7 +62,7 @@ impl Repo for Billings {
     }
 }
 
-type Notes = DefaultRepo<customer_notes::Entity>;
+type Notes = DefaultDome<customer_notes::Entity>;
 
 /// Customers (soft delete): the billing address (hard delete, NOT NULL foreign key) and a note
 /// (hard delete, nullable foreign key).
@@ -74,10 +74,10 @@ impl Customers {
     const NOTE: HasOneOf<Self, Notes> = HasOneOf::new("note", customer_notes::Column::CustomerId);
 }
 
-impl Repo for Customers {
+impl Dome for Customers {
     type Entity = customers::Entity;
 
-    fn initialize(e: RepoConfig<'_, customers::Entity>) -> RepoConfig<'_, customers::Entity> {
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::BILLING)
             .association(Self::NOTE)
@@ -403,7 +403,7 @@ async fn the_row_needs_its_own_permissions_and_the_parents_view() {
 struct People;
 
 #[async_trait]
-impl Repo for People {
+impl Dome for People {
     type Entity = customers::Entity;
 
     async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
@@ -426,10 +426,10 @@ impl Orders {
         BelongsToOf::new("customer", orders::Column::CustomerId).finder(open_people);
 }
 
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::CUSTOMER)
     }
 }
@@ -442,12 +442,12 @@ impl OwnedNotes {
         BelongsToOf::new("owner", customer_notes::Column::CustomerId);
 }
 
-impl Repo for OwnedNotes {
+impl Dome for OwnedNotes {
     type Entity = customer_notes::Entity;
 
     fn initialize(
-        e: RepoConfig<'_, customer_notes::Entity>,
-    ) -> RepoConfig<'_, customer_notes::Entity> {
+        e: DomeConfig<'_, customer_notes::Entity>,
+    ) -> DomeConfig<'_, customer_notes::Entity> {
         e.conventions().association(Self::OWNER)
     }
 }

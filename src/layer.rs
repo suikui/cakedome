@@ -1,5 +1,5 @@
 //! Building blocks for layers on top of the ORM (such as a JSON API).
-//! Unstable in 0.x; application code should use `RepoHandle` and the like.
+//! Unstable in 0.x; application code should use `Repo` and the like.
 
 use std::sync::Arc;
 
@@ -10,11 +10,12 @@ use serde_json::{Map, Value as Json};
 use crate::association::Association;
 use crate::context::Context;
 use crate::defaults::DynamicDefault;
+use crate::dome::{Dome, DomeConfig};
 use crate::messages::Messages;
 use crate::meta::FieldMeta;
 use crate::policy::Action;
-use crate::registry::{EntityMeta, Registry, RepoConfig};
-use crate::repo::{Repo, RepoError};
+use crate::registry::{EntityMeta, Registry};
+use crate::repo::RepoError;
 use crate::schema::{Schema, build_schema};
 
 pub use crate::association::reference::selectable;
@@ -51,9 +52,9 @@ pub fn dynamic_defaults<E: EntityTrait>(
     registry.dynamic_defaults::<E>()
 }
 
-/// Returns the registered Repo `R` (the same `Arc` that `add` holds).
-pub fn repo_of<R: Repo>(config: &RepoConfig<'_, R::Entity>) -> Arc<R> {
-    config.repo_of::<R>()
+/// Returns the registered Dome `D` (the same `Arc` that `add` holds).
+pub fn dome_of<D: Dome>(config: &DomeConfig<'_, D::Entity>) -> Arc<D> {
+    config.dome_of::<D>()
 }
 
 /// What a layer answers with the schema: decides the action checked and whether a string primary
@@ -70,15 +71,15 @@ pub enum SchemaUsage {
     AfterEdit,
 }
 
-/// Builds the schema of `R` for a layer's response, with the top-level associations of `tree` as
+/// Builds the schema of `D` for a layer's response, with the top-level associations of `tree` as
 /// its `relations`.
 ///
 /// Checks the action of `usage`. After an add or update `View` is not required, so someone who
 /// may add or edit but not view gets no error after the save. Each top-level association is
-/// looked up by name among the associations registered on `R` (`RepoError::Db` if it is not one)
+/// looked up by name among the associations registered on `D` (`RepoError::Db` if it is not one)
 /// and left out if it is not usable; lower levels of the tree are not used. The fields,
 /// permissions and associations follow the Identity.
-pub async fn schema_for_response<R: Repo>(
+pub async fn schema_for_response<D: Dome>(
     ctx: &Context,
     usage: SchemaUsage,
     tree: &ContainTree,
@@ -88,11 +89,11 @@ pub async fn schema_for_response<R: Repo>(
         SchemaUsage::New | SchemaUsage::AfterAdd => Action::Add,
         SchemaUsage::AfterEdit => Action::Edit,
     };
-    ctx.repo::<R>().check(action).await?;
+    ctx.repo::<D>().check(action).await?;
     let meta = ctx
         .registry()
-        .meta_of::<R::Entity>()
-        .ok_or_else(|| RepoError::NotRegistered(<R as Repo>::repo_name().to_string()))?;
+        .meta_of::<D::Entity>()
+        .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))?;
     let mut relations: Vec<Arc<dyn Association>> = Vec::new();
     for node in &tree.nodes {
         let name = node.relation.name();
@@ -110,5 +111,5 @@ pub async fn schema_for_response<R: Repo>(
             relations.push(relation.clone());
         }
     }
-    build_schema::<R>(ctx, usage == SchemaUsage::New, &relations).await
+    build_schema::<D>(ctx, usage == SchemaUsage::New, &relations).await
 }

@@ -4,8 +4,8 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{Association, FinderFuture, HasManyOf, LoadQuery, SortOrder};
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{Containable, DefaultRepo, Repo};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::repo::Containable;
 use cakedome::schema::RelationSchema;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait};
@@ -14,7 +14,7 @@ use crate::common::registry;
 use crate::entities::{order_items, orders};
 use crate::support::{context, db, identity, insert_customer, past};
 
-type Items = DefaultRepo<order_items::Entity>;
+type Items = DefaultDome<order_items::Entity>;
 
 macro_rules! orders_with_items_sorted_by {
     ($name:ident, $sort:expr $(, finder: $finder:expr)?) => {
@@ -27,10 +27,10 @@ macro_rules! orders_with_items_sorted_by {
                     $(.finder($finder))?;
         }
 
-        impl Repo for $name {
+        impl Dome for $name {
             type Entity = orders::Entity;
 
-            fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+            fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
                 e.conventions().association(Self::ITEMS)
             }
         }
@@ -54,8 +54,8 @@ fn without_blocked(_ctx: &Context, q: LoadQuery<Items>) -> FinderFuture<'_, Item
 
 /// Stores an order with items Z (seq 1) and A (seq 2), reads them back with `items`, and checks
 /// the `orderBy` of `items` in the schema.
-async fn check<R: Repo<Entity = orders::Entity>, A: Containable<R> + Association>(
-    repo: R,
+async fn check<D: Dome<Entity = orders::Entity>, A: Containable<D> + Association>(
+    dome: D,
     items: A,
     order_by: &str,
     names_read: [&str; 2],
@@ -63,11 +63,11 @@ async fn check<R: Repo<Entity = orders::Entity>, A: Containable<R> + Association
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
     let mut r = registry();
-    r.add(repo);
+    r.add(dome);
     r.add(Items::new()).conventions();
     r.verify();
     let ctx = context(&db, identity(&["*"]), r);
-    let handle = ctx.repo::<R>();
+    let handle = ctx.repo::<D>();
     let saved = orders::ActiveModel {
         customer_id: Set(customer.id),
         title: Set("注文".to_string()),

@@ -23,30 +23,30 @@ use serde_json::json;
 
 use entities::{customer_notes, customers, master_tags, order_items, orders, setting_order_tags};
 
-type CustomersRepo = DefaultRepo<customers::Entity>;
-type OrderItemsRepo = DefaultRepo<order_items::Entity>;
-type TagsRepo = DefaultRepo<master_tags::Entity>;
+type CustomersDome = DefaultDome<customers::Entity>;
+type OrderItemsDome = DefaultDome<order_items::Entity>;
+type TagsDome = DefaultDome<master_tags::Entity>;
 
 /// The settings of the tables with a soft-delete flag and both timestamps.
 fn tracked<E: EntityTrait>(
-    e: RepoConfig<'_, E>,
+    e: DomeConfig<'_, E>,
     flag: E::Column,
     created: E::Column,
     modified: E::Column,
-) -> RepoConfig<'_, E> {
+) -> DomeConfig<'_, E> {
     e.soft_delete(flag)
         .created_column(created)
         .modified_column(modified)
 }
 
-pub struct OrdersRepo;
+pub struct OrdersDome;
 
-impl OrdersRepo {
-    pub const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    pub const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
-    pub const ITEMS: HasManyOf<Self, OrderItemsRepo> =
+    pub const ITEMS: HasManyOf<Self, OrderItemsDome> =
         HasManyOf::new("items", order_items::Column::OrderId);
-    pub const TAGS: ManyToManyOf<Self, OrderTagsRepo, TagsRepo> = ManyToManyOf::new(
+    pub const TAGS: ManyToManyOf<Self, OrderTagsDome, TagsDome> = ManyToManyOf::new(
         "tags",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
@@ -54,10 +54,10 @@ impl OrdersRepo {
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         use orders::Column::{Created, IsActive, Modified};
         tracked(e, IsActive, Created, Modified)
             .label("Order")
@@ -119,10 +119,10 @@ impl Repo for OrdersRepo {
     }
 }
 
-pub struct OrderTagsRepo;
+pub struct OrderTagsDome;
 
 #[async_trait]
-impl Repo for OrderTagsRepo {
+impl Dome for OrderTagsDome {
     type Entity = setting_order_tags::Entity;
 
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
@@ -140,14 +140,14 @@ impl Repo for OrderTagsRepo {
     }
 }
 
-struct NotesRepo;
+struct NotesDome;
 
-impl Repo for NotesRepo {
+impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 
     fn initialize(
-        e: RepoConfig<'_, customer_notes::Entity>,
-    ) -> RepoConfig<'_, customer_notes::Entity> {
+        e: DomeConfig<'_, customer_notes::Entity>,
+    ) -> DomeConfig<'_, customer_notes::Entity> {
         e.created_column(customer_notes::Column::Created)
             .modified_column(customer_notes::Column::Modified)
             .default(customer_notes::Column::Body, json!("(empty)"))
@@ -176,26 +176,26 @@ struct RequestInfo {
 fn build_registry() -> Arc<Registry> {
     let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
     tracked(
-        registry.add(CustomersRepo::new()),
+        registry.add(CustomersDome::new()),
         customers::Column::IsActive,
         customers::Column::Created,
         customers::Column::Modified,
     );
     tracked(
-        registry.add(OrderItemsRepo::new()),
+        registry.add(OrderItemsDome::new()),
         order_items::Column::IsActive,
         order_items::Column::Created,
         order_items::Column::Modified,
     )
     .order_column(order_items::Column::Seq);
     registry
-        .add(OrderTagsRepo)
+        .add(OrderTagsDome)
         .order_column(setting_order_tags::Column::Seq);
     registry
-        .add(TagsRepo::new())
+        .add(TagsDome::new())
         .activatable(master_tags::Column::IsActive);
-    registry.add(OrdersRepo);
-    registry.add(NotesRepo);
+    registry.add(OrdersDome);
+    registry.add(NotesDome);
     registry.observe(AuditLog);
     registry.set_messages(&[("required", "必須です"), ("max_length", "{max} 文字以内")]);
     registry.verify();
@@ -214,7 +214,7 @@ async fn guide_examples_run() {
     let _locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 
     let customer = ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .save(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
@@ -223,7 +223,7 @@ async fn guide_examples_run() {
         .unwrap();
     let tag = support::insert_tag(&db, "t", true).await;
 
-    let orders = ctx.repo::<OrdersRepo>();
+    let orders = ctx.repo::<OrdersDome>();
     let order = orders
         .save(orders::ActiveModel {
             customer_id: Set(customer.id),
@@ -238,27 +238,27 @@ async fn guide_examples_run() {
         ..Default::default()
     };
     let tx = ctx.begin().await.unwrap();
-    let in_tx = tx.repo::<OrdersRepo>();
+    let in_tx = tx.repo::<OrdersDome>();
     in_tx
-        .has_many(OrdersRepo::ITEMS, order.id)
+        .has_many(OrdersDome::ITEMS, order.id)
         .insert(item)
         .await
         .unwrap();
     in_tx
-        .belongs_to_many(OrdersRepo::TAGS, order.id)
+        .belongs_to_many(OrdersDome::TAGS, order.id)
         .sync(vec![tag.id])
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let tags = orders.belongs_to_many(OrdersRepo::TAGS, order.id);
+    let tags = orders.belongs_to_many(OrdersDome::TAGS, order.id);
     tags.detach(vec![tag.id]).await.unwrap();
     tags.attach(vec![tag.id]).await.unwrap();
 
     let tx = ctx.begin().await.unwrap();
-    let current = tx.repo::<OrdersRepo>().get(order.id).await.unwrap();
+    let current = tx.repo::<OrdersDome>().get(order.id).await.unwrap();
     let mut am = current.clone().into_active_model();
     am.title = Set("Second".into());
-    tx.repo::<OrdersRepo>()
+    tx.repo::<OrdersDome>()
         .save_if(am, orders::Column::Modified.eq(current.modified))
         .await
         .unwrap();
@@ -276,19 +276,19 @@ async fn guide_examples_run() {
     let n = orders.find().count().await.unwrap();
     let rows = orders
         .find()
-        .contain(OrdersRepo::CUSTOMER)
-        .contain(OrdersRepo::ITEMS)
+        .contain(OrdersDome::CUSTOMER)
+        .contain(OrdersDome::ITEMS)
         .all()
         .await
         .unwrap();
     for row in &rows {
-        let customer = row.related(OrdersRepo::CUSTOMER).expect("contained");
-        let items = row.related(OrdersRepo::ITEMS).expect("contained");
+        let customer = row.related(OrdersDome::CUSTOMER).expect("contained");
+        let items = row.related(OrdersDome::ITEMS).expect("contained");
         assert!(customer.is_some());
         assert_eq!(items.len(), 1);
     }
     let json = orders.to_json(&rows).await.unwrap();
-    let items = orders.load(&recent, OrdersRepo::ITEMS).await.unwrap();
+    let items = orders.load(&recent, OrdersDome::ITEMS).await.unwrap();
     assert_eq!(one.title, "Second");
     assert_eq!(n, 1);
     assert_eq!(json.len(), 1);
@@ -324,14 +324,14 @@ async fn guide_examples_run() {
     let refused = orders.delete(order.id).await;
     assert!(matches!(refused, Err(RepoError::Restricted(_))));
     let tx = ctx.begin().await.unwrap();
-    let in_tx = tx.repo::<OrdersRepo>();
+    let in_tx = tx.repo::<OrdersDome>();
     in_tx
-        .has_many(OrdersRepo::ITEMS, order.id)
+        .has_many(OrdersDome::ITEMS, order.id)
         .delete_all()
         .await
         .unwrap();
     in_tx
-        .belongs_to_many(OrdersRepo::TAGS, order.id)
+        .belongs_to_many(OrdersDome::TAGS, order.id)
         .detach_all()
         .await
         .unwrap();

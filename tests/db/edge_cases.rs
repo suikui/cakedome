@@ -5,9 +5,10 @@
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::patch::{PatchError, Patching};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, FindOptions, FindQuery, Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Schema};
@@ -30,7 +31,7 @@ const ALL: &[&str] = &[
     "entity.doc_refs.*",
 ];
 
-type Tags = DefaultRepo<master_tags::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 fn ctx_with(db: &DatabaseConnection, r: Registry) -> Context {
     context(db, identity(ALL), r)
@@ -53,10 +54,10 @@ impl ItemsByTag {
     const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
 }
 
-impl Repo for ItemsByTag {
+impl Dome for ItemsByTag {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions().association(Self::TAG)
     }
 }
@@ -64,15 +65,15 @@ impl Repo for ItemsByTag {
 struct ItemsByCustomer;
 
 impl ItemsByCustomer {
-    const CUSTOMER: BelongsToOf<Self, DefaultRepo<orders::Entity>> =
+    const CUSTOMER: BelongsToOf<Self, DefaultDome<orders::Entity>> =
         BelongsToOf::new("by_customer", order_items::Column::TagId)
             .binding_key(orders::Column::CustomerId);
 }
 
-impl Repo for ItemsByCustomer {
+impl Dome for ItemsByCustomer {
     type Entity = order_items::Entity;
 
-    fn initialize(e: RepoConfig<'_, order_items::Entity>) -> RepoConfig<'_, order_items::Entity> {
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions().association(Self::CUSTOMER)
     }
 }
@@ -102,7 +103,7 @@ async fn a_foreign_key_with_a_binding_key_is_checked_by_the_bound_column() {
     .unwrap();
     let mut r = registry();
     r.add(ItemsByCustomer);
-    r.add(DefaultRepo::<orders::Entity>::new()).conventions();
+    r.add(DefaultDome::<orders::Entity>::new()).conventions();
     r.verify();
     let ctx = ctx_with(&db, r);
     let repo = ctx.repo::<ItemsByCustomer>();
@@ -163,11 +164,11 @@ async fn an_edit_that_keeps_the_foreign_key_does_not_check_it_again() {
 async fn a_unique_group_with_a_null_column_is_not_checked() {
     let db = db().await;
     let mut r = registry();
-    r.add(DefaultRepo::<order_items::Entity>::new())
+    r.add(DefaultDome::<order_items::Entity>::new())
         .conventions()
         .unique([order_items::Column::OrderId, order_items::Column::TagId]);
     let ctx = ctx_with(&db, r);
-    let repo = ctx.repo::<DefaultRepo<order_items::Entity>>();
+    let repo = ctx.repo::<DefaultDome<order_items::Entity>>();
 
     repo.save(item("a", None)).await.unwrap();
     repo.save(item("b", None)).await.unwrap();
@@ -182,9 +183,9 @@ async fn a_unique_group_with_a_null_column_is_not_checked() {
 async fn an_assigned_key_without_new_key_is_required_on_save_and_insert() {
     let db = db().await;
     let mut r = registry();
-    r.add(DefaultRepo::<notes::Entity>::new()).conventions();
+    r.add(DefaultDome::<notes::Entity>::new()).conventions();
     let ctx = ctx_with(&db, r);
-    let repo = ctx.repo::<DefaultRepo<notes::Entity>>();
+    let repo = ctx.repo::<DefaultDome<notes::Entity>>();
     let nameless = || notes::ActiveModel {
         body: Set("memo".to_string()),
         ..Default::default()
@@ -238,7 +239,7 @@ mod doc_refs {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Documents = DefaultRepo<documents::Entity>;
+type Documents = DefaultDome<documents::Entity>;
 
 struct DocRefs;
 
@@ -247,10 +248,10 @@ impl DocRefs {
         BelongsToOf::new("doc", doc_refs::Column::DocId).binding_key(documents::Column::Id);
 }
 
-impl Repo for DocRefs {
+impl Dome for DocRefs {
     type Entity = doc_refs::Entity;
 
-    fn initialize(e: RepoConfig<'_, doc_refs::Entity>) -> RepoConfig<'_, doc_refs::Entity> {
+    fn initialize(e: DomeConfig<'_, doc_refs::Entity>) -> DomeConfig<'_, doc_refs::Entity> {
         e.conventions().association(Self::DOC)
     }
 }
@@ -293,7 +294,7 @@ async fn a_uuid_binding_key_is_checked_against_the_target() {
 struct ByName;
 
 #[async_trait]
-impl Repo for ByName {
+impl Dome for ByName {
     type Entity = customers::Entity;
 
     async fn before_find(
@@ -326,7 +327,7 @@ async fn before_find_can_order_ascending() {
 
 // ---- a nested many-to-many with ----
 
-type Links = DefaultRepo<order_tag_links::Entity>;
+type Links = DefaultDome<order_tag_links::Entity>;
 
 struct NestedOrders;
 
@@ -338,10 +339,10 @@ impl NestedOrders {
     );
 }
 
-impl Repo for NestedOrders {
+impl Dome for NestedOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::TAGS)
     }
 }
@@ -349,14 +350,14 @@ impl Repo for NestedOrders {
 struct NestedTags;
 
 impl NestedTags {
-    const ITEMS: HasManyOf<Self, DefaultRepo<order_items::Entity>> =
+    const ITEMS: HasManyOf<Self, DefaultDome<order_items::Entity>> =
         HasManyOf::new("items", order_items::Column::TagId);
 }
 
-impl Repo for NestedTags {
+impl Dome for NestedTags {
     type Entity = master_tags::Entity;
 
-    fn initialize(e: RepoConfig<'_, master_tags::Entity>) -> RepoConfig<'_, master_tags::Entity> {
+    fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
         e.conventions().association(Self::ITEMS)
     }
 }
@@ -403,7 +404,7 @@ async fn a_many_to_many_can_contain_an_association_of_its_targets() {
     r.add(NestedOrders);
     r.add(NestedTags);
     r.add(Links::new()).conventions();
-    r.add(DefaultRepo::<order_items::Entity>::new())
+    r.add(DefaultDome::<order_items::Entity>::new())
         .conventions();
     let ctx = ctx_with(&db, r);
 
@@ -428,9 +429,9 @@ async fn a_top_level_modified_is_a_bad_request_whatever_its_value() {
     let db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
     let mut r = registry();
-    r.add(DefaultRepo::<customers::Entity>::new()).conventions();
+    r.add(DefaultDome::<customers::Entity>::new()).conventions();
     let ctx = ctx_with(&db, r);
-    let repo = ctx.repo::<DefaultRepo<customers::Entity>>();
+    let repo = ctx.repo::<DefaultDome<customers::Entity>>();
 
     let res = repo
         .patch(

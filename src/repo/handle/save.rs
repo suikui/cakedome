@@ -1,4 +1,4 @@
-//! Single-row insert and update through the registered Repo.
+//! Single-row insert and update through the registered Dome.
 
 use std::sync::Arc;
 
@@ -8,11 +8,12 @@ use sea_orm::{
     PrimaryKeyTrait, QueryFilter, QuerySelect, Value,
 };
 
-use super::RepoHandle;
+use super::Repo;
 use super::checks::KeyCheck;
 use crate::association::primary_column;
 use crate::association::util::strip_same_values;
 use crate::clock;
+use crate::dome::Dome;
 use crate::key::{Key, KeyKind, RowKey};
 use crate::marshal::{FieldErrors, WriteMode};
 use crate::meta::{Lifecycle, column_named, flag_column, resolve_groups};
@@ -20,11 +21,11 @@ use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
 use crate::repo::guard::{Guard, authorize, base_condition};
-use crate::repo::{Repo, RepoEntity, RepoError};
+use crate::repo::{RepoEntity, RepoError};
 
-impl<'c, R, E> RepoHandle<'c, R>
+impl<'c, D, E> Repo<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     pub(crate) async fn save_patch_row(
@@ -42,7 +43,7 @@ where
         &self,
         am: E::ActiveModel,
     ) -> Result<E::Model, RepoError> {
-        let adding = matches!(am.get(primary_column::<R>()), ActiveValue::NotSet);
+        let adding = matches!(am.get(primary_column::<D>()), ActiveValue::NotSet);
         self.save_row(am, None, adding).await
     }
 
@@ -69,17 +70,17 @@ where
         self.finish_save(saved).await
     }
 
-    async fn edit_condition(&self, guard: &Guard<R>) -> Result<Condition, RepoError> {
+    async fn edit_condition(&self, guard: &Guard<D>) -> Result<Condition, RepoError> {
         let condition = base_condition(self.ctx, guard, Action::Edit).await?;
         let found = self
-            .before_find_condition(self.ctx, &guard.repo, Action::Edit)
+            .before_find_condition(self.ctx, &guard.dome, Action::Edit)
             .await?;
         Ok(Condition::all().add(condition).add(found))
     }
 
     // A locking read, so that MySQL sees the latest committed row rather than the transaction's
     // snapshot.
-    async fn check_condition(&self, id: Key<R>, condition: Condition) -> Result<(), RepoError> {
+    async fn check_condition(&self, id: Key<D>, condition: Condition) -> Result<(), RepoError> {
         let held = E::find_by_id(id)
             .filter(condition)
             .lock_exclusive()
@@ -99,7 +100,7 @@ where
         adding: bool,
         skip_unchanged: bool,
         fixed: &[(E::Column, Value)],
-    ) -> Result<Saved<R>, RepoError> {
+    ) -> Result<Saved<D>, RepoError> {
         let setup = self.save_setup(&am, adding)?;
         if adding {
             self.add_row(am, &setup, fixed).await
@@ -111,7 +112,7 @@ where
 
     // Runs before any authorization, Hook or DB access.
     fn save_setup(&self, am: &E::ActiveModel, adding: bool) -> Result<SaveSetup<E>, RepoError> {
-        let meta = self.ctx.registry().registered_meta::<R>()?;
+        let meta = self.ctx.registry().registered_meta::<D>()?;
         let flag = flag_column::<E>(meta)?;
         let uniques = resolve_groups::<E>(&meta.uniques, "unique")?;
         let warn_duplicates = resolve_groups::<E>(&meta.warn_duplicates, "warn_duplicates")?;
@@ -123,7 +124,7 @@ where
             .collect();
         check_managed::<E>(&managed, am, adding)?;
         Ok(SaveSetup {
-            pk: primary_column::<R>(),
+            pk: primary_column::<D>(),
             lifecycle: meta.lifecycle,
             flag,
             uniques,
@@ -139,20 +140,20 @@ where
         mut am: E::ActiveModel,
         setup: &SaveSetup<E>,
         fixed: &[(E::Column, Value)],
-    ) -> Result<Saved<R>, RepoError> {
+    ) -> Result<Saved<D>, RepoError> {
         let pk = setup.pk;
-        let guard = authorize::<R>(self.ctx, Action::Add).await?;
+        let guard = authorize::<D>(self.ctx, Action::Add).await?;
         let access = guard.column_access(self.ctx).await?;
         check_writable::<E>(&access, &am, pk, true)?;
         guard
-            .repo
+            .dome
             .before_save(self.ctx, &mut am, WriteMode::Add, None)
             .await?;
         check_hook_changes::<E>(setup, fixed, &am, true)?;
-        self.run_rules(&guard.repo, &setup.uniques, WriteMode::Add, None, &am)
+        self.run_rules(&guard.dome, &setup.uniques, WriteMode::Add, None, &am)
             .await?;
         self.check_warnings(
-            &guard.repo,
+            &guard.dome,
             setup.soft_delete_column(),
             &setup.warn_duplicates,
             WriteMode::Add,
@@ -160,7 +161,7 @@ where
             &am,
         )
         .await?;
-        let checked_key = (Key::<R>::KIND == KeyKind::String).then(|| am.get(pk).into_value());
+        let checked_key = (Key::<D>::KIND == KeyKind::String).then(|| am.get(pk).into_value());
         let now = Value::from(clock::now());
         for column in [setup.created_column, setup.modified_column]
             .into_iter()
@@ -176,7 +177,7 @@ where
         }
         // `required` when no key can be generated and the DB cannot AUTO_INCREMENT one.
         if matches!(am.get(pk), ActiveValue::NotSet) {
-            match guard.repo.new_key() {
+            match guard.dome.new_key() {
                 Some(key) => am.try_set(pk, key.into())?,
                 None if <E::PrimaryKey as PrimaryKeyTrait>::auto_increment() => {}
                 None => {
@@ -200,7 +201,7 @@ where
         Ok(Saved {
             model,
             written: true,
-            repo: guard.repo,
+            dome: guard.dome,
             mode: WriteMode::Add,
             before: None,
         })
@@ -213,13 +214,13 @@ where
         condition: Option<Condition>,
         skip_unchanged: bool,
         fixed: &[(E::Column, Value)],
-    ) -> Result<Saved<R>, RepoError> {
+    ) -> Result<Saved<D>, RepoError> {
         let pk = setup.pk;
-        let guard = authorize::<R>(self.ctx, Action::Edit).await?;
-        if Key::<R>::KIND == KeyKind::String {
+        let guard = authorize::<D>(self.ctx, Action::Edit).await?;
+        if Key::<D>::KIND == KeyKind::String {
             self.check_string_keys(&am, KeyCheck::Lookup)?;
         }
-        let id = primary_key_value::<R>(&am, pk)?;
+        let id = primary_key_value::<D>(&am, pk)?;
         let mut select = E::find_by_id(id.clone()).filter(self.edit_condition(&guard).await?);
         if condition.is_some() {
             select = select.lock_exclusive();
@@ -235,7 +236,7 @@ where
         }
         // The columns were checked on the full input; validation sees only those that change.
         let changed = if skip_unchanged && changed {
-            strip_same_values::<R>(&mut am, &before)
+            strip_same_values::<D>(&mut am, &before)
         } else {
             changed
         };
@@ -243,13 +244,13 @@ where
             return Ok(Saved {
                 model: before.clone(),
                 written: false,
-                repo: guard.repo,
+                dome: guard.dome,
                 mode: WriteMode::Edit,
                 before: Some(before),
             });
         }
         guard
-            .repo
+            .dome
             .before_save(self.ctx, &mut am, WriteMode::Edit, Some(&before))
             .await?;
         // `row_access(Edit)` was evaluated for this row before the hook ran.
@@ -258,7 +259,7 @@ where
         }
         check_hook_changes::<E>(setup, fixed, &am, false)?;
         self.run_rules(
-            &guard.repo,
+            &guard.dome,
             &setup.uniques,
             WriteMode::Edit,
             Some(&before),
@@ -266,7 +267,7 @@ where
         )
         .await?;
         self.check_warnings(
-            &guard.repo,
+            &guard.dome,
             setup.soft_delete_column(),
             &setup.warn_duplicates,
             WriteMode::Edit,
@@ -281,24 +282,24 @@ where
         Ok(Saved {
             model,
             written: true,
-            repo: guard.repo,
+            dome: guard.dome,
             mode: WriteMode::Edit,
             before: Some(before),
         })
     }
 
-    pub(super) async fn finish_save(&self, saved: Saved<R>) -> Result<E::Model, RepoError> {
+    pub(super) async fn finish_save(&self, saved: Saved<D>) -> Result<E::Model, RepoError> {
         let Saved {
             model,
             written,
-            repo,
+            dome,
             mode,
             before,
         } = saved;
         if written {
-            repo.after_save(self.ctx, &model, mode, before.as_ref())
+            dome.after_save(self.ctx, &model, mode, before.as_ref())
                 .await?;
-            let id = crate::association::row_key::<R>(&model)
+            let id = crate::association::row_key::<D>(&model)
                 .ok_or_else(|| DbErr::Custom("the saved row has no id".to_string()))?;
             let kind = match mode {
                 WriteMode::Add => ChangeKind::Add,
@@ -312,12 +313,12 @@ where
 }
 
 /// What `save_inner` leaves for `finish_save`.
-pub(super) struct Saved<R: Repo> {
-    model: <R::Entity as EntityTrait>::Model,
+pub(super) struct Saved<D: Dome> {
+    model: <D::Entity as EntityTrait>::Model,
     written: bool,
-    repo: Arc<R>,
+    dome: Arc<D>,
     mode: WriteMode,
-    before: Option<<R::Entity as EntityTrait>::Model>,
+    before: Option<<D::Entity as EntityTrait>::Model>,
 }
 
 /// What `save_inner` resolves before either flow: the registered settings and the columns they
@@ -386,15 +387,15 @@ fn check_hook_changes<E: EntityTrait>(
     Ok(())
 }
 
-fn primary_key_value<R: Repo>(
-    am: &<R::Entity as EntityTrait>::ActiveModel,
-    pk: <R::Entity as EntityTrait>::Column,
-) -> Result<Key<R>, RepoError> {
+fn primary_key_value<D: Dome>(
+    am: &<D::Entity as EntityTrait>::ActiveModel,
+    pk: <D::Entity as EntityTrait>::Column,
+) -> Result<Key<D>, RepoError> {
     let value = am
         .get(pk)
         .into_value()
         .ok_or_else(|| DbErr::Custom("the primary key is not set".to_string()))?;
-    Ok(<Key<R> as ValueType>::try_from(value).map_err(|e| DbErr::Custom(e.to_string()))?)
+    Ok(<Key<D> as ValueType>::try_from(value).map_err(|e| DbErr::Custom(e.to_string()))?)
 }
 
 // SeaORM writes `Set` and `Unchanged` on insert, but only `Set` on update.

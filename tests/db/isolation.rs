@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{FindOptions, FindQuery, Repo, RepoError};
+use cakedome::dome::{Dome, DomeConfig};
+use cakedome::registry::Registry;
+use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -24,13 +25,13 @@ type Interrupt = Arc<Mutex<Option<(DatabaseConnection, i64)>>>;
 
 /// Before the first read of the items (the aggregate), marks one item "done" on another
 /// connection and commits. Logs the number of rows it updated.
-struct ItemsRepo {
+struct ItemsDome {
     interrupt: Interrupt,
     log: Log,
 }
 
 #[async_trait]
-impl Repo for ItemsRepo {
+impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
     async fn before_find(
@@ -57,17 +58,17 @@ fn not_done() -> Condition {
     Condition::all().add(order_items::Column::Name.ne("done"))
 }
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const PENDING: HasManyOf<Self, ItemsRepo> =
+impl OrdersDome {
+    const PENDING: HasManyOf<Self, ItemsDome> =
         HasManyOf::new("pending", order_items::Column::OrderId).filter(not_done);
 }
 
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::PENDING)
     }
 }
@@ -100,12 +101,12 @@ async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
     let interrupt: Interrupt = Arc::new(Mutex::new(Some((db.clone(), item.id))));
     let log = Log::default();
     let mut r: Registry = registry();
-    r.add(ItemsRepo {
+    r.add(ItemsDome {
         interrupt,
         log: log.clone(),
     })
     .conventions();
-    r.add(OrdersRepo);
+    r.add(OrdersDome);
     r.verify();
     let ctx = context(
         &db,
@@ -115,11 +116,11 @@ async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
 
     let tx = ctx.begin_with(level).await.unwrap();
     let rows = tx
-        .repo::<OrdersRepo>()
+        .repo::<OrdersDome>()
         .find()
         .filter(orders::Column::Id.eq(order.id))
-        .with_count(OrdersRepo::PENDING)
-        .with_exists(OrdersRepo::PENDING)
+        .with_count(OrdersDome::PENDING)
+        .with_exists(OrdersDome::PENDING)
         .all()
         .await
         .unwrap();
@@ -131,8 +132,8 @@ async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
         "{level:?}: the parent is read before the update"
     );
     (
-        rows[0].count(OrdersRepo::PENDING).unwrap(),
-        rows[0].exists(OrdersRepo::PENDING).unwrap(),
+        rows[0].count(OrdersDome::PENDING).unwrap(),
+        rows[0].exists(OrdersDome::PENDING).unwrap(),
         log.take(),
     )
 }

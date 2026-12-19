@@ -1,6 +1,6 @@
 //! The tree of associations to include (`ContainTree`) and JSON conversion of typed `Loaded` rows.
 
-use crate::repo::Repo;
+use crate::dome::Dome;
 use std::sync::Arc;
 
 use sea_orm::DbErr;
@@ -72,9 +72,9 @@ impl ContainTree {
     }
 }
 
-impl<R, E> JsonFor<R>
+impl<D, E> JsonFor<D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     pub(crate) async fn attach_loaded(
@@ -90,7 +90,7 @@ where
                     "association {name} was not loaded (the typed contain does not match the tree)"
                 )))
             };
-            let target = typed_decl_of::<R>(node.relation.as_ref())
+            let target = typed_decl_of::<D>(node.relation.as_ref())
                 .ok_or_else(|| {
                     RepoError::from(DbErr::Custom(format!(
                         "cannot look up the typed declaration of association {name}"
@@ -112,11 +112,11 @@ where
     }
 }
 
-pub(crate) async fn loaded_to_json<R: Repo>(
+pub(crate) async fn loaded_to_json<D: Dome>(
     ctx: &Context,
-    rows: &[Loaded<<R::Entity as sea_orm::EntityTrait>::Model>],
+    rows: &[Loaded<<D::Entity as sea_orm::EntityTrait>::Model>],
 ) -> Result<Vec<Json>, RepoError> {
-    JsonFor::<R>::of(ctx)?.loaded_data(ctx, rows).await
+    JsonFor::<D>::of(ctx)?.loaded_data(ctx, rows).await
 }
 
 /// Follows a path level by level and returns the associations found, and whether every level was
@@ -163,9 +163,9 @@ pub async fn default_contain_tree(
     Ok(tree)
 }
 
-impl<R, E> JsonFor<R>
+impl<D, E> JsonFor<D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
     /// Loads the associations of `tree` for `rows` with a typed contain and puts them in `datas`
@@ -179,7 +179,7 @@ where
         if tree.nodes.is_empty() {
             return Ok(());
         }
-        let loaded = load_related::<R>(ctx, &tree.names(), rows).await?;
+        let loaded = load_related::<D>(ctx, &tree.names(), rows).await?;
         let refs: Vec<&Loaded<E::Model>> = loaded.iter().collect();
         Self::attach_loaded(ctx, &refs, datas, tree).await
     }

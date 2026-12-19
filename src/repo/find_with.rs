@@ -1,7 +1,7 @@
 //! `FindWith`, a `Find` with associations contained and aggregates added: `all` reads the rows, then
 //! loads and attaches the rest.
 
-use crate::repo::Repo;
+use crate::dome::Dome;
 use std::any::TypeId;
 use std::sync::Arc;
 
@@ -16,19 +16,19 @@ use crate::association::{Arity, HasManyOf, HasOf, Loadable, registered};
 use crate::key::RowKey;
 
 /// A `Find` with associations contained; `all` reads the rows and the associations.
-pub struct FindWith<'c, R: Repo> {
-    pub(super) find: Find<'c, R>,
-    contains: Vec<Arc<dyn ErasedContain<R>>>,
+pub struct FindWith<'c, D: Dome> {
+    pub(super) find: Find<'c, D>,
+    contains: Vec<Arc<dyn ErasedContain<D>>>,
     defaults: bool,
-    aggregates: Vec<Aggregate<R>>,
+    aggregates: Vec<Aggregate<D>>,
 }
 
-impl<'c, R, E> FindWith<'c, R>
+impl<'c, D, E> FindWith<'c, D>
 where
-    R: Repo<Entity = E>,
+    D: Dome<Entity = E>,
     E: RepoEntity,
 {
-    pub(super) fn new(find: Find<'c, R>) -> Self {
+    pub(super) fn new(find: Find<'c, D>) -> Self {
         Self {
             find,
             contains: Vec::new(),
@@ -45,19 +45,19 @@ where
     }
 
     /// Adds an association to contain.
-    pub fn contain<A: Containable<R>>(mut self, association: A) -> Self {
+    pub fn contain<A: Containable<D>>(mut self, association: A) -> Self {
         self.contains.push(Arc::new(Slot(association)));
         self
     }
 
     /// Same as `Find::has`.
-    pub fn has<A: Loadable<R> + Association>(mut self, association: A) -> Self {
+    pub fn has<A: Loadable<D> + Association>(mut self, association: A) -> Self {
         self.find = self.find.has(association);
         self
     }
 
     /// Same as `Find::has_where`.
-    pub fn has_where<A: Loadable<R> + Association>(
+    pub fn has_where<A: Loadable<D> + Association>(
         mut self,
         association: A,
         condition: impl IntoCondition,
@@ -67,28 +67,28 @@ where
     }
 
     /// Same as `Find::doesnt_have`.
-    pub fn doesnt_have<A: Loadable<R> + Association>(mut self, association: A) -> Self {
+    pub fn doesnt_have<A: Loadable<D> + Association>(mut self, association: A) -> Self {
         self.find = self.find.doesnt_have(association);
         self
     }
 
     /// Same as `Find::with_count`.
-    pub fn with_count<T: Repo, K: RowKey>(self, association: HasManyOf<R, T, K>) -> Self {
+    pub fn with_count<T: Dome, K: RowKey>(self, association: HasManyOf<D, T, K>) -> Self {
         self.aggregate(association, true)
     }
 
     /// Same as `Find::with_exists`.
-    pub fn with_exists<T: Repo, K: RowKey, C: Arity>(self, association: HasOf<R, T, K, C>) -> Self {
+    pub fn with_exists<T: Dome, K: RowKey, C: Arity>(self, association: HasOf<D, T, K, C>) -> Self {
         self.aggregate(association, false)
     }
 
-    fn aggregate<T: Repo, K: RowKey, C: Arity>(
+    fn aggregate<T: Dome, K: RowKey, C: Arity>(
         mut self,
-        association: HasOf<R, T, K, C>,
+        association: HasOf<D, T, K, C>,
         count: bool,
     ) -> Self {
         let name = association.name();
-        let declaration = TypeId::of::<HasOf<R, T, K, C>>();
+        let declaration = TypeId::of::<HasOf<D, T, K, C>>();
         let index = match self
             .aggregates
             .iter()
@@ -96,7 +96,7 @@ where
         {
             Some(index) => index,
             None => {
-                match registered::<R, HasOf<R, T, K, C>>(self.find.ctx, name) {
+                match registered::<D, HasOf<D, T, K, C>>(self.find.ctx, name) {
                     Ok(association) => self.find.aggregated.push(association),
                     Err(error) => {
                         self.find.relation_error.get_or_insert(error);
@@ -132,9 +132,9 @@ where
     /// error of a wrong declaration given to `has`, `with_count` and the like.
     ///
     /// ```text
-    /// let mut chunks = ctx.repo::<OrdersRepo>()
+    /// let mut chunks = ctx.repo::<OrdersDome>()
     ///     .find()
-    ///     .contain(OrdersRepo::ITEMS)
+    ///     .contain(OrdersDome::ITEMS)
     ///     .chunk_by_id(100)?;
     /// while let Some(page) = chunks.next_page().await? {
     ///     for order in &page {
@@ -142,7 +142,7 @@ where
     ///     }
     /// }
     /// ```
-    pub fn chunk_by_id(self, size: u64) -> Result<super::Chunks<'c, R>, RepoError> {
+    pub fn chunk_by_id(self, size: u64) -> Result<super::Chunks<'c, D>, RepoError> {
         super::Chunks::new(self, size)
     }
 
@@ -162,14 +162,14 @@ where
         let ctx = self.find.ctx;
         let mut contains = self.contains;
         if self.defaults {
-            contains.extend(default_contains::<R>(ctx).await?);
+            contains.extend(default_contains::<D>(ctx).await?);
         }
         validate_all(&contains)?;
         let rows = self.find.all().await?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let handle = ctx.repo::<R>();
+        let handle = ctx.repo::<D>();
         let mut rows = load_all(
             &handle,
             &contains,

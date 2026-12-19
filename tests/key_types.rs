@@ -5,13 +5,13 @@ mod common;
 use crate::common::Conventions;
 use std::collections::HashSet;
 
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
+use cakedome::dome::Dome;
 use cakedome::key::{Key, KeyKind, RowId, RowKey};
 use cakedome::marshal::{WriteMode, from_json, to_json};
 use cakedome::meta::{FieldKind, FieldMeta};
 use cakedome::registry::Registry;
-use cakedome::repo::Repo;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::Value;
 use serde_json::{Map, json};
@@ -146,11 +146,11 @@ mod text_key {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Docs = DefaultRepo<docs::Entity>;
-type Countries = DefaultRepo<countries::Entity>;
-type Orders = DefaultRepo<orders::Entity>;
-type OrderDocs = DefaultRepo<setting_order_docs::Entity>;
-type BadRefs = DefaultRepo<bad_refs::Entity>;
+type Docs = DefaultDome<docs::Entity>;
+type Countries = DefaultDome<countries::Entity>;
+type Orders = DefaultDome<orders::Entity>;
+type OrderDocs = DefaultDome<setting_order_docs::Entity>;
+type BadRefs = DefaultDome<bad_refs::Entity>;
 
 const DOC_ORDER: BelongsToOf<Docs, Orders> = BelongsToOf::new("order", docs::Column::OrderId);
 const ORDER_DOCS: HasManyOf<Orders, Docs> = HasManyOf::new("docs", docs::Column::OrderId);
@@ -308,7 +308,7 @@ fn row_id_sql_value_follows_its_type() {
 }
 
 #[test]
-fn repo_primary_key_types() {
+fn dome_primary_key_types() {
     let _: Key<Docs> = sample();
     let _: Key<Countries> = 81_i64;
     let _: Key<Orders> = 1_i64;
@@ -325,7 +325,7 @@ fn new_key_defaults_to_the_type_default() {
 /// Supplies an application-assigned integer key.
 struct NumberedCountries;
 
-impl Repo for NumberedCountries {
+impl Dome for NumberedCountries {
     type Entity = countries::Entity;
 
     fn new_key(&self) -> Option<Key<Self>> {
@@ -602,7 +602,7 @@ fn many_to_many_join_foreign_key_type_mismatch_panics() {
 #[should_panic(expected = "auto_increment")]
 fn auto_increment_on_non_integer_key_panics() {
     let mut r = Registry::new(&[], &[]);
-    r.add(DefaultRepo::<auto_uuid::Entity>::new()).conventions();
+    r.add(DefaultDome::<auto_uuid::Entity>::new()).conventions();
 }
 
 #[test]
@@ -611,5 +611,5 @@ fn auto_increment_on_non_integer_key_panics() {
 )]
 fn a_text_primary_key_panics() {
     let mut r = Registry::new(&[], &[]);
-    r.add(DefaultRepo::<text_key::Entity>::new()).conventions();
+    r.add(DefaultDome::<text_key::Entity>::new()).conventions();
 }

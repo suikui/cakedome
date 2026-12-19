@@ -13,21 +13,22 @@ use super::typed::{BelongsToOf, Finder, HasOf, ManyToManyOf};
 use super::util::{ColumnOf, ModelOf, key_value, link_order, read_in};
 use super::{Arity, Association, SortOrder, unique};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::RowKey;
 use crate::meta::{column_named, default_order};
-use crate::repo::{Repo, RepoError, RepoHandle};
+use crate::repo::{Repo, RepoError};
 
 /// Builds the conditions and order for the target `T` of a `load_where` closure.
 ///
 /// The target's permissions and the `IN` condition are always applied and cannot be removed.
 /// There is no `limit`, since in a contain it would apply to the whole result rather than per
 /// parent. Orders are applied in the order added, followed by the target's default order.
-pub struct LoadQuery<T: Repo> {
+pub struct LoadQuery<T: Dome> {
     condition: Condition,
     orders: Vec<(ColumnOf<T>, Order)>,
 }
 
-impl<T: Repo> LoadQuery<T> {
+impl<T: Dome> LoadQuery<T> {
     pub(crate) fn new() -> Self {
         Self {
             condition: Condition::all(),
@@ -59,7 +60,7 @@ impl<T: Repo> LoadQuery<T> {
     }
 }
 
-impl<T: Repo> LoadQuery<T> {
+impl<T: Dome> LoadQuery<T> {
     pub(crate) fn merge(mut self, other: Self) -> Self {
         self.condition = Condition::all().add(self.condition).add(other.condition);
         self.orders.extend(other.orders);
@@ -67,7 +68,7 @@ impl<T: Repo> LoadQuery<T> {
     }
 }
 
-impl<T: Repo> Clone for LoadQuery<T> {
+impl<T: Dome> Clone for LoadQuery<T> {
     fn clone(&self) -> Self {
         Self {
             condition: self.condition.clone(),
@@ -76,32 +77,32 @@ impl<T: Repo> Clone for LoadQuery<T> {
     }
 }
 
-impl<T: Repo> Default for LoadQuery<T> {
+impl<T: Dome> Default for LoadQuery<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Loads one typed association for `RepoHandle::load` and `load_where`.
+/// Loads one typed association for `Repo::load` and `load_where`.
 #[async_trait]
-pub trait Loadable<S: Repo>: Send + Sync {
+pub trait Loadable<S: Dome>: Send + Sync {
     /// Result type, decided by the kind of declaration.
     type Output: Send;
 
-    /// The target Repo (the type of `LoadQuery`).
-    type Target: Repo;
+    /// The target Dome (the type of `LoadQuery`).
+    type Target: Dome;
 
     /// Loads the association for `rows`. `query` adds conditions and order on the target.
     async fn load(
         self,
-        handle: &RepoHandle<'_, S>,
+        handle: &Repo<'_, S>,
         rows: &[ModelOf<S>],
         query: LoadQuery<Self::Target>,
     ) -> Result<Self::Output, RepoError>;
 }
 
 #[async_trait]
-impl<S: Repo, T: Repo, K: RowKey> Loadable<S> for BelongsToOf<S, T, K>
+impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K>
 where
     <S::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -110,7 +111,7 @@ where
 
     async fn load(
         self,
-        handle: &RepoHandle<'_, S>,
+        handle: &Repo<'_, S>,
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
     ) -> Result<Self::Output, RepoError> {
@@ -142,7 +143,7 @@ where
 }
 
 #[async_trait]
-impl<S: Repo, T: Repo, K: RowKey, C: Arity> Loadable<S> for HasOf<S, T, K, C>
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Loadable<S> for HasOf<S, T, K, C>
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -151,7 +152,7 @@ where
 
     async fn load(
         self,
-        handle: &RepoHandle<'_, S>,
+        handle: &Repo<'_, S>,
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
     ) -> Result<Self::Output, RepoError> {
@@ -180,7 +181,7 @@ where
 }
 
 #[async_trait]
-impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> Loadable<S> for ManyToManyOf<S, J, T, K, TK>
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Loadable<S> for ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -189,7 +190,7 @@ where
 
     async fn load(
         self,
-        handle: &RepoHandle<'_, S>,
+        handle: &Repo<'_, S>,
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
     ) -> Result<Self::Output, RepoError> {
@@ -204,7 +205,7 @@ where
 
 pub(crate) type Linked<T, J> = (ModelOf<T>, ModelOf<J>);
 
-impl<S: Repo, J: Repo, T: Repo, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK>
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK>
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
@@ -212,7 +213,7 @@ where
     /// parent (`_joinData`). A target shared by several parents appears once per parent.
     pub(crate) async fn load_linked(
         self,
-        handle: &RepoHandle<'_, S>,
+        handle: &Repo<'_, S>,
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
     ) -> Result<HashMap<K, Vec<Linked<T, J>>>, RepoError> {
@@ -318,7 +319,7 @@ pub(crate) type QueryParts<T> = (Option<Condition>, Vec<(ColumnOf<T>, Order)>);
 
 /// Builds the association condition and order from `filter` and `finder` (run with an empty
 /// `LoadQuery`). A `finder` error is returned.
-pub(crate) async fn query_of<T: Repo>(
+pub(crate) async fn query_of<T: Dome>(
     ctx: &Context,
     filter: Option<fn() -> Condition>,
     finder: Option<Finder<T>>,
@@ -338,7 +339,7 @@ pub(crate) async fn query_of<T: Repo>(
 
 /// `query_of` with `sort` after the `finder` order: the order targets are read in, ahead of the
 /// target's default order. Loading and `Association::read_order` both take it from here.
-pub(super) async fn read_query_of<T: Repo>(
+pub(super) async fn read_query_of<T: Dome>(
     ctx: &Context,
     filter: Option<fn() -> Condition>,
     finder: Option<Finder<T>>,
@@ -353,7 +354,7 @@ pub(super) async fn read_query_of<T: Repo>(
 /// Condition: association AND `query`. Order: `query`, then the association order (`finder`, then
 /// `sort`; the target's default order follows). Uses the registered association rather than the
 /// const.
-fn with_association<T: Repo>(
+fn with_association<T: Dome>(
     condition: Option<Condition>,
     orders: Vec<(ColumnOf<T>, Order)>,
     mut query: LoadQuery<T>,
@@ -365,55 +366,55 @@ fn with_association<T: Repo>(
     query
 }
 
-pub(crate) fn resolve<'c, S: Repo, D: Association>(
+pub(crate) fn resolve<'c, S: Dome, A: Association>(
     ctx: &'c Context,
     name: &str,
-) -> Result<&'c D, RepoError> {
+) -> Result<&'c A, RepoError> {
     declared::<S>(ctx, name)?
         .as_any()
-        .downcast_ref::<D>()
+        .downcast_ref::<A>()
         .ok_or_else(|| mismatch::<S>(name, "the kind or type differs"))
 }
 
 /// Same checks as `resolve`, returning the registered association itself.
-pub(crate) fn registered<S: Repo, D: Association>(
+pub(crate) fn registered<S: Dome, A: Association>(
     ctx: &Context,
     name: &str,
 ) -> Result<Arc<dyn Association>, RepoError> {
     let association = declared::<S>(ctx, name)?;
-    if association.as_any().is::<D>() {
+    if association.as_any().is::<A>() {
         Ok(Arc::clone(association))
     } else {
         Err(mismatch::<S>(name, "the kind or type differs"))
     }
 }
 
-fn mismatch<S: Repo>(name: &str, reason: &str) -> RepoError {
+fn mismatch<S: Dome>(name: &str, reason: &str) -> RepoError {
     RepoError::Db(DbErr::Custom(format!(
         "{}: the declaration of association {name} does not match the registration ({reason})",
-        <S as Repo>::repo_name()
+        <S as Dome>::dome_name()
     )))
 }
 
-fn declared<'c, S: Repo>(
+fn declared<'c, S: Dome>(
     ctx: &'c Context,
     name: &str,
 ) -> Result<&'c Arc<dyn Association>, RepoError> {
     let relations = ctx
         .registry()
         .relations_of::<S::Entity>()
-        .ok_or_else(|| RepoError::NotRegistered(<S as Repo>::repo_name().to_string()))?;
+        .ok_or_else(|| RepoError::NotRegistered(<S as Dome>::dome_name().to_string()))?;
     relations
         .iter()
         .find(|a| a.name() == name)
         .ok_or_else(|| mismatch::<S>(name, "no association with that name is registered"))
 }
 
-pub(crate) fn fk_column<R: Repo>(name: &str, column: &str) -> Result<ColumnOf<R>, RepoError> {
-    column_named::<R::Entity>(column).ok_or_else(|| {
+pub(crate) fn fk_column<D: Dome>(name: &str, column: &str) -> Result<ColumnOf<D>, RepoError> {
+    column_named::<D::Entity>(column).ok_or_else(|| {
         RepoError::Db(DbErr::Custom(format!(
             "{}: association {name}: column {column} does not exist",
-            <R as Repo>::repo_name()
+            <D as Dome>::dome_name()
         )))
     })
 }
@@ -422,7 +423,7 @@ fn unique_ids<K: RowKey>(ids: &[K]) -> Vec<K> {
     unique(&ids.iter().map(|id| Some(id.clone())).collect::<Vec<_>>())
 }
 
-async fn read_target<T: Repo, K: RowKey>(
+async fn read_target<T: Dome, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<T>,
     ids: &[K],

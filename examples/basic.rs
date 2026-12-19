@@ -9,21 +9,21 @@ use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-type CustomersRepo = DefaultRepo<customers::Entity>;
+type CustomersDome = DefaultDome<customers::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
-    const CUSTOMER: BelongsToOf<Self, CustomersRepo> =
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    // Each Repo names its lifecycle and managed columns.
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.soft_delete(orders::Column::IsActive)
             .created_column(orders::Column::Created)
             .modified_column(orders::Column::Modified)
@@ -39,11 +39,11 @@ impl Repo for OrdersRepo {
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let mut registry = Registry::new(&[], &[]);
     registry
-        .add(CustomersRepo::new())
+        .add(CustomersDome::new())
         .soft_delete(customers::Column::IsActive)
         .created_column(customers::Column::Created)
         .modified_column(customers::Column::Modified);
-    registry.add(OrdersRepo);
+    registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
@@ -52,13 +52,13 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let ctx = Context::new(identity, db, AuthzMark::default(), registry);
 
     let customer = ctx
-        .repo::<CustomersRepo>()
+        .repo::<CustomersDome>()
         .save(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
-    let orders = ctx.repo::<OrdersRepo>();
+    let orders = ctx.repo::<OrdersDome>();
     orders
         .save(orders::ActiveModel {
             customer_id: Set(customer.id),
@@ -67,7 +67,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
         })
         .await?;
 
-    let rows = orders.find().contain(OrdersRepo::CUSTOMER).all().await?;
+    let rows = orders.find().contain(OrdersDome::CUSTOMER).all().await?;
     let json = orders.to_json(&rows).await?; // [{"id": 1, "title": …, "customer": {…}}]
     println!("{}", serde_json::to_string_pretty(&json).unwrap());
     Ok(())

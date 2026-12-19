@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cakedome::Context;
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{Patch, PatchError, Patching};
 use cakedome::policy::{Action, BasicIdentity};
-use cakedome::registry::{Registry, RepoConfig};
-use cakedome::repo::{Repo, RepoError};
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
@@ -60,10 +61,10 @@ struct Products {
 }
 
 #[async_trait]
-impl Repo for Products {
+impl Dome for Products {
     type Entity = products::Entity;
 
-    fn initialize(e: RepoConfig<'_, products::Entity>) -> RepoConfig<'_, products::Entity> {
+    fn initialize(e: DomeConfig<'_, products::Entity>) -> DomeConfig<'_, products::Entity> {
         e.soft_delete(IsActive).modified_column(Modified)
     }
 
@@ -126,10 +127,10 @@ impl ChangeObserver for Observer {
     }
 }
 
-fn product_registry(repo: Products) -> Registry {
+fn product_registry(dome: Products) -> Registry {
     let mut r = Registry::new(&[], &[]);
-    r.observe(Observer(repo.log.clone()));
-    r.add(repo);
+    r.observe(Observer(dome.log.clone()));
+    r.add(dome);
     r.verify();
     r
 }

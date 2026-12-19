@@ -4,7 +4,7 @@
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultRepo;
+use cakedome::DefaultDome;
 use cakedome::registry::Registry;
 
 mod offset_created {
@@ -115,7 +115,7 @@ fn registry() -> Registry {
 #[should_panic(expected = "offset_created.created")]
 fn fixed_offset_created_column_panics_on_registration() {
     registry()
-        .add(DefaultRepo::<offset_created::Entity>::new())
+        .add(DefaultDome::<offset_created::Entity>::new())
         .conventions();
 }
 
@@ -123,7 +123,7 @@ fn fixed_offset_created_column_panics_on_registration() {
 #[should_panic(expected = "offset_input.shipped_at")]
 fn fixed_offset_input_datetime_panics_on_registration() {
     registry()
-        .add(DefaultRepo::<offset_input::Entity>::new())
+        .add(DefaultDome::<offset_input::Entity>::new())
         .conventions();
 }
 
@@ -131,7 +131,7 @@ fn fixed_offset_input_datetime_panics_on_registration() {
 #[should_panic(expected = "setting_wide_seq: the order column seq must be an integer")]
 fn i64_order_column_panics_on_registration() {
     registry()
-        .add(DefaultRepo::<setting_wide_seq::Entity>::new())
+        .add(DefaultDome::<setting_wide_seq::Entity>::new())
         .conventions();
 }
 
@@ -139,14 +139,14 @@ fn i64_order_column_panics_on_registration() {
 #[should_panic(expected = "narrow_column.quantity")]
 fn column_and_rust_type_mismatch_panics_on_registration() {
     registry()
-        .add(DefaultRepo::<narrow_column::Entity>::new())
+        .add(DefaultDome::<narrow_column::Entity>::new())
         .conventions();
 }
 
 #[test]
 fn entity_with_matching_types_registers() {
     let mut r = registry();
-    r.add(DefaultRepo::<all_kinds::Entity>::new()).conventions();
+    r.add(DefaultDome::<all_kinds::Entity>::new()).conventions();
     r.verify();
 }
 
@@ -154,7 +154,7 @@ fn entity_with_matching_types_registers() {
 fn panic_message_names_the_rust_type_to_use() {
     let message = std::panic::catch_unwind(|| {
         registry()
-            .add(DefaultRepo::<offset_created::Entity>::new())
+            .add(DefaultDome::<offset_created::Entity>::new())
             .conventions();
     })
     .expect_err("registration panics");

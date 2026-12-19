@@ -41,7 +41,7 @@ pub struct FieldError {
 pub struct FieldErrors(pub BTreeMap<String, Vec<FieldError>>);
 
 impl FieldErrors {
-    /// Adds an error to `field`; used by `Repo::validate`, the second validation stage.
+    /// Adds an error to `field`; used by `Dome::validate`, the second validation stage.
     pub fn add(&mut self, field: &str, code: &'static str, message: &str) {
         self.add_with_params(field, code, message, Map::new());
     }
@@ -184,7 +184,7 @@ fn decimal_digits(s: &str) -> (usize, usize) {
 ///   exceeds its length, or TEXT exceeds 65,535 bytes.
 /// - `Add` fills omitted columns with defaults (also non-writable ones) and reports `required` for
 ///   writable NOT NULL columns without one, but not for a primary key, which may still come from
-///   `Repo::new_key`; `Edit` leaves omitted columns `NotSet`.
+///   `Dome::new_key`; `Edit` leaves omitted columns `NotSet`.
 ///
 /// A value that does not match the column's Rust type becomes a `type_mismatch` error under key
 /// `""`; use `try_from_json` to keep that apart from input errors.

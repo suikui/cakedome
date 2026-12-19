@@ -2,9 +2,10 @@
 
 #![allow(dead_code)]
 
+use cakedome::dome::{DefaultDome, DomeConfig};
 use cakedome::meta::{FieldMeta, column_named};
-use cakedome::registry::{EntityMeta, Registry, RepoConfig};
-use cakedome::repo::{DefaultRepo, RepoEntity};
+use cakedome::registry::{EntityMeta, Registry};
+use cakedome::repo::RepoEntity;
 use sea_orm::EntityTrait;
 use serde_json::json;
 
@@ -19,9 +20,9 @@ pub fn registry() -> Registry {
 /// - `created`, `modified` and `seq`: the creation time, update time and order columns.
 /// - `master_*`: `code` is unique. `setting_*`: `seq` defaults to 0.
 ///
-/// Call it first in `Repo::initialize`, or right after `Registry::add` for a Repo without one, so
-/// that the Repo's own settings come after it.
-pub fn conventions<E: EntityTrait>(t: RepoConfig<'_, E>) -> RepoConfig<'_, E> {
+/// Call it first in `Dome::initialize`, or right after `Registry::add` for a Dome without one, so
+/// that the Dome's own settings come after it.
+pub fn conventions<E: EntityTrait>(t: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
     let table = E::default().table_name();
     let master = table.starts_with("master_");
     let column = column_named::<E>;
@@ -56,7 +57,7 @@ pub trait Conventions {
     fn conventions(self) -> Self;
 }
 
-impl<E: EntityTrait> Conventions for RepoConfig<'_, E> {
+impl<E: EntityTrait> Conventions for DomeConfig<'_, E> {
     fn conventions(self) -> Self {
         conventions(self)
     }
@@ -72,10 +73,10 @@ pub fn context(identity: impl cakedome::policy::Identity) -> cakedome::Context {
     )
 }
 
-/// The meta of `E` registered alone with `DefaultRepo` and `conventions`.
+/// The meta of `E` registered alone with `DefaultDome` and `conventions`.
 pub fn meta<E: RepoEntity>() -> EntityMeta {
     let mut r = registry();
-    r.add(DefaultRepo::<E>::new()).conventions();
+    r.add(DefaultDome::<E>::new()).conventions();
     r.meta_of::<E>().expect("registered above").clone()
 }
 

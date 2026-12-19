@@ -1,12 +1,12 @@
-//! The order column of the child and join Repos: operations other than an explicit update of it
+//! The order column of the child and join Domes: operations other than an explicit update of it
 //! keep the positions, and do not number the rows from the order sent.
 
 use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::registry::RepoConfig;
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
@@ -18,8 +18,8 @@ use crate::entities::{master_tags, order_items, orders, setting_order_tags};
 use crate::relation_edit::{insert_order, item, rename};
 use crate::support::{context, db, identity, insert_tag, past};
 
-type Items = DefaultRepo<order_items::Entity>;
-type Tags = DefaultRepo<master_tags::Entity>;
+type Items = DefaultDome<order_items::Entity>;
+type Tags = DefaultDome<master_tags::Entity>;
 
 /// Orders: items (soft delete, `seq` order column) and tags through join rows with `seq`.
 struct Orders;
@@ -33,10 +33,10 @@ impl Orders {
     );
 }
 
-impl Repo for Orders {
+impl Dome for Orders {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -46,7 +46,7 @@ impl Repo for Orders {
 struct OrderTags;
 
 #[async_trait]
-impl Repo for OrderTags {
+impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
 
     async fn before_save(

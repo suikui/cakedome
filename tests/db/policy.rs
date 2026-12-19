@@ -1,12 +1,13 @@
-//! The permission methods of `Repo` (`can`, `row_access`, `column_access`) and the save and
+//! The permission methods of `Dome` (`can`, `row_access`, `column_access`) and the save and
 //! delete hooks that refuse a single row.
 
 use crate::common::Conventions;
 use cakedome::Context;
+use cakedome::dome::{DefaultDome, Dome};
 use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{Action, ColumnAccess, entity_permission};
-use cakedome::repo::{DefaultRepo, Repo, RepoError};
+use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition};
@@ -19,7 +20,7 @@ use crate::support::{Log, context, db, identity, insert_customer, raw_customer};
 /// Nothing but the Entity: every operation needs `entity.customers.<action>`.
 struct Plain;
 
-impl Repo for Plain {
+impl Dome for Plain {
     type Entity = customers::Entity;
 }
 
@@ -30,7 +31,7 @@ struct Guarded {
 }
 
 #[async_trait]
-impl Repo for Guarded {
+impl Dome for Guarded {
     type Entity = customers::Entity;
 
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
@@ -67,7 +68,7 @@ impl Repo for Guarded {
 struct Overridden;
 
 #[async_trait]
-impl Repo for Overridden {
+impl Dome for Overridden {
     type Entity = customers::Entity;
 
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
@@ -83,7 +84,7 @@ impl Repo for Overridden {
 struct Columned;
 
 #[async_trait]
-impl Repo for Columned {
+impl Dome for Columned {
     type Entity = customers::Entity;
 
     async fn column_access(
@@ -105,7 +106,7 @@ fn rename(id: i64, name: &str) -> customers::ActiveModel {
 }
 
 #[tokio::test]
-async fn a_repo_with_only_an_entity_checks_the_default_permissions() {
+async fn a_dome_with_only_an_entity_checks_the_default_permissions() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
@@ -124,13 +125,13 @@ async fn a_repo_with_only_an_entity_checks_the_default_permissions() {
 }
 
 #[tokio::test]
-async fn default_repo_checks_the_default_permissions() {
+async fn default_dome_checks_the_default_permissions() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
-    r.add(DefaultRepo::<customers::Entity>::new()).conventions();
+    r.add(DefaultDome::<customers::Entity>::new()).conventions();
     let ctx = context(&db, identity(&["entity.customers.view"]), r);
-    let repo = ctx.repo::<DefaultRepo<customers::Entity>>();
+    let repo = ctx.repo::<DefaultDome<customers::Entity>>();
 
     assert_eq!(repo.find().count().await.unwrap(), 1);
     let res = repo.delete(c.id).await;
@@ -280,7 +281,7 @@ async fn can_answers_without_marking() {
 }
 
 #[tokio::test]
-async fn column_access_returns_the_repo_columns_without_marking() {
+async fn column_access_returns_the_dome_columns_without_marking() {
     let db = db().await;
     let mut r = registry();
     r.add(Columned).conventions();
@@ -296,7 +297,7 @@ async fn column_access_returns_the_repo_columns_without_marking() {
 }
 
 #[tokio::test]
-async fn can_and_column_access_need_a_registered_repo() {
+async fn can_and_column_access_need_a_registered_dome() {
     let db = db().await;
     let ctx = context(&db, identity(&["entity.customers.*"]), registry());
 

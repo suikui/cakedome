@@ -1,4 +1,4 @@
-//! Types passed to `Repo::before_find`, which adds conditions and ordering before rows are read.
+//! Types passed to `Dome::before_find`, which adds conditions and ordering before rows are read.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -7,8 +7,9 @@ use std::sync::Arc;
 use sea_orm::sea_query::IntoCondition;
 use sea_orm::{Condition, EntityTrait, Order};
 
-use super::{Repo, RepoError};
+use super::RepoError;
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::policy::Action;
 
 /// Conditions and ordering that `before_find` adds to the query.
@@ -92,22 +93,22 @@ tokio::task_local! {
     static ACTIVE: Vec<TypeId>;
 }
 
-pub(super) async fn run_before_find<R: Repo>(
+pub(super) async fn run_before_find<D: Dome>(
     ctx: &Context,
-    repo: &R,
+    dome: &D,
     action: Action,
     options: &FindOptions,
     primary: bool,
-) -> Result<FindQuery<R::Entity>, RepoError> {
-    let id = TypeId::of::<R::Entity>();
+) -> Result<FindQuery<D::Entity>, RepoError> {
+    let id = TypeId::of::<D::Entity>();
     let mut active = ACTIVE.try_with(|v| v.clone()).unwrap_or_default();
     if active.contains(&id) {
-        return Err(RepoError::BeforeFindReentered(R::repo_name().to_string()));
+        return Err(RepoError::BeforeFindReentered(D::dome_name().to_string()));
     }
     active.push(id);
     let mut query = FindQuery::new(action);
     ACTIVE
-        .scope(active, repo.before_find(ctx, &mut query, options, primary))
+        .scope(active, dome.before_find(ctx, &mut query, options, primary))
         .await?;
     Ok(query)
 }

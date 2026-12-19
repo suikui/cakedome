@@ -1,5 +1,5 @@
-//! `use cakedome::prelude::*;` is enough to write, register and use Repos; globbing it together with
-//! sea-orm's prelude causes no name clashes.
+//! `use cakedome::prelude::*;` is enough to write and register Domes and to use their Repos;
+//! globbing it together with sea-orm's prelude causes no name clashes.
 
 use std::sync::Arc;
 
@@ -52,20 +52,20 @@ mod orders {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Customers = DefaultRepo<customers::Entity>;
+type Customers = DefaultDome<customers::Entity>;
 
-struct OrdersRepo;
+struct OrdersDome;
 
-impl OrdersRepo {
+impl OrdersDome {
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
 #[async_trait]
-impl Repo for OrdersRepo {
+impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.soft_delete(orders::Column::IsActive)
             .created_column(orders::Column::Created)
             .modified_column(orders::Column::Modified)
@@ -115,12 +115,12 @@ impl Repo for OrdersRepo {
     }
 }
 
-async fn count_all<R: Repo>(ctx: &Context) -> Result<u64, RepoError> {
-    ctx.repo::<R>().find().count().await
+async fn count_all<D: Dome>(ctx: &Context) -> Result<u64, RepoError> {
+    ctx.repo::<D>().find().count().await
 }
 
 #[tokio::test]
-async fn prelude_is_enough_to_write_register_and_use_repos() {
+async fn prelude_is_enough_to_write_register_and_use_domes() {
     let mut options = ConnectOptions::new("sqlite::memory:");
     options
         .max_connections(1)
@@ -149,7 +149,7 @@ async fn prelude_is_enough_to_write_register_and_use_repos() {
         .soft_delete(customers::Column::IsActive)
         .created_column(customers::Column::Created)
         .modified_column(customers::Column::Modified);
-    registry.add(OrdersRepo);
+    registry.add(OrdersDome);
     registry.verify();
     let _: Lifecycle = registry.meta_of::<orders::Entity>().unwrap().lifecycle;
     let identity = BasicIdentity::user(
@@ -170,7 +170,7 @@ async fn prelude_is_enough_to_write_register_and_use_repos() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let orders: RepoHandle<'_, OrdersRepo> = ctx.repo::<OrdersRepo>();
+    let orders: Repo<'_, OrdersDome> = ctx.repo::<OrdersDome>();
     let patch = orders
         .patch(
             None,
@@ -179,8 +179,8 @@ async fn prelude_is_enough_to_write_register_and_use_repos() {
         .await
         .unwrap();
     let order = orders.save_patch(patch).await.unwrap();
-    let key: Key<OrdersRepo> = order.id;
-    let found: Find<'_, OrdersRepo> = orders.find();
+    let key: Key<OrdersDome> = order.id;
+    let found: Find<'_, OrdersDome> = orders.find();
     let detail: Loaded<orders::Model> = Loaded::from(orders.get(key).await.unwrap());
     let json = orders.to_json_one(&detail).await.unwrap();
 
@@ -193,11 +193,11 @@ async fn prelude_is_enough_to_write_register_and_use_repos() {
 
 #[test]
 fn prelude_names_the_other_declarations() {
-    const ORDERS: HasManyOf<Customers, OrdersRepo> =
+    const ORDERS: HasManyOf<Customers, OrdersDome> =
         HasManyOf::new("orders", orders::Column::CustomerId)
             .sort(&[(orders::Column::Id, SortOrder::Desc)]);
-    let _ = HasOneOf::<Customers, OrdersRepo>::new("order", orders::Column::CustomerId);
-    let _ = std::any::type_name::<ManyToManyOf<Customers, OrdersRepo, Customers>>();
+    let _ = HasOneOf::<Customers, OrdersDome>::new("order", orders::Column::CustomerId);
+    let _ = std::any::type_name::<ManyToManyOf<Customers, OrdersDome, Customers>>();
 
     assert_eq!(ORDERS.name(), "orders");
 }
