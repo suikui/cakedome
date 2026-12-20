@@ -12,7 +12,7 @@ use sea_orm::{
 
 use tokio::sync::OwnedMutexGuard;
 
-use super::{Conn, Context};
+use super::{Conn, Context, lost_error};
 
 /// Sets `lost` when dropped before `done`, as a cancelled future is only seen by its drop.
 struct LostUnlessDone<'a> {
@@ -81,6 +81,10 @@ impl Context {
         // SeaORM rolls back one level too many if the savepoint fails, so stop before it.
         check_not_aborted(tx).await?;
         let mut opening = LostUnlessDone { lost, done: false };
+        // sqlx would begin a new transaction in place of the savepoint and commit it on its own.
+        if sqlite_transaction_ended(tx).await {
+            return Err(lost_error());
+        }
         let savepoint = tx.begin().await?;
         opening.done = true;
         Ok(self.transaction(savepoint, Arc::clone(lost)))

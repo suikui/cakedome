@@ -205,6 +205,21 @@ async fn a_lost_transaction_refuses_further_work() {
     assert!(names(&db).await.is_empty());
 }
 
+/// The database can end a transaction outside a save, as MySQL does on a deadlock of a read.
+#[tokio::test]
+async fn a_save_after_the_database_ended_the_transaction_loses_it() {
+    let db = db().await;
+    let ctx = customers_context(&db);
+    let tx = ctx.begin().await.unwrap();
+    tx.conn().execute_unprepared("ROLLBACK").await.unwrap();
+    let repo = tx.repo::<Customers>();
+
+    assert!(repo.save(customer("first")).await.is_err());
+    assert!(repo.find().all().await.is_err());
+    assert!(tx.commit().await.is_err());
+    assert!(names(&db).await.is_empty());
+}
+
 #[tokio::test]
 async fn a_hook_that_ignores_a_lost_transaction_does_not_let_its_row_be_written() {
     let db = db().await;

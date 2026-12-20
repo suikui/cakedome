@@ -559,6 +559,13 @@ For checks of your own, `find().lock_exclusive()` reads rows with `SELECT … FO
 transaction ends (SQLite has no row lock). Use it, for example, to check a condition on the parent
 before changing its children without updating it.
 
+cakedome also locks the rows it reads to decide a write: the row it updates, the parent of an
+association operation, and the rows a save refers to (belongsTo targets and the targets of
+`select`, `attach` and `sync`, with a shared lock). PostgreSQL refuses a row lock, even a shared
+one, unless the database role has the `UPDATE` privilege on at least one column of the table. Grant
+it on the tables a save refers to as well as the ones it writes; with `SELECT` alone the save
+fails with `permission denied`.
+
 Dropping a `Transaction` without `commit` rolls back. Nested `begin` uses a savepoint.
 
 On the same transaction, Repo reads, saves, deletes and `touch` wait for a save or delete to

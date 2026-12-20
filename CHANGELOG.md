@@ -259,6 +259,14 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   a save and the targets of `select`, `attach` and `sync`) take a shared lock as strong as the
   database's own foreign key check: `FOR KEY SHARE` on PostgreSQL, which does not hold up updates
   of the target's non-key columns, and `FOR SHARE` on MySQL.
+- On PostgreSQL, the database role needs the `UPDATE` privilege on at least one column of every
+  table whose rows cakedome locks, besides `SELECT`: the tables it writes, the parent of an
+  association operation and the tables a save refers to (belongsTo targets and the targets of
+  `select`, `attach` and `sync`). PostgreSQL refuses any row lock without it, so a role that
+  could only read a referenced table in 0.2 now gets `permission denied` from the save.
+- `save_patch` reads the row with `SELECT … FOR UPDATE` to leave out the values equal to it, as
+  `belongs_to(..).select` and `clear` do. The row stays locked until the transaction ends, also
+  when nothing is written (SQLite has no row lock).
 
 - **Breaking**. Permissions are methods of `Dome`: `TablePolicy::can`, `scope` and `columns`
   are `Dome::can`, `row_access` and `column_access`, and every bound `R: GuardedRepo` is
