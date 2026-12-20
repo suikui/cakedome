@@ -156,7 +156,8 @@ impl RowKey for i64 {
 }
 
 impl KeyKind {
-    /// The name used as `key` in the schema.
+    /// Returns a lowercase name of the kind, used in cakedome's messages. An application may use it
+    /// in its own JSON.
     pub fn as_str(&self) -> &'static str {
         match self {
             KeyKind::BigInteger => "big_integer",

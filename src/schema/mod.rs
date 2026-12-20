@@ -1,12 +1,11 @@
-//! The schema of an entity for the current Identity: its fields, associations and permissions, as
-//! typed structs that serialize to the JSON a generic layer (such as a form UI) reads.
+//! The schema of an entity for the current Identity: the fields, associations and permissions it
+//! may use, as typed values.
 //!
-//! ```text
-//! {"entity": {name, label, displayField, key},
-//!  "fields": [{name, type, label, required, nullable, readOnly, maxLength?, ref?}],
-//!  "relations": [{kind, name, label, ...}],
-//!  "permissions": {view, add, edit, delete}}
-//! ```
+//! A `Schema` holds the entity (`EntityInfo`), its fields (`FieldSchema`, with the kind of each
+//! value as `FieldSchemaKind`), its associations (`RelationSchema`, with the schema of a child or
+//! join table as `NestedSchema`) and the actions this Identity may do (`Permissions`). cakedome does
+//! not turn it into JSON: the application decides the keys, the names of the kinds and the shape
+//! of its response.
 //!
 //! `Repo::schema` and `new_schema` build it for typed code, `layer::schema_for_response`
 //! for a layer's response, and `field_schemas` builds the field part alone.
@@ -22,8 +21,6 @@ pub use refs::SchemaRefs;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use serde::Serialize;
-
 use self::field::{field_schemas_for, mark_references, virtual_field_schemas};
 use self::permission::permissions_of;
 use self::relation::relation_schema;
@@ -31,13 +28,16 @@ use crate::association::{Association, Loadable, registered};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::json::{default_contain_tree, ops_of};
+use crate::key::KeyKind;
+use crate::meta::{FieldKind, VirtualKind};
 use crate::policy::Action;
 use crate::policy::columns::{table_readable, table_writable};
 use crate::registry::EntityMeta;
 use crate::repo::{Repo, RepoError};
 
 /// Whether this Identity may do each action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Permissions {
     pub view: bool,
     pub add: bool,
@@ -46,7 +46,8 @@ pub struct Permissions {
 }
 
 /// The schema of an entity.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Schema {
     pub entity: EntityInfo,
     pub fields: Vec<FieldSchema>,
@@ -54,115 +55,106 @@ pub struct Schema {
     pub permissions: Permissions,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct EntityInfo {
     pub name: String,
     pub label: String,
-    #[serde(rename = "displayField")]
     pub display_field: String,
-    /// The kind of the primary key (`big_integer`, `uuid` or `string`).
-    pub key: &'static str,
+    /// The kind of the primary key.
+    pub key: KeyKind,
 }
 
-/// The schema of one field.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// The schema of one field: a column, or a virtual field after the columns.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct FieldSchema {
     pub name: String,
-    #[serde(rename = "type")]
-    pub kind: &'static str,
+    /// The length of a string and the digits of a decimal are read from the kind.
+    pub kind: FieldSchemaKind,
     pub label: String,
     pub required: bool,
     pub nullable: bool,
-    #[serde(rename = "readOnly")]
     pub read_only: bool,
-    /// Strings only.
-    #[serde(rename = "maxLength", skip_serializing_if = "Option::is_none")]
-    pub max_length: Option<u32>,
-    /// Decimals only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub precision: Option<u32>,
-    /// Decimals only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scale: Option<u32>,
     /// The association the field is chosen from: the belongsTo `Dome::schema_refs` chooses for the
     /// foreign key, or the only one on it, when it is usable and has no `binding_key`.
-    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub reference: Option<FieldRef>,
 }
 
+/// Whether the field is a column or a virtual field, and the kind of its value in the row JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FieldSchemaKind {
+    Column(FieldKind),
+    /// Computed per row. Never written.
+    Virtual(VirtualKind),
+}
+
 /// The association a field is chosen from, and its target.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct FieldRef {
-    pub entity: String,
+    /// The Dome name of the target.
+    pub target: String,
+    /// The name of the belongsTo association used for this field.
     pub relation: String,
 }
 
-/// The target of an association.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct EntityRef {
-    pub entity: String,
-}
-
-/// The target and join table of a many-to-many.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ThroughRef {
-    pub entity: String,
-    pub through: String,
-}
-
-/// The schema of an association, tagged by `kind`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+/// The schema of an association. `target` is the Dome name of the target.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum RelationSchema {
+    /// One target row per row, referred to by `foreign_key`, a column of the row.
+    #[non_exhaustive]
     BelongsTo {
         name: String,
         label: String,
-        field: String,
-        #[serde(rename = "ref")]
-        reference: EntityRef,
+        foreign_key: String,
+        target: String,
     },
-    /// Any number of target rows per parent row; the target schema leaves out the foreign key.
+    /// Any number of target rows per parent row; `schema` leaves out the foreign key.
+    #[non_exhaustive]
     HasMany {
         name: String,
         label: String,
-        #[serde(rename = "foreignKey")]
         foreign_key: String,
-        #[serde(rename = "ref")]
-        reference: EntityRef,
-        #[serde(rename = "orderBy")]
+        target: String,
+        /// The first column of the order the target rows are read in.
         order_by: String,
         schema: NestedSchema,
     },
-    /// Zero or one target row per parent row; the target schema leaves out the foreign key.
+    /// Zero or one target row per parent row; `schema` leaves out the foreign key.
+    #[non_exhaustive]
     HasOne {
         name: String,
         label: String,
-        #[serde(rename = "foreignKey")]
         foreign_key: String,
-        #[serde(rename = "ref")]
-        reference: EntityRef,
+        target: String,
         schema: NestedSchema,
     },
+    #[non_exhaustive]
     ManyToMany {
         name: String,
         label: String,
-        #[serde(rename = "ref")]
-        reference: ThroughRef,
+        target: String,
+        /// The Dome name of the join table.
+        through: String,
         /// The join table schema (the shape of `_joinData`), without the two foreign keys.
-        #[serde(rename = "joinSchema")]
         join_schema: NestedSchema,
     },
 }
 
-/// The schema of a child or join table, without `displayField` and `relations`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// The schema of a child or join table, without `display_field` and `relations`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct NestedSchema {
     pub entity: NestedEntityInfo,
     pub fields: Vec<FieldSchema>,
     pub permissions: Permissions,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct NestedEntityInfo {
     pub name: String,
     pub label: String,
@@ -273,7 +265,7 @@ fn not_registered<D: Dome>() -> RepoError {
 /// Builds the schema of `D` with `relations` as its associations; no action is checked here.
 ///
 /// Field access and `permissions` follow `Dome::can` and `Dome::column_access`; the readable virtual
-/// fields follow the columns. A foreign key field gets `ref` from the belongsTo
+/// fields follow the columns. A foreign key field gets `reference` from the belongsTo
 /// `Dome::schema_refs` chooses or the only one on it, whether contained or not. `adding` makes a
 /// string primary key enterable.
 pub(crate) async fn build_schema<D: Dome>(
@@ -314,7 +306,7 @@ pub(crate) async fn build_schema<D: Dome>(
             name: meta.name.clone(),
             label: meta.label.clone(),
             display_field: display_field.to_string(),
-            key: meta.key.as_str(),
+            key: meta.key,
         },
         fields,
         relations: schemas,

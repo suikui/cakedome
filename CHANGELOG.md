@@ -102,10 +102,10 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   registered associations when it is used (`Db` for an empty or unknown name), and the levels
   from the first one the caller cannot use are left out.
 - `Dome::schema_refs(&self, ctx)` returns a `SchemaRefs` that chooses the belongsTo each schema
-  foreign key refers to (`ref`): `SchemaRefs::new().reference(Self::CUSTOMER)`. A foreign key
-  that is not chosen gets the `ref` of its belongsTo when exactly one is registered on it, and no
-  `ref` when there are several. A chosen association the caller cannot use gives no `ref`; there
-  is no fallback to another one.
+  foreign key refers to (`FieldSchema::reference`): `SchemaRefs::new().reference(Self::CUSTOMER)`.
+  Without an explicit choice, cakedome selects a belongsTo only if exactly one is registered
+  on that column. If the selected association has a `binding_key` or the caller cannot use it,
+  the field gets no `reference`. No other association takes its place.
 - `RepoError::IndexedValidation { association, errors }` and `IndexedFieldError { index, field,
   error }` for the errors of the inputs of `attach`, `detach` and `sync`. The application builds
   the names of its form fields, such as `tags.1._joinData.note`, from them.
@@ -128,16 +128,17 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   |f| f.label(..).value(full_name))`. The value function has the shape of an association `finder`:
   `for<'a> fn(&'a Context, &'a Model) -> VirtualFuture<'a, T>`, so it may read the DB or a
   `Context` extension. `T` is `String`, `i32`, `i64`, `bool`, `NaiveDate`, `DateTime<Utc>`,
-  `Decimal` (with `decimal(precision, scale)`) or an `Option` of one of them, and sets the schema
-  type and the JSON shape, the same as a column of that type.
+  `Decimal` (with `decimal(precision, scale)`) or an `Option` of one of them. It sets the JSON
+  shape, the same as a column of that type, and the kind in the schema, `FieldSchemaKind::Virtual`
+  with a `VirtualKind`.
   - `ColumnAccess::hide`, `ColumnAccess::can_read` and `DomeConfig::display_field` take a column or
     a virtual field of the Entity. A hidden virtual field is not computed, and a hidden display
     field gives the primary key as `_label`.
   - `Repo::to_json` and `to_json_one` output the readable virtual fields after the columns, also
     on contained rows and in `_joinData`, computed one after another and once per row, also when
     the field is the display field. An error of the value function is returned.
-  - The schema lists the readable virtual fields after the columns (`readOnly: true`,
-    `required: false`), also in the schemas of children and join tables, without computing them.
+  - The schema lists the readable virtual fields after the columns (`read_only` true, `required`
+    false), also in the schemas of children and join tables, without computing them.
     `patch` refuses a virtual field: `read_only` when it is readable, `unknown` when hidden.
   - A virtual field is never written and cannot be used in conditions, ordering, association keys
     or unique checks; those take only columns. `EntityMeta::virtual_fields` lists the registered
@@ -173,8 +174,7 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   Unchanged: `ctx.repo` and `tx.repo` (only the returned type is renamed), `RepoError`,
   `PatchError::Repo`, `RepoEntity`, `HasManyHandle`, `HasOneHandle`, `BelongsToHandle`,
   `ManyToManyHandle`, `HasManyOf`, `HasOneOf`, `BelongsToOf`, `ManyToManyOf`, `Key<D>` and
-  `Registry::add`. The permission strings (`entity.<name>.<action>`), the schema and the JSON are
-  the same, and so is the behavior.
+  `Registry::add`. The rename preserves permission strings (`entity.<name>.<action>`).
 - **Breaking**. `Registry::new(entity_labels, labels)` no longer takes table rules. A Repo
   manages only the columns its Dome's `initialize` names: without settings a table has no managed
   column and deletes physically, even with columns such as `is_active` or `modified`. Among
@@ -289,6 +289,21 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   virtual display field is computed there. `layer::NamedColumns` has the required method
   `can_read_named`, which also answers for virtual fields. `ColumnAccess::hide`, `can_read` and
   `DomeConfig::display_field` are generic over `ReadField`; calls with a column compile unchanged.
+- **Breaking**. The types in `cakedome::schema` no longer implement `Serialize`. Applications
+  build their own JSON from the typed schema and supply any `save` or `reorderable` settings.
+  - `FieldSchema::kind` is a `FieldSchemaKind`: `Column(FieldKind)` or `Virtual(VirtualKind)`.
+    `max_length`, `precision` and `scale` are removed; read the length and the digits from the
+    kind.
+  - `EntityInfo::key` is a `KeyKind`, and `FieldRef::entity` is `target`.
+  - `EntityRef` and `ThroughRef` are removed. Each `RelationSchema` variant has `target`, a
+    many-to-many also `through`, and a belongsTo `foreign_key` in place of `field`.
+  - `Schema`, `EntityInfo`, `FieldSchema`, `FieldRef`, `NestedSchema`, `NestedEntityInfo` and
+    `Permissions` are `#[non_exhaustive]`. Applications cannot construct them with struct
+    literals. Their fields remain public, so an application can still set `field.reference = None`.
+  - `FieldSchemaKind`, `VirtualKind` and `RelationSchema` are `#[non_exhaustive]`. Handle
+    unknown variants when matching them. Applications can construct the existing variants of
+    `FieldSchemaKind` and `VirtualKind`. Each `RelationSchema` variant is itself
+    `#[non_exhaustive]`, so applications cannot construct it and must use `..` in its pattern.
 
 ### Removed
 
@@ -505,7 +520,7 @@ Migrating from 0.2.0:
   }
   ```
 
-- Several belongsTo on one foreign key: a schema gives the column a `ref` only for the one
+- Several belongsTo on one foreign key: a schema gives the column a `reference` only for the one
   `Dome::schema_refs` chooses. A save checks the key once without a `finder`; move a rule that
   every save must follow into `Dome::validate`.
 - `PatchError::Conflict { current }`: match `PatchError::Conflict` and read the row with
@@ -513,6 +528,24 @@ Migrating from 0.2.0:
 - The errors of `attach`, `detach` and `sync` keyed `tags.1` or `tags.1._joinData.note`: read
   `RepoError::IndexedValidation` and build those names from `index` and `field`. The errors of a
   hasOne row keyed `billing.billing_name` are now keyed `billing_name`.
+- Build the JSON for your application from the typed schema. The guide includes a
+  [field example](docs/guide.md#schema). The table maps the 0.2.0 keys to their sources.
+
+  | 0.2.0 | Now |
+  |---|---|
+  | `type` of a field | `FieldSchema::kind` (`FieldKind::as_str` or `VirtualKind::as_str` for the name) |
+  | `maxLength` | `FieldKind::String { max_length }` |
+  | `precision`, `scale` | `FieldKind::Decimal { precision, scale }`, `VirtualKind::Decimal { precision, scale }` |
+  | `readOnly` | `read_only` |
+  | `displayField` | `display_field` |
+  | `key` | `EntityInfo::key`, a `KeyKind` (`KeyKind::as_str` for the name) |
+  | `ref.entity`, `ref.relation` of a field | `reference.target`, `reference.relation` |
+  | `kind` of a relation | the `RelationSchema` variant |
+  | `field` (belongsTo), `foreignKey` | `foreign_key` |
+  | `ref.entity`, `ref.through` of a relation | `target`, `through` |
+  | `orderBy` | `order_by` |
+  | `joinSchema` | `join_schema` |
+  | `save`, `reorderable` | The application's save and ordering rules. `order_by` gives only the first column name. |
 
 ## [0.2.0] - 2026-12-13
 

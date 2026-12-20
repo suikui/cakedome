@@ -1,4 +1,4 @@
-//! `SchemaRefs`, the belongsTo a Dome chooses for the `ref` of its schema foreign keys.
+//! `SchemaRefs`, the belongsTo a Dome chooses for the `reference` of its schema foreign keys.
 
 use std::any::Any;
 use std::collections::HashMap;

@@ -17,9 +17,10 @@ use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::PatchError;
 use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
+use cakedome::schema::{FieldSchema, FieldSchemaKind};
 use sea_orm::entity::prelude::*;
 use sea_orm::{Condition, IntoActiveModel, Set};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use entities::{customer_notes, customers, master_tags, order_items, orders, setting_order_tags};
 
@@ -174,6 +175,15 @@ impl ChangeObserver for AuditLog {
 
 struct RequestInfo {
     locale: String,
+}
+
+fn field_summary(field: &FieldSchema) -> Result<Value, &'static str> {
+    let kind = match &field.kind {
+        FieldSchemaKind::Column(kind) => kind.as_str(),
+        FieldSchemaKind::Virtual(kind) => kind.as_str(),
+        _ => return Err("unsupported field kind"),
+    };
+    Ok(json!({"name": field.name, "type": kind, "readOnly": field.read_only}))
 }
 
 fn build_registry() -> Arc<Registry> {
@@ -350,4 +360,28 @@ async fn guide_examples_run() {
         .unwrap();
     orders.purge(draft.id).await.unwrap();
     assert!(ctx.authz().is_marked());
+}
+
+#[tokio::test]
+async fn guide_schema_example_runs() {
+    let db = support::db().await;
+    let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
+    let ctx = Context::new(identity, db.clone(), AuthzMark::default(), build_registry());
+    let schema = ctx.repo::<OrdersDome>().schema().build().await.unwrap();
+    let summary: Vec<Value> = schema
+        .fields
+        .iter()
+        .map(field_summary)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        summary,
+        vec![
+            json!({"name": "id", "type": "big_integer", "readOnly": true}),
+            json!({"name": "customer_id", "type": "big_integer", "readOnly": false}),
+            json!({"name": "title", "type": "string", "readOnly": false}),
+            json!({"name": "created", "type": "datetime", "readOnly": true}),
+            json!({"name": "modified", "type": "datetime", "readOnly": true}),
+        ]
+    );
 }

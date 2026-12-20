@@ -2,7 +2,7 @@
 
 use super::field::{field_schemas, mark_references, virtual_field_schemas};
 use super::permission::permissions_of;
-use super::{EntityRef, NestedEntityInfo, NestedSchema, RelationSchema, ThroughRef};
+use super::{NestedEntityInfo, NestedSchema, RelationSchema};
 use crate::association::{Association, AssociationType};
 use crate::context::Context;
 use crate::dome::Dome;
@@ -38,10 +38,8 @@ pub(super) async fn relation_schema<D: Dome>(
             Ok(Some(RelationSchema::BelongsTo {
                 name,
                 label: relation.label().map(str::to_string).unwrap_or(label),
-                field: info.foreign_key.to_string(),
-                reference: EntityRef {
-                    entity: target.to_string(),
-                },
+                foreign_key: info.foreign_key.to_string(),
+                target: target.to_string(),
             }))
         }
         kind @ (AssociationType::OneToMany | AssociationType::OneToOne) => {
@@ -58,9 +56,7 @@ pub(super) async fn relation_schema<D: Dome>(
                 .map(str::to_string)
                 .unwrap_or_else(|| schema.entity.label.clone());
             let foreign_key = info.foreign_key.to_string();
-            let reference = EntityRef {
-                entity: target.to_string(),
-            };
+            let target = target.to_string();
             Ok(Some(if kind == AssociationType::OneToMany {
                 let first = relation.read_order(ctx).await?.into_iter().next();
                 let order_by = first.map_or(order_by, |(column, _)| column.to_string());
@@ -68,7 +64,7 @@ pub(super) async fn relation_schema<D: Dome>(
                     name,
                     label,
                     foreign_key,
-                    reference,
+                    target,
                     order_by,
                     schema,
                 }
@@ -77,7 +73,7 @@ pub(super) async fn relation_schema<D: Dome>(
                     name,
                     label,
                     foreign_key,
-                    reference,
+                    target,
                     schema,
                 }
             }))
@@ -106,10 +102,8 @@ pub(super) async fn relation_schema<D: Dome>(
                     .label()
                     .map(str::to_string)
                     .unwrap_or_else(|| target_meta.label.clone()),
-                reference: ThroughRef {
-                    entity: target.to_string(),
-                    through: through.to_string(),
-                },
+                target: target.to_string(),
+                through: through.to_string(),
                 join_schema,
             }))
         }

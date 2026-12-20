@@ -127,7 +127,8 @@ pub enum FieldKind {
 }
 
 impl FieldKind {
-    /// Returns the name used as `type` in the schema.
+    /// Returns a lowercase name of the kind, used in cakedome's messages. An application may use it
+    /// in its own JSON.
     pub fn as_str(&self) -> &'static str {
         match self {
             FieldKind::String { .. } => "string",
@@ -184,6 +185,7 @@ pub struct VirtualFieldMeta {
 
 /// The type of a virtual field, decided by its Rust value type.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VirtualKind {
     String,
     /// `i32`.
@@ -204,7 +206,8 @@ pub enum VirtualKind {
 }
 
 impl VirtualKind {
-    /// Returns the name used as `type` in the schema, the same as `FieldKind::as_str`.
+    /// Returns a lowercase name of the kind (one of the names of `FieldKind::as_str`), used in
+    /// cakedome's messages. An application may use it in its own JSON.
     pub fn as_str(&self) -> &'static str {
         match self {
             VirtualKind::String => "string",
