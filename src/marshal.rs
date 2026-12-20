@@ -63,6 +63,11 @@ impl FieldErrors {
                 message: message.to_string(),
             });
     }
+
+    // Adds the error `code` with the default message of the code.
+    pub(crate) fn add_code(&mut self, messages: &Messages, field: &str, code: &'static str) {
+        self.add(field, code, &messages.text(code, &[]));
+    }
 }
 
 impl FieldErrors {
@@ -220,14 +225,14 @@ pub fn try_from_json<E: EntityTrait>(
 
     for (key, value) in input {
         let Some(f) = fields.iter().find(|f| f.name == key && !f.hidden) else {
-            errors.add(key, "unknown", &messages.text("unknown", &[]));
+            errors.add_code(messages, key, "unknown");
             continue;
         };
         // A primary key is writable only as a string on add; other types come from new_key or the
         // DB.
         let writable_key = mode == WriteMode::Add && matches!(f.kind, FieldKind::String { .. });
         if (f.primary_key && !writable_key) || f.managed || !writable(f) {
-            errors.add(key, "read_only", &messages.text("read_only", &[]));
+            errors.add_code(messages, key, "read_only");
             continue;
         }
         apply::<E>(&mut am, &mut errors, f, value, messages)?;
@@ -243,9 +248,7 @@ pub fn try_from_json<E: EntityTrait>(
             }
             match &f.default {
                 Some(default) => apply::<E>(&mut am, &mut errors, f, default, messages)?,
-                None if !f.nullable => {
-                    errors.add(f.name, "required", &messages.text("required", &[]))
-                }
+                None if !f.nullable => errors.add_code(messages, f.name, "required"),
                 None => {}
             }
         }

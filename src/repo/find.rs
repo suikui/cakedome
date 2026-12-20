@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use sea_orm::sea_query::{IntoCondition, LockType, SelectStatement};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, Order, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Select,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, Order, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select,
 };
 
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition};
-use super::{ColumnOf, FindOptions, RepoEntity, RepoError};
+use super::{FindOptions, RepoEntity, RepoError};
+use crate::association::util::ColumnOf;
 use crate::association::{
     Arity, Association, HasManyOf, HasOf, Loadable, primary_column, registered,
 };
@@ -67,7 +68,7 @@ use crate::policy::Action;
 pub struct Find<'c, D: Dome> {
     pub(super) ctx: &'c Context,
     pub(super) condition: Condition,
-    pub(super) orders: Vec<(ColumnOf<D::Entity>, Order)>,
+    pub(super) orders: Vec<(ColumnOf<D>, Order)>,
     pub(super) limit: Option<u64>,
     pub(super) offset: Option<u64>,
     pub(super) options: FindOptions,
@@ -104,12 +105,24 @@ impl RowLock {
 /// database's own foreign key check takes. PostgreSQL's `FOR KEY SHARE` lets updates of the other
 /// columns go on; MySQL has only `FOR SHARE` (sea-query would write `FOR KEY SHARE` there too,
 /// which MySQL does not parse); SQLite has no row lock.
-pub(crate) fn shared_lock(backend: DbBackend) -> Option<LockType> {
+fn shared_lock(backend: DbBackend) -> Option<LockType> {
     match backend {
         DbBackend::Postgres => Some(LockType::KeyShare),
         DbBackend::MySql => Some(LockType::Share),
         _ => None,
     }
+}
+
+// Reads the rows of `select` with the shared lock of the connection's database.
+pub(crate) async fn all_shared<E: EntityTrait>(
+    ctx: &Context,
+    mut select: Select<E>,
+) -> Result<Vec<E::Model>, RepoError> {
+    let conn = ctx.repo_conn().await?;
+    if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
+        select = select.lock(lock);
+    }
+    Ok(select.all(conn.db()).await?)
 }
 
 #[derive(Clone)]

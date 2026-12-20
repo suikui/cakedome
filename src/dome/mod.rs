@@ -11,13 +11,13 @@ pub use virtual_field::{VirtualField, VirtualFieldConfig, VirtualFn, VirtualFutu
 use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{Condition, EntityName};
+use sea_orm::{Condition, EntityName, EntityTrait};
 
 use crate::context::Context;
 use crate::key::{Key, RowKey};
 use crate::marshal::{FieldErrors, WriteMode};
 use crate::policy::{Action, ColumnAccess, entity_permission};
-use crate::repo::{ActiveModelOf, FindOptions, FindQuery, ModelOf, RepoEntity, RepoError};
+use crate::repo::{FindOptions, FindQuery, RepoEntity, RepoError};
 use crate::schema::SchemaRefs;
 use crate::validate::{ValidationInput, Warning};
 
@@ -273,9 +273,9 @@ pub trait Dome: Send + Sync + 'static {
     async fn before_save(
         &self,
         _ctx: &Context,
-        _am: &mut ActiveModelOf<Self::Entity>,
+        _am: &mut <Self::Entity as EntityTrait>::ActiveModel,
         _mode: WriteMode,
-        _before: Option<&ModelOf<Self::Entity>>,
+        _before: Option<&<Self::Entity as EntityTrait>::Model>,
     ) -> Result<(), RepoError> {
         Ok(())
     }
@@ -297,9 +297,9 @@ pub trait Dome: Send + Sync + 'static {
     async fn after_save(
         &self,
         _ctx: &Context,
-        _model: &ModelOf<Self::Entity>,
+        _model: &<Self::Entity as EntityTrait>::Model,
         _mode: WriteMode,
-        _before: Option<&ModelOf<Self::Entity>>,
+        _before: Option<&<Self::Entity as EntityTrait>::Model>,
     ) -> Result<(), RepoError> {
         Ok(())
     }
@@ -313,7 +313,7 @@ pub trait Dome: Send + Sync + 'static {
     async fn before_delete(
         &self,
         _ctx: &Context,
-        _model: &ModelOf<Self::Entity>,
+        _model: &<Self::Entity as EntityTrait>::Model,
     ) -> Result<(), RepoError> {
         Ok(())
     }
@@ -326,7 +326,7 @@ pub trait Dome: Send + Sync + 'static {
     async fn after_delete(
         &self,
         _ctx: &Context,
-        _model: &ModelOf<Self::Entity>,
+        _model: &<Self::Entity as EntityTrait>::Model,
     ) -> Result<(), RepoError> {
         Ok(())
     }

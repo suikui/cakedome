@@ -32,14 +32,13 @@ pub use many_to_many::ManyToManyHandle;
 
 use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, Select, Value};
 
-use super::guard::{authorize, base_condition, registered};
+use super::guard::{authorize, registered};
 use super::{Repo, RepoEntity, RepoError};
 use crate::association::util::ColumnOf;
 use crate::association::{Association, RelationInfo, resolve};
 use crate::context::{Context, Transaction};
 use crate::dome::Dome;
 use crate::key::{Key, RowId};
-use crate::marshal::FieldErrors;
 use crate::meta::soft_delete_column;
 use crate::policy::Action;
 
@@ -63,13 +62,9 @@ where
     async fn read_parent(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         let ctx = self.context();
         let guard = authorize::<D>(ctx, Action::View).await?;
-        let scope = base_condition(ctx, &guard, Action::View).await?;
-        let found = self
-            .before_find_condition(ctx, &guard.dome, Action::View)
-            .await?;
+        let condition = self.row_condition(&guard, Action::View, true).await?;
         E::find_by_id(id)
-            .filter(scope)
-            .filter(found)
+            .filter(condition)
             .lock_exclusive()
             .one(ctx.repo_conn().await?.db())
             .await?
@@ -110,12 +105,4 @@ fn rows_of_parent<C: Dome>(
         select = select.filter(flag.eq(true));
     }
     Ok(select.lock_exclusive())
-}
-
-fn validation(errors: FieldErrors) -> Result<(), RepoError> {
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(RepoError::Validation(errors))
-    }
 }

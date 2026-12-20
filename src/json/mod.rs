@@ -22,7 +22,7 @@ use crate::marshal::to_json;
 use crate::meta::{self, FieldKind, column_named, default_order};
 use crate::policy::{Action, ColumnAccess, resolve};
 use crate::registry::EntityMeta;
-use crate::repo::{JoinJson, Loaded, RepoEntity, RepoError, typed_decl_of};
+use crate::repo::{JoinJson, Loaded, RepoEntity, RepoError, registered, typed_decl_of};
 
 /// The key of the display field string on target rows of an association. Not usable as a column or
 /// association name.
@@ -111,17 +111,13 @@ where
     }
 
     pub(crate) fn of(ctx: &Context) -> Result<Self, RepoError> {
-        let dome = ctx
-            .registry()
-            .dome::<D>()
-            .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))?;
-        Ok(Self { dome })
+        Ok(Self {
+            dome: registered::<D>(ctx)?,
+        })
     }
 
     pub(crate) fn meta<'a>(&self, ctx: &'a Context) -> Result<&'a EntityMeta, RepoError> {
-        ctx.registry()
-            .meta_of::<E>()
-            .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))
+        ctx.registry().registered_meta::<D>()
     }
 
     /// Resolves column access (`Dome::column_access`) for `models` and reads, per column with
@@ -248,6 +244,22 @@ where
         Ok(values)
     }
 
+    // `data_json` of a row followed by its readable virtual fields.
+    async fn row_json(
+        &self,
+        ctx: &Context,
+        meta: &EntityMeta,
+        model: &E::Model,
+        readability: &Readability<D>,
+    ) -> Result<Map<String, Json>, RepoError> {
+        let mut data = self.data_json(meta, model, readability);
+        put_virtual(
+            &mut data,
+            self.virtual_values(ctx, model, readability).await?,
+        );
+        Ok(data)
+    }
+
     /// Returns the `data` of a row: columns readable at table level, and those with `read_where`
     /// only for matching rows (`readability`). `id` and `modified` are always included. Virtual
     /// fields are not included.
@@ -274,22 +286,33 @@ where
         &self,
         relation: &dyn Association,
         values: &[&'v (dyn Any + Send + Sync)],
-    ) -> Option<Flattened<'v, E::Model>> {
+    ) -> Result<Flattened<'v, E::Model>, RepoError> {
+        let mismatch = || {
+            RepoError::from(DbErr::Custom(format!(
+                "{}: the loaded value of association {} has an unexpected type",
+                <D as Dome>::dome_name(),
+                relation.name()
+            )))
+        };
         let belongs = relation.cardinality() == Cardinality::One;
         let mut flat: Vec<&Loaded<E::Model>> = Vec::new();
         let mut sizes: Vec<usize> = Vec::new();
         for value in values {
             if belongs {
-                let one = value.downcast_ref::<Option<Loaded<E::Model>>>()?;
+                let one = value
+                    .downcast_ref::<Option<Loaded<E::Model>>>()
+                    .ok_or_else(mismatch)?;
                 sizes.push(usize::from(one.is_some()));
                 flat.extend(one.iter());
             } else {
-                let many = value.downcast_ref::<Vec<Loaded<E::Model>>>()?;
+                let many = value
+                    .downcast_ref::<Vec<Loaded<E::Model>>>()
+                    .ok_or_else(mismatch)?;
                 sizes.push(many.len());
                 flat.extend(many.iter());
             }
         }
-        Some((flat, sizes))
+        Ok((flat, sizes))
     }
 
     /// Returns the JSON of target rows (`Loaded`): `data_json`, the readable virtual fields and
@@ -401,10 +424,7 @@ where
         let readability = self.row_readability_of(ctx, meta, ids).await?;
         let mut datas: Vec<Map<String, Json>> = Vec::with_capacity(rows.len());
         for r in rows {
-            let mut data = self.data_json(meta, r.model(), &readability);
-            let values = self.virtual_values(ctx, r.model(), &readability).await?;
-            put_virtual(&mut data, values);
-            datas.push(data);
+            datas.push(self.row_json(ctx, meta, r.model(), &readability).await?);
         }
         let tree = self.tree_of(ctx, meta, &refs)?;
         if !tree.nodes.is_empty() {
@@ -450,16 +470,9 @@ where
         children: &ContainTree,
         values: &[&(dyn Any + Send + Sync)],
     ) -> Result<Vec<Json>, RepoError> {
-        let mismatch = || {
-            RepoError::from(DbErr::Custom(format!(
-                "{}: the loaded value of association {} has an unexpected type",
-                <D as Dome>::dome_name(),
-                relation.name()
-            )))
-        };
         let belongs = relation.cardinality() == Cardinality::One;
         let drop_column = relation.child_foreign_key();
-        let (flat, sizes) = self.flatten(relation, values).ok_or_else(mismatch)?;
+        let (flat, sizes) = self.flatten(relation, values)?;
         let meta = self.meta(ctx)?;
         let mut datas = self
             .loaded_rows(ctx, meta, &flat, drop_column, children)
@@ -490,13 +503,7 @@ where
         relation: &dyn Association,
         values: &[&(dyn Any + Send + Sync)],
     ) -> Result<ContainTree, RepoError> {
-        let (flat, _) = self.flatten(relation, values).ok_or_else(|| {
-            RepoError::from(DbErr::Custom(format!(
-                "{}: the loaded value of association {} has an unexpected type",
-                <D as Dome>::dome_name(),
-                relation.name()
-            )))
-        })?;
+        let (flat, _) = self.flatten(relation, values)?;
         self.tree_of(ctx, self.meta(ctx)?, &flat)
     }
 }
@@ -526,10 +533,9 @@ where
         let readability = self.row_readability_of(ctx, meta, ids).await?;
         let mut jsons = Vec::with_capacity(rows.len());
         for m in rows {
-            let mut data = self.data_json(meta, m, &readability);
-            let values = self.virtual_values(ctx, m, &readability).await?;
-            put_virtual(&mut data, values);
-            jsons.push(Json::Object(data));
+            jsons.push(Json::Object(
+                self.row_json(ctx, meta, m, &readability).await?,
+            ));
         }
         Ok(jsons)
     }

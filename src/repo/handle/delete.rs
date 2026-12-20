@@ -15,7 +15,7 @@ use crate::key::{Key, RowId, RowKey};
 use crate::meta::{Lifecycle, column_named, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
-use crate::repo::guard::{authorize, scoped_condition};
+use crate::repo::guard::authorize;
 use crate::repo::{RepoEntity, RepoError};
 
 impl<'c, D, E> Repo<'c, D>
@@ -59,15 +59,11 @@ where
             return Err(RepoError::NotDeletable);
         }
         let guard = authorize::<D>(ctx, Action::Delete).await?;
-        let condition = scoped_condition(ctx, &guard, Action::Delete, !purge).await?;
-        let found = self
-            .before_find_condition(ctx, &guard.dome, Action::Delete)
-            .await?;
+        let condition = self.row_condition(&guard, Action::Delete, !purge).await?;
         // Locked before the rows the associations manage are read, so that an association
         // operation adding a child to this row commits first and its child is seen.
         E::find_by_id(id)
             .filter(condition)
-            .filter(found)
             .lock_exclusive()
             .one(ctx.repo_conn().await?.db())
             .await?

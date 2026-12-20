@@ -2,6 +2,7 @@
 
 use crate::messages::{Messages, params};
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use sea_orm::Value;
 use sea_orm::sea_query::{SelectStatement, ValueType};
@@ -23,6 +24,7 @@ use super::Association;
 
 pub(crate) type ModelOf<D> = <<D as Dome>::Entity as EntityTrait>::Model;
 pub(crate) type ColumnOf<D> = <<D as Dome>::Entity as EntityTrait>::Column;
+pub(crate) type ActiveModelOf<D> = <<D as Dome>::Entity as EntityTrait>::ActiveModel;
 
 /// Returns the primary key column of `D`.
 pub fn primary_column<D: Dome>() -> ColumnOf<D> {
@@ -119,6 +121,20 @@ pub(crate) fn link_order<P: RowKey, T: RowKey>(
     ids
 }
 
+// Maps each key to the first of `rows` that has it.
+pub(crate) fn first_by_key<K: Eq + Hash, M>(
+    rows: Vec<M>,
+    key_of: impl Fn(&M) -> Option<K>,
+) -> HashMap<K, M> {
+    let mut out = HashMap::new();
+    for row in rows {
+        if let Some(key) = key_of(&row) {
+            out.entry(key).or_insert(row);
+        }
+    }
+    out
+}
+
 /// Builds the subquery `SELECT column FROM target WHERE condition` without running it.
 /// The target's `Repo::find()` adds its `row_access` and soft delete (`for_association`).
 pub async fn target_subquery<T: Dome>(
@@ -172,10 +188,7 @@ pub(crate) fn require_parent(
     parent_id
 }
 
-pub(crate) fn strip_same_values<D: Dome>(
-    am: &mut <D::Entity as EntityTrait>::ActiveModel,
-    now: &ModelOf<D>,
-) -> bool {
+pub(crate) fn strip_same_values<D: Dome>(am: &mut ActiveModelOf<D>, now: &ModelOf<D>) -> bool {
     let pk = primary_column::<D>();
     for c in ColumnOf::<D>::iter() {
         if c.as_str() == pk.as_str() {
@@ -189,6 +202,15 @@ pub(crate) fn strip_same_values<D: Dome>(
     }
     ColumnOf::<D>::iter()
         .any(|c| c.as_str() != pk.as_str() && matches!(am.get(c), ActiveValue::Set(_)))
+}
+
+// A row is updated under the key the caller named, so another key in `am` is refused.
+pub(crate) fn check_key<D: Dome>(am: &ActiveModelOf<D>, key: &Value) -> Result<(), RepoError> {
+    let pk = primary_column::<D>();
+    if am.get(pk).into_value().is_some_and(|value| &value != key) {
+        return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
+    }
+    Ok(())
 }
 
 /// Reads a JSON value as the target primary key of the association `relation` of `S`.

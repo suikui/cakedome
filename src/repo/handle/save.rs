@@ -11,16 +11,16 @@ use sea_orm::{
 use super::Repo;
 use super::checks::KeyCheck;
 use crate::association::primary_column;
-use crate::association::util::strip_same_values;
+use crate::association::util::{ActiveModelOf, ColumnOf, ModelOf, strip_same_values};
 use crate::clock;
 use crate::dome::Dome;
 use crate::key::{Key, KeyKind, RowKey};
-use crate::marshal::{FieldErrors, WriteMode};
+use crate::marshal::WriteMode;
 use crate::meta::{Lifecycle, column_named, flag_column, resolve_groups};
 use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
-use crate::repo::guard::{Guard, authorize, base_condition};
+use crate::repo::guard::authorize;
 use crate::repo::{RepoEntity, RepoError};
 
 impl<'c, D, E> Repo<'c, D>
@@ -62,14 +62,6 @@ where
     // The update of an association operation.
     pub(crate) async fn update_child_row(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         self.save_patch_row(am, None, false).await
-    }
-
-    async fn edit_condition(&self, guard: &Guard<D>) -> Result<Condition, RepoError> {
-        let condition = base_condition(self.ctx, guard, Action::Edit).await?;
-        let found = self
-            .before_find_condition(self.ctx, &guard.dome, Action::Edit)
-            .await?;
-        Ok(Condition::all().add(condition).add(found))
     }
 
     // A locking read, so that MySQL sees the latest committed row rather than the transaction's
@@ -173,13 +165,11 @@ where
                 Some(key) => am.try_set(pk, key.into())?,
                 None if <E::PrimaryKey as PrimaryKeyTrait>::auto_increment() => {}
                 None => {
-                    let mut errors = FieldErrors::default();
-                    errors.add(
+                    return Err(RepoError::invalid(
+                        self.ctx.registry().messages(),
                         pk.as_str(),
                         "required",
-                        &self.ctx.registry().messages().text("required", &[]),
-                    );
-                    return Err(RepoError::Validation(errors));
+                    ));
                 }
             }
         }
@@ -212,7 +202,8 @@ where
             self.check_string_keys(&am, KeyCheck::Lookup)?;
         }
         let id = primary_key_value::<D>(&am, pk)?;
-        let mut select = E::find_by_id(id.clone()).filter(self.edit_condition(&guard).await?);
+        let mut select =
+            E::find_by_id(id.clone()).filter(self.row_condition(&guard, Action::Edit, true).await?);
         // Values are compared with this row, so read it under a lock: MySQL then gives the latest
         // committed row rather than the transaction's snapshot.
         if condition.is_some() || skip_unchanged {
@@ -309,11 +300,11 @@ where
 
 /// What `save_inner` leaves for `finish_save`.
 pub(super) struct Saved<D: Dome> {
-    model: <D::Entity as EntityTrait>::Model,
+    model: ModelOf<D>,
     written: bool,
     dome: Arc<D>,
     mode: WriteMode,
-    before: Option<<D::Entity as EntityTrait>::Model>,
+    before: Option<ModelOf<D>>,
 }
 
 /// What `save_inner` resolves before either flow: the registered settings and the columns they
@@ -371,10 +362,7 @@ fn check_hook_changes<E: EntityTrait>(
     }
 }
 
-fn primary_key_value<D: Dome>(
-    am: &<D::Entity as EntityTrait>::ActiveModel,
-    pk: <D::Entity as EntityTrait>::Column,
-) -> Result<Key<D>, RepoError> {
+fn primary_key_value<D: Dome>(am: &ActiveModelOf<D>, pk: ColumnOf<D>) -> Result<Key<D>, RepoError> {
     let value = am
         .get(pk)
         .into_value()

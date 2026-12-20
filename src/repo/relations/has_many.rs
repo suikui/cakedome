@@ -7,7 +7,7 @@ use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, IdenStati
 
 use super::{rows_of_parent, writable};
 use crate::association::util::{
-    ColumnOf, ModelOf, left_the_association, require_parent, row_id_of,
+    ActiveModelOf, ColumnOf, ModelOf, check_key, left_the_association, require_parent, row_id_of,
 };
 use crate::association::{Arity, HasManyOf, HasOf, primary_column, row_key};
 use crate::context::Context;
@@ -87,15 +87,7 @@ where
         &self,
         am: <C::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<C>, RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Children::open(&tx, self.association, &parent)
-                .await?
-                .insert(am)
-                .await
-        }
-        .await;
-        tx.finish(result).await
+        self.run(async |children| children.insert(am).await).await
     }
 
     /// Updates the current child `id` and returns it.
@@ -112,29 +104,14 @@ where
         id: Key<C>,
         changes: <C::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<C>, RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Children::open(&tx, self.association, &parent)
-                .await?
-                .update(id, changes)
-                .await
-        }
-        .await;
-        tx.finish(result).await
+        self.run(async |children| children.update(id, changes).await)
+            .await
     }
 
     /// Deletes the current child `id` like the child Dome's `Repo::delete`, soft or hard as its
     /// lifecycle says. Any other id is `NotFound`.
     pub async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Children::open(&tx, self.association, &parent)
-                .await?
-                .delete(id)
-                .await
-        }
-        .await;
-        tx.finish(result).await
+        self.run(async |children| children.delete(id).await).await
     }
 
     /// Deletes every current child in primary key order, each like `delete`.
@@ -144,15 +121,7 @@ where
     /// child moves a later one away from the parent, it is a `Db` error, and if it deletes one, it
     /// is `NotFound`. Children a hook adds are kept.
     pub async fn delete_all(&self) -> Result<(), RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Children::open(&tx, self.association, &parent)
-                .await?
-                .delete_all()
-                .await
-        }
-        .await;
-        tx.finish(result).await
+        self.run(async |children| children.delete_all().await).await
     }
 
     /// Sets the foreign key of the current child `id` to NULL through the child Dome's
@@ -163,14 +132,17 @@ where
     /// instead. If `before_save` sets the foreign key to another value or leaves it `NotSet`, the
     /// save goes on and its result is the app's responsibility.
     pub async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
+        self.run(async |children| children.release(id).await).await
+    }
+
+    // Runs `op` on the registered declaration in the transaction that locks the parent.
+    async fn run<R>(
+        &self,
+        op: impl AsyncFnOnce(Children<'_, C>) -> Result<R, RepoError>,
+    ) -> Result<R, RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Children::open(&tx, self.association, &parent)
-                .await?
-                .release(id)
-                .await
-        }
-        .await;
+        let result =
+            async { op(Children::open(&tx, self.association, &parent).await?).await }.await;
         tx.finish(result).await
     }
 }
@@ -225,10 +197,7 @@ impl<'a, C: Dome> Children<'a, C> {
         )
     }
 
-    async fn insert(
-        &self,
-        am: <C::Entity as EntityTrait>::ActiveModel,
-    ) -> Result<ModelOf<C>, RepoError> {
+    async fn insert(&self, am: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {
         let mut errors = FieldErrors::default();
         let Some(parent) = self.require_parent(true, &mut errors) else {
             return Err(RepoError::Validation(errors));
@@ -240,17 +209,11 @@ impl<'a, C: Dome> Children<'a, C> {
     async fn update(
         &self,
         id: Key<C>,
-        mut changes: <C::Entity as EntityTrait>::ActiveModel,
+        mut changes: ActiveModelOf<C>,
     ) -> Result<ModelOf<C>, RepoError> {
         self.check_foreign_key(&changes)?;
         let key: Value = id.clone().into();
-        if changes
-            .get(self.pk)
-            .into_value()
-            .is_some_and(|value| value != key)
-        {
-            return Err(RepoError::ManagedColumn(self.pk.as_str().to_string()));
-        }
+        check_key::<C>(&changes, &key)?;
         if self.current_one(&id).await?.is_none() {
             return Err(RepoError::NotFound);
         }
@@ -293,10 +256,7 @@ impl<'a, C: Dome> Children<'a, C> {
         self.nullify(id).await
     }
 
-    pub(super) fn check_foreign_key(
-        &self,
-        am: &<C::Entity as EntityTrait>::ActiveModel,
-    ) -> Result<(), RepoError> {
+    pub(super) fn check_foreign_key(&self, am: &ActiveModelOf<C>) -> Result<(), RepoError> {
         if matches!(am.get(self.fk), ActiveValue::Set(_)) {
             return Err(RepoError::ManagedColumn(self.fk.as_str().to_string()));
         }
@@ -307,7 +267,7 @@ impl<'a, C: Dome> Children<'a, C> {
     pub(super) async fn add(
         &self,
         parent: &RowId,
-        mut am: <C::Entity as EntityTrait>::ActiveModel,
+        mut am: ActiveModelOf<C>,
     ) -> Result<ModelOf<C>, RepoError> {
         am.try_set(self.fk, Value::from(parent))?;
         self.handle().save_row(am, None, true).await
@@ -369,16 +329,14 @@ impl<'a, C: Dome> Children<'a, C> {
 
     pub(super) async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
         if !self.fk.def().is_null() {
-            let mut errors = FieldErrors::default();
-            errors.add(
+            return Err(RepoError::invalid(
+                self.ctx.registry().messages(),
                 self.name,
                 "required",
-                &self.ctx.registry().messages().text("required", &[]),
-            );
-            return Err(RepoError::Validation(errors));
+            ));
         }
         let parent = self.parent.as_ref().ok_or(RepoError::NotFound)?;
-        let mut am = <<C::Entity as EntityTrait>::ActiveModel as ActiveModelTrait>::default();
+        let mut am = <ActiveModelOf<C> as ActiveModelTrait>::default();
         am.try_set(self.pk, id.into())?;
         am.try_set(self.fk, Value::from(parent).as_null())?;
         self.handle().save_row(am, None, false).await?;

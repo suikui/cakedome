@@ -226,10 +226,7 @@ impl<'c, D: Dome> SchemaBuilder<'c, D> {
         ctx.repo::<D>().check(action).await?;
         let relations = match self.contains {
             None => {
-                let meta = ctx
-                    .registry()
-                    .meta_of::<D::Entity>()
-                    .ok_or_else(not_registered::<D>)?;
+                let meta = ctx.registry().registered_meta::<D>()?;
                 default_contain_tree(ctx, meta).await?.top_relations()
             }
             Some(contains) => {
@@ -258,10 +255,6 @@ fn primary_key_name(meta: &EntityMeta) -> &'static str {
         .map_or("", |f| f.name)
 }
 
-fn not_registered<D: Dome>() -> RepoError {
-    RepoError::NotRegistered(<D as Dome>::dome_name().to_string())
-}
-
 /// Builds the schema of `D` with `relations` as its associations; no action is checked here.
 ///
 /// Field access and `permissions` follow `Dome::can` and `Dome::column_access`; the readable virtual
@@ -273,10 +266,7 @@ pub(crate) async fn build_schema<D: Dome>(
     adding: bool,
     relations: &[Arc<dyn Association>],
 ) -> Result<Schema, RepoError> {
-    let meta = ctx
-        .registry()
-        .meta_of::<D::Entity>()
-        .ok_or_else(not_registered::<D>)?;
+    let meta = ctx.registry().registered_meta::<D>()?;
     let ops = ops_of::<D>();
     let access = ctx.repo::<D>().column_access().await?;
     let mut fields = field_schemas_for(

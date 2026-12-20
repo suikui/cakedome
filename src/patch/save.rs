@@ -102,7 +102,7 @@ where
                 } else {
                     "unknown"
                 };
-                refused.add(v.name, code, &messages.text(code, &[]));
+                refused.add_code(messages, v.name, code);
             }
         }
         let mut input_fields = meta.fields.clone();

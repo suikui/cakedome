@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use super::load::narrowed;
 use super::typed::{order_names, require_single_key};
 use super::util::{can_view, target_subquery};
 use super::{
@@ -157,11 +158,7 @@ async fn matching<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey>(
     ctx: &Context,
     target: Condition,
 ) -> Result<Condition, RepoError> {
-    let (filter, _) = association.association_query(ctx).await?;
-    let mut condition = Condition::all().add(target);
-    if let Some(filter) = filter {
-        condition = condition.add(filter);
-    }
+    let condition = narrowed::<T>(target, association.association_query(ctx).await?);
     let binding = association.target_binding_column().as_str();
     let target = target_subquery::<T>(ctx, binding, condition).await?;
     let to_target = Condition::all()

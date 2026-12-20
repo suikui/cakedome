@@ -56,10 +56,7 @@ pub(crate) struct Marshaller<D: Dome> {
 
 impl<D: Dome> Marshaller<D> {
     pub(crate) fn meta<'a>(&self, ctx: &'a Context) -> Result<&'a EntityMeta, PatchError> {
-        Ok(ctx
-            .registry()
-            .meta_of::<D::Entity>()
-            .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?)
+        Ok(ctx.registry().registered_meta::<D>()?)
     }
 }
 

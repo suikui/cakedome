@@ -48,7 +48,7 @@ where
             };
             if needed && let Some(Value::String(Some(key))) = value.into_value() {
                 if key.is_empty() {
-                    errors.add(name, "required", &registry.messages().text("required", &[]));
+                    errors.add_code(registry.messages(), name, "required");
                 } else if let Some((code, message, params)) =
                     too_long(&key, max_length, registry.messages())
                 {
@@ -64,7 +64,7 @@ where
         am: &E::ActiveModel,
         check: KeyCheck,
     ) -> Result<(), RepoError> {
-        validation_result(self.string_key_errors(am, check))
+        self.string_key_errors(am, check).into_result()
     }
 
     // A key supplied by new_key was not part of the validation.
@@ -72,7 +72,7 @@ where
         let mut errors = FieldErrors::default();
         let checks = Self::set_checks(&[vec![primary_column::<D>()]], None, am, None);
         self.run_unique(None, checks, &mut errors).await?;
-        validation_result(errors)
+        errors.into_result()
     }
 
     // Only non-null values, and on update only values changed from the current row, are checked.
@@ -122,11 +122,7 @@ where
             } else {
                 let Some(decl) = typed_decl_of::<D>(relation.as_ref()) else {
                     // Cannot be checked, so report `invalid_ref` as `finish_validate` does.
-                    errors.add(
-                        foreign_key,
-                        "invalid_ref",
-                        &registry.messages().text("invalid_ref", &[]),
-                    );
+                    errors.add_code(registry.messages(), foreign_key, "invalid_ref");
                     continue;
                 };
                 decl.target_id_from_json(&sea_value_to_json_value(&value))
@@ -153,11 +149,7 @@ where
             if !a.check_exists(self.ctx, &id).await?
                 && let Some(column) = a.owner_foreign_key()
             {
-                errors.add(
-                    column,
-                    "invalid_ref",
-                    &self.ctx.registry().messages().text("invalid_ref", &[]),
-                );
+                errors.add_code(self.ctx.registry().messages(), column, "invalid_ref");
             }
         }
         Ok(())
@@ -219,25 +211,33 @@ where
         checks: Vec<(&'static str, Condition)>,
         errors: &mut FieldErrors,
     ) -> Result<(), RepoError> {
-        let pk = primary_column::<D>();
         for (key, condition) in checks {
-            let mut select = E::find().filter(condition);
-            if let Some(before) = before {
-                select = select.filter(pk.ne(before.get(pk)));
-            }
-            if select
-                .one(self.ctx.repo_conn().await?.db())
-                .await?
-                .is_some()
-            {
-                errors.add(
-                    key,
-                    "unique",
-                    &self.ctx.registry().messages().text("unique", &[]),
-                );
+            if self.another_row_exists(before, condition, None).await? {
+                errors.add_code(self.ctx.registry().messages(), key, "unique");
             }
         }
         Ok(())
+    }
+
+    // Whether a row other than `before` meets `condition`. `alive` leaves soft-deleted rows out.
+    async fn another_row_exists(
+        &self,
+        before: Option<&E::Model>,
+        condition: Condition,
+        alive: Option<E::Column>,
+    ) -> Result<bool, RepoError> {
+        let pk = primary_column::<D>();
+        let mut select = E::find().filter(condition);
+        if let Some(before) = before {
+            select = select.filter(pk.ne(before.get(pk)));
+        }
+        if let Some(flag) = alive {
+            select = select.filter(flag.eq(true));
+        }
+        Ok(select
+            .one(self.ctx.repo_conn().await?.db())
+            .await?
+            .is_some())
     }
 
     pub(super) async fn run_rules(
@@ -254,7 +254,7 @@ where
         let checks = Self::set_checks(uniques, before, am, Some(&invalid_keys));
         errors.merge(invalid_keys);
         self.run_unique(before, checks, &mut errors).await?;
-        validation_result(errors)
+        errors.into_result()
     }
 
     // Duplicate Warnings ignore soft-deleted rows.
@@ -270,20 +270,11 @@ where
         let Some(accepted) = &self.accepted_warnings else {
             return Ok(());
         };
-        let pk = primary_column::<D>();
         let mut warnings = Vec::new();
         for (key, condition) in Self::set_checks(warn_duplicates, before, am, None) {
-            let mut select = E::find().filter(condition);
-            if let Some(before) = before {
-                select = select.filter(pk.ne(before.get(pk)));
-            }
-            if let Some(flag) = soft_delete_column {
-                select = select.filter(flag.eq(true));
-            }
-            if select
-                .one(self.ctx.repo_conn().await?.db())
+            if self
+                .another_row_exists(before, condition, soft_delete_column)
                 .await?
-                .is_some()
             {
                 let label = self
                     .ctx
@@ -313,13 +304,5 @@ where
         } else {
             Err(RepoError::Warnings(warnings))
         }
-    }
-}
-
-fn validation_result(errors: FieldErrors) -> Result<(), RepoError> {
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(RepoError::Validation(errors))
     }
 }

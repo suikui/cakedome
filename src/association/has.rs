@@ -3,8 +3,9 @@
 use std::any::Any;
 use std::collections::HashMap;
 
+use super::load::narrowed;
 use super::typed::{order_names, require_single_key};
-use super::util::{can_view, target_subquery};
+use super::util::{can_view, first_by_key, target_subquery};
 use super::{Association, AssociationType, Cardinality, HasOf, RelationInfo, RelationKind};
 use super::{check_binding_key_type, check_key_type, require_target};
 use crate::context::Context;
@@ -114,13 +115,7 @@ impl Arity for One {
         found: Vec<M>,
         key_of: impl Fn(&M) -> Option<K>,
     ) -> Self::Grouped<K, M> {
-        let mut out: HashMap<K, M> = HashMap::new();
-        for m in found {
-            if let Some(parent) = key_of(&m) {
-                out.entry(parent).or_insert(m);
-            }
-        }
-        out
+        first_by_key(found, key_of)
     }
 
     fn rows_of<K: RowKey, M: Clone + Send>(grouped: &Self::Grouped<K, M>, key: &K) -> Vec<M> {
@@ -256,11 +251,7 @@ async fn matching<S: Dome, T: Dome, K: RowKey, C: Arity>(
     ctx: &Context,
     target: Condition,
 ) -> Result<Condition, RepoError> {
-    let (filter, _) = association.association_query(ctx).await?;
-    let mut condition = Condition::all().add(target);
-    if let Some(filter) = filter {
-        condition = condition.add(filter);
-    }
+    let condition = narrowed::<T>(target, association.association_query(ctx).await?);
     let column = association.foreign_key.as_str();
     let sub = target_subquery::<T>(ctx, column, condition).await?;
     Ok(Condition::all().add(association.binding_column().in_subquery(sub)))

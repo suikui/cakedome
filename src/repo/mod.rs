@@ -23,7 +23,7 @@ pub use contain_by_name::typed_contain;
 pub(crate) use contain_by_name::{NameTree, load_related};
 pub(crate) use contain_by_name::{TypedDecl, typed_decl_of};
 pub use find::Find;
-pub(crate) use find::shared_lock;
+pub(crate) use find::all_shared;
 pub use find_with::FindWith;
 pub(crate) use guard::registered;
 pub use handle::Repo;
@@ -36,6 +36,7 @@ use serde::Serialize;
 
 use crate::key::RowKey;
 use crate::marshal::{FieldError, FieldErrors};
+use crate::messages::Messages;
 use crate::validate::Warning;
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +89,26 @@ pub enum RepoError {
     BeforeFindReentered(String),
 }
 
+impl FieldErrors {
+    // `Validation` unless there is no error.
+    pub(crate) fn into_result(self) -> Result<(), RepoError> {
+        if self.is_empty() {
+            Ok(())
+        } else {
+            Err(RepoError::Validation(self))
+        }
+    }
+}
+
+impl RepoError {
+    // A `Validation` of the one error `code` on `field`, with the default message of the code.
+    pub(crate) fn invalid(messages: &Messages, field: &str, code: &'static str) -> Self {
+        let mut errors = FieldErrors::default();
+        errors.add_code(messages, field, code);
+        RepoError::Validation(errors)
+    }
+}
+
 /// An error of one input of `attach`, `detach` or `sync`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IndexedFieldError {
@@ -130,7 +151,3 @@ where
     E::ActiveModel: Send + Sync,
 {
 }
-
-pub(crate) type ModelOf<E> = <E as EntityTrait>::Model;
-pub(crate) type ActiveModelOf<E> = <E as EntityTrait>::ActiveModel;
-pub(crate) type ColumnOf<E> = <E as EntityTrait>::Column;
