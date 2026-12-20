@@ -596,6 +596,17 @@ cannot prevent the panic or detect transactions that SQLx does not track, such a
 A transaction can become unusable, such as after a deadlock on MySQL. Every later Repo operation
 on it and `commit` then return an error. Roll back and start the whole transaction again.
 
+cakedome notices the lost transaction when a save or delete opens its savepoint. On MySQL, a
+deadlock in any other statement (a locking read, a `touch`, a direct query through `ctx.conn()`)
+ends the transaction without that. If the application ignores the error and carries on, the reads
+and `touch` calls before the next save or delete run outside any transaction, and what such a
+`touch` writes stays. Do not ignore an error inside a transaction: roll back and start again.
+
+On MySQL, do not use a transaction again after one of its Repo operations was cancelled partway
+(its future was dropped, as `tokio::time::timeout` and `select!` do). sqlx-mysql (seen with
+0.9.1) can lose track of the connection when a statement is cancelled, and the next operation on
+the transaction may never return. Drop the transaction, which rolls it back, and start again.
+
 On SQLite, a save or delete can fail at once with `database is locked` when another connection
 writes between its read and its write. Try it again.
 
