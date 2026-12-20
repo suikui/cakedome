@@ -6,18 +6,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cakedome::Context;
-use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
+use cakedome::patch::Patching;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use serde_json::json;
 
 use crate::backend::db;
 use crate::common::registry;
 use crate::entities::{customer_notes, customers, master_tags, orders, setting_order_tags};
-use crate::relation_edit::insert_order;
+use crate::relation_edit::{insert_order, raw_order};
 use crate::support::{context, identity, insert_customer, insert_tag, raw_customer};
 
 type Customers = DefaultDome<customers::Entity>;
@@ -461,4 +463,86 @@ async fn a_target_checked_by_an_uncommitted_attach_blocks_its_update_only_on_mys
 
     let on_mysql = db.get_database_backend() == sea_orm::DbBackend::MySql;
     assert_eq!(waits, on_mysql, "the update waits only on MySQL");
+}
+
+struct OwnedOrders;
+
+impl OwnedOrders {
+    const CUSTOMER: BelongsToOf<Self, Customers> =
+        BelongsToOf::new("customer", orders::Column::CustomerId);
+}
+
+impl Dome for OwnedOrders {
+    type Entity = orders::Entity;
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::CUSTOMER)
+    }
+}
+
+fn owned_context(db: &sea_orm::DatabaseConnection) -> Context {
+    let mut r = full_registry();
+    r.add(OwnedOrders);
+    r.verify();
+    context(db, identity(&["entity.orders.*", "entity.customers.*"]), r)
+}
+
+/// Values equal to the current row are left out of an update, so the row they are compared with
+/// must be the latest committed one, not the snapshot MySQL keeps from the first read.
+#[tokio::test]
+async fn select_in_an_older_transaction_writes_over_a_key_committed_after_its_first_read() {
+    let db = db().await;
+    let order = insert_order(&db, "注文").await;
+    let other = insert_customer(&db, "other", true).await;
+    let ctx = owned_context(&db);
+
+    let tx = ctx.begin().await.unwrap();
+    tx.repo::<OwnedOrders>().get(order.id).await.unwrap();
+    owned_context(&db)
+        .repo::<OwnedOrders>()
+        .belongs_to(OwnedOrders::CUSTOMER, order.id)
+        .select(other.id)
+        .await
+        .unwrap();
+
+    let selected = tx
+        .repo::<OwnedOrders>()
+        .belongs_to(OwnedOrders::CUSTOMER, order.id)
+        .select(order.customer_id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(selected.customer_id, order.customer_id);
+    assert_eq!(
+        raw_order(&db, order.id).await.customer_id,
+        order.customer_id
+    );
+}
+
+#[tokio::test]
+async fn save_patch_in_an_older_transaction_writes_over_a_value_committed_after_its_first_read() {
+    let db = db().await;
+    let row = insert_customer(&db, "first", true).await;
+    let ctx = context(&db, identity(ALL), full_registry());
+
+    let tx = ctx.begin().await.unwrap();
+    tx.repo::<Customers>().get(row.id).await.unwrap();
+    context(&db, identity(ALL), full_registry())
+        .repo::<Customers>()
+        .save(rename(row.id, "between"))
+        .await
+        .unwrap();
+
+    let repo = tx.repo::<Customers>();
+    let patch = repo
+        .patch(Some(row.id), &json!({"data": {"name": "first"}}))
+        .await
+        .unwrap();
+    let saved = repo.save_patch(patch).await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(saved.name, "first");
+    let name = raw_customer(&db, row.id).await.map(|c| c.name);
+    assert_eq!(name.as_deref(), Some("first"));
 }

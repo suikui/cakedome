@@ -71,6 +71,13 @@ enum Conn {
     },
 }
 
+fn lost_error() -> DbErr {
+    DbErr::Custom(
+        "the transaction was lost, so its changes cannot be committed; roll it back and start over"
+            .to_string(),
+    )
+}
+
 /// Keeps the transaction lock until the Repo finishes using the executor.
 pub(crate) struct RepoConnection<'a> {
     db: DatabaseExecutor<'a>,
@@ -207,11 +214,7 @@ impl Context {
 
     fn check_not_lost(&self) -> Result<(), DbErr> {
         match &self.conn {
-            Conn::Tx { lost, .. } if lost.load(Ordering::SeqCst) => Err(DbErr::Custom(
-                "the transaction was lost, so its changes cannot be committed; roll it back and \
-                 start over"
-                    .to_string(),
-            )),
+            Conn::Tx { lost, .. } if lost.load(Ordering::SeqCst) => Err(lost_error()),
             _ => Ok(()),
         }
     }

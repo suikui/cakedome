@@ -28,13 +28,15 @@ where
     D: Dome<Entity = E>,
     E: RepoEntity,
 {
+    // An update leaves out values equal to the current row after the column permissions are
+    // checked.
     pub(crate) async fn save_patch_row(
         &self,
         am: E::ActiveModel,
         condition: Option<Condition>,
         adding: bool,
     ) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, condition, adding, true, false).await?;
+        let saved = self.save_inner(am, condition, adding, true).await?;
         self.finish_save(saved).await
     }
 
@@ -53,16 +55,13 @@ where
         condition: Option<Condition>,
         adding: bool,
     ) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, condition, adding, false, false).await?;
+        let saved = self.save_inner(am, condition, adding, false).await?;
         self.finish_save(saved).await
     }
 
-    // The update of an association operation: values equal to the current row are left out after
-    // the column permissions are checked. The row is read under a lock, so that MySQL compares
-    // with the row the operation locked rather than an older snapshot.
+    // The update of an association operation.
     pub(crate) async fn update_child_row(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, None, false, true, true).await?;
-        self.finish_save(saved).await
+        self.save_patch_row(am, None, false).await
     }
 
     async fn edit_condition(&self, guard: &Guard<D>) -> Result<Condition, RepoError> {
@@ -94,14 +93,12 @@ where
         condition: Option<Condition>,
         adding: bool,
         skip_unchanged: bool,
-        lock: bool,
     ) -> Result<Saved<D>, RepoError> {
         let setup = self.save_setup(&am, adding)?;
         if adding {
             self.add_row(am, &setup).await
         } else {
-            self.update_row(am, &setup, condition, skip_unchanged, lock)
-                .await
+            self.update_row(am, &setup, condition, skip_unchanged).await
         }
     }
 
@@ -208,7 +205,6 @@ where
         setup: &SaveSetup<E>,
         condition: Option<Condition>,
         skip_unchanged: bool,
-        lock: bool,
     ) -> Result<Saved<D>, RepoError> {
         let pk = setup.pk;
         let guard = authorize::<D>(self.ctx, Action::Edit).await?;
@@ -217,7 +213,9 @@ where
         }
         let id = primary_key_value::<D>(&am, pk)?;
         let mut select = E::find_by_id(id.clone()).filter(self.edit_condition(&guard).await?);
-        if condition.is_some() || lock {
+        // Values are compared with this row, so read it under a lock: MySQL then gives the latest
+        // committed row rather than the transaction's snapshot.
+        if condition.is_some() || skip_unchanged {
             select = select.lock_exclusive();
         }
         let before = select
