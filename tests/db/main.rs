@@ -53,6 +53,7 @@ mod save_if;
 mod save_order;
 mod schema;
 mod schema_view;
+mod send;
 mod sqlite_only;
 mod string_keys;
 mod system;
