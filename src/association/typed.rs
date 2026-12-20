@@ -7,9 +7,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 
-use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, IdenStatic, Iterable, Order, PrimaryKeyToColumn,
-};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Iterable, Order};
 
 use super::load::{LoadQuery, QueryParts, query_of, read_query_of};
 use super::util::{ColumnOf, primary_column};
@@ -124,7 +122,9 @@ impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
     }
 
     /// Sets a `finder`, an async function that adds conditions and order to the target `LoadQuery`.
-    /// The condition also applies when selecting a target. Order applies only when loading.
+    /// The condition also applies to `Repo::belongs_to(..).select` with this association, but not
+    /// to the reference check of a save; check a rule every save must follow in `Dome::validate`.
+    /// Order applies only when loading.
     pub const fn finder(mut self, f: Finder<T>) -> Self {
         self.finder = Some(f);
         self
@@ -483,7 +483,7 @@ where
 {
     fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
         let table = <S as Dome>::dome_name();
-        require_id_key::<T>(table, self.name, "target");
+        require_single_key::<T>(table, self.name, "target");
         config.add_association(self)
     }
 }
@@ -495,7 +495,7 @@ where
 {
     fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
         let table = <S as Dome>::dome_name();
-        require_id_key::<S>(table, self.name, "parent");
+        require_single_key::<S>(table, self.name, "parent");
         config.add_association(self)
     }
 }
@@ -507,8 +507,8 @@ where
 {
     fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
         let table = <S as Dome>::dome_name();
-        require_id_key::<S>(table, self.name, "parent");
-        require_id_key::<T>(table, self.name, "target");
+        require_single_key::<S>(table, self.name, "parent");
+        require_single_key::<T>(table, self.name, "target");
         config.add_association(self)
     }
 }
@@ -526,14 +526,10 @@ pub(super) fn order_names<C: ColumnTrait>(orders: Vec<(C, Order)>) -> Vec<(&'sta
         .collect()
 }
 
-pub(super) fn require_id_key<D: Dome>(table: &str, name: &str, what: &str) {
+pub(super) fn require_single_key<D: Dome>(table: &str, name: &str, what: &str) {
     let mut keys = <<D::Entity as EntityTrait>::PrimaryKey as Iterable>::iter();
-    let is_id = match (keys.next(), keys.next()) {
-        (Some(key), None) => key.into_column().as_str() == "id",
-        _ => false,
-    };
-    if !is_id {
-        panic!("{table}: the {what} of association {name} must have a single id column");
+    if !matches!((keys.next(), keys.next()), (Some(_), None)) {
+        panic!("{table}: the {what} of association {name} must have a single primary key column");
     }
 }
 

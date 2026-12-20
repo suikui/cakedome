@@ -319,25 +319,6 @@ async fn run<D: Dome>(
     repo.save_patch(patch).await
 }
 
-fn invalid<T>(res: Result<T, PatchError>) -> Vec<(String, &'static str)> {
-    match res {
-        Err(PatchError::Invalid(errors)) => {
-            let mut out: Vec<(String, &'static str)> = errors
-                .0
-                .iter()
-                .flat_map(|(k, v)| v.iter().map(move |e| (k.clone(), e.code)))
-                .collect();
-            out.sort();
-            out
-        }
-        other => panic!("expected Invalid: {:?}", other.err()),
-    }
-}
-
-fn pairs(list: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
-    list.iter().map(|(k, c)| (k.to_string(), *c)).collect()
-}
-
 async fn order_ids(ctx: &Context, condition: Condition) -> Vec<i64> {
     ctx.repo::<OrdersDome>()
         .find()
@@ -748,19 +729,15 @@ async fn a_failing_finder_fails_the_read() {
 }
 
 #[tokio::test]
-async fn belongs_to_reference_check_applies_the_finder() {
+async fn a_save_does_not_apply_the_finder_of_a_belongs_to() {
     let db = db().await;
     let o = new_order(&db, "注文").await;
     let ng = insert_customer(&db, "ng", true).await;
-    let ok = insert_customer(&db, "ok", true).await;
     let ctx = ctx(&db);
 
     let res = run::<OrdersDome>(&ctx, Some(o.id), &edit(json!({"customer_id": ng.id}))).await;
-    assert_eq!(invalid(res), pairs(&[("customer_id", "invalid_ref")]));
 
-    // The plain belongsTo on the same column does not reject it, so the other one is the finder's.
-    let res = run::<OrdersDome>(&ctx, Some(o.id), &edit(json!({"customer_id": ok.id}))).await;
-    assert!(res.is_ok(), "{:?}", res.err());
+    assert_eq!(res.map(|order| order.customer_id).ok(), Some(ng.id));
 }
 
 // ---- filter and finder together ----

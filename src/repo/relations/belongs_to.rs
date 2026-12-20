@@ -42,8 +42,9 @@ where
 /// The declaration must match the registered one (`Db` error), and the association must be
 /// `usable` (`Forbidden`). The row is updated like `Repo::update`, in its own transaction (a
 /// savepoint inside one): its `can(Edit)`, `row_access(Edit)` and `before_find` (`NotFound` if
-/// missing), the column permission of the foreign key, validation (the reference check
-/// included), hooks and observers apply. The target row is never changed.
+/// missing), the column permission of the foreign key, validation (the reference check of a save
+/// included, which applies no `finder`), hooks and observers apply. The target row is never
+/// changed.
 pub struct BelongsToHandle<'c, D: Dome, T: Dome, K: RowKey> {
     handle: Repo<'c, D>,
     association: BelongsToOf<D, T, K>,
@@ -62,7 +63,8 @@ where
     /// there.
     ///
     /// A target that is missing, does not match the association's `finder`, or is not
-    /// `selectable` is `invalid_ref` under `name`.
+    /// `selectable` is `invalid_ref` under `name`. Only this association's `finder` applies, not
+    /// that of another association on the same foreign key.
     pub async fn select(&self, target: Key<T>) -> Result<ModelOf<D>, RepoError> {
         let ctx = self.handle.context();
         registered::<D>(ctx)?;

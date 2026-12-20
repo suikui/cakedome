@@ -148,7 +148,7 @@ where
         Ok(model)
     }
 
-    /// Reads one row like `get` and contains the associations of `default_contain`.
+    /// Reads one row like `get` and contains the associations of `Dome::default_contain`.
     pub async fn get_detail(&self, id: Key<D>) -> Result<super::Loaded<E::Model>, RepoError> {
         let column = crate::association::primary_column::<D>();
         self.find()
@@ -221,16 +221,16 @@ where
     /// delete) is written. A `NotSet` `is_active` of an `Activatable` Entity is set to TRUE.
     ///
     /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), `before_save` and the
-    ///   validation. Sets the primary key (`new_key`), `created`, `modified` and, for soft delete,
-    ///   `is_active` before the write.
+    ///   validation. Sets the primary key (`new_key`), `created` and `modified` unless
+    ///   `before_save` wrote them, and, for soft delete, `is_active` before the write.
     /// - Update: `can(Edit)`, then reads the current row under `row_access(Edit)`, soft delete and
     ///   `before_find` (`NotFound` if missing), then `can_write` per `Set` column (primary key
     ///   excluded). Without `Set` columns it returns the current row and calls neither the hooks
     ///   nor the validation; otherwise it runs `before_save` and the validation, then sets
-    ///   `modified`.
+    ///   `modified` unless `before_save` set it. `created` changes only if `before_save` sets it.
     ///
     /// The validation sees the values after `before_save`: `Dome::validate`, belongsTo targets
-    /// (`invalid_ref`), unique groups and string keys. Errors are returned together as
+    /// (`invalid_ref`, without any association `finder`), unique groups and string keys. Errors are returned together as
     /// `Validation` and nothing is written. For a caller-chosen primary key on insert, use
     /// `insert`.
     ///

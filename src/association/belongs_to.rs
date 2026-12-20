@@ -1,11 +1,10 @@
-use super::primary_column;
 use std::any::Any;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
 
 use super::reference::{selectable, selectable_by};
-use super::typed::{order_names, require_id_key};
+use super::typed::{order_names, require_single_key};
 use super::util::{can_view, own_column, target_subquery};
 use super::{
     Association, AssociationType, BelongsToOf, Cardinality, RelationInfo, RelationKind,
@@ -13,7 +12,7 @@ use super::{
 };
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::key::{Key, RowId, RowKey};
+use crate::key::{RowId, RowKey};
 use crate::meta::column_named;
 use crate::policy::resolve;
 use crate::registry::{EntityMeta, Registry};
@@ -96,7 +95,7 @@ where
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
         registry.check_declared_dome::<S>(&owner.name, self.name, "own");
         registry.check_declared_dome::<T>(&owner.name, self.name, "target");
-        require_id_key::<T>(&owner.name, self.name, "target");
+        require_single_key::<T>(&owner.name, self.name, "target");
         let target = require_target(self, owner, registry);
         match self.binding_key {
             Some(binding) => check_binding_key_type(
@@ -128,14 +127,9 @@ where
     }
 
     async fn check_exists(&self, ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
-        // The association `finder` condition applies here too.
-        let (extra, _) = self.association_query(ctx).await?;
-        match (self.binding_key, extra) {
-            (None, None) => selectable::<T>(ctx, id).await,
-            (None, extra) => {
-                selectable_by::<T, Key<T>>(ctx, primary_column::<T>(), id, extra).await
-            }
-            (Some(binding), extra) => selectable_by::<T, K>(ctx, binding, id, extra).await,
+        match self.binding_key {
+            None => selectable::<T>(ctx, id).await,
+            Some(binding) => selectable_by::<T, K>(ctx, binding, id, None).await,
         }
     }
 

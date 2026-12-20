@@ -479,7 +479,7 @@ async fn a_top_level_modified_time_is_refused() {
 }
 
 #[tokio::test]
-async fn save_patch_if_returns_the_current_row_on_a_false_condition() {
+async fn save_patch_if_returns_a_conflict_on_a_false_condition() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let repo = ctx.repo::<Products>();
@@ -488,16 +488,81 @@ async fn save_patch_if_returns_the_current_row_on_a_false_condition() {
         .await
         .unwrap();
 
-    match repo.save_patch_if(p, Version.eq(2)).await {
-        Err(PatchError::Conflict { current }) => {
-            assert_eq!(
-                (current["price"].clone(), current["version"].clone()),
-                (json!(100), json!(3))
-            );
-        }
-        other => panic!("{other:?}"),
-    }
+    let res = repo.save_patch_if(p, Version.eq(2)).await;
+
+    assert!(matches!(res, Err(PatchError::Conflict)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
+    assert!(log.take().is_empty());
+}
+
+async fn insert_product(db: &DatabaseConnection, version: i32, status: &str) -> products::Model {
+    products::ActiveModel {
+        name: Set(format!("品{version}")),
+        price: Set(100),
+        version: Set(version),
+        status: Set(status.to_string()),
+        is_active: Set(true),
+        modified: Set(past()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn save_patch_updates_the_row_the_app_set_in_the_patch() {
+    let db = db().await;
+    let (ctx, log, row) = setup(&db, "draft", ALL).await;
+    let other = insert_product(&db, 5, "draft").await;
+    let repo = ctx.repo::<Products>();
+    let mut p = patch_of(&ctx, Some(row.id), json!({"data": {"price": 200}})).await;
+    p.am.id = Set(other.id);
+
+    let saved = repo.save_patch(p).await.unwrap();
+
+    assert_eq!((saved.id, saved.price), (other.id, 200));
+    assert_eq!(stored(&db, row.id).await, row);
+    assert_eq!(
+        sorted(log.take()),
+        ["after_save", "before_save", "observer"]
+    );
+}
+
+#[tokio::test]
+async fn save_patch_if_checks_the_condition_on_the_row_the_app_set() {
+    let db = db().await;
+    let (ctx, log, row) = setup(&db, "draft", ALL).await;
+    let other = insert_product(&db, 5, "draft").await;
+    let repo = ctx.repo::<Products>();
+    let mut p = patch_of(&ctx, Some(row.id), json!({"data": {"price": 200}})).await;
+    p.am.id = Set(other.id);
+
+    let res = repo.save_patch_if(p, Version.eq(3)).await;
+
+    assert!(matches!(res, Err(PatchError::Conflict)), "{res:?}");
+    assert_eq!(stored(&db, row.id).await, row);
+    assert_eq!(stored(&db, other.id).await, other);
+    assert!(log.take().is_empty());
+}
+
+#[tokio::test]
+async fn save_patch_cannot_reach_a_row_outside_the_edit_scope_by_changing_the_patch() {
+    let db = db().await;
+    let (ctx, log, row) = setup(&db, "draft", ALL).await;
+    let archived = insert_product(&db, 5, "archived").await;
+    let repo = ctx.repo::<Products>();
+    let mut p = patch_of(&ctx, Some(row.id), json!({"data": {"price": 200}})).await;
+    p.am.id = Set(archived.id);
+
+    let res = repo.save_patch(p).await;
+
+    assert!(
+        matches!(res, Err(PatchError::Repo(RepoError::NotFound))),
+        "{res:?}"
+    );
+    assert_eq!(stored(&db, row.id).await, row);
+    assert_eq!(stored(&db, archived.id).await, archived);
     assert!(log.take().is_empty());
 }
 

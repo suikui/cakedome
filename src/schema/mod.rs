@@ -13,9 +13,11 @@
 
 mod field;
 mod permission;
+mod refs;
 mod relation;
 
 pub use field::field_schemas;
+pub use refs::SchemaRefs;
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -82,8 +84,8 @@ pub struct FieldSchema {
     /// Decimals only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<u32>,
-    /// The association the field is chosen from: set on the foreign key of a usable belongsTo
-    /// without a `binding_key`.
+    /// The association the field is chosen from: the belongsTo `Dome::schema_refs` chooses for the
+    /// foreign key, or the only one on it, when it is usable and has no `binding_key`.
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub reference: Option<FieldRef>,
 }
@@ -119,8 +121,7 @@ pub enum RelationSchema {
         #[serde(rename = "ref")]
         reference: EntityRef,
     },
-    /// Any number of target rows per parent row; the target schema leaves out the foreign key and
-    /// the order column.
+    /// Any number of target rows per parent row; the target schema leaves out the foreign key.
     HasMany {
         name: String,
         label: String,
@@ -147,8 +148,7 @@ pub enum RelationSchema {
         label: String,
         #[serde(rename = "ref")]
         reference: ThroughRef,
-        /// The join table schema (the shape of `_joinData`), without the two foreign keys and the
-        /// order column.
+        /// The join table schema (the shape of `_joinData`), without the two foreign keys.
         #[serde(rename = "joinSchema")]
         join_schema: NestedSchema,
     },
@@ -209,7 +209,7 @@ impl<'c, D: Dome> Repo<'c, D> {
 impl<'c, D: Dome> SchemaBuilder<'c, D> {
     /// Adds an association to `relations`, in call order; a repeated name is dropped.
     ///
-    /// Without `contain`, the top level of `default_contain` is used, up to the levels the
+    /// Without `contain`, the top level of `Dome::default_contain` is used, up to the levels the
     /// Identity can use. `build` fails with `RepoError::Db` if the association is not the
     /// registered one, and with `Forbidden` if it is not usable.
     pub fn contain<A: Loadable<D> + Association>(mut self, association: A) -> Self {
@@ -273,8 +273,8 @@ fn not_registered<D: Dome>() -> RepoError {
 /// Builds the schema of `D` with `relations` as its associations; no action is checked here.
 ///
 /// Field access and `permissions` follow `Dome::can` and `Dome::column_access`. A foreign key field
-/// gets `ref` when its association is usable, whether contained or not. `adding` makes a string
-/// primary key enterable.
+/// gets `ref` from the belongsTo `Dome::schema_refs` chooses or the only one on it, whether
+/// contained or not. `adding` makes a string primary key enterable.
 pub(crate) async fn build_schema<D: Dome>(
     ctx: &Context,
     adding: bool,
@@ -284,6 +284,7 @@ pub(crate) async fn build_schema<D: Dome>(
         .registry()
         .meta_of::<D::Entity>()
         .ok_or_else(not_registered::<D>)?;
+    let ops = ops_of::<D>();
     let access = ctx.repo::<D>().column_access().await?;
     let mut fields = field_schemas_for(
         adding,
@@ -291,7 +292,7 @@ pub(crate) async fn build_schema<D: Dome>(
         |f| table_readable::<D::Entity>(&access, f),
         |f| table_writable::<D::Entity>(&access, f),
     );
-    mark_references(ctx, meta, &mut fields).await?;
+    mark_references(ctx, meta, &ops.schema_refs(ctx)?, &mut fields).await?;
     // A display field that is not output would reveal a hidden or unreadable column.
     let display_field = if fields.iter().any(|f| f.name == meta.display_field) {
         meta.display_field
@@ -313,6 +314,6 @@ pub(crate) async fn build_schema<D: Dome>(
         },
         fields,
         relations: schemas,
-        permissions: permissions_of(ctx, &*ops_of::<D>(), meta.lifecycle).await?,
+        permissions: permissions_of(ctx, &*ops, meta.lifecycle).await?,
     })
 }

@@ -1,5 +1,6 @@
 //! The checks before a save: `validate`, belongsTo references, uniqueness and duplicate warnings.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sea_orm::sea_query::sea_value_to_json_value;
@@ -95,11 +96,13 @@ where
             &mut errors,
         );
         let mut refs = Vec::new();
+        // A foreign key column is checked once, through the first association registered on it.
+        let mut seen = HashSet::new();
         for relation in registry.relations_of::<E>().unwrap_or_default() {
             let Some(foreign_key) = relation.owner_foreign_key() else {
                 continue;
             };
-            if invalid_keys.0.contains_key(foreign_key) {
+            if !seen.insert(foreign_key) || invalid_keys.0.contains_key(foreign_key) {
                 continue;
             }
             let Some(column) = column_named::<E>(foreign_key) else {

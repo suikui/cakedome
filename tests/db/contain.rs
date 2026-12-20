@@ -145,7 +145,14 @@ impl Dome for CustomersDome {
             .association(Self::ORDERS)
             .association(Self::BILLING)
             .display_field(customers::Column::Name)
-            .default_contain(["orders", "orders.tags"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        if self.0.custom_default {
+            vec!["orders", "custom"]
+        } else {
+            vec!["orders", "orders.tags"]
+        }
     }
 
     async fn column_access(
@@ -250,7 +257,10 @@ impl Dome for OrdersDome {
             .association(Self::ITEMS)
             .association(Self::TAGS)
             .display_field(orders::Column::Title)
-            .default_contain(["customer", "items", "items.tag", "tags"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["customer", "items", "items.tag", "tags"]
     }
 }
 
@@ -280,8 +290,7 @@ fn build_registry(s: Setup) -> Registry {
         c
     };
     if s.custom_default {
-        c.add_association(CustomAssociation)
-            .default_contain(["orders", "custom"]);
+        c.add_association(CustomAssociation);
     }
     r.add(OrdersDome);
     r.verify();

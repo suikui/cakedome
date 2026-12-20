@@ -29,7 +29,7 @@ impl<D: Dome> Guard<D> {
     }
 }
 
-pub(super) fn registered<D: Dome>(ctx: &Context) -> Result<Arc<D>, RepoError> {
+pub(crate) fn registered<D: Dome>(ctx: &Context) -> Result<Arc<D>, RepoError> {
     ctx.registry()
         .dome::<D>()
         .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))

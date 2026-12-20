@@ -62,8 +62,8 @@ cakedome does:
   links fails with `Restricted`; release them first in the same transaction.
 - Turns request data into ActiveModels (type and length checks, unique and reference checks) and
   rows into JSON.
-- Checks the registrations at startup: column and Rust types, association keys, default
-  `contain` paths.
+- Checks the registrations at startup (column and Rust types, association keys), and each
+  default `contain` path when it is used.
 
 You write:
 

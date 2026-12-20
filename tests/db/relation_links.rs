@@ -2,7 +2,6 @@
 
 use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use cakedome::Context;
 use cakedome::association::ManyToManyOf;
@@ -17,11 +16,12 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
     QueryOrder,
 };
-use tokio::time::timeout;
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_tag_links, orders, setting_order_tags};
-use crate::relation_edit::{Changes, codes, insert_order, insert_pair, pairs_of, raw_order};
+use crate::relation_edit::{
+    Changes, codes, indexed, insert_order, insert_pair, pairs_of, raw_order,
+};
 use crate::support::{Log, context, db, identity, insert_customer, insert_tag};
 
 struct Orders;
@@ -54,8 +54,6 @@ impl Dome for Orders {
 /// Side effects of the join row hooks, set by a test.
 #[derive(Clone, Default)]
 struct Hooks {
-    /// After the next delete of a pair, links the order `.0` to the tag `.1`.
-    link_after_delete: Arc<Mutex<Option<(i64, i64)>>>,
     /// After the next delete of a pair, moves the pair `.0` to the order `.1`.
     move_after_delete: Arc<Mutex<Option<(i64, i64)>>>,
 }
@@ -123,16 +121,6 @@ impl Dome for OrderTags {
                         ..Default::default()
                     },
                 )
-                .await?;
-        }
-        let linking = self.hooks.link_after_delete.lock().unwrap().take();
-        if let Some((order, tag)) = linking {
-            ctx.repo::<OrderTags>()
-                .insert(setting_order_tags::ActiveModel {
-                    order_id: Set(order),
-                    tag_id: Set(tag),
-                    ..Default::default()
-                })
                 .await?;
         }
         Ok(())
@@ -277,7 +265,7 @@ async fn detach_rejects_repeated_ids() {
         .detach(vec![t1.id, t1.id])
         .await;
 
-    assert_eq!(codes(res), [("tags.1".to_string(), "duplicate")]);
+    assert_eq!(indexed(res), ("tags", vec![(1, None, "duplicate")]));
     assert_eq!(pairs_of(&db, order.id).await.len(), 1);
 }
 
@@ -362,12 +350,15 @@ async fn sync_checks_new_targets_and_repeated_ids() {
         .await;
 
     assert_eq!(
-        codes(res),
-        [
-            ("tags.1".to_string(), "invalid_ref"),
-            ("tags.3".to_string(), "invalid_ref"),
-            ("tags.4".to_string(), "duplicate"),
-        ]
+        indexed(res),
+        (
+            "tags",
+            vec![
+                (1, None, "invalid_ref"),
+                (3, None, "invalid_ref"),
+                (4, None, "duplicate"),
+            ]
+        )
     );
     assert_eq!(
         pairs_of(&db, order.id).await,
@@ -397,29 +388,6 @@ async fn sync_refuses_while_a_pair_or_its_target_is_hidden() {
         }
         assert_eq!(pairs_of(&db, order.id).await.len(), 1, "{memo}");
     }
-}
-
-#[tokio::test]
-async fn a_hook_that_adds_a_pair_fails_the_sync() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let t1 = insert_tag(&db, "t1", true).await;
-    let t2 = insert_tag(&db, "t2", true).await;
-    insert_pair(&db, order.id, t1.id, "memo").await;
-    let (ctx, logs) = links_context(&db, ALL);
-    *logs.hooks.link_after_delete.lock().unwrap() = Some((order.id, t2.id));
-
-    let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
-    let sync = tags.sync(Vec::new());
-    let res = timeout(Duration::from_secs(5), sync)
-        .await
-        .expect("a hook waited for the sync");
-
-    assert!(is_db_error(&res, "changed while being synced"), "{res:?}");
-    assert_eq!(
-        pairs_of(&db, order.id).await,
-        [(t1.id, 7, Some("memo".into()))]
-    );
 }
 
 // ---- the attributes of a pair ----
@@ -664,7 +632,7 @@ async fn the_system_cannot_attach_a_tag_the_caller_could_not_choose() {
             .belongs_to_many(Orders::TAGS, order.id)
             .attach(vec![off.id])
             .await;
-        assert_eq!(codes(res), [("tags.0".to_string(), "invalid_ref")]);
+        assert_eq!(indexed(res), ("tags", vec![(0, None, "invalid_ref")]));
     }
     assert!(pairs_of(&db, order.id).await.is_empty());
 }
@@ -687,8 +655,8 @@ async fn a_target_binding_key_stores_the_bound_column_in_the_join_row() {
     );
     let missing = by_customer.attach(vec![999_999_999]).await;
     assert_eq!(
-        codes(missing),
-        [("by_customer.0".to_string(), "invalid_ref")]
+        indexed(missing),
+        ("by_customer", vec![(0, None, "invalid_ref")])
     );
 
     by_customer.detach(vec![a.id]).await.unwrap();

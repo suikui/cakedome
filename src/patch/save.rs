@@ -7,7 +7,6 @@ use serde_json::{Map, Value as Json};
 use super::{Marshaller, Patch, PatchError};
 use crate::association::primary_column;
 use crate::context::Context;
-use crate::json::{JsonFor, default_contain_tree};
 use crate::key::Key;
 use crate::marshal::{WriteMode, try_from_json};
 use crate::policy::{self, Action, resolve};
@@ -99,15 +98,23 @@ where
                 f.hidden = true;
             }
         }
-        // On insert, omitted columns get dynamic defaults, even unwritable ones.
+        // Computed only for the columns `try_from_json` fills with a default.
         if id.is_none() {
             for (name, default) in ctx.registry().dynamic_defaults::<E>() {
                 if data.contains_key(name) {
                     continue;
                 }
-                if let Some(f) = input_fields.iter_mut().find(|f| f.name == name) {
-                    f.default = Some(default.value(ctx).await?);
+                let Some(f) = input_fields.iter_mut().find(|f| f.name == name) else {
+                    continue;
+                };
+                if f.hidden
+                    || f.primary_key
+                    || f.managed
+                    || !policy::table_writable::<E>(&access, f)
+                {
+                    continue;
                 }
+                f.default = Some(default.value(ctx).await?);
             }
         }
         let parsed = try_from_json::<E>(
@@ -131,7 +138,6 @@ where
     pub(super) async fn persist(
         &self,
         ctx: &Context,
-        meta: &EntityMeta,
         options: &FindOptions,
         patch: Patch<D>,
         condition: Option<Condition>,
@@ -147,56 +153,8 @@ where
             .await;
         match (tx.finish(written).await, id) {
             (Ok(model), _) => Ok(model),
-            (Err(RepoError::Conflict), Some(id)) if conditional => {
-                Err(self.conflict(ctx, meta, options, id).await)
-            }
+            (Err(RepoError::Conflict), Some(_)) if conditional => Err(PatchError::Conflict),
             (Err(e), _) => Err(e.into()),
-        }
-    }
-
-    async fn conflict(
-        &self,
-        ctx: &Context,
-        meta: &EntityMeta,
-        options: &FindOptions,
-        id: Key<D>,
-    ) -> PatchError {
-        let tree = match default_contain_tree(ctx, meta).await {
-            Ok(tree) => tree,
-            Err(e) => return e.into(),
-        };
-        let current = match ctx
-            .repo::<D>()
-            .with_find_options(options.clone())
-            .get(id)
-            .await
-        {
-            Ok(current) => current,
-            Err(e) => return e.into(),
-        };
-        let json = JsonFor::<D> {
-            dome: self.dome.clone(),
-        };
-        let readability = match json
-            .row_readability(ctx, meta, std::slice::from_ref(&current))
-            .await
-        {
-            Ok(readability) => readability,
-            Err(e) => return e.into(),
-        };
-        let mut data = json.data_json(meta, &current, &readability);
-        if let Err(e) = JsonFor::<D>::attach_typed(
-            ctx,
-            vec![current.clone()],
-            std::slice::from_mut(&mut data),
-            &tree,
-        )
-        .await
-        {
-            return e.into();
-        }
-        PatchError::Conflict {
-            current: Json::Object(data),
         }
     }
 }

@@ -1,0 +1,213 @@
+//! A save checks a belongsTo foreign key once against the target's own visibility, without the
+//! `finder` of any association on the column. `belongs_to(..).select` also applies the `finder` of
+//! the association it was given, and only that one.
+
+use crate::common::Conventions;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use cakedome::Context;
+use cakedome::association::{BelongsToOf, FinderFuture, LoadQuery};
+use cakedome::dome::{Dome, DomeConfig};
+use cakedome::policy::Action;
+use cakedome::repo::RepoError;
+use sea_orm::ActiveValue::Set;
+use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait};
+
+use crate::common::registry;
+use crate::entities::{customers, orders};
+use crate::support::{context, db, identity, insert_customer};
+
+const ALL: &[&str] = &["entity.*"];
+
+/// Counts the calls of `corporate`.
+#[derive(Clone, Default)]
+struct FinderCalls(Arc<AtomicUsize>);
+
+/// Customers named "法人…".
+fn corporate(ctx: &Context, q: LoadQuery<Customers>) -> FinderFuture<'_, Customers> {
+    Box::pin(async move {
+        if let Some(calls) = ctx.extension::<FinderCalls>() {
+            calls.0.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(q.filter(customers::Column::Name.like("法人%")))
+    })
+}
+
+/// Customers; "secret" is outside `row_access(View)`.
+struct Customers;
+
+#[async_trait]
+impl Dome for Customers {
+    type Entity = customers::Entity;
+
+    fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        t.conventions()
+    }
+
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+        Ok(match action {
+            Action::View => Condition::all().add(customers::Column::Name.ne("secret")),
+            _ => Condition::all(),
+        })
+    }
+}
+
+/// Orders with only the corporate customer on `customer_id`.
+struct CorporateOrders;
+
+impl CorporateOrders {
+    const CORPORATE_CUSTOMER: BelongsToOf<Self, Customers> =
+        BelongsToOf::new("corporate_customer", orders::Column::CustomerId).finder(corporate);
+}
+
+impl Dome for CorporateOrders {
+    type Entity = orders::Entity;
+
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        t.conventions().association(Self::CORPORATE_CUSTOMER)
+    }
+}
+
+/// Orders with the corporate customer and the plain customer on `customer_id`.
+struct Orders;
+
+impl Orders {
+    const CORPORATE_CUSTOMER: BelongsToOf<Self, Customers> =
+        BelongsToOf::new("corporate_customer", orders::Column::CustomerId).finder(corporate);
+    const CUSTOMER: BelongsToOf<Self, Customers> =
+        BelongsToOf::new("customer", orders::Column::CustomerId);
+}
+
+impl Dome for Orders {
+    type Entity = orders::Entity;
+
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        t.conventions()
+            .association(Self::CORPORATE_CUSTOMER)
+            .association(Self::CUSTOMER)
+    }
+}
+
+fn counted_context<D: Dome>(db: &DatabaseConnection, dome: D) -> (Context, FinderCalls) {
+    let calls = FinderCalls::default();
+    let mut r = registry();
+    r.add(Customers);
+    r.add(dome);
+    r.verify();
+    let ctx = context(db, identity(ALL), r).with_extension(calls.clone());
+    (ctx, calls)
+}
+
+fn order_for(customer: i64) -> orders::ActiveModel {
+    orders::ActiveModel {
+        customer_id: Set(customer),
+        title: Set("注文".to_string()),
+        ..Default::default()
+    }
+}
+
+fn customer_of(customer: i64) -> orders::ActiveModel {
+    orders::ActiveModel {
+        customer_id: Set(customer),
+        ..Default::default()
+    }
+}
+
+/// The error codes by key of a validation error.
+fn codes<T: std::fmt::Debug>(res: Result<T, RepoError>) -> Vec<(String, &'static str)> {
+    match res {
+        Err(RepoError::Validation(errors)) => errors
+            .0
+            .into_iter()
+            .flat_map(|(key, list)| list.into_iter().map(move |e| (key.clone(), e.code)))
+            .collect(),
+        other => panic!("expected a validation error: {other:?}"),
+    }
+}
+
+async fn customer_ids(db: &DatabaseConnection) -> Vec<i64> {
+    orders::Entity::find()
+        .all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.customer_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_save_with_only_a_finder_association_does_not_apply_the_finder() {
+    let db = db().await;
+    let person = insert_customer(&db, "個人", true).await;
+    let other = insert_customer(&db, "別の個人", true).await;
+    let secret = insert_customer(&db, "secret", true).await;
+    let (ctx, calls) = counted_context(&db, CorporateOrders);
+    let repo = ctx.repo::<CorporateOrders>();
+
+    let order = repo.insert(order_for(person.id)).await.unwrap();
+    repo.update(order.id, customer_of(other.id)).await.unwrap();
+    let hidden = repo.update(order.id, customer_of(secret.id)).await;
+
+    assert_eq!(codes(hidden), [("customer_id".to_string(), "invalid_ref")]);
+    assert_eq!(customer_ids(&db).await, [other.id]);
+    assert_eq!(calls.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_save_with_two_associations_on_the_key_checks_it_once_without_a_finder() {
+    let db = db().await;
+    let person = insert_customer(&db, "個人", true).await;
+    let other = insert_customer(&db, "別の個人", true).await;
+    let secret = insert_customer(&db, "secret", true).await;
+    let (ctx, calls) = counted_context(&db, Orders);
+    let repo = ctx.repo::<Orders>();
+
+    let order = repo.insert(order_for(person.id)).await.unwrap();
+    repo.update(order.id, customer_of(other.id)).await.unwrap();
+    let hidden = repo.update(order.id, customer_of(secret.id)).await;
+    let missing = repo.insert(order_for(secret.id + 100)).await;
+
+    assert_eq!(codes(hidden), [("customer_id".to_string(), "invalid_ref")]);
+    assert_eq!(codes(missing), [("customer_id".to_string(), "invalid_ref")]);
+    assert_eq!(customer_ids(&db).await, [other.id]);
+    assert_eq!(calls.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn select_applies_the_finder_of_the_given_association_only() {
+    let db = db().await;
+    let person = insert_customer(&db, "個人", true).await;
+    let other = insert_customer(&db, "別の個人", true).await;
+    let company = insert_customer(&db, "法人A", true).await;
+    let (ctx, calls) = counted_context(&db, Orders);
+    let repo = ctx.repo::<Orders>();
+    let order = repo.insert(order_for(person.id)).await.unwrap();
+
+    let plain = repo
+        .belongs_to(Orders::CUSTOMER, order.id)
+        .select(other.id)
+        .await
+        .unwrap();
+    assert_eq!(plain.customer_id, other.id);
+    assert_eq!(calls.0.load(Ordering::SeqCst), 0);
+
+    let refused = repo
+        .belongs_to(Orders::CORPORATE_CUSTOMER, order.id)
+        .select(person.id)
+        .await;
+    assert_eq!(
+        codes(refused),
+        [("corporate_customer".to_string(), "invalid_ref")]
+    );
+    assert_eq!(customer_ids(&db).await, [other.id]);
+
+    let chosen = repo
+        .belongs_to(Orders::CORPORATE_CUSTOMER, order.id)
+        .select(company.id)
+        .await
+        .unwrap();
+    assert_eq!(chosen.customer_id, company.id);
+    assert!(calls.0.load(Ordering::SeqCst) > 0);
+}

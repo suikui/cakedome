@@ -156,7 +156,8 @@ pub struct FieldMeta {
     /// Whether NULL is allowed.
     pub nullable: bool,
     pub primary_key: bool,
-    /// Written only by the Repo: the created/modified columns and the soft-delete flag.
+    /// Not written by the caller: the created/modified columns, which `before_save` may set, and
+    /// the soft-delete flag.
     pub managed: bool,
     /// The soft-delete flag: left out of output, schema and initial values, and `read_only` on
     /// input.

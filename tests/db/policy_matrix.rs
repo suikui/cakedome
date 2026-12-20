@@ -78,7 +78,10 @@ impl Dome for OrdersDome {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::TAGS)
-            .default_contain(["items"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["items"]
     }
 
     async fn can(&self, _ctx: &Context, action: Action) -> Result<bool, RepoError> {

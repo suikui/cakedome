@@ -128,11 +128,13 @@ fn fixed_offset_input_datetime_panics_on_registration() {
 }
 
 #[test]
-#[should_panic(expected = "setting_wide_seq: the order column seq must be an integer")]
-fn i64_order_column_panics_on_registration() {
-    registry()
-        .add(DefaultDome::<setting_wide_seq::Entity>::new())
+fn an_i64_order_column_registers() {
+    let mut r = registry();
+    r.add(DefaultDome::<setting_wide_seq::Entity>::new())
         .conventions();
+    r.verify();
+    let meta = r.meta_of::<setting_wide_seq::Entity>().unwrap();
+    assert_eq!(meta.order_column, Some("seq"));
 }
 
 #[test]

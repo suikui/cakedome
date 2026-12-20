@@ -54,12 +54,22 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   Children and join rows are read and written through their own Repo, with the permissions, column
   access, validation, hooks and observers of their Dome. cakedome sets the child's foreign key and
   the join row's two keys from the parent (`ManagedColumn` if the caller sets them); a child of
-  another parent is `NotFound`. `nullify` keeps the child and sets its foreign key to NULL through
-  the child Repo; a foreign key that is not nullable is `required`, and the child is not deleted
-  instead. `delete_all`, `detach_all` and `sync` run only when every row of the parent is visible
-  through the Domes' `row_access` and `before_find` (`Forbidden` otherwise, before anything is
-  changed, without telling which). A row that a hook of an earlier row moved out of the association
-  is a `Db` error. `attach` does not count a pair hidden by the join Dome's `row_access` or
+  another parent is `NotFound`. A `before_save` that changes those keys is not refused: the row is
+  validated and saved with its values, and where it belongs is the application's concern. An
+  `update` or `update_join` checks every column the caller sets against the column access, also
+  one equal to the current row, and then writes only the values that differ. `nullify` keeps the
+  child and sets its foreign key to NULL through the child Repo; a foreign key that is not nullable
+  is `required`, and the child is not deleted instead. `delete_all`, `detach_all` and `sync` run
+  only when every row of the parent is visible through the Domes' `row_access` and `before_find`
+  (`Forbidden` otherwise, before anything is changed, without telling which). They act on the rows
+  of the start: the row each delete locks is compared with the keys it had then, so a row that a
+  hook of an earlier row moved out of the association is a `Db` error and one it deleted is
+  `NotFound`. Rows a hook adds are kept, and the rows are not read again at the end. `attach`,
+  `detach` and `sync` return the errors of their inputs as `RepoError::IndexedValidation`, each with its
+  position in the ids passed and, for a join row, the column. The errors of a hasOne row are keyed
+  by column name, like those of the other single-row operations; an error of the whole
+  association, such as a NULL parent key, stays a `Validation` keyed by the association name.
+  `attach` does not count a pair hidden by the join Dome's `row_access` or
   `before_find`, so it adds a second pair for that target unless a unique index on the parent and
   target columns refuses it. `attach` and `insert` do not fill the defaults of
   `DomeConfig::default`; set a NOT NULL column such as an order column in the Dome's `before_save`.
@@ -71,12 +81,14 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   or observer runs. It is checked even when nothing changes. It only updates: a row without a
   primary key is a `Db` error.
 - `Patching::save_patch_if(patch, condition)`: `save_patch` with the condition of `save_if`. A false
-  condition returns `PatchError::Conflict` with the current row, as `get` would return it.
+  condition returns `PatchError::Conflict`, without reading the row again; read it with `get` or
+  `get_detail` to show it.
 - `Find::lock_exclusive()` reads rows with `SELECT … FOR UPDATE` on PostgreSQL and MySQL, for
   checks that must hold until the transaction (`Context::begin`) ends. SQLite has no row lock.
 - `DomeConfig` checks the type of a managed column when it is set: the flag of `soft_delete` and
-  `activatable` must be Boolean, `created_column` and `modified_column` DateTime, and
-  `order_column` an `Integer`. Registration panics otherwise.
+  `activatable` must be Boolean, and `created_column` and `modified_column` DateTime.
+  Registration panics otherwise. `order_column` may be a column of any type the database sorts,
+  such as a number, a name or a date; rows with the same value follow in primary key order.
 - `RepoError::Restricted(association)`: a row of the association still refers to the row to
   delete.
 - `Dome::can`, `row_access` and `column_access`, with defaults: the permission string
@@ -84,6 +96,21 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   only its entity.
 - `prelude` exports `WriteMode`, which `before_save` takes, and sea-orm's `Condition`, which
   `row_access` returns.
+- `Dome::default_contain(&self, ctx)` returns the association paths of `get_detail`,
+  `find().contain_default()` and a schema without `contain`, chosen per request (for example from
+  a `Context` extension). A path may have any number of levels; each level is checked against the
+  registered associations when it is used (`Db` for an empty or unknown name), and the levels
+  from the first one the caller cannot use are left out.
+- `Dome::schema_refs(&self, ctx)` returns a `SchemaRefs` that chooses the belongsTo each schema
+  foreign key refers to (`ref`): `SchemaRefs::new().reference(Self::CUSTOMER)`. A foreign key
+  that is not chosen gets the `ref` of its belongsTo when exactly one is registered on it, and no
+  `ref` when there are several. A chosen association the caller cannot use gives no `ref`; there
+  is no fallback to another one.
+- `RepoError::IndexedValidation { association, errors }` and `IndexedFieldError { index, field,
+  error }` for the errors of the inputs of `attach`, `detach` and `sync`. The application builds
+  the names of its form fields, such as `tags.1._joinData.note`, from them.
+- Associations join on the primary key of each entity, whatever its column name. The key must
+  still be a single column.
 
 - `Registry::verify_keys`: checks on a connection that every string key column (a string primary
   key, and the string columns of associations) compares and stores values exactly as Rust does,
@@ -141,6 +168,10 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   `save_patch` no longer compares it. A body that still sends it there is a `BadRequest`, so a
   client that relies on the check is not silently left without it; pass the value to
   `save_patch_if`. `save_patch` never returns `Conflict`.
+- **Breaking**. `patch(None, ..)` fills only the omitted columns the caller can write with their
+  defaults. A column the caller cannot write stays `NotSet`: it gets neither its fixed default nor
+  its `default_from` value (the dynamic default is not computed), and it is not `required`.
+  Before, defaults also filled such columns.
 - Changing the primary key in a Dome hook during an update now returns `ManagedColumn` before
   writing to a row that did not pass the edit checks.
 
@@ -192,8 +223,14 @@ are written. See "Migrating from 0.2.0" at the end of this section.
 - **Breaking**. A hasMany, hasOne or many-to-many declaration with a `filter` or a `finder` is
   read-only: every association operation through it returns a `Db` error before writing. Write
   through a declaration without them. `sort` and `label` do not restrict writes.
-- **Breaking**. The relation schemas have no `save`. A hasMany has no `reorderable`, and its child
-  schema leaves out the order column, which the application sets.
+- **Breaking**. The relation schemas have no `save`, and a hasMany has no `reorderable`. The child
+  schema of a hasMany and the join schema of a many-to-many show the order column like any other
+  column, following `column_access`; the foreign keys the association sets are left out.
+- **Breaking**. The belongsTo reference check of a save applies no `finder`: the target must exist
+  and be selectable through the target Dome (`can(View)`, `row_access(View)`, `before_find`, soft
+  delete). A foreign key column with several belongsTo is checked once. `belongs_to(..).select`
+  still applies the `finder` of the association it is given. Check rules that every save must
+  follow in `Dome::validate`.
 - Reads of target rows that decide an association (whether a target exists, is visible or
   matches the association's condition, as in `layer::selectable`, the belongsTo reference check of
   a save and the targets of `select`, `attach` and `sync`) take a shared lock as strong as the
@@ -218,11 +255,11 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   validates (`validate`, references, unique, string keys) the values to write, the ones
   `before_save` set included. Warnings follow, then the write, `after_save` and the observers.
   `before_save` may fill a column the caller may not write; a caller that sends such a column is
-  refused even if the hook would overwrite it. A hook that writes a managed column, changes the
-  primary key of an update, or changes the foreign key of a child or the keys of a join row that
-  an association operation set returns `ManagedColumn` before validation; before, cakedome
-  overwrote the managed columns of an insert and wrote the other values. An update without a column to write, including a
-  `save_patch` whose values all equal the current row, runs no hook, validation or Warning.
+  refused even if the hook would overwrite it. A hook that writes the soft delete flag or changes
+  the primary key of an update returns `ManagedColumn` before validation. A hook may set
+  `created` and `modified`, which are then written as set, and may change the foreign key of a
+  child or the keys of a join row. An update without a column to write, including a `save_patch`
+  whose values all equal the current row, runs no hook, validation or Warning.
 - **Breaking**. `Transaction` no longer runs hooks after the commit. Send notifications from the
   application after the outermost commit.
 ### Removed
@@ -252,6 +289,12 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   and `EntityMeta::spec`, also from `prelude`.
 - `RepoHandle::save_if_unmodified`, `RepoConfig::optimistic_lock` and
   `EntityMeta::optimistic_lock`. Use `save_if` and `save_patch_if`.
+- `RepoConfig::default_contain`, `EntityMeta::default_contain` and `Registry::default_contain_of`,
+  with the check of the paths at registration and their limit of three levels. Use
+  `Dome::default_contain`.
+- `repo::MAX_CONTAIN_DEPTH` and `MAX_CONTAIN_PATHS`. A layer that limits the paths of a request
+  defines its own limits.
+- The `current` row of `PatchError::Conflict`.
 
 Migrating from 0.2.0:
 
@@ -363,6 +406,9 @@ Migrating from 0.2.0:
   ```
 
 - `optimistic_lock(false)`: remove it; `save_patch` no longer checks.
+- A `default` or `default_from` on a column the caller cannot write: `patch(None, ..)` no longer
+  sets it. Set the value in `before_save`, or as a database default when validation does not need
+  it.
 - `impl TablePolicy` and `impl EntityPolicy`: delete the empty ones and move the rest into
   `impl Dome` (add `#[async_trait]` to it). `scope` becomes `row_access` and `columns` becomes
   `column_access`. A `can_add`, `can_edit` or `can_delete` that returned false becomes an
@@ -413,6 +459,32 @@ Migrating from 0.2.0:
   the values in `before_save`. `after_save_commit` and `after_delete_commit`: run the work after
   the application's outermost `commit` returns, and record what must roll back with the save in
   an observer.
+- `.default_contain([..])` in `initialize`: return the paths from `Dome::default_contain`.
+
+  ```rust
+  // 0.2.0
+  fn initialize(e: RepoConfig<'_, orders::Entity>) -> RepoConfig<'_, orders::Entity> {
+      e.association(Self::CUSTOMER).association(Self::ITEMS).default_contain(["customer", "items"])
+  }
+
+  // now
+  fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+      e.association(Self::CUSTOMER).association(Self::ITEMS)
+  }
+
+  fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+      vec!["customer", "items"]
+  }
+  ```
+
+- Several belongsTo on one foreign key: a schema gives the column a `ref` only for the one
+  `Dome::schema_refs` chooses. A save checks the key once without a `finder`; move a rule that
+  every save must follow into `Dome::validate`.
+- `PatchError::Conflict { current }`: match `PatchError::Conflict` and read the row with
+  `get_detail` when it is shown.
+- The errors of `attach`, `detach` and `sync` keyed `tags.1` or `tags.1._joinData.note`: read
+  `RepoError::IndexedValidation` and build those names from `index` and `field`. The errors of a
+  hasOne row keyed `billing.billing_name` are now keyed `billing_name`.
 
 ## [0.2.0] - 2026-12-13
 

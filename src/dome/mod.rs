@@ -15,6 +15,7 @@ use crate::key::{Key, RowKey};
 use crate::marshal::{FieldErrors, WriteMode};
 use crate::policy::{Action, ColumnAccess, entity_permission};
 use crate::repo::{ActiveModelOf, FindOptions, FindQuery, ModelOf, RepoEntity, RepoError};
+use crate::schema::SchemaRefs;
 use crate::validate::{ValidationInput, Warning};
 
 /// Per-Entity configuration, permissions, validation and hooks.
@@ -84,6 +85,45 @@ pub trait Dome: Send + Sync + 'static {
         Self: Sized,
     {
         t
+    }
+
+    /// Returns the association paths that `get_detail`, `find().contain_default()` and a schema
+    /// without `contain` use, chosen per request (for example from a `Context` extension). Empty by
+    /// default.
+    ///
+    /// A path is dot-separated (`"items.product"`) and may have any number of levels. Each time the
+    /// paths are used, every level is checked against the registered associations: an empty or
+    /// unregistered name is a `Db` error. The levels from the first one the caller cannot use are
+    /// left out.
+    ///
+    /// ```text
+    /// fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+    ///     vec!["customer", "items.product"]
+    /// }
+    /// ```
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// Returns the belongsTo each schema foreign key refers to (`ref`), chosen per request. Chooses
+    /// none by default.
+    ///
+    /// A chosen association must be the one registered under its name on the same foreign key;
+    /// otherwise building the schema is a `Db` error. A foreign key that is not chosen refers to its
+    /// belongsTo when exactly one is registered on it, and gets no `ref` when there are none or
+    /// several. An association with a `binding_key`, or one the caller cannot use, gives no `ref`,
+    /// without falling back to another one. Choosing a `ref` contains nothing.
+    ///
+    /// ```text
+    /// fn schema_refs(&self, ctx: &Context) -> SchemaRefs<Self> {
+    ///     SchemaRefs::new().reference(Self::customer_for(ctx))
+    /// }
+    /// ```
+    fn schema_refs(&self, _ctx: &Context) -> SchemaRefs<Self>
+    where
+        Self: Sized,
+    {
+        SchemaRefs::new()
     }
 
     /// Returns whether the action is allowed; the default checks `entity.<name>.<action>`.
@@ -175,6 +215,10 @@ pub trait Dome: Send + Sync + 'static {
     /// time. Add field errors with `errors.add(field, code, message)`; any error makes the save
     /// fail with `RepoError::Validation`, together with the errors of those checks, and nothing is
     /// written. Not called by an update that writes no column.
+    ///
+    /// The belongsTo check only makes sure that the target exists and that the caller may view
+    /// it; no association `finder` applies to a save. A rule on which targets a row may point at,
+    /// for every way it is saved, belongs here.
     fn validate(&self, _input: &ValidationInput<'_, Self::Entity>, _errors: &mut FieldErrors) {}
 
     /// Returns Warnings: things that can be saved but a person should confirm. Empty by default.
@@ -210,10 +254,13 @@ pub trait Dome: Send + Sync + 'static {
     /// It may change `am`, for example to fill in columns from the Identity. The values it sets are
     /// validated with the caller's (`validate`, belongsTo references, unique groups, string keys),
     /// but `column_access` is not applied to them, so it can write read-only columns. It cannot
-    /// change the primary key of an update, write a managed column (`created`, `modified`, the
-    /// soft delete flag), or change the keys an association operation set on a child or join row
-    /// (the foreign key to the parent, or the target's key): each fails with `ManagedColumn`
-    /// before anything is written.
+    /// change the primary key of an update or write the soft delete flag: each fails with
+    /// `ManagedColumn` before anything is written. A `created` or `modified` it sets is saved
+    /// instead of the current time.
+    ///
+    /// It may change the keys an association operation set on a child or join row (the foreign
+    /// key to the parent, or the target's key), or leave them `NotSet`. They are validated like
+    /// the other values and not set back; whether the row may move is for the app to decide.
     ///
     /// `Err` aborts the save; return `RepoError::Forbidden` to refuse a row the caller may not add
     /// or edit. A save retried after validation errors or Warnings calls it again, so leave

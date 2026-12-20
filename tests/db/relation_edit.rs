@@ -371,6 +371,29 @@ pub(crate) fn codes(
     }
 }
 
+/// The `(index, field, code)` of each error of an input.
+pub(crate) type InputErrors = Vec<(usize, Option<String>, &'static str)>;
+
+/// The association and the errors of an `IndexedValidation`, sorted.
+pub(crate) fn indexed(
+    result: Result<impl std::fmt::Debug, RepoError>,
+) -> (&'static str, InputErrors) {
+    match result {
+        Err(RepoError::IndexedValidation {
+            association,
+            errors,
+        }) => {
+            let mut codes: InputErrors = errors
+                .into_iter()
+                .map(|e| (e.index, e.field, e.error.code))
+                .collect();
+            codes.sort();
+            (association, codes)
+        }
+        other => panic!("expected IndexedValidation: {other:?}"),
+    }
+}
+
 // ---- several operations in one transaction ----
 
 #[tokio::test]
@@ -714,15 +737,15 @@ async fn attach_checks_new_targets_and_repeated_ids() {
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
     assert_eq!(
-        codes(tags.attach(vec![t1.id, off.id, off.id + 100]).await),
-        [
-            ("tags.1".to_string(), "invalid_ref"),
-            ("tags.2".to_string(), "invalid_ref"),
-        ]
+        indexed(tags.attach(vec![t1.id, off.id, off.id + 100]).await),
+        (
+            "tags",
+            vec![(1, None, "invalid_ref"), (2, None, "invalid_ref")]
+        )
     );
     assert_eq!(
-        codes(tags.attach(vec![t1.id, t1.id]).await),
-        [("tags.1".to_string(), "duplicate")]
+        indexed(tags.attach(vec![t1.id, t1.id]).await),
+        ("tags", vec![(1, None, "duplicate")])
     );
     assert!(pairs_of(&db, order.id).await.is_empty());
     assert_eq!(raw_order(&db, order.id).await, order);

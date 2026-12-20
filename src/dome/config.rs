@@ -13,7 +13,6 @@ use crate::defaults::DynamicDefault;
 use crate::json::LABEL_KEY;
 use crate::meta::{FieldMeta, Lifecycle, column_named};
 use crate::registry::{EntityMeta, Entry, Registry};
-use crate::repo::MAX_CONTAIN_DEPTH;
 
 /// Settings of a registered entity, returned by `Registry::add` and received by `Dome::initialize`.
 /// Methods chain.
@@ -169,22 +168,23 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Sets the creation time column, filled by the Repo. Panics if it is not DateTime; the last
-    /// call wins.
+    /// Sets the creation time column, filled by the Repo on insert. A value `before_save` sets is
+    /// saved instead, also on update. Panics if it is not DateTime; the last call wins.
     pub fn created_column(mut self, column: E::Column) -> Self {
         self.meta().set_created_column(column.as_str());
         self
     }
 
-    /// Sets the update time column, filled by the Repo. Panics if it is not DateTime; the last
-    /// call wins.
+    /// Sets the update time column, filled by the Repo unless `before_save` sets it. Panics if it
+    /// is not DateTime; the last call wins.
     pub fn modified_column(mut self, column: E::Column) -> Self {
         self.meta().set_modified_column(column.as_str());
         self
     }
 
-    /// Sets the order column, first in the default order (ascending). Panics if it is not an
-    /// `Integer` column; the last call wins.
+    /// Sets the order column, first in the default order (ascending), then the primary key. Any
+    /// column the database can sort will do; its values are the app's, and cakedome never fills
+    /// or renumbers them. The last call wins.
     pub fn order_column(mut self, column: E::Column) -> Self {
         self.meta().set_order_column(column.as_str());
         self
@@ -229,7 +229,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Sets the default (JSON) used for columns omitted on an add.
+    /// Sets the default (JSON) used for writable columns omitted on an add.
     pub fn default(mut self, column: E::Column, default: Value) -> Self {
         self.meta().set_default(column.as_str(), default);
         self
@@ -237,7 +237,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     /// Sets a default computed per request for omitted columns on an add and for the initial values
     /// of a new row; it wins over the fixed `default`, the later call on a column wins, and updates
-    /// do not use it.
+    /// do not use it. On an add it is computed only when the caller can write the column.
     pub fn default_from(
         mut self,
         column: E::Column,
@@ -298,35 +298,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
             panic!("{table}: association name {name} is duplicated");
         }
         meta.relations.push(association);
-        self
-    }
-
-    /// Sets the associations a get includes by default. A name may be a dot-separated path
-    /// (`"items.product"`).
-    ///
-    /// Strings are taken instead of association constants so nested ones are written the same way.
-    /// Panics on an empty segment, more than `MAX_CONTAIN_DEPTH` levels or an unregistered first
-    /// level; later levels belong to the target entity and `Registry::verify` checks them.
-    pub fn default_contain(mut self, names: impl IntoIterator<Item = &'static str>) -> Self {
-        let names: Vec<&'static str> = names.into_iter().collect();
-        let entry = self.meta();
-        for path in &names {
-            let segments: Vec<&str> = path.split('.').collect();
-            if segments.iter().any(|s| s.is_empty()) {
-                panic!("{}: default_contain {path} has an empty name", entry.name);
-            }
-            if segments.len() > MAX_CONTAIN_DEPTH {
-                panic!(
-                    "{}: default_contain {path} must be at most {MAX_CONTAIN_DEPTH} levels deep",
-                    entry.name
-                );
-            }
-            let first = segments[0];
-            if !entry.relations.iter().any(|r| r.name() == first) {
-                panic!("{}: association {first} is not registered", entry.name);
-            }
-        }
-        entry.default_contain = names;
         self
     }
 

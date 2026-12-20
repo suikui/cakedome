@@ -48,9 +48,8 @@ pub(super) async fn relation_schema<D: Dome>(
             let Some(ops) = target_ops::<D>(relation) else {
                 return Ok(None);
             };
-            let drops_order = kind == AssociationType::OneToMany;
             let Some(NestedSchemaParts { schema, order_by }) =
-                nested_schema(ctx, &*ops, &[info.foreign_key], drops_order).await?
+                nested_schema(ctx, &*ops, &[info.foreign_key]).await?
             else {
                 return Ok(None);
             };
@@ -97,7 +96,7 @@ pub(super) async fn relation_schema<D: Dome>(
             let Some(NestedSchemaParts {
                 schema: join_schema,
                 ..
-            }) = nested_schema(ctx, &*ops, &[info.foreign_key, target_foreign_key], true).await?
+            }) = nested_schema(ctx, &*ops, &[info.foreign_key, target_foreign_key]).await?
             else {
                 return Ok(None);
             };
@@ -118,31 +117,22 @@ pub(super) async fn relation_schema<D: Dome>(
 }
 
 /// The schema of `ops` as a child (hasMany, hasOne) or join table, without the `hidden` fields.
-///
-/// With `drops_order`, the order column is left out too: the order of hasMany children and join
-/// rows is set by the application, not entered by the user. `None` when the target is not
-/// registered.
+/// `None` when the target is not registered.
 async fn nested_schema(
     ctx: &Context,
     ops: &dyn TargetOps,
     hidden: &[&str],
-    drops_order: bool,
 ) -> Result<Option<NestedSchemaParts>, RepoError> {
     let Some(meta) = ctx.registry().meta(ops.name()) else {
         return Ok(None);
     };
     let access = ops.column_access(ctx).await?;
-    let drops_order = drops_order && meta.order_column.is_some();
     let mut fields = field_schemas(
         &meta.fields,
-        |f| {
-            !hidden.contains(&f.name)
-                && !(drops_order && meta.order_column == Some(f.name))
-                && access.table_readable(f)
-        },
+        |f| !hidden.contains(&f.name) && access.table_readable(f),
         |f| access.table_writable(f),
     );
-    mark_references(ctx, meta, &mut fields).await?;
+    mark_references(ctx, meta, &ops.schema_refs(ctx)?, &mut fields).await?;
     // The first column of `meta::default_order`.
     let order_by = meta
         .order_column

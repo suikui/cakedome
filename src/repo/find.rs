@@ -280,7 +280,7 @@ where
         super::FindWith::new(self).contain(association)
     }
 
-    /// Reads with the associations of `default_contain` contained; `contain` can add more.
+    /// Reads with the associations of `Dome::default_contain` contained; `contain` can add more.
     pub fn contain_default(self) -> super::FindWith<'c, D> {
         super::FindWith::new(self).contain_default()
     }

@@ -434,14 +434,14 @@ fn add_fills_defaults_and_requires_not_null_fields() {
 }
 
 #[test]
-fn add_fills_defaults_even_for_unwritable_fields() {
-    // Defaults are system-supplied, so read-only columns get them too; those are never `required`.
+fn add_leaves_unwritable_fields_unset() {
+    // The app or the DB fills them; they are never `required`.
     let am = from_json::<samples::Entity>(&fields(), &obj(json!({})), WriteMode::Add, |f| {
         !matches!(f.name, "active" | "name")
     })
     .unwrap();
 
-    assert_eq!(am.active, Set(true));
+    assert_eq!(am.active, NotSet);
     assert_eq!(am.name, NotSet);
 }
 

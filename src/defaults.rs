@@ -17,8 +17,8 @@ use crate::repo::{RepoEntity, RepoError};
 
 /// A default computed per request.
 ///
-/// It fills the initial value of a new row and fields omitted on an add. Precedence is dynamic,
-/// then fixed (`Dome::initialize`). An `Err` is returned to the caller.
+/// It fills the initial value of a new row and writable fields omitted on an add. Precedence is
+/// dynamic, then fixed (`Dome::initialize`). An `Err` is returned to the caller.
 ///
 /// ```text
 /// struct NameFromUser;

@@ -34,7 +34,7 @@ where
         condition: Option<Condition>,
         adding: bool,
     ) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, condition, adding, true, &[]).await?;
+        let saved = self.save_inner(am, condition, adding, true, false).await?;
         self.finish_save(saved).await
     }
 
@@ -53,20 +53,15 @@ where
         condition: Option<Condition>,
         adding: bool,
     ) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, condition, adding, false, &[]).await?;
+        let saved = self.save_inner(am, condition, adding, false, false).await?;
         self.finish_save(saved).await
     }
 
-    // `save_row` for an association operation: `fixed` are the key columns it set on a child or
-    // join row, with their values, which `before_save` must keep. An insert must still write each
-    // with its value; an update compares only the `Set` ones, as the others are not written.
-    pub(crate) async fn save_fixed_row(
-        &self,
-        am: E::ActiveModel,
-        adding: bool,
-        fixed: &[(E::Column, Value)],
-    ) -> Result<E::Model, RepoError> {
-        let saved = self.save_inner(am, None, adding, false, fixed).await?;
+    // The update of an association operation: values equal to the current row are left out after
+    // the column permissions are checked. The row is read under a lock, so that MySQL compares
+    // with the row the operation locked rather than an older snapshot.
+    pub(crate) async fn update_child_row(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
+        let saved = self.save_inner(am, None, false, true, true).await?;
         self.finish_save(saved).await
     }
 
@@ -99,13 +94,13 @@ where
         condition: Option<Condition>,
         adding: bool,
         skip_unchanged: bool,
-        fixed: &[(E::Column, Value)],
+        lock: bool,
     ) -> Result<Saved<D>, RepoError> {
         let setup = self.save_setup(&am, adding)?;
         if adding {
-            self.add_row(am, &setup, fixed).await
+            self.add_row(am, &setup).await
         } else {
-            self.update_row(am, &setup, condition, skip_unchanged, fixed)
+            self.update_row(am, &setup, condition, skip_unchanged, lock)
                 .await
         }
     }
@@ -131,7 +126,6 @@ where
             warn_duplicates,
             created_column,
             modified_column,
-            managed,
         })
     }
 
@@ -139,7 +133,6 @@ where
         &self,
         mut am: E::ActiveModel,
         setup: &SaveSetup<E>,
-        fixed: &[(E::Column, Value)],
     ) -> Result<Saved<D>, RepoError> {
         let pk = setup.pk;
         let guard = authorize::<D>(self.ctx, Action::Add).await?;
@@ -149,7 +142,7 @@ where
             .dome
             .before_save(self.ctx, &mut am, WriteMode::Add, None)
             .await?;
-        check_hook_changes::<E>(setup, fixed, &am, true)?;
+        check_hook_changes::<E>(setup, &am, true)?;
         self.run_rules(&guard.dome, &setup.uniques, WriteMode::Add, None, &am)
             .await?;
         self.check_warnings(
@@ -167,7 +160,9 @@ where
             .into_iter()
             .flatten()
         {
-            am.try_set(column, now.clone())?;
+            if !is_written(&am.get(column), true) {
+                am.try_set(column, now.clone())?;
+            }
         }
         if let Some(column) = setup.flag {
             let unset = matches!(am.get(column), ActiveValue::NotSet);
@@ -213,7 +208,7 @@ where
         setup: &SaveSetup<E>,
         condition: Option<Condition>,
         skip_unchanged: bool,
-        fixed: &[(E::Column, Value)],
+        lock: bool,
     ) -> Result<Saved<D>, RepoError> {
         let pk = setup.pk;
         let guard = authorize::<D>(self.ctx, Action::Edit).await?;
@@ -222,7 +217,7 @@ where
         }
         let id = primary_key_value::<D>(&am, pk)?;
         let mut select = E::find_by_id(id.clone()).filter(self.edit_condition(&guard).await?);
-        if condition.is_some() {
+        if condition.is_some() || lock {
             select = select.lock_exclusive();
         }
         let before = select
@@ -257,7 +252,7 @@ where
         if am.get(pk).into_value() != Some(before.get(pk)) {
             return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
         }
-        check_hook_changes::<E>(setup, fixed, &am, false)?;
+        check_hook_changes::<E>(setup, &am, false)?;
         self.run_rules(
             &guard.dome,
             &setup.uniques,
@@ -275,7 +270,9 @@ where
             &am,
         )
         .await?;
-        if let Some(column) = setup.modified_column {
+        if let Some(column) = setup.modified_column
+            && !is_written(&am.get(column), false)
+        {
             am.try_set(column, Value::from(clock::now()))?;
         }
         let model = am.update(self.ctx.repo_conn().await?.db()).await?;
@@ -332,8 +329,6 @@ struct SaveSetup<E: EntityTrait> {
     warn_duplicates: Vec<Vec<E::Column>>,
     created_column: Option<E::Column>,
     modified_column: Option<E::Column>,
-    /// The columns only the Repo writes: `created`, `modified` and the soft delete flag.
-    managed: Vec<E::Column>,
 }
 
 impl<E: EntityTrait> SaveSetup<E> {
@@ -365,26 +360,17 @@ fn check_managed<E: EntityTrait>(
     }
 }
 
-// Run right after `before_save`. The caller's managed columns were refused before it, so one
-// written here comes from the hook.
+// Run right after `before_save`. The hook may set `created` and `modified`, but not the soft
+// delete flag.
 fn check_hook_changes<E: EntityTrait>(
     setup: &SaveSetup<E>,
-    fixed: &[(E::Column, Value)],
     am: &E::ActiveModel,
     adding: bool,
 ) -> Result<(), RepoError> {
-    check_managed::<E>(&setup.managed, am, adding)?;
-    for (column, value) in fixed {
-        let kept = match am.get(*column) {
-            ActiveValue::NotSet => !adding,
-            ActiveValue::Set(v) => v == *value,
-            ActiveValue::Unchanged(v) => !adding || v == *value,
-        };
-        if !kept {
-            return Err(RepoError::ManagedColumn(column.as_str().to_string()));
-        }
+    match setup.soft_delete_column() {
+        Some(column) => check_managed::<E>(&[column], am, adding),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn primary_key_value<D: Dome>(

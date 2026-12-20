@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use super::typed::{order_names, require_id_key};
+use super::typed::{order_names, require_single_key};
 use super::util::{can_view, target_subquery};
 use super::{Association, AssociationType, Cardinality, HasOf, RelationInfo, RelationKind};
 use super::{check_binding_key_type, check_key_type, require_target};
@@ -188,7 +188,7 @@ where
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
         registry.check_declared_dome::<S>(&owner.name, self.name, "own");
         registry.check_declared_dome::<T>(&owner.name, self.name, "target");
-        require_id_key::<S>(&owner.name, self.name, "parent");
+        require_single_key::<S>(&owner.name, self.name, "parent");
         let target = require_target(self, owner, registry);
         let foreign_key = self.foreign_key.as_str();
         if !target.fields.iter().any(|f| f.name == foreign_key) {

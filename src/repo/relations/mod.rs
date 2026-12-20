@@ -99,10 +99,6 @@ async fn writable<'c, D: Dome, A: Association>(
     Ok((registered, info))
 }
 
-fn set_changed(dome: &str, name: &str, what: &str) -> RepoError {
-    RepoError::Db(DbErr::Custom(format!("{dome}: association {name}: {what}")))
-}
-
 fn rows_of_parent<C: Dome>(
     ctx: &Context,
     fk: ColumnOf<C>,

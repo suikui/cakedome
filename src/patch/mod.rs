@@ -24,9 +24,9 @@ pub enum PatchError {
     Repo(RepoError),
     /// Input validation errors, from both stages.
     Invalid(FieldErrors),
-    /// The condition of `save_patch_if` is false. `current` is the current row's `data`, in the
-    /// shape `get` returns.
-    Conflict { current: serde_json::Value },
+    /// The condition of `save_patch_if` is false. The row is not read again: an app that shows
+    /// the latest row reads it with the primary key of the saved `patch.am`.
+    Conflict,
     /// The body has a wrong shape.
     BadRequest(String),
     /// There are Warnings not listed in `acceptWarnings`.
@@ -85,7 +85,8 @@ pub struct Patch<D: Dome> {
 }
 
 impl<D: Dome> Patch<D> {
-    /// Returns the primary key of the row being updated, or `None` for an insert.
+    /// Returns the id passed to `patch`, or `None` for an insert. A save updates the row of the
+    /// primary key in `am`, which is another row if the app changed it.
     pub fn id(&self) -> Option<&Key<D>> {
         self.id.as_ref()
     }
@@ -124,11 +125,12 @@ pub trait Patching<D: Dome> {
     ) -> Result<<D::Entity as EntityTrait>::Model, PatchError>;
 
     /// Saves a converted update like `save_patch`, only if the row meets `condition`, checked as
-    /// `Repo::save_if` does. The target row and the accepted Warnings come from `patch`.
+    /// `Repo::save_if` does. The target row is the primary key of `patch.am` when it is saved, and
+    /// the accepted Warnings come from `patch`.
     ///
     /// Updates only: a patch for a new row is a `Db` error. If the condition does not hold it
-    /// returns `Conflict` with the current row, read again with the View permission and column
-    /// restrictions.
+    /// returns `Conflict` without reading the row again; to show the latest row, read it with the
+    /// primary key of the saved `patch.am`.
     ///
     /// ```text
     /// let p = repo.patch(Some(id), &body).await?;
@@ -160,10 +162,9 @@ impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
         let ctx = self.context();
         let marshaller = marshaller_of::<D>(ctx)
             .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
-        let meta = marshaller.meta(ctx)?;
         ctx.check_usable()?;
         marshaller
-            .persist(ctx, meta, self.find_options(), patch, None)
+            .persist(ctx, self.find_options(), patch, None)
             .await
     }
 
@@ -175,7 +176,6 @@ impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
         let ctx = self.context();
         let marshaller = marshaller_of::<D>(ctx)
             .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
-        let meta = marshaller.meta(ctx)?;
         if patch.id.is_none() {
             return Err(DbErr::Custom("save_patch_if only supports updates".to_string()).into());
         }
@@ -183,7 +183,6 @@ impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
         marshaller
             .persist(
                 ctx,
-                meta,
                 self.find_options(),
                 patch,
                 Some(condition.into_condition()),

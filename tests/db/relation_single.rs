@@ -272,7 +272,7 @@ async fn insert_adds_the_row_with_the_parent_key() {
 }
 
 #[tokio::test]
-async fn a_row_error_is_keyed_by_the_association_name() {
+async fn a_row_error_is_keyed_by_the_column_name() {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
     let (ctx, _) = single_context(&db, ALL);
@@ -282,7 +282,7 @@ async fn a_row_error_is_keyed_by_the_association_name() {
 
     assert_eq!(
         codes(billing_of.insert(billing("ng")).await),
-        [("billing.billing_name".to_string(), "ng")]
+        [("billing_name".to_string(), "ng")]
     );
     assert!(billings_of(&db, customer.id).await.is_empty());
 }

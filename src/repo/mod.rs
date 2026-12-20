@@ -18,22 +18,24 @@ mod relations;
 
 pub use before_find::{FindOptions, FindQuery};
 pub use chunks::Chunks;
-pub use contain::{Containable, MAX_CONTAIN_DEPTH, MAX_CONTAIN_PATHS, With};
+pub use contain::{Containable, With};
 pub use contain_by_name::typed_contain;
 pub(crate) use contain_by_name::{NameTree, load_related};
 pub(crate) use contain_by_name::{TypedDecl, typed_decl_of};
 pub use find::Find;
 pub(crate) use find::shared_lock;
 pub use find_with::FindWith;
+pub(crate) use guard::registered;
 pub use handle::Repo;
 pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
 pub use relations::{BelongsToHandle, HasManyHandle, HasOneHandle, ManyToManyHandle};
 
 use sea_orm::{DbErr, EntityTrait, IntoActiveModel, PrimaryKeyTrait};
+use serde::Serialize;
 
 use crate::key::RowKey;
-use crate::marshal::FieldErrors;
+use crate::marshal::{FieldError, FieldErrors};
 use crate::validate::Warning;
 
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +60,13 @@ pub enum RepoError {
     /// Second-stage input validation (`Dome::validate`) failed.
     #[error("invalid input")]
     Validation(FieldErrors),
+    /// Inputs of an association operation that takes several (`attach`, `detach`, `sync`) failed
+    /// validation. Errors of the whole association are a `Validation` instead.
+    #[error("invalid input")]
+    IndexedValidation {
+        association: &'static str,
+        errors: Vec<IndexedFieldError>,
+    },
     /// There are Warnings the caller has not accepted.
     #[error("there are warnings to accept")]
     Warnings(Vec<Warning>),
@@ -77,6 +86,16 @@ pub enum RepoError {
     /// `before_find` read the same Entity again.
     #[error("before_find read the same entity again: {0}")]
     BeforeFindReentered(String),
+}
+
+/// An error of one input of `attach`, `detach` or `sync`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IndexedFieldError {
+    /// The position in the ids the caller passed, from 0.
+    pub index: usize,
+    /// The column, for an error of a join row; `None` for an error of the input itself.
+    pub field: Option<String>,
+    pub error: FieldError,
 }
 
 impl From<DbErr> for RepoError {

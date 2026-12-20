@@ -78,8 +78,7 @@ fn meta_collects_the_static_information_of_an_entity() {
         .association(HasManyOf::<Colors, Items>::new(
             "items",
             items::Column::ColorId,
-        ))
-        .default_contain(["items"]);
+        ));
     r.add(DefaultDome::<items::Entity>::new())
         .conventions()
         .label("品目")
@@ -95,7 +94,6 @@ fn meta_collects_the_static_information_of_an_entity() {
     assert_eq!(colors.label, "色");
     assert_eq!(colors.lifecycle, Lifecycle::Activatable("is_active"));
     assert_eq!(colors.display_field, "name");
-    assert_eq!(colors.default_contain, ["items"]);
     assert_eq!(colors.relations.len(), 1);
     assert_eq!(colors.relations[0].info().kind, RelationKind::HasMany);
     let names: Vec<&str> = colors.fields.iter().map(|f| f.name).collect();

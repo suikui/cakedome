@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use super::typed::{order_names, require_id_key};
+use super::typed::{order_names, require_single_key};
 use super::util::{can_view, target_subquery};
 use super::{
     Association, AssociationType, Cardinality, ManyToManyOf, RelationInfo, RelationKind,
@@ -66,8 +66,8 @@ where
         registry.check_declared_dome::<S>(&owner.name, self.name, "own");
         registry.check_declared_dome::<T>(&owner.name, self.name, "target");
         registry.check_declared_dome::<J>(&owner.name, self.name, "join table");
-        require_id_key::<S>(&owner.name, self.name, "parent");
-        require_id_key::<T>(&owner.name, self.name, "target");
+        require_single_key::<S>(&owner.name, self.name, "parent");
+        require_single_key::<T>(&owner.name, self.name, "target");
         let target = require_target(self, owner, registry);
         let through = self.through();
         let Some(middle) = registry.meta(through) else {
