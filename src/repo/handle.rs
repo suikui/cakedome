@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use sea_orm::sea_query::IntoCondition;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, Condition, DbErr, IdenStatic, IntoActiveModel, QueryFilter,
-    Value,
+    ActiveModelTrait, ActiveValue, Condition, DbErr, IntoActiveModel, QueryFilter, Value,
 };
 
 use super::before_find::run_before_find;
-use super::guard::{authorize, base_condition, registered};
+use super::guard::{Guard, authorize, registered, scoped_condition};
 use super::{Find, FindOptions, Loaded, RepoEntity, RepoError};
+use crate::association::util::check_key;
 use crate::association::{LoadQuery, Loadable};
 use crate::clock;
 use crate::context::Context;
@@ -87,15 +87,19 @@ where
         }
     }
 
-    pub(super) async fn before_find_condition(
+    // The conditions a row must meet to be read for `action`: `row_access`, soft delete unless
+    // `only_active` is false, and `before_find`.
+    pub(super) async fn row_condition(
         &self,
-        ctx: &Context,
-        dome: &D,
+        guard: &Guard<D>,
         action: Action,
+        only_active: bool,
     ) -> Result<Condition, RepoError> {
-        Ok(run_before_find::<D>(ctx, dome, action, &self.options, true)
+        let scope = scoped_condition(self.ctx, guard, action, only_active).await?;
+        let found = run_before_find::<D>(self.ctx, &guard.dome, action, &self.options, true)
             .await?
-            .condition)
+            .condition;
+        Ok(Condition::all().add(scope).add(found))
     }
 
     pub(crate) fn accepting_warnings(self, accepted: Vec<String>) -> Self {
@@ -135,13 +139,9 @@ where
     /// for a missing or deleted row or one outside `row_access(View)`.
     pub async fn get(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         let guard = authorize::<D>(self.ctx, Action::View).await?;
-        let condition = base_condition(self.ctx, &guard, Action::View).await?;
-        let found = self
-            .before_find_condition(self.ctx, &guard.dome, Action::View)
-            .await?;
+        let condition = self.row_condition(&guard, Action::View, true).await?;
         let model = E::find_by_id(id)
             .filter(condition)
-            .filter(found)
             .one(self.ctx.repo_conn().await?.db())
             .await?
             .ok_or(RepoError::NotFound)?;
@@ -275,12 +275,9 @@ where
     ) -> Result<E::Model, RepoError> {
         let pk = crate::association::primary_column::<D>();
         let key: Value = id.into();
-        match changes.get(pk).into_value() {
-            Some(value) if value != key => {
-                return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
-            }
-            None => changes.try_set(pk, key)?,
-            Some(_) => {}
+        check_key::<D>(&changes, &key)?;
+        if matches!(changes.get(pk), ActiveValue::NotSet) {
+            changes.try_set(pk, key)?;
         }
         self.save(changes).await
     }
@@ -402,16 +399,12 @@ where
             .registered_meta::<D>()?
             .modified_column
             .and_then(column_named::<E>);
-        let condition = base_condition(self.ctx, &guard, Action::Edit).await?;
-        let found = self
-            .before_find_condition(self.ctx, &guard.dome, Action::Edit)
-            .await?;
+        let condition = self.row_condition(&guard, Action::Edit, true).await?;
         // Keep the read and update together, after the permission methods and before_find, which
         // can call other Repos.
         let conn = self.ctx.repo_conn().await?;
         let before = E::find_by_id(id)
             .filter(condition)
-            .filter(found)
             .one(conn.db())
             .await?
             .ok_or(RepoError::NotFound)?;

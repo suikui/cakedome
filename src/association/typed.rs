@@ -33,8 +33,8 @@ pub(super) type Marker<X> = PhantomData<fn() -> X>;
 /// ```
 pub struct BelongsToOf<S: Dome, T: Dome, K: RowKey = Key<T>> {
     pub(super) name: &'static str,
-    pub(super) foreign_key: <S::Entity as EntityTrait>::Column,
-    pub(super) binding_key: Option<<T::Entity as EntityTrait>::Column>,
+    pub(super) foreign_key: ColumnOf<S>,
+    pub(super) binding_key: Option<ColumnOf<T>>,
     pub(super) finder: Option<Finder<T>>,
     _types: PhantomData<fn() -> (T, K)>,
 }
@@ -46,11 +46,11 @@ pub struct BelongsToOf<S: Dome, T: Dome, K: RowKey = Key<T>> {
 /// key points at (default: the primary key type) and `C` is `Many` or `One`.
 pub struct HasOf<S: Dome, T: Dome, K: RowKey, C: Arity> {
     pub(super) name: &'static str,
-    pub(super) foreign_key: <T::Entity as EntityTrait>::Column,
-    pub(super) binding_key: Option<<S::Entity as EntityTrait>::Column>,
+    pub(super) foreign_key: ColumnOf<T>,
+    pub(super) binding_key: Option<ColumnOf<S>>,
     pub(super) label: Option<&'static str>,
     pub(super) filter: Option<fn() -> Condition>,
-    pub(super) sort: &'static [(<T::Entity as EntityTrait>::Column, SortOrder)],
+    pub(super) sort: &'static [(ColumnOf<T>, SortOrder)],
     pub(super) finder: Option<Finder<T>>,
     _types: Marker<(S, K, C)>,
 }
@@ -78,13 +78,13 @@ pub type HasOneOf<S, T, K = Key<S>> = HasOf<S, T, K, One>;
 /// ```
 pub struct ManyToManyOf<S: Dome, J: Dome, T: Dome, K: RowKey = Key<S>, TK: RowKey = Key<T>> {
     pub(super) name: &'static str,
-    pub(super) foreign_key: <J::Entity as EntityTrait>::Column,
-    pub(super) target_foreign_key: <J::Entity as EntityTrait>::Column,
-    pub(super) binding_key: Option<<S::Entity as EntityTrait>::Column>,
-    pub(super) target_binding_key: Option<<T::Entity as EntityTrait>::Column>,
+    pub(super) foreign_key: ColumnOf<J>,
+    pub(super) target_foreign_key: ColumnOf<J>,
+    pub(super) binding_key: Option<ColumnOf<S>>,
+    pub(super) target_binding_key: Option<ColumnOf<T>>,
     pub(super) label: Option<&'static str>,
     pub(super) filter: Option<fn() -> Condition>,
-    pub(super) sort: &'static [(<T::Entity as EntityTrait>::Column, SortOrder)],
+    pub(super) sort: &'static [(ColumnOf<T>, SortOrder)],
     pub(super) finder: Option<Finder<T>>,
     _types: Marker<(S, T, K, TK)>,
 }
@@ -145,7 +145,7 @@ impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
         self.name
     }
 
-    pub(crate) const fn foreign_key(&self) -> <S::Entity as EntityTrait>::Column {
+    pub(crate) const fn foreign_key(&self) -> ColumnOf<S> {
         self.foreign_key
     }
 
@@ -239,7 +239,7 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> HasOf<S, T, K, C> {
         sort_names(self.sort)
     }
 
-    pub(crate) fn foreign_key(&self) -> <T::Entity as EntityTrait>::Column {
+    pub(crate) fn foreign_key(&self) -> ColumnOf<T> {
         self.foreign_key
     }
 }
@@ -394,11 +394,11 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, 
         <J as Dome>::dome_name()
     }
 
-    pub(crate) fn foreign_key(&self) -> <J::Entity as EntityTrait>::Column {
+    pub(crate) fn foreign_key(&self) -> ColumnOf<J> {
         self.foreign_key
     }
 
-    pub(crate) fn target_foreign_key(&self) -> <J::Entity as EntityTrait>::Column {
+    pub(crate) fn target_foreign_key(&self) -> ColumnOf<J> {
         self.target_foreign_key
     }
 }

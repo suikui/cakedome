@@ -4,16 +4,14 @@
 use crate::dome::Dome;
 use std::collections::{HashMap, HashSet};
 
-use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Value,
-};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect, Value};
 
 use super::util::{ColumnOf, primary_column, row_id_of, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::{active_filter, soft_delete_column};
 use crate::policy::{Action, resolve};
-use crate::repo::{RepoError, shared_lock};
+use crate::repo::{RepoError, all_shared};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
@@ -74,12 +72,8 @@ pub(crate) async fn matching_by<D: Dome, K: RowKey>(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut select = D::Entity::find().filter(column.is_in(ids)).filter(filter);
-    let conn = ctx.repo_conn().await?;
-    if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
-        select = select.lock(lock);
-    }
-    let rows = select.all(conn.db()).await?;
+    let select = D::Entity::find().filter(column.is_in(ids)).filter(filter);
+    let rows = all_shared(ctx, select).await?;
     Ok(rows.iter().filter_map(|m| row_id_of(m, column)).collect())
 }
 
@@ -94,12 +88,8 @@ pub(crate) async fn binding_values<D: Dome>(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut select = D::Entity::find().filter(primary_column::<D>().is_in(ids));
-    let conn = ctx.repo_conn().await?;
-    if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
-        select = select.lock(lock);
-    }
-    let rows = select.all(conn.db()).await?;
+    let select = D::Entity::find().filter(primary_column::<D>().is_in(ids));
+    let rows = all_shared(ctx, select).await?;
     Ok(rows
         .iter()
         .filter_map(|m| Some((row_key::<D>(m)?.into_row_id(), row_id_of(m, column)?)))

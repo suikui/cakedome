@@ -10,7 +10,7 @@ use sea_orm::{Condition, DbErr, EntityTrait, IdenStatic, Order};
 
 use super::belongs_to::foreign_key_readable;
 use super::typed::{BelongsToOf, Finder, HasOf, ManyToManyOf};
-use super::util::{ColumnOf, ModelOf, key_value, link_order, read_in};
+use super::util::{ColumnOf, ModelOf, first_by_key, key_value, link_order, read_in};
 use super::{Arity, Association, SortOrder, unique};
 use crate::context::Context;
 use crate::dome::Dome;
@@ -132,13 +132,7 @@ where
         let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
         let found = read_target::<T, _>(ctx, target_column, &unique(&keys), query).await?;
         // With several targets for one value, the first in read order is used.
-        let mut out: HashMap<K, ModelOf<T>> = HashMap::new();
-        for m in found {
-            if let Some(id) = key_value::<K, _>(&m, target_column) {
-                out.entry(id).or_insert(m);
-            }
-        }
-        Ok(out)
+        Ok(first_by_key(found, |m| key_value::<K, _>(m, target_column)))
     }
 }
 
@@ -267,15 +261,12 @@ where
             links_by_parent.entry(parent).or_default().push(target);
         }
         // Pair to join table row; the first row wins if a pair is duplicated.
-        let mut link_of: HashMap<(K, TK), ModelOf<J>> = HashMap::new();
-        for link in links {
-            if let (Some(parent), Some(target)) = (
-                key_value::<K, _>(&link, parent_column),
-                key_value::<TK, _>(&link, target_column),
-            ) {
-                link_of.entry((parent, target)).or_insert(link);
-            }
-        }
+        let link_of = first_by_key(links, |link| {
+            Some((
+                key_value::<K, _>(link, parent_column)?,
+                key_value::<TK, _>(link, target_column)?,
+            ))
+        });
         let ordered = !query.orders.is_empty();
         let read = read_target::<T, _>(ctx, pk, &target_ids, query).await?;
         let position: HashMap<TK, usize> = read
@@ -283,12 +274,7 @@ where
             .enumerate()
             .filter_map(|(i, m)| key_value(m, pk).map(|id| (id, i)))
             .collect();
-        let mut found: HashMap<TK, ModelOf<T>> = HashMap::new();
-        for m in read {
-            if let Some(id) = key_value::<TK, _>(&m, pk) {
-                found.entry(id).or_insert(m);
-            }
-        }
+        let found = first_by_key(read, |m| key_value::<TK, _>(m, pk));
         // With an explicit order, targets follow the target-side order; otherwise the join table order.
         let position = ordered.then_some(&position);
         let grouped: HashMap<K, Vec<Linked<T, J>>> = parents
@@ -316,6 +302,15 @@ where
 }
 
 pub(crate) type QueryParts<T> = (Option<Condition>, Vec<(ColumnOf<T>, Order)>);
+
+// `target` narrowed by the condition of the association's `filter` and `finder`.
+pub(super) fn narrowed<T: Dome>(target: Condition, (filter, _): QueryParts<T>) -> Condition {
+    let condition = Condition::all().add(target);
+    match filter {
+        Some(filter) => condition.add(filter),
+        None => condition,
+    }
+}
 
 /// Builds the association condition and order from `filter` and `finder` (run with an empty
 /// `LoadQuery`). A `finder` error is returned.

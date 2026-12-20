@@ -3,6 +3,7 @@ use std::any::Any;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
 
+use super::load::narrowed;
 use super::reference::{selectable, selectable_by};
 use super::typed::{order_names, require_single_key};
 use super::util::{can_view, own_column, target_subquery};
@@ -148,11 +149,7 @@ async fn matching<S: Dome, T: Dome, K: RowKey>(
     target: Condition,
 ) -> Result<Condition, RepoError> {
     let column = association.binding_column().as_str();
-    let (extra, _) = association.association_query(ctx).await?;
-    let mut condition = Condition::all().add(target);
-    if let Some(extra) = extra {
-        condition = condition.add(extra);
-    }
+    let condition = narrowed::<T>(target, association.association_query(ctx).await?);
     let sub = target_subquery::<T>(ctx, column, condition).await?;
     let foreign_key = own_column::<S>(association.foreign_key.as_str())?;
     Ok(Condition::all().add(foreign_key.in_subquery(sub)))

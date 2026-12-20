@@ -6,15 +6,15 @@ use std::collections::HashSet;
 use std::marker::PhantomData;
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, IdenStatic,
-    ModelTrait, QueryFilter, QuerySelect, Value,
+    ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, IdenStatic, ModelTrait, QueryFilter,
+    Value,
 };
 use serde_json::Map;
 
-use super::{rows_of_parent, validation, writable};
+use super::{rows_of_parent, writable};
 use crate::association::reference::{binding_values, selectable};
 use crate::association::util::{
-    ColumnOf, ModelOf, left_the_association, require_parent, row_id_of,
+    ActiveModelOf, ColumnOf, ModelOf, check_key, left_the_association, require_parent, row_id_of,
 };
 use crate::association::{ManyToManyOf, primary_column, row_key};
 use crate::context::Context;
@@ -22,7 +22,7 @@ use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::{FieldError, FieldErrors};
 use crate::meta::soft_delete_column;
-use crate::repo::{IndexedFieldError, Repo, RepoEntity, RepoError, shared_lock};
+use crate::repo::{IndexedFieldError, Repo, RepoEntity, RepoError, all_shared};
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -99,15 +99,7 @@ where
     /// so its target gets a second pair. If join rows can be hidden, a unique index on the parent
     /// and target columns refuses that.
     pub async fn attach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Links::open(&tx, self.association, &parent)
-                .await?
-                .attach(ids)
-                .await
-        }
-        .await;
-        tx.finish(result).await
+        self.run(async |links| links.attach(ids).await).await
     }
 
     /// Unlinks the parent from the targets `ids` by deleting their current pairs in order,
@@ -119,15 +111,7 @@ where
     /// later one away from the parent or its target, it is a `Db` error, and if it deletes one, it
     /// is `NotFound`. Pairs a hook adds are kept.
     pub async fn detach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Links::open(&tx, self.association, &parent)
-                .await?
-                .detach(ids)
-                .await
-        }
-        .await;
-        tx.finish(result).await
+        self.run(async |links| links.detach(ids).await).await
     }
 
     /// Deletes every join row of the parent through the join Dome's `Repo::delete`, in primary
@@ -138,15 +122,7 @@ where
     /// an earlier row moves a later one away from the parent, it is a `Db` error, and if it
     /// deletes one, it is `NotFound`. Join rows a hook adds are kept.
     pub async fn detach_all(&self) -> Result<(), RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Links::open(&tx, self.association, &parent)
-                .await?
-                .detach_all()
-                .await
-        }
-        .await;
-        tx.finish(result).await
+        self.run(async |links| links.detach_all().await).await
     }
 
     /// Makes `ids` the targets of the parent. It first deletes the current pairs of other targets,
@@ -163,15 +139,7 @@ where
     /// pair to delete away from the parent or its target, it is a `Db` error, and if it deletes
     /// one, it is `NotFound`.
     pub async fn sync(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Links::open(&tx, self.association, &parent)
-                .await?
-                .sync(ids)
-                .await
-        }
-        .await;
-        tx.finish(result).await
+        self.run(async |links| links.sync(ids).await).await
     }
 
     /// Updates the current pair of the target `target` and returns it.
@@ -189,14 +157,17 @@ where
         target: Key<T>,
         changes: <J::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<J>, RepoError> {
+        self.run(async |links| links.update_join(target, changes).await)
+            .await
+    }
+
+    // Runs `op` on the registered declaration in the transaction that locks the parent.
+    async fn run<R>(
+        &self,
+        op: impl AsyncFnOnce(Links<'_, J, T, TK>) -> Result<R, RepoError>,
+    ) -> Result<R, RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async {
-            Links::open(&tx, self.association, &parent)
-                .await?
-                .update_join(target, changes)
-                .await
-        }
-        .await;
+        let result = async { op(Links::open(&tx, self.association, &parent).await?).await }.await;
         tx.finish(result).await
     }
 }
@@ -248,7 +219,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     async fn attach<K: RowKey>(&self, ids: Vec<K>) -> Result<(), RepoError> {
         let mut errors = FieldErrors::default();
         let Some(parent) = self.require_parent(!ids.is_empty(), &mut errors) else {
-            return validation(errors);
+            return errors.into_result();
         };
         if ids.is_empty() {
             return Ok(());
@@ -276,7 +247,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         }
         let mut errors = FieldErrors::default();
         let Some(parent) = self.require_parent(true, &mut errors) else {
-            return validation(errors);
+            return errors.into_result();
         };
         let ids = row_ids(ids);
         let mut inputs = Vec::new();
@@ -333,7 +304,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     async fn sync<K: RowKey>(&self, ids: Vec<K>) -> Result<(), RepoError> {
         let mut errors = FieldErrors::default();
         let Some(parent) = self.require_parent(!ids.is_empty(), &mut errors) else {
-            return validation(errors);
+            return errors.into_result();
         };
         let current = self.whole_set(&parent).await?;
         let ids = row_ids(ids);
@@ -364,7 +335,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     async fn update_join<K: RowKey>(
         &self,
         target: K,
-        mut changes: <J::Entity as EntityTrait>::ActiveModel,
+        mut changes: ActiveModelOf<J>,
     ) -> Result<ModelOf<J>, RepoError> {
         self.check_changes(&changes)?;
         let Some(parent) = self.parent.clone() else {
@@ -386,13 +357,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             .ok_or(RepoError::NotFound)?;
         let pk = primary_column::<J>();
         let key: Value = now.get(pk);
-        if changes
-            .get(pk)
-            .into_value()
-            .is_some_and(|value| value != key)
-        {
-            return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
-        }
+        check_key::<J>(&changes, &key)?;
         changes.try_set(pk, key)?;
         self.join().update_child_row(changes).await
     }
@@ -423,7 +388,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         )
     }
 
-    fn check_changes(&self, am: &<J::Entity as EntityTrait>::ActiveModel) -> Result<(), RepoError> {
+    fn check_changes(&self, am: &ActiveModelOf<J>) -> Result<(), RepoError> {
         for column in [self.parent_column, self.target_column] {
             if matches!(am.get(column), ActiveValue::Set(_)) {
                 return Err(RepoError::ManagedColumn(column.as_str().to_string()));
@@ -580,12 +545,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         if let Some(flag) = soft {
             select = select.filter(flag.eq(true));
         }
-        let conn = self.ctx.repo_conn().await?;
-        if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
-            select = select.lock(lock);
-        }
-        Ok(select
-            .all(conn.db())
+        Ok(all_shared(self.ctx, select)
             .await?
             .iter()
             .filter_map(|target| row_id_of(target, self.target_binding))
@@ -651,7 +611,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         let join = self.join();
         let mut errors = Vec::new();
         for (index, value) in adding {
-            let mut am = <<J::Entity as EntityTrait>::ActiveModel as ActiveModelTrait>::default();
+            let mut am = <ActiveModelOf<J> as ActiveModelTrait>::default();
             am.try_set(self.parent_column, Value::from(parent))?;
             am.try_set(self.target_column, Value::from(&value))?;
             match join.save_row(am, None, true).await {

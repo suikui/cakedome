@@ -11,7 +11,6 @@ use crate::association::{Association, BelongsToOf, RelationCondition, primary_co
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
-use crate::marshal::FieldErrors;
 use crate::policy::Action;
 use crate::repo::guard::{authorize, registered};
 use crate::repo::{Repo, RepoEntity, RepoError};
@@ -179,12 +178,6 @@ impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
     }
 
     fn error(&self, code: &'static str) -> RepoError {
-        let mut errors = FieldErrors::default();
-        errors.add(
-            self.name,
-            code,
-            &self.ctx.registry().messages().text(code, &[]),
-        );
-        RepoError::Validation(errors)
+        RepoError::invalid(self.ctx.registry().messages(), self.name, code)
     }
 }

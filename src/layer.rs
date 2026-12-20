@@ -90,10 +90,7 @@ pub async fn schema_for_response<D: Dome>(
         SchemaUsage::AfterEdit => Action::Edit,
     };
     ctx.repo::<D>().check(action).await?;
-    let meta = ctx
-        .registry()
-        .meta_of::<D::Entity>()
-        .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))?;
+    let meta = ctx.registry().registered_meta::<D>()?;
     let mut relations: Vec<Arc<dyn Association>> = Vec::new();
     for node in &tree.nodes {
         let name = node.relation.name();

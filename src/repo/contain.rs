@@ -283,6 +283,14 @@ impl<A: Clone, T: Dome> Clone for With<A, T> {
 }
 
 impl<A, T: Dome> With<A, T> {
+    pub(super) fn new(inner: A) -> Self {
+        Self {
+            inner,
+            children: Vec::new(),
+            query: LoadQuery::new(),
+        }
+    }
+
     /// Adds conditions (ANDed) and ordering (appended) for the target, as `load_where` does.
     pub fn query(mut self, f: impl FnOnce(LoadQuery<T>) -> LoadQuery<T>) -> Self {
         self.query = f(self.query);
@@ -299,63 +307,36 @@ impl<A, T: Dome> With<A, T> {
 impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK> {
     /// Contains an association of the target rows, nested.
     pub fn with<B: Containable<T>>(self, child: B) -> With<Self, T> {
-        With {
-            inner: self,
-            children: Vec::new(),
-            query: LoadQuery::new(),
-        }
-        .with(child)
+        With::new(self).with(child)
     }
 
     /// Adds conditions and ordering for the target, as `load_where` does.
     pub fn query(self, f: impl FnOnce(LoadQuery<T>) -> LoadQuery<T>) -> With<Self, T> {
-        With {
-            inner: self,
-            children: Vec::new(),
-            query: f(LoadQuery::new()),
-        }
+        With::new(self).query(f)
     }
 }
 
 impl<S: Dome, T: Dome, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     /// Contains an association of the target rows, nested.
     pub fn with<B: Containable<T>>(self, child: B) -> With<Self, T> {
-        With {
-            inner: self,
-            children: Vec::new(),
-            query: LoadQuery::new(),
-        }
-        .with(child)
+        With::new(self).with(child)
     }
 
     /// Adds conditions and ordering for the target, as `load_where` does.
     pub fn query(self, f: impl FnOnce(LoadQuery<T>) -> LoadQuery<T>) -> With<Self, T> {
-        With {
-            inner: self,
-            children: Vec::new(),
-            query: f(LoadQuery::new()),
-        }
+        With::new(self).query(f)
     }
 }
 
 impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
     /// Contains an association of the target rows, nested.
     pub fn with<B: Containable<T>>(self, child: B) -> With<Self, T> {
-        With {
-            inner: self,
-            children: Vec::new(),
-            query: LoadQuery::new(),
-        }
-        .with(child)
+        With::new(self).with(child)
     }
 
     /// Adds conditions and ordering for the target, as `load_where` does.
     pub fn query(self, f: impl FnOnce(LoadQuery<T>) -> LoadQuery<T>) -> With<Self, T> {
-        With {
-            inner: self,
-            children: Vec::new(),
-            query: f(LoadQuery::new()),
-        }
+        With::new(self).query(f)
     }
 }
 

@@ -11,7 +11,7 @@ use serde_json::Value as Json;
 use super::contain::{Containable, ErasedContain, Slot, With, load_all, validate_all};
 use super::{Loaded, RepoError};
 use crate::association::Association;
-use crate::association::{LoadQuery, Loadable, ModelOf};
+use crate::association::{Loadable, ModelOf};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::json::{JsonFor, JsonTarget, TargetOps, default_contain_tree, ops_of};
@@ -68,19 +68,8 @@ where
         if tree.nodes.is_empty() {
             return Ok(Arc::new(Slot(self.0.clone())));
         }
-        let mut with = With {
-            inner: self.0.clone(),
-            children: Vec::new(),
-            query: LoadQuery::new(),
-        };
-        for (name, sub) in &tree.nodes {
-            let child = registry.typed_decl::<T>(name).ok_or_else(|| {
-                RepoError::Db(DbErr::Custom(format!(
-                    "cannot look up the typed declaration of association {name} (the registered Dome type differs from the declaration)"
-                )))
-            })?;
-            with.children.push(child.build(registry, sub)?);
-        }
+        let mut with = With::new(self.0.clone());
+        with.children = build_contains::<T>(registry, tree)?;
         Ok(Arc::new(Slot(with)))
     }
 
@@ -108,11 +97,7 @@ pub(super) async fn default_contains<D: Dome>(
     ctx: &Context,
 ) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
     let registry = ctx.registry();
-    let Some(meta) = registry.meta_of::<D::Entity>() else {
-        return Err(RepoError::NotRegistered(
-            <D as Dome>::dome_name().to_string(),
-        ));
-    };
+    let meta = registry.registered_meta::<D>()?;
     let tree = default_contain_tree(ctx, meta).await?;
     build_contains::<D>(registry, &tree.names())
 }

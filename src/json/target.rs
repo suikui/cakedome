@@ -94,9 +94,9 @@ pub trait DynColumn: Send + Sync {
     fn value(&self, v: Value) -> Expr;
 }
 
-struct ColumnOf<C>(C);
+struct TypedColumn<C>(C);
 
-impl<C: ColumnTrait> DynColumn for ColumnOf<C> {
+impl<C: ColumnTrait> DynColumn for TypedColumn<C> {
     fn expr(&self) -> Expr {
         Expr::col(self.0.as_column_ref())
     }
@@ -168,7 +168,7 @@ impl<D: Dome> TargetOps for OpsFor<D> {
 
     fn column(&self, name: &str) -> Option<Box<dyn DynColumn>> {
         let column = column_named::<D::Entity>(name)?;
-        Some(Box::new(ColumnOf(column)))
+        Some(Box::new(TypedColumn(column)))
     }
 
     fn default_contain(&self, ctx: &Context) -> Result<Vec<&'static str>, RepoError> {
