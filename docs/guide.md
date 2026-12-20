@@ -30,7 +30,7 @@ Associations are declared on the Domes instead.
 
 ## 1. Setup
 
-The examples use the 0.3 API. Once 0.3 is published on crates.io, use these dependencies.
+The examples use the 0.3 API.
 
 ```toml
 [dependencies]
