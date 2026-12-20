@@ -122,7 +122,7 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self
     }
 
-    /// Makes `column` readable but not writable (`readOnly` in the schema, `read_only` on input).
+    /// Makes `column` readable but not writable (`read_only` in the schema and on input).
     pub fn read_only(mut self, column: E::Column) -> Self {
         self.rule_mut(column).writable = false;
         self

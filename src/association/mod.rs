@@ -232,7 +232,7 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     fn association_type(&self) -> AssociationType;
 
     /// Returns the order the targets are read in, ahead of the target's default order: the
-    /// `finder` order, then `sort`. The schema takes `orderBy` of a hasMany from its first entry.
+    /// `finder` order, then `sort`. The schema takes `order_by` of a hasMany from its first entry.
     /// Runs the `finder` without reading rows.
     ///
     /// The default is `info().sort`; a kind whose loading adds other orders overrides it.

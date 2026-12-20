@@ -29,9 +29,11 @@ Entity は、ふつうの SeaORM の Entity（`DeriveEntityModel`。`Relation` �
 
 ## 1. 準備
 
+このガイドの例は 0.3 の API を使います。0.3 の公開後に crates.io から導入する場合は、次のように依存を指定します。
+
 ```toml
 [dependencies]
-cakedome = "0.1"
+cakedome = "0.3"
 sea-orm = { version = "2.0", features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
 ```
 
@@ -203,7 +205,7 @@ impl Dome for NotesDome {
 
 ### 仮想フィールド
 
-仮想フィールドは、Dome が JSON にする行ごとに計算する値です（2つの列から作る氏名など）。Rust の型で Schema の型と JSON の形が決まります。型は `String`・`i32`・`i64`・`bool`・`NaiveDate`・`DateTime<Utc>`・`Decimal` と、それぞれの `Option` です。`Decimal` には `f.decimal(precision, scale)` が要ります。
+仮想フィールドは、Dome が JSON にする行ごとに計算する値です（2つの列から作る氏名など）。Rust の型で、JSON の形と、Schema での種類（`FieldSchemaKind::Virtual` の `VirtualKind`）が決まります。型は `String`・`i32`・`i64`・`bool`・`NaiveDate`・`DateTime<Utc>`・`Decimal` と、それぞれの `Option` です。`Decimal` には `f.decimal(precision, scale)` が要ります。
 
 ```rust
 impl UsersDome {
@@ -221,7 +223,7 @@ e.virtual_field(Self::FULL_NAME, |f| f.label("氏名").value(full_name))
 
 - `to_json` は、読める仮想フィールドを列の後ろに出します。`contain` の相手と `_joinData` にも出し、表示名にしたものは `_label` に使います。行ごとに1回、1つずつ順に計算します。計算の関数の `Err` は、`null` にせず呼び出し元へ返します。
 - `ColumnAccess::hide(Self::FULL_NAME)` で列と同じく隠せます。隠したものは計算せず、表示名を隠すと `_label` は主キーになります。計算に使う列を隠しても、計算した値は隠れません。両方を隠してください。
-- Schema には計算せずに `readOnly` で載せます。`patch` は仮想フィールドを受け付けません（`read_only`。隠したものは `unknown`）。DB には書かず、検索条件と並べ替えには列だけを使えます。
+- Schema には計算せずに `read_only` で載せます。`patch` は仮想フィールドを受け付けません（`read_only`。隠したものは `unknown`）。DB には書かず、検索条件と並べ替えには列だけを使えます。
 - 計算の関数は非同期で `Context` を受け取るので、DB を読めます。行ごとの問い合わせはまとまりません。一覧では、行に要るものを一度に読んで `with_extension` で `Context` に入れ、関数の中で読んでください。
 
 ## 4. 権限
@@ -357,7 +359,9 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 - `to_json` は、この Identity が読める列だけを出します。
 - `get_detail(id)` は、`Dome::default_contain` が返す関連を付けて1件を読みます。`find().contain_default()` と、`contain` を指定しない Schema も同じ経路を使います。`get` と `find().all()` は関連を読みません。
 
-`default_contain` は `Context` を受け取るので、画面ごとに読む関連を選べます。経路の深さに上限はありません。cakedome は経路を使うたびに各段を登録した関連と照合し（空の段や登録の無い名前は `Db`）、利用者が使えない段から先は読みません。`schema_refs` は、Schema の外部キーの `ref` に使う belongsTo を選びます。belongsTo が1つだけの外部キーは選ばなくても付き、複数ある外部キーは選ばなければ付きません。取得と表示の関連をそろえるため、両方から同じ関数を呼びます。
+`default_contain` は `Context` を受け取るので、画面ごとに読む関連を選べます。経路の深さに上限はありません。cakedome は経路を使うたびに各段を登録した関連と照合し（空の段や登録の無い名前は `Db`）、利用者が使えない段から先は読みません。
+
+`schema_refs` は、外部キーの `reference` に使う belongsTo を選びます。候補が1つなら自動で選びます。複数ある場合は Dome で1つ選ぶと `reference` が付きます。どちらの場合も、使えない関連や `binding_key` を持つ関連には `reference` が付きません。取得と表示の関連をそろえるため、両方から同じ関数を呼びます。
 
 ```rust
 impl OrdersDome {
@@ -631,3 +635,25 @@ let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 ## 12. 層を作る
 
 `cakedome::layer` には、登録したすべての Entity を扱う汎用の層（名前で Dome を引く JSON の API など）を作るための部品があります。`JsonFor`・contain の木・`load_related`・`read_in`・値の変換などです。0.x の間は変わることがあります。業務コードでは使いません。
+
+### Schema
+
+`repo.schema().build().await?` と `repo.new_schema().build().await?` で、今の Identity で使える項目・関連・権限を `cakedome::schema::Schema` として取得できます。汎用の層では `layer::schema_for_response` で同じ型を組み立てられます。Schema の型は `Serialize` を実装していません。応答の JSON のキー名・型名・入れ子の形はアプリが決めます。
+
+`FieldSchemaKind`・`VirtualKind`・`RelationSchema` は `#[non_exhaustive]` です。`match` では将来追加される種類を `_` で扱います。`FieldSchemaKind` と `VirtualKind` の既存のバリアントはアプリでも構築でき、そのままパターンに書けます。`RelationSchema` は各バリアントにも `#[non_exhaustive]` が付くため、構築できるのは cakedome の中だけです。パターンには `RelationSchema::HasMany { target, .. }` のように `..` を付けます。
+
+次の例では、アプリが `serde_json = "1"` を使って項目の名前・型・読み取り専用かどうかを返します。
+
+```rust
+use cakedome::schema::{FieldSchema, FieldSchemaKind};
+use serde_json::{Value, json};
+
+fn field_summary(field: &FieldSchema) -> Result<Value, &'static str> {
+    let kind = match &field.kind {
+        FieldSchemaKind::Column(kind) => kind.as_str(),
+        FieldSchemaKind::Virtual(kind) => kind.as_str(),
+        _ => return Err("unsupported field kind"),
+    };
+    Ok(json!({"name": field.name, "type": kind, "readOnly": field.read_only}))
+}
+```

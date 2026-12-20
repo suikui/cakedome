@@ -30,9 +30,11 @@ Associations are declared on the Domes instead.
 
 ## 1. Setup
 
+The examples use the 0.3 API. Once 0.3 is published on crates.io, use these dependencies.
+
 ```toml
 [dependencies]
-cakedome = "0.1"
+cakedome = "0.3"
 sea-orm = { version = "2.0", features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
 ```
 
@@ -226,9 +228,9 @@ impl Dome for NotesDome {
 ### Virtual fields
 
 A virtual field is a value the Dome computes for each row it turns into JSON, such as a full name
-from two columns. Its Rust type decides its schema type and JSON shape: `String`, `i32`, `i64`,
-`bool`, `NaiveDate`, `DateTime<Utc>`, `Decimal` or an `Option` of one of them. A `Decimal` needs
-`f.decimal(precision, scale)`.
+from two columns. Its Rust type decides its JSON shape and its kind in the schema, a `VirtualKind`
+(`FieldSchemaKind::Virtual`): `String`, `i32`, `i64`, `bool`, `NaiveDate`, `DateTime<Utc>`,
+`Decimal` or an `Option` of one of them. A `Decimal` needs `f.decimal(precision, scale)`.
 
 ```rust
 impl UsersDome {
@@ -250,7 +252,7 @@ e.virtual_field(Self::FULL_NAME, |f| f.label("Full name").value(full_name))
 - `ColumnAccess::hide(Self::FULL_NAME)` hides it like a column: it is not computed, and a hidden
   display field gives the primary key as `_label`. Hiding the columns a value is computed from
   does not hide the value: hide both.
-- The schema lists it as `readOnly` without computing it, and `patch` refuses it (`read_only`,
+- The schema lists it as `read_only` without computing it, and `patch` refuses it (`read_only`,
   or `unknown` when hidden). It is never written, and conditions and ordering take only columns.
 - The value function is async and gets the `Context`, so it may read the DB. A row-by-row query is
   not batched: for a list, read what the rows need once, put it on the `Context` with
@@ -417,10 +419,11 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 `default_contain` gets the `Context`, so a screen can choose its own associations. A path may be
 as deep as the application needs; cakedome checks each level against the registered associations
 when the path is used (`Db` for an empty or unknown name) and leaves out the levels from the
-first one the user cannot use. `schema_refs` chooses which belongsTo the `ref` of a schema
-foreign key names. A foreign key with exactly one belongsTo needs no choice; one with several
-gets no `ref` unless it is chosen. Use one function for both, so that a screen reads and shows the
-same association:
+first one the user cannot use. `schema_refs` chooses which belongsTo a foreign key refers to.
+With exactly one belongsTo, cakedome selects it automatically. With several, the Dome must
+choose one for the field to get a `reference`. In either case, an unusable association or one
+with a `binding_key` leaves `reference` empty. Use one function for both choices so that a screen
+reads and shows the same association.
 
 ```rust
 impl OrdersDome {
@@ -786,3 +789,32 @@ Values are inherited by transactions. Set them when you create the Context.
 `cakedome::layer` has the building blocks for a generic layer over all registered entities, such
 as a JSON API that finds Domes by name: `JsonFor`, contain trees, `load_related`, `read_in` and
 the value conversions. They may change during 0.x. Business code does not need them.
+
+### Schema
+
+`repo.schema().build().await?` and `repo.new_schema().build().await?` give you a
+`cakedome::schema::Schema` with the fields, associations and permissions for the current Identity.
+A generic layer can use `layer::schema_for_response` to build the same type. The schema types
+do not implement `Serialize`. The application chooses the JSON keys, type names and nesting.
+
+When matching `FieldSchemaKind`, `VirtualKind` or `RelationSchema`, handle future variants with a
+wildcard arm. All three enums are `#[non_exhaustive]`. You can construct and match the existing
+variants of `FieldSchemaKind` and `VirtualKind` directly. Each `RelationSchema` variant is also
+`#[non_exhaustive]`, so only cakedome can construct it. Include `..` when matching one, as in
+`RelationSchema::HasMany { target, .. }`.
+
+This example uses `serde_json = "1"` to return three properties of each field.
+
+```rust
+use cakedome::schema::{FieldSchema, FieldSchemaKind};
+use serde_json::{Value, json};
+
+fn field_summary(field: &FieldSchema) -> Result<Value, &'static str> {
+    let kind = match &field.kind {
+        FieldSchemaKind::Column(kind) => kind.as_str(),
+        FieldSchemaKind::Virtual(kind) => kind.as_str(),
+        _ => return Err("unsupported field kind"),
+    };
+    Ok(json!({"name": field.name, "type": kind, "readOnly": field.read_only}))
+}
+```

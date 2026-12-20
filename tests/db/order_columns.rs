@@ -8,16 +8,18 @@ use chrono::NaiveDate;
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::meta::FieldKind;
 use cakedome::policy::ColumnAccess;
 use cakedome::repo::RepoError;
+use cakedome::schema::{FieldSchema, RelationSchema};
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection};
-use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::{master_tags, orders, setting_order_tags};
 use crate::relation_edit::insert_order;
+use crate::schema_view::{Field, column, field, fields, id_field, names, nested, string};
 use crate::support::{context, create_table, db, identity};
 
 const ALL: &[&str] = &["entity.*"];
@@ -200,20 +202,22 @@ async fn the_order_column_is_an_input_field_of_the_has_many_schema() {
         .await
         .unwrap();
 
-    let relation = &serde_json::to_value(&schema).unwrap()["relations"][0];
-    assert_eq!(relation["orderBy"], "delivery_date");
-    let fields = &relation["schema"]["fields"];
-    let names: Vec<&str> = fields
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["id", "name", "position", "delivery_date"]);
+    let [
+        RelationSchema::HasMany {
+            order_by, schema, ..
+        },
+    ] = schema.relations.as_slice()
+    else {
+        panic!("{:?}", schema.relations);
+    };
+    assert_eq!(order_by, "delivery_date");
     assert_eq!(
-        fields[3],
-        json!({"name": "delivery_date", "type": "date", "label": "delivery_date",
-               "required": true, "nullable": false, "readOnly": false})
+        names(&schema.fields),
+        ["id", "name", "position", "delivery_date"]
+    );
+    assert_eq!(
+        field(&schema.fields, "delivery_date"),
+        Field::new("delivery_date", column(FieldKind::Date)).required()
     );
 }
 
@@ -265,7 +269,7 @@ impl Dome for TaggedOrders {
     }
 }
 
-async fn join_fields(db: &DatabaseConnection, hide: bool) -> Value {
+async fn join_fields(db: &DatabaseConnection, hide: bool) -> Vec<FieldSchema> {
     let mut r = registry();
     r.add(TaggedOrders);
     r.add(Links { hide });
@@ -279,7 +283,7 @@ async fn join_fields(db: &DatabaseConnection, hide: bool) -> Value {
         .build()
         .await
         .unwrap();
-    serde_json::to_value(&schema).unwrap()["relations"][0]["joinSchema"]["fields"].clone()
+    nested(&schema, "tags").fields.clone()
 }
 
 #[tokio::test]
@@ -290,21 +294,12 @@ async fn the_join_schema_follows_the_column_access_of_the_order_column() {
     let hidden = join_fields(&db, true).await;
 
     assert_eq!(
-        read_only,
-        json!([
-            {"name": "id", "type": "big_integer", "label": "id",
-             "required": false, "nullable": false, "readOnly": true},
-            {"name": "seq", "type": "integer", "label": "seq",
-             "required": false, "nullable": false, "readOnly": true},
-            {"name": "note", "type": "string", "label": "note",
-             "required": false, "nullable": true, "readOnly": false, "maxLength": 50},
-        ])
+        fields(&read_only),
+        [
+            id_field(),
+            Field::new("seq", column(FieldKind::Integer)).read_only(),
+            Field::new("note", string(50)).nullable(),
+        ]
     );
-    let names: Vec<&str> = hidden
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["id", "note"]);
+    assert_eq!(names(&hidden), ["id", "note"]);
 }

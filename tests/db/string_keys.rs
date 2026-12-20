@@ -9,12 +9,12 @@ use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::context::Connection;
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
-use cakedome::key::RowId;
+use cakedome::key::{KeyKind, RowId};
+use cakedome::layer::{ContainTree, SchemaUsage, schema_for_response};
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess};
 use cakedome::registry::{Registry, VerifyKeysError};
 use cakedome::repo::RepoError;
-use cakedome::schema::Schema;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::customers;
+use crate::schema_view::{Field, field, nested, string};
 use crate::support::{Log, TestDb, context, db, identity, insert_customer, system_context};
 
 mod regions {
@@ -1087,50 +1088,56 @@ async fn a_dome_that_assigns_its_keys_can_refuse_them_from_the_body() {
     assert_eq!(region_ids(&db).await, ["R-1"]);
 
     let schema = repo.new_schema().build().await.unwrap();
-    assert_eq!(key_field(&to_json(&schema), "id")["readOnly"], true);
-}
-
-fn to_json(schema: &Schema) -> Value {
-    serde_json::to_value(schema).unwrap()
-}
-
-fn key_field(schema: &Value, name: &str) -> Value {
-    schema["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["name"] == name)
-        .unwrap()
-        .clone()
+    assert!(field(&schema.fields, "id").read_only);
 }
 
 #[tokio::test]
 async fn the_key_can_be_entered_only_in_the_schema_of_a_new_row() {
     let (_db, ctx) = setup().await;
-    let field = |required: bool| {
-        json!({"name": "id", "type": "string", "label": "id", "required": required,
-               "nullable": false, "readOnly": !required, "maxLength": 10})
-    };
-
     let repo = ctx.repo::<Regions>();
-    let existing = to_json(&repo.schema().build().await.unwrap());
-    let adding = to_json(&repo.new_schema().build().await.unwrap());
-    assert_eq!(existing["entity"]["key"], "string");
-    assert_eq!(key_field(&existing, "id"), field(false));
-    assert_eq!(key_field(&adding, "id"), field(true));
+    let existing = repo.schema().build().await.unwrap();
+    let adding = repo.new_schema().build().await.unwrap();
+    assert_eq!(existing.entity.key, KeyKind::String);
+    assert_eq!(
+        field(&existing.fields, "id"),
+        Field::new("id", string(10)).read_only()
+    );
+    assert_eq!(
+        field(&adding.fields, "id"),
+        Field::new("id", string(10)).required()
+    );
 
     let shops = ctx.repo::<Shops>();
-    let nested = to_json(
-        &shops
-            .new_schema()
-            .contain(Shops::SEALS)
-            .build()
+    let schema = shops
+        .new_schema()
+        .contain(Shops::SEALS)
+        .build()
+        .await
+        .unwrap();
+    let code = field(&nested(&schema, "seals").fields, "code");
+    assert!(code.read_only);
+    assert!(!code.required);
+}
+
+#[tokio::test]
+async fn the_response_schema_makes_a_string_key_read_only_after_saving() {
+    let (_db, ctx) = setup().await;
+    let tree = ContainTree::default();
+    let enterable = Field::new("id", string(10)).required();
+    let read_only = Field::new("id", string(10)).read_only();
+
+    for (usage, expected) in [
+        (SchemaUsage::New, &enterable),
+        (SchemaUsage::AfterAdd, &read_only),
+        (SchemaUsage::AfterEdit, &read_only),
+        (SchemaUsage::Read, &read_only),
+    ] {
+        let schema = schema_for_response::<Regions>(&ctx, usage, &tree)
             .await
-            .unwrap(),
-    );
-    let code = key_field(&nested["relations"][0]["schema"], "code");
-    assert_eq!(code["readOnly"], true);
-    assert_eq!(code["required"], false);
+            .unwrap();
+        assert_eq!(schema.entity.key, KeyKind::String, "{usage:?}");
+        assert_eq!(&field(&schema.fields, "id"), expected, "{usage:?}");
+    }
 }
 
 // ---- verified connections ----

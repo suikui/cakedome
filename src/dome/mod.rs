@@ -108,14 +108,14 @@ pub trait Dome: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Returns the belongsTo each schema foreign key refers to (`ref`), chosen per request. Chooses
-    /// none by default.
+    /// Returns the belongsTo each schema foreign key refers to (`FieldSchema::reference`), chosen
+    /// per request. Chooses none by default.
     ///
     /// A chosen association must be the one registered under its name on the same foreign key;
     /// otherwise building the schema is a `Db` error. A foreign key that is not chosen refers to its
-    /// belongsTo when exactly one is registered on it, and gets no `ref` when there are none or
-    /// several. An association with a `binding_key`, or one the caller cannot use, gives no `ref`,
-    /// without falling back to another one. Choosing a `ref` contains nothing.
+    /// belongsTo when exactly one is registered on it, and gets no `reference` when there are none
+    /// or several. An association with a `binding_key`, or one the caller cannot use, gives no
+    /// `reference`, without falling back to another one. Choosing a `reference` contains nothing.
     ///
     /// ```text
     /// fn schema_refs(&self, ctx: &Context) -> SchemaRefs<Self> {

@@ -9,10 +9,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig, VirtualField, VirtualFuture};
+use cakedome::meta::VirtualKind;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::{Loaded, RepoError};
+use cakedome::schema::FieldSchemaKind;
 use chrono::{DateTime, NaiveDate, Utc};
 use sea_orm::prelude::Decimal;
 use sea_orm::prelude::async_trait::async_trait;
@@ -21,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
+use crate::schema_view::{Field, field, fields, find_field, names, nested, string};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
@@ -258,21 +261,12 @@ async fn order_json(ctx: &Context, id: i64) -> Result<Value, RepoError> {
     ctx.repo::<Orders>().to_json_one(&row).await
 }
 
-fn schema_field<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
-    schema["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["name"] == name)
+fn virtual_field(name: &'static str, kind: VirtualKind) -> Field<'static> {
+    Field::new(name, FieldSchemaKind::Virtual(kind)).read_only()
 }
 
-fn relation<'a>(schema: &'a Value, name: &str) -> &'a Value {
-    schema["relations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["name"] == name)
-        .unwrap()
+fn virtual_string(name: &'static str) -> Field<'static> {
+    virtual_field(name, VirtualKind::String)
 }
 
 #[tokio::test]
@@ -340,22 +334,34 @@ async fn the_schema_shows_a_visible_virtual_field_read_only_without_computing_it
     let (named, named_calls) = counted(&db, true);
     let (unnamed, unnamed_calls) = counted(&db, false);
 
-    let schema =
-        serde_json::to_value(named.repo::<Customers>().schema().build().await.unwrap()).unwrap();
+    let schema = named.repo::<Customers>().schema().build().await.unwrap();
     assert_eq!(
-        schema_field(&schema, "caption"),
-        Some(&json!({
-            "name": "caption", "type": "string", "label": "表示名",
-            "required": false, "nullable": false, "readOnly": true,
-        }))
+        names(&schema.fields),
+        [
+            "id",
+            "name",
+            "email",
+            "account_no",
+            "created",
+            "modified",
+            "caption"
+        ]
     );
-    assert_eq!(schema["entity"]["displayField"], "caption");
+    assert_eq!(
+        field(&schema.fields, "caption"),
+        virtual_string("caption").label("表示名")
+    );
+    assert_eq!(
+        field(&schema.fields, "name").kind,
+        string(50),
+        "a column and a virtual field of the same type are told apart"
+    );
+    assert_eq!(schema.entity.display_field, "caption");
 
-    let schema =
-        serde_json::to_value(unnamed.repo::<Customers>().schema().build().await.unwrap()).unwrap();
-    assert_eq!(schema_field(&schema, "caption"), None);
-    assert_eq!(schema_field(&schema, "name"), None);
-    assert_eq!(schema["entity"]["displayField"], "id");
+    let schema = unnamed.repo::<Customers>().schema().build().await.unwrap();
+    assert_eq!(find_field(&schema.fields, "caption"), None);
+    assert_eq!(find_field(&schema.fields, "name"), None);
+    assert_eq!(schema.entity.display_field, "id");
 
     assert_eq!((named_calls.get(), unnamed_calls.get()), (0, 0));
 }
@@ -390,25 +396,25 @@ async fn the_join_data_and_the_nested_schemas_show_the_virtual_fields_of_their_d
         })
     );
 
-    let schema = serde_json::to_value(
-        ctx.repo::<Orders>()
-            .schema()
-            .contain(Orders::ITEMS)
-            .contain(Orders::TAGS)
-            .build()
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let items = &relation(&schema, "items")["schema"];
-    assert_eq!(schema_field(items, "line").unwrap()["readOnly"], true);
-    let join = &relation(&schema, "tags")["joinSchema"];
+    let schema = ctx
+        .repo::<Orders>()
+        .schema()
+        .contain(Orders::ITEMS)
+        .contain(Orders::TAGS)
+        .build()
+        .await
+        .unwrap();
+    let items = &nested(&schema, "items").fields;
     assert_eq!(
-        schema_field(join, "note_text"),
-        Some(&json!({
-            "name": "note_text", "type": "string", "label": "メモ",
-            "required": false, "nullable": false, "readOnly": true,
-        }))
+        names(items),
+        ["id", "name", "tag_id", "seq", "created", "modified", "line"]
+    );
+    assert_eq!(field(items, "line"), virtual_string("line").label("明細"));
+    let join = &nested(&schema, "tags").fields;
+    assert_eq!(names(join), ["id", "seq", "note", "note_text"]);
+    assert_eq!(
+        field(join, "note_text"),
+        virtual_string("note_text").label("メモ")
     );
 }
 
@@ -519,50 +525,30 @@ async fn each_type_of_virtual_field_has_its_json_value_and_schema_type() {
         ]
     );
 
-    let schema = serde_json::to_value(ctx.repo::<Typed>().schema().build().await.unwrap()).unwrap();
-    let kinds: Vec<(&str, Value, Value)> = [
-        "name_length",
-        "big_id",
-        "active",
-        "created_on",
-        "created_at",
-        "points",
-        "mail",
-        "account",
-        "rate",
-    ]
-    .iter()
-    .map(|name| {
-        let f = schema_field(&schema, name).unwrap();
-        (*name, f["type"].clone(), f["nullable"].clone())
-    })
-    .collect();
+    let schema = ctx.repo::<Typed>().schema().build().await.unwrap();
+    let column_names = ["id", "name", "email", "account_no", "created", "modified"];
+    let (columns, virtuals) = schema.fields.split_at(column_names.len());
+    assert_eq!(names(columns), column_names);
+    assert!(
+        columns
+            .iter()
+            .all(|f| matches!(f.kind, FieldSchemaKind::Column(_)))
+    );
+
+    let decimal = |precision, scale| VirtualKind::Decimal { precision, scale };
     assert_eq!(
-        kinds,
+        fields(virtuals),
         [
-            ("name_length", json!("integer"), json!(false)),
-            ("big_id", json!("big_integer"), json!(false)),
-            ("active", json!("boolean"), json!(false)),
-            ("created_on", json!("date"), json!(false)),
-            ("created_at", json!("datetime"), json!(false)),
-            ("points", json!("decimal"), json!(false)),
-            ("mail", json!("string"), json!(true)),
-            ("account", json!("big_integer"), json!(true)),
-            ("rate", json!("decimal"), json!(true)),
+            virtual_field("name_length", VirtualKind::Integer),
+            virtual_field("big_id", VirtualKind::BigInteger),
+            virtual_field("active", VirtualKind::Boolean),
+            virtual_field("created_on", VirtualKind::Date),
+            virtual_field("created_at", VirtualKind::DateTime),
+            virtual_field("points", decimal(10, 2)),
+            virtual_string("mail").nullable(),
+            virtual_field("account", VirtualKind::BigInteger).nullable(),
+            virtual_field("rate", decimal(5, 1)).nullable(),
         ]
-    );
-    let points = schema_field(&schema, "points").unwrap();
-    assert_eq!(
-        (&points["precision"], &points["scale"]),
-        (&json!(10), &json!(2))
-    );
-    let rate = schema_field(&schema, "rate").unwrap();
-    assert_eq!((&rate["precision"], &rate["scale"]), (&json!(5), &json!(1)));
-    let mail = schema_field(&schema, "mail").unwrap();
-    assert_eq!(
-        (&mail["label"], mail.get("maxLength")),
-        (&json!("mail"), None),
-        "without a label the name is used, and a string has no length"
     );
 }
 

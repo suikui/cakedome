@@ -1,5 +1,5 @@
 //! `cakedome::schema`: the schema of an entity for the current Identity, from `Repo::schema`,
-//! `Repo::new_schema` and `layer::schema_for_response`, and its JSON.
+//! `Repo::new_schema` and `layer::schema_for_response`, compared as typed values.
 
 use crate::common::Conventions;
 use std::sync::Arc;
@@ -7,19 +7,23 @@ use std::sync::Arc;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::key::KeyKind;
 use cakedome::layer::{self, ContainTree, SchemaUsage};
+use cakedome::meta::FieldKind;
 use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
-use cakedome::schema::Schema;
 use sea_orm::DatabaseConnection;
 use sea_orm::prelude::async_trait::async_trait;
-use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::{
     configs, countries, customer_billings, customers, documents, master_tags, measures,
     order_items, orders, prices, setting_order_tags,
+};
+use crate::schema_view::{
+    ALL_PERMISSIONS, Entity, Field, Nested, Relation, column, entity, field, fields, id_field,
+    managed, names, nested, permissions, relation_names, relations, string,
 };
 use crate::support::{db, identity};
 
@@ -176,44 +180,12 @@ fn context(db: &DatabaseConnection, patterns: &[&str]) -> Context {
     context_on(db, patterns, Arc::new(full_registry()))
 }
 
-fn to_json(schema: &Schema) -> Value {
-    serde_json::to_value(schema).unwrap()
-}
-
-fn relation_names(schema: &Schema) -> Vec<String> {
-    to_json(schema)["relations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["name"].as_str().unwrap().to_string())
-        .collect()
-}
-
-fn field<'a>(json: &'a Value, name: &str) -> &'a Value {
-    json["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["name"] == name)
-        .unwrap_or_else(|| panic!("no field {name}: {json}"))
-}
-
-fn id_field() -> Value {
-    json!({"name": "id", "type": "big_integer", "label": "id",
-           "required": false, "nullable": false, "readOnly": true})
-}
-
-fn managed(name: &str) -> Value {
-    json!({"name": name, "type": "datetime", "label": name,
-           "required": false, "nullable": false, "readOnly": true})
-}
-
-fn all_permissions() -> Value {
-    json!({"view": true, "add": true, "edit": true, "delete": true})
+fn big_integer(name: &'static str) -> Field<'static> {
+    Field::new(name, column(FieldKind::BigInteger))
 }
 
 #[tokio::test]
-async fn the_schema_of_existing_rows_as_json() {
+async fn the_schema_of_existing_rows() {
     let db = db().await;
     let ctx = context(&db, ALL);
 
@@ -228,61 +200,85 @@ async fn the_schema_of_existing_rows_as_json() {
         .unwrap();
 
     assert_eq!(
-        to_json(&schema),
-        json!({
-            "entity": {"name": "orders", "label": "注文", "displayField": "title",
-                       "key": "big_integer"},
-            "fields": [
-                id_field(),
-                {"name": "customer_id", "type": "big_integer", "label": "顧客",
-                 "required": true, "nullable": false,
-                 "readOnly": false, "ref": {"entity": "customers", "relation": "customer"}},
-                {"name": "title", "type": "string", "label": "件名",
-                 "required": true, "nullable": false, "readOnly": false, "maxLength": 50},
-                managed("created"),
-                managed("modified"),
-            ],
-            "relations": [
-                {"kind": "belongs_to", "name": "customer", "label": "顧客",
-                 "field": "customer_id", "ref": {"entity": "customers"}},
-                {"kind": "has_many", "name": "items", "label": "明細", "foreignKey": "order_id",
-                 "ref": {"entity": "order_items"}, "orderBy": "seq",
-                 "schema": {
-                     "entity": {"name": "order_items", "label": "明細"},
-                     "fields": [
-                         id_field(),
-                         {"name": "name", "type": "string", "label": "name",
-                          "required": true, "nullable": false, "readOnly": false,
-                          "maxLength": 50},
-                         {"name": "tag_id", "type": "big_integer", "label": "tag_id",
-                          "required": false, "nullable": true,
-                          "readOnly": false, "ref": {"entity": "master_tags", "relation": "tag"}},
-                         {"name": "seq", "type": "integer", "label": "seq",
-                          "required": true, "nullable": false, "readOnly": false},
-                         managed("created"),
-                         managed("modified"),
-                     ],
-                     "permissions": all_permissions(),
-                 }},
-                {"kind": "many_to_many", "name": "tags", "label": "master_tags",
-                 "ref": {"entity": "master_tags", "through": "setting_order_tags"},
-                 "joinSchema": {
-                     "entity": {"name": "setting_order_tags", "label": "setting_order_tags"},
-                     "fields": [
-                         id_field(),
-                         {"name": "seq", "type": "integer", "label": "seq",
-                          "required": true, "nullable": false, "readOnly": false},
-                         {"name": "note", "type": "string", "label": "note",
-                          "required": false, "nullable": true, "readOnly": false,
-                          "maxLength": 50},
-                     ],
-                     "permissions": all_permissions(),
-                 }},
-            ],
-            "permissions": all_permissions(),
-        })
+        entity(&schema),
+        Entity {
+            name: "orders",
+            label: "注文",
+            display_field: "title",
+            key: KeyKind::BigInteger,
+        }
     );
-    assert!(schema.permissions.edit);
+    assert_eq!(
+        fields(&schema.fields),
+        [
+            id_field(),
+            big_integer("customer_id")
+                .label("顧客")
+                .required()
+                .refers("customers", "customer"),
+            Field::new("title", string(50)).label("件名").required(),
+            managed("created"),
+            managed("modified"),
+        ]
+    );
+    assert_eq!(
+        relations(&schema),
+        [
+            Relation::BelongsTo {
+                name: "customer",
+                label: "顧客",
+                foreign_key: "customer_id",
+                target: "customers",
+            },
+            Relation::HasMany {
+                name: "items",
+                label: "明細",
+                foreign_key: "order_id",
+                target: "order_items",
+                order_by: "seq",
+                schema: Nested {
+                    name: "order_items",
+                    label: "明細",
+                    fields: vec![
+                        id_field(),
+                        Field::new("name", string(50)).required(),
+                        big_integer("tag_id")
+                            .nullable()
+                            .refers("master_tags", "tag"),
+                        Field::new("seq", column(FieldKind::Integer)).required(),
+                        managed("created"),
+                        managed("modified"),
+                    ],
+                    permissions: ALL_PERMISSIONS,
+                },
+            },
+            Relation::ManyToMany {
+                name: "tags",
+                label: "master_tags",
+                target: "master_tags",
+                through: "setting_order_tags",
+                join_schema: Nested {
+                    name: "setting_order_tags",
+                    label: "setting_order_tags",
+                    fields: vec![
+                        id_field(),
+                        Field::new("seq", column(FieldKind::Integer)).required(),
+                        Field::new("note", string(50)).nullable(),
+                    ],
+                    permissions: ALL_PERMISSIONS,
+                },
+            },
+        ]
+    );
+    assert_eq!(permissions(&schema.permissions), ALL_PERMISSIONS);
+
+    let items = names(&nested(&schema, "items").fields);
+    assert!(!items.contains(&"order_id"), "{items:?}");
+    let links = names(&nested(&schema, "tags").fields);
+    assert!(
+        !links.contains(&"order_id") && !links.contains(&"tag_id"),
+        "{links:?}"
+    );
 }
 
 #[tokio::test]
@@ -299,38 +295,46 @@ async fn a_has_one_and_a_has_many() {
         .await
         .unwrap();
 
-    let json = to_json(&schema);
+    let all = relations(&schema);
     assert_eq!(
-        json["relations"][0],
-        json!({"kind": "has_one", "name": "billing", "label": "請求先",
-        "foreignKey": "customer_id", "ref": {"entity": "customer_billings"},
-        "schema": {
-            "entity": {"name": "customer_billings", "label": "customer_billings"},
-            "fields": [
-                id_field(),
-                {"name": "billing_name", "type": "string", "label": "billing_name",
-                 "required": true, "nullable": false, "readOnly": false,
-                 "maxLength": 50},
-                {"name": "address", "type": "string", "label": "address",
-                 "required": false, "nullable": true, "readOnly": false,
-                 "maxLength": 100},
-                managed("created"),
-                managed("modified"),
-            ],
-            "permissions": all_permissions(),
-        }})
+        all[0],
+        Relation::HasOne {
+            name: "billing",
+            label: "請求先",
+            foreign_key: "customer_id",
+            target: "customer_billings",
+            schema: Nested {
+                name: "customer_billings",
+                label: "customer_billings",
+                fields: vec![
+                    id_field(),
+                    Field::new("billing_name", string(50)).required(),
+                    Field::new("address", string(100)).nullable(),
+                    managed("created"),
+                    managed("modified"),
+                ],
+                permissions: ALL_PERMISSIONS,
+            },
+        }
     );
-    let orders = &json["relations"][1];
-    assert_eq!(orders["kind"], "has_many");
-    assert_eq!(orders["label"], "注文");
-    assert_eq!(orders["orderBy"], "id");
-    let names: Vec<&str> = orders["schema"]["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["id", "title", "created", "modified"]);
+    let Relation::HasMany {
+        name,
+        label,
+        foreign_key,
+        target,
+        order_by,
+        schema: orders,
+    } = &all[1]
+    else {
+        panic!("{:?}", all[1]);
+    };
+    assert_eq!(
+        (*name, *label, *foreign_key, *target, *order_by),
+        ("orders", "注文", "customer_id", "orders", "id")
+    );
+    let child: Vec<&str> = orders.fields.iter().map(|f| f.name).collect();
+    assert_eq!(child, ["id", "title", "created", "modified"]);
+    assert_eq!((orders.name, orders.label), ("orders", "注文"));
 }
 
 #[tokio::test]
@@ -363,55 +367,50 @@ async fn types_and_sizes_follow_the_column_types() {
         .await
         .unwrap();
 
+    let decimal = |precision, scale| column(FieldKind::Decimal { precision, scale });
     assert_eq!(
-        to_json(&prices)["fields"],
-        json!([
+        fields(&prices.fields),
+        [
             id_field(),
-            {"name": "amount", "type": "decimal", "label": "amount",
-             "required": true, "nullable": false, "readOnly": false,
-             "precision": 10, "scale": 2},
-            {"name": "discount", "type": "decimal", "label": "discount",
-             "required": false, "nullable": true, "readOnly": false,
-             "precision": 5, "scale": 2},
-        ])
+            Field::new("amount", decimal(10, 2)).required(),
+            Field::new("discount", decimal(5, 2)).nullable(),
+        ]
     );
     assert_eq!(
-        to_json(&configs)["fields"],
-        json!([
+        fields(&configs.fields),
+        [
             id_field(),
-            {"name": "data", "type": "json", "label": "data",
-             "required": true, "nullable": false, "readOnly": false},
-            {"name": "extra", "type": "json", "label": "extra",
-             "required": false, "nullable": true, "readOnly": false},
-        ])
+            Field::new("data", column(FieldKind::Json)).required(),
+            Field::new("extra", column(FieldKind::Json)).nullable(),
+        ]
     );
     assert_eq!(
-        to_json(&measures)["fields"],
-        json!([
+        fields(&measures.fields),
+        [
             id_field(),
-            {"name": "ratio", "type": "double", "label": "ratio",
-             "required": true, "nullable": false, "readOnly": false},
-            {"name": "weight", "type": "double", "label": "weight",
-             "required": false, "nullable": true, "readOnly": false},
-        ])
+            Field::new("ratio", column(FieldKind::Double)).required(),
+            Field::new("weight", column(FieldKind::Double)).nullable(),
+        ]
     );
     assert_eq!(
-        to_json(&documents),
-        json!({
-            "entity": {"name": "documents", "label": "documents", "displayField": "id",
-                       "key": "uuid"},
-            "fields": [
-                {"name": "id", "type": "uuid", "label": "id",
-                 "required": false, "nullable": false, "readOnly": true},
-                {"name": "folder_id", "type": "uuid", "label": "folder_id",
-                 "required": false, "nullable": true, "readOnly": false},
-                {"name": "title", "type": "string", "label": "title",
-                 "required": true, "nullable": false, "readOnly": false, "maxLength": 50},
-            ],
-            "relations": [],
-            "permissions": all_permissions(),
-        })
+        entity(&documents),
+        Entity {
+            name: "documents",
+            label: "documents",
+            display_field: "id",
+            key: KeyKind::Uuid,
+        }
     );
+    assert_eq!(
+        fields(&documents.fields),
+        [
+            Field::new("id", column(FieldKind::Uuid)).read_only(),
+            Field::new("folder_id", column(FieldKind::Uuid)).nullable(),
+            Field::new("title", string(50)).required(),
+        ]
+    );
+    assert!(documents.relations.is_empty(), "{:?}", documents.relations);
+    assert_eq!(permissions(&documents.permissions), ALL_PERMISSIONS);
 }
 
 #[tokio::test]
@@ -420,16 +419,12 @@ async fn primary_keys_are_read_only_in_both_new_and_existing_schemas() {
     let ctx = context(&db, ALL);
     let repo = ctx.repo::<Countries>();
 
-    let existing = to_json(&repo.schema().build().await.unwrap());
-    let adding = to_json(&repo.new_schema().build().await.unwrap());
+    let existing = repo.schema().build().await.unwrap();
+    let adding = repo.new_schema().build().await.unwrap();
 
-    assert_eq!(
-        field(&existing, "id"),
-        &json!({"name": "id", "type": "big_integer", "label": "id",
-                "required": false, "nullable": false, "readOnly": true})
-    );
-    assert_eq!(field(&adding, "id"), field(&existing, "id"));
-    assert_eq!(existing["entity"]["key"], "big_integer");
+    assert_eq!(field(&existing.fields, "id"), id_field());
+    assert_eq!(field(&adding.fields, "id"), id_field());
+    assert_eq!(existing.entity.key, KeyKind::BigInteger);
 }
 
 #[tokio::test]
@@ -451,19 +446,13 @@ async fn the_default_contain_stops_at_an_unusable_level() {
     assert_eq!(relation_names(&no_customers), ["items"]);
     assert_eq!(relation_names(&no_tags), ["customer", "items"]);
 
-    let json = to_json(&no_customers);
     assert_eq!(
-        field(&json, "customer_id"),
-        &json!({"name": "customer_id", "type": "big_integer", "label": "顧客",
-                "required": true, "nullable": false, "readOnly": false})
+        field(&no_customers.fields, "customer_id"),
+        big_integer("customer_id").label("顧客").required()
     );
-
-    let json = to_json(&no_tags);
-    let items = &json["relations"][1]["schema"];
     assert_eq!(
-        field(items, "tag_id"),
-        &json!({"name": "tag_id", "type": "big_integer", "label": "tag_id",
-                "required": false, "nullable": true, "readOnly": false})
+        field(&nested(&no_tags, "items").fields, "tag_id"),
+        big_integer("tag_id").nullable()
     );
 }
 
@@ -572,15 +561,12 @@ async fn schema_needs_view_and_new_schema_needs_add_which_the_system_has() {
     let unauthenticated = anonymous.repo::<OrdersDome>().schema().build().await;
 
     assert_eq!(
-        to_json(&viewed)["permissions"],
-        json!({"view": true, "add": false, "edit": false, "delete": false})
+        permissions(&viewed.permissions),
+        [true, false, false, false]
     );
     assert!(matches!(added, Err(RepoError::Forbidden)), "{added:?}");
-    assert_eq!(to_json(&system_added), to_json(&everything_added));
-    assert_eq!(
-        to_json(&system_added)["permissions"],
-        json!({"view": true, "add": true, "edit": true, "delete": true})
-    );
+    assert_eq!(system_added, everything_added);
+    assert_eq!(permissions(&system_added.permissions), ALL_PERMISSIONS);
     assert!(matches!(hidden, Err(RepoError::Forbidden)), "{hidden:?}");
     assert!(
         matches!(unauthenticated, Err(RepoError::Unauthenticated)),
@@ -595,14 +581,10 @@ async fn an_activatable_table_cannot_be_deleted() {
 
     let schema = ctx.repo::<Tags>().schema().build().await.unwrap();
 
+    assert_eq!(permissions(&schema.permissions), [true, true, true, false]);
     assert_eq!(
-        to_json(&schema)["permissions"],
-        json!({"view": true, "add": true, "edit": true, "delete": false})
-    );
-    assert_eq!(
-        field(&to_json(&schema), "is_active"),
-        &json!({"name": "is_active", "type": "boolean", "label": "is_active",
-                "required": true, "nullable": false, "readOnly": false})
+        field(&schema.fields, "is_active"),
+        Field::new("is_active", column(FieldKind::Boolean)).required()
     );
 }
 
@@ -615,26 +597,20 @@ async fn fields_follow_the_column_access() {
     guarded.add(Billings::new()).conventions();
     let guarded = context_on(&db, ALL, Arc::new(guarded));
 
-    let schema = to_json(
-        &guarded
-            .repo::<GuardedOrders>()
-            .schema()
-            .build()
-            .await
-            .unwrap(),
-    );
+    let schema = guarded
+        .repo::<GuardedOrders>()
+        .schema()
+        .build()
+        .await
+        .unwrap();
 
-    let names: Vec<&str> = schema["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["id", "customer_id", "title", "modified"]);
     assert_eq!(
-        field(&schema, "title"),
-        &json!({"name": "title", "type": "string", "label": "title",
-                "required": false, "nullable": false, "readOnly": true, "maxLength": 50})
+        names(&schema.fields),
+        ["id", "customer_id", "title", "modified"]
+    );
+    assert_eq!(
+        field(&schema.fields, "title"),
+        Field::new("title", string(50)).read_only()
     );
 }
 
@@ -678,7 +654,7 @@ async fn the_layer_entry_gives_the_same_schema_as_the_builder() {
 
     assert_eq!(read, typed);
     assert_eq!(new, typed_new);
-    assert_eq!(relation_names(&empty), Vec::<String>::new());
+    assert!(empty.relations.is_empty(), "{:?}", empty.relations);
     assert_eq!(empty.fields, read.fields);
 }
 
@@ -698,9 +674,9 @@ async fn each_usage_checks_its_own_action() {
         .await
         .unwrap();
 
-    assert_eq!(field(&to_json(&after_add), "id")["readOnly"], true);
-    assert_eq!(field(&to_json(&new), "id")["readOnly"], true);
-    assert_eq!(field(&to_json(&after_edit), "id")["readOnly"], true);
+    assert!(field(&after_add.fields, "id").read_only);
+    assert!(field(&new.fields, "id").read_only);
+    assert!(field(&after_edit.fields, "id").read_only);
     assert!(matches!(read, Err(RepoError::Forbidden)), "{read:?}");
     assert!(
         matches!(edit_by_adder, Err(RepoError::Forbidden)),
