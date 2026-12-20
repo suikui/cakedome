@@ -1,6 +1,7 @@
 //! Turns rows into JSON that follows column permissions. Used by `Repo::to_json`, `RefBy` and
 //! reference checks before saving. Output columns are those `ColumnAccess::can_read` allows, and
-//! columns with `read_where` only for matching rows (`id` and `modified` are always shown).
+//! columns with `read_where` only for matching rows (`id` and `modified` are always shown). The
+//! readable virtual fields follow the columns, computed per row; hidden ones are not computed.
 
 mod contain;
 mod target;
@@ -40,7 +41,8 @@ pub(crate) trait JsonTarget: Send + Sync {
     /// Converts typed target rows to JSON. `values` holds, per parent row, an
     /// `Option<Loaded<Model>>` (belongsTo) or `Vec<Loaded<Model>>` (hasMany, many-to-many),
     /// type-erased. Returns, per parent row, an object or null (belongsTo) or an array; rows are
-    /// `data_json` plus `_label` (without the foreign key column for hasMany).
+    /// `data_json`, the readable virtual fields and `_label` (without the foreign key column for
+    /// hasMany).
     async fn related_json(
         &self,
         ctx: &Context,
@@ -89,6 +91,12 @@ fn label_string(value: &Json) -> String {
         Json::String(s) => s.clone(),
         Json::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+fn put_virtual(data: &mut Map<String, Json>, values: Vec<(&'static str, Json)>) {
+    for (name, value) in values {
+        data.insert(name.to_string(), value);
     }
 }
 
@@ -164,31 +172,85 @@ where
         })
     }
 
-    /// Returns the display field value as the `label`, or the id string if the column is unreadable
-    /// at table level or for the row (so `_label` does not leak what `data_json` hides).
-    pub fn row_label(
+    /// Returns the display field value as the `label`, or the id string if the field is unreadable
+    /// at table level or for the row (so `_label` does not leak what the JSON hides).
+    ///
+    /// A virtual display field is computed here; its `value` error is returned.
+    pub async fn row_label(
+        &self,
+        ctx: &Context,
+        meta: &EntityMeta,
+        model: &E::Model,
+        id: &Key<D>,
+        readability: &Readability<D>,
+    ) -> Result<String, RepoError> {
+        let mut values = Vec::new();
+        if readability.column_readable(meta.display_field)
+            && let Some(field) = ctx
+                .registry()
+                .virtual_values::<E>()
+                .iter()
+                .find(|v| v.name == meta.display_field)
+        {
+            values.push((field.name, field.json(ctx, model).await?));
+        }
+        Ok(self.label_from(meta, model, id, readability, &values))
+    }
+
+    /// `row_label` with the virtual fields of the row already computed in `values`.
+    fn label_from(
         &self,
         meta: &EntityMeta,
         model: &E::Model,
         id: &Key<D>,
         readability: &Readability<D>,
+        values: &[(&'static str, Json)],
     ) -> String {
+        let key = || id.clone().into_row_id().to_string();
+        if meta
+            .virtual_fields
+            .iter()
+            .any(|v| v.name == meta.display_field)
+        {
+            return values
+                .iter()
+                .find(|(name, _)| *name == meta.display_field)
+                .map_or_else(key, |(_, value)| label_string(value));
+        }
         if column_named::<E>(meta.display_field).is_none() {
-            return id.clone().into_row_id().to_string();
+            return key();
         }
         if !readability.column_readable(meta.display_field)
             || !readability.row_readable(meta.display_field, id)
         {
-            return id.clone().into_row_id().to_string();
+            return key();
         }
         let map = to_json::<E>(&meta.fields, model, |f| f.name == meta.display_field);
         map.get(meta.display_field)
             .map(label_string)
-            .unwrap_or_else(|| id.clone().into_row_id().to_string())
+            .unwrap_or_else(key)
+    }
+
+    /// Computes the readable virtual fields of a row, one after another in registration order;
+    /// hidden ones are not computed. The first `value` error is returned.
+    async fn virtual_values(
+        &self,
+        ctx: &Context,
+        model: &E::Model,
+        readability: &Readability<D>,
+    ) -> Result<Vec<(&'static str, Json)>, RepoError> {
+        let mut values = Vec::new();
+        for field in ctx.registry().virtual_values::<E>() {
+            if readability.column_readable(field.name) {
+                values.push((field.name, field.json(ctx, model).await?));
+            }
+        }
+        Ok(values)
     }
 
     /// Returns the `data` of a row: columns readable at table level, and those with `read_where`
-    /// only for matching rows (`readability`). `id` and `modified` are always included.
+    /// only for matching rows (`readability`). `id` and `modified` are always included. Virtual
+    /// fields are not included.
     pub fn data_json(
         &self,
         meta: &EntityMeta,
@@ -230,9 +292,10 @@ where
         Some((flat, sizes))
     }
 
-    /// Returns the JSON of target rows (`Loaded`): `data_json` plus `_label`, without
-    /// `drop_column`, with lower levels of `tree` nested. Row-level column readability is resolved
-    /// once for all rows.
+    /// Returns the JSON of target rows (`Loaded`): `data_json`, the readable virtual fields and
+    /// `_label`, without `drop_column`, with lower levels of `tree` nested. Row-level column
+    /// readability is resolved once for all rows; each virtual field is computed once per row,
+    /// also when it is the display field, and its `value` error is returned.
     pub async fn loaded_rows(
         &self,
         ctx: &Context,
@@ -246,29 +309,30 @@ where
             .filter_map(|r| row_key::<D>(r.model()))
             .collect();
         let readability = self.row_readability_of(ctx, meta, ids).await?;
-        let mut datas: Vec<Map<String, Json>> = rows
-            .iter()
-            .map(|r| {
-                let m = r.model();
-                let mut data = self.data_json(meta, m, &readability);
-                if let Some(column) = drop_column {
-                    data.remove(column);
-                }
-                let label = row_key::<D>(m)
-                    .map(|id| self.row_label(meta, m, &id, &readability))
-                    .unwrap_or_default();
-                data.insert(LABEL_KEY.to_string(), Json::String(label));
-                data
-            })
-            .collect();
+        let mut datas: Vec<Map<String, Json>> = Vec::with_capacity(rows.len());
+        for r in rows {
+            let m = r.model();
+            let mut data = self.data_json(meta, m, &readability);
+            if let Some(column) = drop_column {
+                data.remove(column);
+            }
+            let values = self.virtual_values(ctx, m, &readability).await?;
+            let label = row_key::<D>(m)
+                .map(|id| self.label_from(meta, m, &id, &readability, &values))
+                .unwrap_or_default();
+            put_virtual(&mut data, values);
+            data.insert(LABEL_KEY.to_string(), Json::String(label));
+            datas.push(data);
+        }
         if !tree.nodes.is_empty() {
             Self::attach_loaded(ctx, rows, &mut datas, tree).await?;
         }
         Ok(datas)
     }
 
-    /// Attaches the join table row of each many-to-many target as `_joinData`, in the join Dome's
-    /// `data_json` shape (its `column_access` applies). Rows read without a join are skipped.
+    /// Attaches the join table row of each many-to-many target as `_joinData`: the join Dome's
+    /// `data_json` and readable virtual fields (its `column_access` applies). Rows read without a
+    /// join are skipped.
     async fn attach_join_data(
         ctx: &Context,
         rows: &[&Loaded<E::Model>],
@@ -321,7 +385,8 @@ where
         Ok(tree)
     }
 
-    /// Converts `rows` to JSON in the shape of a get's `data` (no `_label` on top-level rows).
+    /// Converts `rows` to JSON in the shape of a get's `data` (no `_label` on top-level rows), with
+    /// the readable virtual fields.
     pub(crate) async fn loaded_data(
         &self,
         ctx: &Context,
@@ -334,10 +399,13 @@ where
             .filter_map(|r| row_key::<D>(r.model()))
             .collect();
         let readability = self.row_readability_of(ctx, meta, ids).await?;
-        let mut datas: Vec<Map<String, Json>> = rows
-            .iter()
-            .map(|r| self.data_json(meta, r.model(), &readability))
-            .collect();
+        let mut datas: Vec<Map<String, Json>> = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut data = self.data_json(meta, r.model(), &readability);
+            let values = self.virtual_values(ctx, r.model(), &readability).await?;
+            put_virtual(&mut data, values);
+            datas.push(data);
+        }
         let tree = self.tree_of(ctx, meta, &refs)?;
         if !tree.nodes.is_empty() {
             Self::attach_loaded(ctx, &refs, &mut datas, &tree).await?;
@@ -456,10 +524,14 @@ where
         let meta = self.meta(ctx)?;
         let ids: Vec<Key<D>> = rows.iter().filter_map(|m| row_key::<D>(m)).collect();
         let readability = self.row_readability_of(ctx, meta, ids).await?;
-        Ok(rows
-            .into_iter()
-            .map(|m| Json::Object(self.data_json(meta, m, &readability)))
-            .collect())
+        let mut jsons = Vec::with_capacity(rows.len());
+        for m in rows {
+            let mut data = self.data_json(meta, m, &readability);
+            let values = self.virtual_values(ctx, m, &readability).await?;
+            put_virtual(&mut data, values);
+            jsons.push(Json::Object(data));
+        }
+        Ok(jsons)
     }
 
     /// Returns the id of the first row whose `column` equals `value`, used by `RefBy`.

@@ -8,7 +8,44 @@ use std::marker::PhantomData;
 
 use sea_orm::{Condition, EntityTrait, IdenStatic};
 
+use crate::dome::{VirtualField, VirtualType};
 use crate::meta::{FieldMeta, column_named};
+
+mod sealed {
+    pub trait Sealed<E, K> {}
+}
+
+/// A field of the Entity `E` that can be read: one of its columns or one of its virtual fields.
+///
+/// Accepted by `ColumnAccess::hide`, `ColumnAccess::can_read` and `DomeConfig::display_field`. `K`
+/// tells the two apart and is inferred. A field of another Entity fails to compile. Sealed:
+/// cannot be implemented outside cakedome.
+pub trait ReadField<E: EntityTrait, K>: sealed::Sealed<E, K> {
+    #[doc(hidden)]
+    fn field_name(&self) -> &'static str;
+}
+
+#[doc(hidden)]
+pub enum ColumnMark {}
+
+#[doc(hidden)]
+pub enum VirtualMark {}
+
+impl<E: EntityTrait> sealed::Sealed<E, ColumnMark> for <E as EntityTrait>::Column {}
+
+impl<E: EntityTrait> ReadField<E, ColumnMark> for <E as EntityTrait>::Column {
+    fn field_name(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl<E: EntityTrait, T: VirtualType> sealed::Sealed<E, VirtualMark> for VirtualField<E, T> {}
+
+impl<E: EntityTrait, T: VirtualType> ReadField<E, VirtualMark> for VirtualField<E, T> {
+    fn field_name(&self) -> &'static str {
+        self.name()
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Rule {
@@ -69,13 +106,17 @@ impl<E: EntityTrait> ColumnAccess<E> {
     }
 
     fn rule_mut(&mut self, column: E::Column) -> &mut Rule {
-        self.rules.entry(column.as_str().to_string()).or_default()
+        self.rule_named(column.as_str())
     }
 
-    /// Makes `column` unreadable and unwritable (absent from output, schema and search; `unknown`
-    /// on input).
-    pub fn hide(mut self, column: E::Column) -> Self {
-        let rule = self.rule_mut(column);
+    fn rule_named(&mut self, name: &str) -> &mut Rule {
+        self.rules.entry(name.to_string()).or_default()
+    }
+
+    /// Makes a column or virtual field unreadable and unwritable (absent from output, schema and
+    /// search; `unknown` on input). A hidden virtual field is not computed.
+    pub fn hide<K>(mut self, field: impl ReadField<E, K>) -> Self {
+        let rule = self.rule_named(field.field_name());
         rule.readable = false;
         rule.writable = false;
         self
@@ -100,9 +141,9 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self
     }
 
-    /// Returns whether `column` is readable at table level.
-    pub fn can_read(&self, column: E::Column) -> bool {
-        self.can_read_named(column.as_str())
+    /// Returns whether a column or virtual field is readable at table level.
+    pub fn can_read<K>(&self, field: impl ReadField<E, K>) -> bool {
+        self.can_read_named(field.field_name())
     }
 
     /// Returns whether `column` is writable.
@@ -115,7 +156,7 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self.read_scope_named(column.as_str())
     }
 
-    /// Like `can_read`, by column name.
+    /// Like `can_read`, by column or virtual field name.
     pub fn can_read_named(&self, name: &str) -> bool {
         self.rules.get(name).is_none_or(|r| r.readable)
     }

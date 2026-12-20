@@ -179,7 +179,8 @@ belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(
 | `default(列, json)`・`default_from(列, 動的な既定値)` | 追加のときの、固定の既定値とリクエストごとの既定値（`CurrentUserId`・`RefBy`・自分の `DynamicDefault`）。送られなかった列のうち、利用者が書ける列にだけ入る。書けない列は入れないままなので、`before_save` か DB の既定値で補う |
 | `hidden(列)` | 読まない・書かない・見せない |
 | `unique([列])`・`warn_duplicate([列])` | 一意の確かめと、重なりの Warning |
-| `display_field(列)` | 行のラベルに使う列 |
+| `display_field(フィールド)` | 行のラベルに使う列か仮想フィールド |
+| `virtual_field(フィールド, \|f\| f.label(..).value(..))` | JSON に出す、行ごとに計算する値（下記） |
 | `skip_observer(名前)` | この Entity では observer を呼ばない |
 | `extension(値)` | アプリの値を付ける（`Registry::extension` で読む） |
 
@@ -199,6 +200,29 @@ impl Dome for NotesDome {
     }
 }
 ```
+
+### 仮想フィールド
+
+仮想フィールドは、Dome が JSON にする行ごとに計算する値です（2つの列から作る氏名など）。Rust の型で Schema の型と JSON の形が決まります。型は `String`・`i32`・`i64`・`bool`・`NaiveDate`・`DateTime<Utc>`・`Decimal` と、それぞれの `Option` です。`Decimal` には `f.decimal(precision, scale)` が要ります。
+
+```rust
+impl UsersDome {
+    const FULL_NAME: VirtualField<users::Entity, String> = VirtualField::new("full_name");
+}
+
+fn full_name<'a>(_ctx: &'a Context, row: &'a users::Model) -> VirtualFuture<'a, String> {
+    Box::pin(async move { Ok(format!("{} {}", row.last_name, row.first_name)) })
+}
+
+// initialize の中
+e.virtual_field(Self::FULL_NAME, |f| f.label("氏名").value(full_name))
+    .display_field(Self::FULL_NAME)
+```
+
+- `to_json` は、読める仮想フィールドを列の後ろに出します。`contain` の相手と `_joinData` にも出し、表示名にしたものは `_label` に使います。行ごとに1回、1つずつ順に計算します。計算の関数の `Err` は、`null` にせず呼び出し元へ返します。
+- `ColumnAccess::hide(Self::FULL_NAME)` で列と同じく隠せます。隠したものは計算せず、表示名を隠すと `_label` は主キーになります。計算に使う列を隠しても、計算した値は隠れません。両方を隠してください。
+- Schema には計算せずに `readOnly` で載せます。`patch` は仮想フィールドを受け付けません（`read_only`。隠したものは `unknown`）。DB には書かず、検索条件と並べ替えには列だけを使えます。
+- 計算の関数は非同期で `Context` を受け取るので、DB を読めます。行ごとの問い合わせはまとまりません。一覧では、行に要るものを一度に読んで `with_extension` で `Context` に入れ、関数の中で読んでください。
 
 ## 4. 権限
 

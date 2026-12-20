@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::{FieldRef, FieldSchema};
 use crate::context::Context;
-use crate::meta::{FieldKind, FieldMeta};
+use crate::meta::{FieldKind, FieldMeta, VirtualFieldMeta, VirtualKind};
 use crate::registry::EntityMeta;
 use crate::repo::RepoError;
 
@@ -57,6 +57,36 @@ pub(crate) fn field_schemas_for(
                     FieldKind::Decimal { scale, .. } => Some(scale),
                     _ => None,
                 },
+                reference: None,
+            }
+        })
+        .collect()
+}
+
+/// Builds the schemas of the virtual fields that are `readable`, in registration order. They are
+/// `readOnly` and never `required`; the values are not computed.
+pub(crate) fn virtual_field_schemas(
+    fields: &[VirtualFieldMeta],
+    readable: impl Fn(&str) -> bool,
+) -> Vec<FieldSchema> {
+    fields
+        .iter()
+        .filter(|v| readable(v.name))
+        .map(|v| {
+            let digits = match v.kind {
+                VirtualKind::Decimal { precision, scale } => Some((precision, scale)),
+                _ => None,
+            };
+            FieldSchema {
+                name: v.name.to_string(),
+                kind: v.kind.as_str(),
+                label: v.label.clone(),
+                required: false,
+                nullable: v.nullable,
+                read_only: true,
+                max_length: None,
+                precision: digits.map(|(precision, _)| precision),
+                scale: digits.map(|(_, scale)| scale),
                 reference: None,
             }
         })

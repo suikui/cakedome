@@ -201,7 +201,8 @@ Other settings in `initialize`:
 | `default(column, json)`, `default_from(column, dynamic)` | Fixed and per-request defaults on an add (`CurrentUserId`, `RefBy` or your `DynamicDefault`), for omitted columns the caller can write. A column the caller cannot write stays unset: fill it in `before_save` or with a database default |
 | `hidden(column)` | Never read, written or shown |
 | `unique([columns])`, `warn_duplicate([columns])` | Unique checks and duplicate Warnings |
-| `display_field(column)` | The column used as a row's label |
+| `display_field(field)` | The column or virtual field used as a row's label |
+| `virtual_field(field, \|f\| f.label(..).value(..))` | A value computed per row for the JSON output (below) |
 | `skip_observer(name)` | Skip an observer for this entity |
 | `extension(value)` | Attach your own value, read with `Registry::extension` |
 
@@ -221,6 +222,39 @@ impl Dome for NotesDome {
     }
 }
 ```
+
+### Virtual fields
+
+A virtual field is a value the Dome computes for each row it turns into JSON, such as a full name
+from two columns. Its Rust type decides its schema type and JSON shape: `String`, `i32`, `i64`,
+`bool`, `NaiveDate`, `DateTime<Utc>`, `Decimal` or an `Option` of one of them. A `Decimal` needs
+`f.decimal(precision, scale)`.
+
+```rust
+impl UsersDome {
+    const FULL_NAME: VirtualField<users::Entity, String> = VirtualField::new("full_name");
+}
+
+fn full_name<'a>(_ctx: &'a Context, row: &'a users::Model) -> VirtualFuture<'a, String> {
+    Box::pin(async move { Ok(format!("{} {}", row.last_name, row.first_name)) })
+}
+
+// in initialize
+e.virtual_field(Self::FULL_NAME, |f| f.label("Full name").value(full_name))
+    .display_field(Self::FULL_NAME)
+```
+
+- `to_json` outputs the readable virtual fields after the columns, also on contained rows and in
+  `_joinData`, and uses the display field for `_label`. Each one is computed once per row, one
+  after another. An error of the value function is returned, not replaced by `null`.
+- `ColumnAccess::hide(Self::FULL_NAME)` hides it like a column: it is not computed, and a hidden
+  display field gives the primary key as `_label`. Hiding the columns a value is computed from
+  does not hide the value: hide both.
+- The schema lists it as `readOnly` without computing it, and `patch` refuses it (`read_only`,
+  or `unknown` when hidden). It is never written, and conditions and ordering take only columns.
+- The value function is async and gets the `Context`, so it may read the DB. A row-by-row query is
+  not batched: for a list, read what the rows need once, put it on the `Context` with
+  `with_extension`, and read it in the function.
 
 ## 4. Permissions
 

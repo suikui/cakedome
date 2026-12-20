@@ -6,7 +6,7 @@ pub use sea_orm::prelude::async_trait::async_trait;
 
 pub use crate::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, SortOrder};
 pub use crate::context::{Context, Transaction};
-pub use crate::dome::{DefaultDome, Dome, DomeConfig};
+pub use crate::dome::{DefaultDome, Dome, DomeConfig, VirtualField, VirtualFuture};
 pub use crate::key::{Key, RowId};
 pub use crate::marshal::{FieldErrors, WriteMode};
 pub use crate::meta::Lifecycle;

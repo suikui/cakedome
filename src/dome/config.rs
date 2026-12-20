@@ -8,11 +8,14 @@ use sea_orm::{EntityTrait, IdenStatic};
 use serde_json::Value;
 
 use super::Dome;
+use super::virtual_field::{TypedVirtual, VirtualField, VirtualFieldConfig, VirtualType};
 use crate::association::{Association, Declaration};
 use crate::defaults::DynamicDefault;
-use crate::json::LABEL_KEY;
+use crate::json::{JOIN_DATA_KEY, LABEL_KEY};
 use crate::meta::{FieldMeta, Lifecycle, column_named};
+use crate::policy::ReadField;
 use crate::registry::{EntityMeta, Entry, Registry};
+use crate::repo::RepoEntity;
 
 /// Settings of a registered entity, returned by `Registry::add` and received by `Dome::initialize`.
 /// Methods chain.
@@ -261,7 +264,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     ///
     /// A declaration of another entity than `E` fails to compile. Panics, naming the association,
     /// if the target primary key is not a single `id`, or the name is reserved (`_label`) or equals
-    /// a column or registered association.
+    /// a column, registered virtual field or registered association.
     /// `Registry::verify` checks that targets and join tables are registered and that foreign key
     /// columns exist.
     ///
@@ -280,6 +283,9 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         if column_named::<E>(name).is_some() {
             panic!("{table}: association name {name} is the same as a column name");
         }
+        if self.meta().virtual_fields.iter().any(|v| v.name == name) {
+            panic!("{table}: association name {name} is the same as a virtual field name");
+        }
     }
 
     /// Adds an association, for an app's own association kinds.
@@ -287,7 +293,8 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// Built-in declarations are added with `association`. When a built-in declaration is added
     /// here instead, `Registry::verify` still checks that its Dome types match the registered ones.
     ///
-    /// Panics if the name is reserved, equals a column name or duplicates a registered association.
+    /// Panics if the name is reserved, equals a column name or a registered virtual field, or
+    /// duplicates a registered association.
     pub fn add_association(mut self, association: impl Association) -> Self {
         let name = association.name();
         self.check_association_name(name);
@@ -301,9 +308,65 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Sets the field used for the `label` of choices and associations (default: the primary key).
-    pub fn display_field(mut self, column: E::Column) -> Self {
-        self.meta().set_display_field(column.as_str());
+    /// Sets the field used for the `label` of choices and associations (default: the primary key):
+    /// a column or a virtual field of `E`.
+    ///
+    /// A virtual field may be registered before or after this call; `Registry::verify` panics if
+    /// it is not registered.
+    pub fn display_field<K>(mut self, field: impl ReadField<E, K>) -> Self {
+        self.meta().set_display_field(field.field_name());
+        self
+    }
+}
+
+impl<E: RepoEntity> DomeConfig<'_, E> {
+    /// Registers a virtual field: a value computed per row by the `value` function, output in JSON
+    /// and shown read-only in the schema after the columns, in registration order. `configure`
+    /// receives a `VirtualFieldConfig` and returns it.
+    ///
+    /// The label is the `label` given here, else the label dictionary of `Registry::new` (by the
+    /// name), else the name. A field of another entity than `E` fails to compile.
+    ///
+    /// Panics, naming the field, if the name is reserved (`_label`, `_joinData`) or equals a
+    /// column, a registered association or a registered virtual field, if there is no `value`,
+    /// or if a `Decimal` or `Option<Decimal>` field has no `decimal(precision, scale)` or one with
+    /// a `precision` of 0 or a `scale` over `precision`.
+    ///
+    /// ```text
+    /// .virtual_field(Self::FULL_NAME, |f| f.label("Full name").value(full_name))
+    /// .virtual_field(Self::POINTS, |f| f.decimal(10, 2).value(points))
+    /// ```
+    pub fn virtual_field<T: VirtualType>(
+        mut self,
+        field: VirtualField<E, T>,
+        configure: impl FnOnce(VirtualFieldConfig<E, T>) -> VirtualFieldConfig<E, T>,
+    ) -> Self {
+        let name = field.name();
+        let table = self.meta().name.clone();
+        if name == LABEL_KEY || name == JOIN_DATA_KEY {
+            panic!("{table}: virtual field name {name} is reserved");
+        }
+        if column_named::<E>(name).is_some() {
+            panic!("{table}: virtual field name {name} is the same as a column name");
+        }
+        if self.meta().relations.iter().any(|r| r.name() == name) {
+            panic!("{table}: virtual field name {name} is the same as an association name");
+        }
+        if self.meta().virtual_fields.iter().any(|v| v.name == name) {
+            panic!("{table}: virtual field name {name} is duplicated");
+        }
+        let (meta, typed) = configure(VirtualFieldConfig::new()).build(
+            &table,
+            name,
+            self.registry.base_label(name),
+        );
+        let entry = self.entry();
+        entry.meta.virtual_fields.push(meta);
+        entry
+            .virtual_values
+            .downcast_mut::<Vec<TypedVirtual<E>>>()
+            .expect("set by Registry::add for the entity")
+            .push(typed);
         self
     }
 }

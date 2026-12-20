@@ -14,7 +14,9 @@ use serde_json::Value;
 use crate::association::Association;
 use crate::json::LABEL_KEY;
 use crate::key::KeyKind;
-use crate::meta::{FieldKind, FieldMeta, Lifecycle, check_value_types, fields_of};
+use crate::meta::{
+    FieldKind, FieldMeta, Lifecycle, VirtualFieldMeta, check_value_types, fields_of,
+};
 
 #[derive(Clone, Default)]
 struct Extensions(HashMap<TypeId, Arc<dyn Any + Send + Sync>>);
@@ -59,8 +61,11 @@ pub struct EntityMeta {
     pub fields: Vec<FieldMeta>,
     /// The registered associations, in registration order.
     pub relations: Vec<Arc<dyn Association>>,
-    /// The column used for the `label` of choices and associations; defaults to the primary key.
-    /// `DomeConfig::display_field` sets it.
+    /// The virtual fields (`DomeConfig::virtual_field`), in registration order. They are not in
+    /// `fields`.
+    pub virtual_fields: Vec<VirtualFieldMeta>,
+    /// The column or virtual field used for the `label` of choices and associations; defaults to
+    /// the primary key. `DomeConfig::display_field` sets it.
     pub display_field: &'static str,
     /// Whether the entity is exposed to generic layers (such as a JSON API); false for tables
     /// registered only for associations. Set with `DomeConfig::api`.
@@ -107,6 +112,7 @@ impl EntityMeta {
             warn_duplicates: Vec::new(),
             fields,
             relations: Vec::new(),
+            virtual_fields: Vec::new(),
             display_field: primary_key_of::<E>(),
             api: true,
             extensions: Extensions::default(),

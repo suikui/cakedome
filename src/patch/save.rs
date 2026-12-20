@@ -8,7 +8,7 @@ use super::{Marshaller, Patch, PatchError};
 use crate::association::primary_column;
 use crate::context::Context;
 use crate::key::Key;
-use crate::marshal::{WriteMode, try_from_json};
+use crate::marshal::{FieldErrors, WriteMode, try_from_json};
 use crate::policy::{self, Action, resolve};
 use crate::registry::EntityMeta;
 use crate::repo::FindOptions;
@@ -85,13 +85,26 @@ where
         id: Option<&Key<D>>,
         body: SaveBody,
     ) -> Result<Patch<D>, PatchError> {
-        let SaveBody { data, accepted } = body;
+        let SaveBody { mut data, accepted } = body;
         let mode = if id.is_some() {
             WriteMode::Edit
         } else {
             WriteMode::Add
         };
         let access = resolve::column_access(ctx, &*self.dome).await?;
+        let messages = ctx.registry().messages();
+        // Taken out so that `try_from_json` does not report them as unknown columns.
+        let mut refused = FieldErrors::default();
+        for v in &meta.virtual_fields {
+            if data.remove(v.name).is_some() {
+                let code = if access.can_read_named(v.name) {
+                    "read_only"
+                } else {
+                    "unknown"
+                };
+                refused.add(v.name, code, &messages.text(code, &[]));
+            }
+        }
         let mut input_fields = meta.fields.clone();
         for f in &mut input_fields {
             if !policy::table_readable::<E>(&access, f) {
@@ -122,9 +135,16 @@ where
             &data,
             mode,
             |f| policy::table_writable::<E>(&access, f),
-            ctx.registry().messages(),
+            messages,
         )?;
-        let mut am = parsed.map_err(PatchError::Invalid)?;
+        let mut am = match parsed {
+            Ok(am) if refused.is_empty() => am,
+            Ok(_) => return Err(PatchError::Invalid(refused)),
+            Err(mut errors) => {
+                errors.merge(refused);
+                return Err(PatchError::Invalid(errors));
+            }
+        };
         if let Some(id) = id {
             am.try_set(primary_column::<D>(), id.clone().into())?;
         }
