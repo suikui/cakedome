@@ -1,5 +1,7 @@
 //! The field part of a schema.
 
+use std::collections::HashMap;
+
 use super::{FieldRef, FieldSchema};
 use crate::context::Context;
 use crate::meta::{FieldKind, FieldMeta};
@@ -61,30 +63,41 @@ pub(crate) fn field_schemas_for(
         .collect()
 }
 
-/// Sets `ref` on the foreign key fields of usable belongsTo associations, whether the association
-/// is contained or not.
+/// Sets `ref` on each foreign key field from one belongsTo: the one `chosen` (association name by
+/// column, from `Dome::schema_refs`), else the only one registered on the column. The association
+/// must be usable and have no `binding_key`; otherwise the field gets no `ref`.
 pub(crate) async fn mark_references(
     ctx: &Context,
     meta: &EntityMeta,
+    chosen: &HashMap<&'static str, &'static str>,
     fields: &mut [FieldSchema],
 ) -> Result<(), RepoError> {
-    for relation in &meta.relations {
-        let Some(foreign_key) = relation.owner_foreign_key() else {
+    for field in fields.iter_mut() {
+        let column = field.name.as_str();
+        let relation = match chosen.get(column) {
+            Some(name) => meta.relations.iter().find(|r| r.name() == *name),
+            None => {
+                let mut on_column = meta
+                    .relations
+                    .iter()
+                    .filter(|r| r.owner_foreign_key() == Some(column));
+                match (on_column.next(), on_column.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            }
+        };
+        let Some(relation) = relation else {
             continue;
         };
         // Choices return primary key values, so a `binding_key` association gets no `ref`.
-        if relation.binding_key().is_some() {
+        if relation.binding_key().is_some() || !relation.usable(ctx).await? {
             continue;
         }
-        if !relation.usable(ctx).await? {
-            continue;
-        }
-        if let Some(field) = fields.iter_mut().find(|f| f.name == foreign_key) {
-            field.reference = Some(FieldRef {
-                entity: relation.target().to_string(),
-                relation: relation.name().to_string(),
-            });
-        }
+        field.reference = Some(FieldRef {
+            entity: relation.target().to_string(),
+            relation: relation.name().to_string(),
+        });
     }
     Ok(())
 }

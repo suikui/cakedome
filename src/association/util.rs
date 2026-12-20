@@ -151,16 +151,17 @@ pub(crate) async fn can_view<D: Dome>(ctx: &Context) -> Result<bool, RepoError> 
     }
 }
 
+// `binding` is the parent's column the association joins on.
 pub(crate) fn require_parent(
     messages: &Messages,
     parent_id: Option<RowId>,
     name: &str,
-    binding_key: Option<&'static str>,
+    binding: &'static str,
     has_input: bool,
     errors: &mut FieldErrors,
 ) -> Option<RowId> {
     if parent_id.is_none() && has_input {
-        let params = params([("key", binding_key.unwrap_or("id").into())]);
+        let params = params([("key", binding.into())]);
         errors.add_with_params(
             name,
             "invalid",

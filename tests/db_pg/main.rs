@@ -26,6 +26,8 @@ mod chunks;
 mod contain;
 #[path = "../db/declared_keys.rs"]
 mod declared_keys;
+#[path = "../db/default_contain.rs"]
+mod default_contain;
 #[path = "../db/dome_config.rs"]
 mod dome_config;
 #[path = "../db/edge_cases.rs"]
@@ -38,6 +40,8 @@ mod hidden_columns;
 mod hook_integrity;
 #[path = "../db/hooks.rs"]
 mod hooks;
+#[path = "../db/indexed_errors.rs"]
+mod indexed_errors;
 #[path = "../db/isolation.rs"]
 mod isolation;
 #[path = "../db/keys.rs"]
@@ -46,18 +50,26 @@ mod keys;
 mod lookups;
 #[path = "../db/observers.rs"]
 mod observers;
+#[path = "../db/order_columns.rs"]
+mod order_columns;
 #[path = "../db/patch.rs"]
 mod patch;
 #[path = "../db/patch_associations.rs"]
 mod patch_associations;
+#[path = "../db/patch_defaults.rs"]
+mod patch_defaults;
 #[path = "../db/policy.rs"]
 mod policy;
 #[path = "../db/policy_matrix.rs"]
 mod policy_matrix;
+#[path = "../db/primary_key_names.rs"]
+mod primary_key_names;
 #[path = "../db/purge.rs"]
 mod purge;
 #[path = "../db/read.rs"]
 mod read;
+#[path = "../db/reference_checks.rs"]
+mod reference_checks;
 #[path = "../db/relation_aggregates.rs"]
 mod relation_aggregates;
 #[path = "../db/relation_delete.rs"]
@@ -66,6 +78,8 @@ mod relation_delete;
 mod relation_edit;
 #[path = "../db/relation_links.rs"]
 mod relation_links;
+#[path = "../db/relation_membership.rs"]
+mod relation_membership;
 #[path = "../db/relation_order.rs"]
 mod relation_order;
 #[path = "../db/relation_parent.rs"]
@@ -79,6 +93,8 @@ mod relation_single;
 #[path = "../db/relations.rs"]
 mod relations;
 mod row_lock;
+#[path = "../db/same_values.rs"]
+mod same_values;
 #[path = "../db/save_if.rs"]
 mod save_if;
 #[path = "../db/save_order.rs"]

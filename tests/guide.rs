@@ -65,7 +65,10 @@ impl Dome for OrdersDome {
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
-            .default_contain(["customer", "items"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["customer", "items"]
     }
 
     fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {

@@ -255,7 +255,10 @@ impl Dome for OrdersDome {
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
-            .default_contain(["items", "items.tag", "customer"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["items", "items.tag", "customer"]
     }
 }
 

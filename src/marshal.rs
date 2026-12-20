@@ -182,9 +182,10 @@ fn decimal_digits(s: &str) -> (usize, usize) {
 /// - `decimal_places` if the fraction exceeds `scale`, `max_digits` if the integer part exceeds
 ///   `precision - scale` (no rounding; trailing zeros do not count). `max_length` if a string
 ///   exceeds its length, or TEXT exceeds 65,535 bytes.
-/// - `Add` fills omitted columns with defaults (also non-writable ones) and reports `required` for
-///   writable NOT NULL columns without one, but not for a primary key, which may still come from
-///   `Dome::new_key`; `Edit` leaves omitted columns `NotSet`.
+/// - `Add` fills omitted writable columns with defaults and reports `required` for NOT NULL ones
+///   without one, but not for a primary key, which may still come from `Dome::new_key`. Omitted
+///   non-writable columns stay `NotSet`, for `before_save` or the DB to fill. `Edit` leaves
+///   omitted columns `NotSet`.
 ///
 /// A value that does not match the column's Rust type becomes a `type_mismatch` error under key
 /// `""`; use `try_from_json` to keep that apart from input errors.
@@ -234,14 +235,15 @@ pub fn try_from_json<E: EntityTrait>(
 
     if mode == WriteMode::Add {
         for f in fields {
-            if f.hidden || f.primary_key || f.managed || input.contains_key(f.name) {
+            // A non-writable column cannot be fixed by the user, so it is neither filled nor
+            // `required`: `before_save` or the DB fills it.
+            if f.hidden || f.primary_key || f.managed || !writable(f) || input.contains_key(f.name)
+            {
                 continue;
             }
             match &f.default {
-                // Defaults are set by the system, so they also fill non-writable columns.
                 Some(default) => apply::<E>(&mut am, &mut errors, f, default, messages)?,
-                // A non-writable column cannot be fixed by the user, so it is not `required`.
-                None if !f.nullable && writable(f) => {
+                None if !f.nullable => {
                     errors.add(f.name, "required", &messages.text("required", &[]))
                 }
                 None => {}

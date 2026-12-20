@@ -150,17 +150,54 @@ pub async fn trace(
     Ok((found, true))
 }
 
-/// Builds a tree from each `default_contain` path, following it until a level is unusable.
+/// Builds a tree from each path of the entity's `Dome::default_contain`, following it until a level
+/// is unusable.
+///
+/// Every level is first checked against the registered associations, whatever the permissions:
+/// an empty or unregistered name is `RepoError::Db`. A level whose owner is not registered is not
+/// checked.
 pub async fn default_contain_tree(
     ctx: &Context,
     meta: &EntityMeta,
 ) -> Result<ContainTree, RepoError> {
+    let ops = ctx
+        .registry()
+        .ops(&meta.name)
+        .ok_or_else(|| RepoError::NotRegistered(meta.name.clone()))?;
     let mut tree = ContainTree::default();
-    for path in &meta.default_contain {
+    for path in ops.default_contain(ctx)? {
+        check_default_path(ctx, meta, path)?;
         let (found, _) = trace(ctx, meta, path).await?;
         tree.insert(&found);
     }
     Ok(tree)
+}
+
+fn check_default_path(ctx: &Context, meta: &EntityMeta, path: &str) -> Result<(), RepoError> {
+    if path.split('.').any(str::is_empty) {
+        return Err(misconfigured(format!(
+            "{}: default_contain {path} has an empty name",
+            meta.name
+        )));
+    }
+    let mut owner = Some(meta);
+    for segment in path.split('.') {
+        let Some(current) = owner else {
+            break;
+        };
+        let Some(relation) = current.relations.iter().find(|r| r.name() == segment) else {
+            return Err(misconfigured(format!(
+                "{}: default_contain {path}: {segment} is not registered on {}",
+                meta.name, current.name
+            )));
+        };
+        owner = ctx.registry().meta(relation.target());
+    }
+    Ok(())
+}
+
+fn misconfigured(message: String) -> RepoError {
+    RepoError::Db(DbErr::Custom(message))
 }
 
 impl<D, E> JsonFor<D>

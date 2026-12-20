@@ -74,7 +74,10 @@ impl Dome for OrdersDome {
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
-            .default_contain(["customer", "items", "items.tag"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["customer", "items", "items.tag"]
     }
 }
 
@@ -254,6 +257,8 @@ async fn the_schema_of_existing_rows_as_json() {
                          {"name": "tag_id", "type": "big_integer", "label": "tag_id",
                           "required": false, "nullable": true,
                           "readOnly": false, "ref": {"entity": "master_tags", "relation": "tag"}},
+                         {"name": "seq", "type": "integer", "label": "seq",
+                          "required": true, "nullable": false, "readOnly": false},
                          managed("created"),
                          managed("modified"),
                      ],
@@ -265,6 +270,8 @@ async fn the_schema_of_existing_rows_as_json() {
                      "entity": {"name": "setting_order_tags", "label": "setting_order_tags"},
                      "fields": [
                          id_field(),
+                         {"name": "seq", "type": "integer", "label": "seq",
+                          "required": true, "nullable": false, "readOnly": false},
                          {"name": "note", "type": "string", "label": "note",
                           "required": false, "nullable": true, "readOnly": false,
                           "maxLength": 50},

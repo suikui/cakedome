@@ -59,8 +59,6 @@ pub struct EntityMeta {
     pub fields: Vec<FieldMeta>,
     /// The registered associations, in registration order.
     pub relations: Vec<Arc<dyn Association>>,
-    /// The association names a get includes by default.
-    pub default_contain: Vec<&'static str>,
     /// The column used for the `label` of choices and associations; defaults to the primary key.
     /// `DomeConfig::display_field` sets it.
     pub display_field: &'static str,
@@ -109,7 +107,6 @@ impl EntityMeta {
             warn_duplicates: Vec::new(),
             fields,
             relations: Vec::new(),
-            default_contain: Vec::new(),
             display_field: primary_key_of::<E>(),
             api: true,
             extensions: Extensions::default(),
@@ -151,9 +148,12 @@ impl EntityMeta {
         self.mark_managed();
     }
 
-    /// Sets the order column; panics if it is not an `Integer`.
+    /// Sets the order column, of any type.
     pub(crate) fn set_order_column(&mut self, column: &'static str) {
-        self.check_kind(column, "order", "an integer", |k| k == FieldKind::Integer);
+        assert!(
+            self.fields.iter().any(|f| f.name == column),
+            "the column is in fields_of"
+        );
         self.order_column = Some(column);
     }
 

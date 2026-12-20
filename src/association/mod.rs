@@ -263,8 +263,10 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Returns whether the foreign key target can be chosen. Called only for kinds whose
-    /// `owner_foreign_key` is `Some`.
+    /// Returns whether a save may point the foreign key at the row whose value is `id`: the row
+    /// exists and the target Dome lets the caller view it. The declaration's own conditions, such
+    /// as a `finder`, are not applied. A save checks each foreign key column once, with the first
+    /// association registered on it. Called only for kinds whose `owner_foreign_key` is `Some`.
     async fn check_exists(&self, _ctx: &Context, _id: &RowId) -> Result<bool, RepoError> {
         Ok(true)
     }

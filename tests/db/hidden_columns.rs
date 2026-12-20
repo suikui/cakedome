@@ -62,7 +62,10 @@ impl Dome for HiddenTagItems {
         e.conventions()
             .hidden(order_items::Column::TagId)
             .association(Self::TAG)
-            .default_contain(["tag"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["tag"]
     }
 }
 
@@ -78,9 +81,11 @@ impl Dome for RowHiddenTagItems {
     type Entity = order_items::Entity;
 
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
-        e.conventions()
-            .association(Self::TAG)
-            .default_contain(["tag"])
+        e.conventions().association(Self::TAG)
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["tag"]
     }
 
     async fn column_access(

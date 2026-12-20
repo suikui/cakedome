@@ -15,11 +15,6 @@ use crate::association::{
 use crate::json::json_join_of;
 use crate::key::RowKey;
 
-/// Maximum depth of a contain path (`items.product` is 2).
-pub const MAX_CONTAIN_DEPTH: usize = 3;
-/// Maximum number of contain paths.
-pub const MAX_CONTAIN_PATHS: usize = 20;
-
 type Value = Box<dyn Any + Send + Sync>;
 
 /// An association declaration that `contain` accepts.

@@ -33,7 +33,10 @@ impl Dome for OrdersDome {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
-            .default_contain(["items"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["items"]
     }
 }
 
@@ -84,7 +87,7 @@ async fn patch_rejects_a_body_whose_data_is_not_an_object() {
 }
 
 #[tokio::test]
-async fn save_patch_if_returns_the_current_row_with_default_contain_on_conflict() {
+async fn save_patch_if_returns_a_conflict_without_reading_the_row_again() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let o = insert_order(&db, c.id, "now").await;
@@ -112,16 +115,13 @@ async fn save_patch_if_returns_the_current_row_with_default_contain_on_conflict(
         .save_patch_if(p, orders::Column::Modified.eq(stale))
         .await;
 
-    match res {
-        Err(PatchError::Conflict { current }) => {
-            assert_eq!(current["title"], "now");
-            assert_eq!(
-                current["items"][0]["name"], "A",
-                "default_contain relations are attached too"
-            );
-        }
-        other => panic!("expected Conflict: {:?}", other.err()),
-    }
+    assert!(matches!(res, Err(PatchError::Conflict)), "{:?}", res.err());
+    let stored = orders::Entity::find_by_id(o.id)
+        .one(&*db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, o);
 }
 
 #[tokio::test]

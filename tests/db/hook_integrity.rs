@@ -1,10 +1,13 @@
-//! What `before_save` cannot change: the managed columns, and the keys an association operation
-//! set on a child or a join row. Each is a `ManagedColumn`, and nothing is written.
+//! What `before_save` may change. The keys an association operation set on a child or a join row
+//! are the app's: a changed key is saved after the usual validation. The soft delete flag is a
+//! `ManagedColumn`. A creation or modification time it sets is saved instead of the current time.
 
 use crate::common::Conventions;
 
+use chrono::{DateTime, TimeZone, Utc};
+
 use cakedome::Context;
-use cakedome::association::{HasManyOf, ManyToManyOf};
+use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::registry::Registry;
@@ -16,8 +19,10 @@ use sea_orm::{
 };
 
 use crate::common::registry;
-use crate::entities::{customers, master_tags, order_items, order_tag_links, orders};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::entities::{
+    customer_notes, customers, master_tags, order_items, order_tag_links, orders,
+};
+use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -28,12 +33,17 @@ struct MovingItems {
     to: i64,
 }
 
+impl MovingItems {
+    const ORDER: BelongsToOf<Self, Orders> =
+        BelongsToOf::new("order", order_items::Column::OrderId);
+}
+
 #[async_trait]
 impl Dome for MovingItems {
     type Entity = order_items::Entity;
 
     fn initialize(t: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
-        t.conventions()
+        t.conventions().association(Self::ORDER)
     }
 
     async fn before_save(
@@ -107,6 +117,13 @@ fn moving(items_to: i64, pairs: MovingPairs) -> Registry {
     r
 }
 
+fn not_moving_pairs() -> MovingPairs {
+    MovingPairs {
+        order: None,
+        tag: None,
+    }
+}
+
 async fn insert_order(db: &DatabaseConnection, title: &str) -> orders::Model {
     let customer = insert_customer(db, "顧客", true).await;
     orders::ActiveModel {
@@ -149,8 +166,15 @@ async fn item_names(db: &DatabaseConnection, order_id: i64) -> Vec<String> {
         .collect()
 }
 
-async fn pair_count(db: &DatabaseConnection) -> usize {
-    order_tag_links::Entity::find().all(db).await.unwrap().len()
+async fn pairs(db: &DatabaseConnection) -> Vec<(i64, i64)> {
+    order_tag_links::Entity::find()
+        .order_by_asc(order_tag_links::Column::Id)
+        .all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|pair| (pair.order_id, pair.tag_id))
+        .collect()
 }
 
 fn named_item(name: &str) -> order_items::ActiveModel {
@@ -169,21 +193,62 @@ fn assert_managed<T: std::fmt::Debug>(res: Result<T, RepoError>, column: &str) {
 }
 
 #[tokio::test]
-async fn a_hook_cannot_move_a_new_child_to_another_parent() {
+async fn a_hook_can_move_a_new_child_to_another_parent() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let other = insert_order(&db, "別の注文").await;
-    let ctx = context(
-        &db,
-        identity(ALL),
-        moving(
-            other.id,
-            MovingPairs {
-                order: None,
-                tag: None,
-            },
-        ),
-    );
+    let ctx = context(&db, identity(ALL), moving(other.id, not_moving_pairs()));
+
+    let saved = ctx
+        .repo::<Orders>()
+        .has_many(Orders::ITEMS, order.id)
+        .insert(named_item("鉛筆"))
+        .await
+        .unwrap();
+
+    assert_eq!(saved.order_id, other.id);
+    assert!(item_names(&db, order.id).await.is_empty());
+    assert_eq!(item_names(&db, other.id).await, ["鉛筆"]);
+}
+
+#[tokio::test]
+async fn a_hook_can_move_an_existing_child_to_another_parent() {
+    let db = db().await;
+    let order = insert_order(&db, "注文").await;
+    let other = insert_order(&db, "別の注文").await;
+    let item = insert_item(&db, order.id, "鉛筆").await;
+    let ctx = context(&db, identity(ALL), moving(other.id, not_moving_pairs()));
+
+    let changes = order_items::ActiveModel {
+        name: Set("ペン".to_string()),
+        ..Default::default()
+    };
+    let saved = ctx
+        .repo::<Orders>()
+        .has_many(Orders::ITEMS, order.id)
+        .update(item.id, changes)
+        .await
+        .unwrap();
+
+    assert_eq!((saved.id, saved.order_id), (item.id, other.id));
+    assert!(item_names(&db, order.id).await.is_empty());
+    assert_eq!(item_names(&db, other.id).await, ["ペン"]);
+}
+
+#[tokio::test]
+async fn a_parent_a_hook_moves_a_child_to_is_checked_like_any_reference() {
+    let db = db().await;
+    let order = insert_order(&db, "注文").await;
+    let deleted = insert_order(&db, "削除済みの注文").await;
+    orders::ActiveModel {
+        id: Set(deleted.id),
+        is_active: Set(false),
+        ..Default::default()
+    }
+    .update(&*db)
+    .await
+    .unwrap();
+    let ctx = context(&db, identity(ALL), moving(deleted.id, not_moving_pairs()));
 
     let res = ctx
         .repo::<Orders>()
@@ -191,48 +256,22 @@ async fn a_hook_cannot_move_a_new_child_to_another_parent() {
         .insert(named_item("鉛筆"))
         .await;
 
-    assert_managed(res, "order_id");
+    match res {
+        Err(RepoError::Validation(errors)) => {
+            let codes: Vec<&str> = errors.0["order_id"].iter().map(|e| e.code).collect();
+            assert_eq!(codes, ["invalid_ref"]);
+        }
+        other => panic!("expected invalid_ref on order_id: {other:?}"),
+    }
     assert!(item_names(&db, order.id).await.is_empty());
-    assert!(item_names(&db, other.id).await.is_empty());
+    assert!(item_names(&db, deleted.id).await.is_empty());
 }
 
 #[tokio::test]
-async fn a_hook_cannot_move_an_existing_child_to_another_parent() {
+async fn a_hook_can_point_a_new_pair_at_another_parent_and_target() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let other = insert_order(&db, "別の注文").await;
-    let item = insert_item(&db, order.id, "鉛筆").await;
-    let ctx = context(
-        &db,
-        identity(ALL),
-        moving(
-            other.id,
-            MovingPairs {
-                order: None,
-                tag: None,
-            },
-        ),
-    );
-
-    let changes = order_items::ActiveModel {
-        name: Set("ペン".to_string()),
-        ..Default::default()
-    };
-    let res = ctx
-        .repo::<Orders>()
-        .has_many(Orders::ITEMS, order.id)
-        .update(item.id, changes)
-        .await;
-
-    assert_managed(res, "order_id");
-    assert_eq!(item_names(&db, order.id).await, ["鉛筆"]);
-    assert!(item_names(&db, other.id).await.is_empty());
-}
-
-#[tokio::test]
-async fn a_hook_cannot_point_a_new_pair_at_another_target() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
     let tag = insert_tag(&db, "a", true).await;
     let other_tag = insert_tag(&db, "b", true).await;
     let ctx = context(
@@ -241,48 +280,19 @@ async fn a_hook_cannot_point_a_new_pair_at_another_target() {
         moving(
             order.id,
             MovingPairs {
-                order: None,
+                order: Some(other.id),
                 tag: Some(other_tag.id),
             },
         ),
     );
 
-    let res = ctx
-        .repo::<Orders>()
+    ctx.repo::<Orders>()
         .belongs_to_many(Orders::TAGS, order.id)
         .attach(vec![tag.id])
-        .await;
+        .await
+        .unwrap();
 
-    assert_managed(res, "tag_id");
-    assert_eq!(pair_count(&db).await, 0);
-}
-
-#[tokio::test]
-async fn a_hook_cannot_move_a_new_pair_to_another_parent() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
-    let tag = insert_tag(&db, "a", true).await;
-    let ctx = context(
-        &db,
-        identity(ALL),
-        moving(
-            order.id,
-            MovingPairs {
-                order: Some(other.id),
-                tag: None,
-            },
-        ),
-    );
-
-    let res = ctx
-        .repo::<Orders>()
-        .belongs_to_many(Orders::TAGS, order.id)
-        .sync(vec![tag.id])
-        .await;
-
-    assert_managed(res, "order_id");
-    assert_eq!(pair_count(&db).await, 0);
+    assert_eq!(pairs(&db).await, [(other.id, other_tag.id)]);
 }
 
 /// Takes the tag off every item it saves.
@@ -325,7 +335,7 @@ impl Dome for TaggedTags {
 }
 
 #[tokio::test]
-async fn a_hook_cannot_take_a_new_child_away_from_its_parent() {
+async fn a_hook_that_unsets_the_key_of_a_new_child_saves_it_without_the_parent() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let tag = insert_tag(&db, "a", true).await;
@@ -338,19 +348,118 @@ async fn a_hook_cannot_take_a_new_child_away_from_its_parent() {
         order_id: Set(order.id),
         ..named_item("鉛筆")
     };
-    let res = ctx
+    let saved = ctx
         .repo::<TaggedTags>()
         .has_many(TaggedTags::ITEMS, tag.id)
         .insert(item)
-        .await;
+        .await
+        .unwrap();
 
-    assert_managed(res, "tag_id");
-    assert!(item_names(&db, order.id).await.is_empty());
+    assert_eq!(saved.tag_id, None);
+    let stored = order_items::Entity::find_by_id(saved.id)
+        .one(&*db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stored.order_id, stored.tag_id),
+        (order.id, None),
+        "the tag is not set back"
+    );
 }
 
-/// Writes one managed column from `before_save`.
+/// Moves every note it saves to the customer `to`.
+struct MovingNotes {
+    to: i64,
+}
+
+#[async_trait]
+impl Dome for MovingNotes {
+    type Entity = customer_notes::Entity;
+
+    fn initialize(
+        t: DomeConfig<'_, customer_notes::Entity>,
+    ) -> DomeConfig<'_, customer_notes::Entity> {
+        t.conventions()
+    }
+
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        am: &mut customer_notes::ActiveModel,
+        _mode: WriteMode,
+        _before: Option<&customer_notes::Model>,
+    ) -> Result<(), RepoError> {
+        am.customer_id = Set(Some(self.to));
+        Ok(())
+    }
+}
+
+struct NotedCustomers;
+
+impl NotedCustomers {
+    const NOTES: HasManyOf<Self, MovingNotes> =
+        HasManyOf::new("notes", customer_notes::Column::CustomerId);
+}
+
+#[async_trait]
+impl Dome for NotedCustomers {
+    type Entity = customers::Entity;
+
+    fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        t.conventions().association(Self::NOTES)
+    }
+}
+
+#[tokio::test]
+async fn nullify_succeeds_when_a_hook_moves_the_child_instead() {
+    let db = db().await;
+    let customer = insert_customer(&db, "顧客", true).await;
+    let other = insert_customer(&db, "別の顧客", true).await;
+    let note = customer_notes::ActiveModel {
+        customer_id: Set(Some(customer.id)),
+        body: Set("メモ".to_string()),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+    .insert(&*db)
+    .await
+    .unwrap();
+    let mut r = registry();
+    r.add(NotedCustomers);
+    r.add(MovingNotes { to: other.id });
+    let ctx = context(&db, identity(ALL), r);
+
+    ctx.repo::<NotedCustomers>()
+        .has_many(NotedCustomers::NOTES, customer.id)
+        .nullify(note.id)
+        .await
+        .unwrap();
+
+    let stored = customer_notes::Entity::find_by_id(note.id)
+        .one(&*db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.customer_id, Some(other.id));
+}
+
+fn created_at() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2019, 4, 1, 9, 0, 0).unwrap()
+}
+
+fn modified_at() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2021, 5, 2, 10, 30, 0).unwrap()
+}
+
+/// Sets the columns it is given from `before_save` and logs the save hooks.
+#[derive(Default)]
 struct Stamping {
-    column: &'static str,
+    created: Option<DateTime<Utc>>,
+    modified: Option<DateTime<Utc>>,
+    deactivate: bool,
+    log: Log,
 }
 
 #[async_trait]
@@ -368,47 +477,226 @@ impl Dome for Stamping {
         _mode: WriteMode,
         _before: Option<&customers::Model>,
     ) -> Result<(), RepoError> {
-        match self.column {
-            "created" => am.created = Set(past()),
-            "modified" => am.modified = Set(past()),
-            "is_active" => am.is_active = Set(false),
-            other => panic!("not a managed column: {other}"),
+        self.log.push("before_save");
+        if let Some(created) = self.created {
+            am.created = Set(created);
         }
+        if let Some(modified) = self.modified {
+            am.modified = Set(modified);
+        }
+        if self.deactivate {
+            am.is_active = Set(false);
+        }
+        Ok(())
+    }
+
+    async fn after_save(
+        &self,
+        _ctx: &Context,
+        _model: &customers::Model,
+        _mode: WriteMode,
+        _before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        self.log.push("after_save");
         Ok(())
     }
 }
 
-#[tokio::test]
-async fn a_hook_cannot_write_a_managed_column() {
-    for column in ["created", "modified", "is_active"] {
-        let db = db().await;
-        let customer = insert_customer(&db, "顧客", true).await;
-        let mut r = registry();
-        r.add(Stamping { column });
-        let ctx = context(&db, identity(ALL), r);
-        let repo = ctx.repo::<Stamping>();
+fn stamping_context(db: &DatabaseConnection, dome: Stamping) -> (Context, Log) {
+    let log = dome.log.clone();
+    let mut r = registry();
+    r.add(dome);
+    (context(db, identity(ALL), r), log)
+}
 
-        let added = repo
-            .insert(customers::ActiveModel {
-                name: Set("新規".to_string()),
-                ..Default::default()
-            })
-            .await;
-        assert_managed(added, column);
-
-        let updated = repo
-            .update(
-                customer.id,
-                customers::ActiveModel {
-                    name: Set("改名".to_string()),
-                    ..Default::default()
-                },
-            )
-            .await;
-        assert_managed(updated, column);
-
-        let rows = customers::Entity::find().all(&*db).await.unwrap();
-        assert_eq!(rows.len(), 1, "{column}");
-        assert_eq!(rows[0], customer, "{column}");
+fn new_customer() -> customers::ActiveModel {
+    customers::ActiveModel {
+        name: Set("新規".to_string()),
+        ..Default::default()
     }
+}
+
+fn renamed() -> customers::ActiveModel {
+    customers::ActiveModel {
+        name: Set("改名".to_string()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_hook_cannot_write_the_soft_delete_flag() {
+    let db = db().await;
+    let customer = insert_customer(&db, "顧客", true).await;
+    let (ctx, log) = stamping_context(
+        &db,
+        Stamping {
+            deactivate: true,
+            ..Default::default()
+        },
+    );
+    let repo = ctx.repo::<Stamping>();
+
+    assert_managed(repo.insert(new_customer()).await, "is_active");
+    assert_managed(repo.update(customer.id, renamed()).await, "is_active");
+
+    let rows = customers::Entity::find().all(&*db).await.unwrap();
+    assert_eq!(rows, [customer]);
+    assert_eq!(log.take(), ["before_save", "before_save"]);
+}
+
+#[tokio::test]
+async fn a_hook_can_deactivate_an_activatable_row() {
+    struct Deactivating;
+
+    #[async_trait]
+    impl Dome for Deactivating {
+        type Entity = master_tags::Entity;
+
+        fn initialize(
+            t: DomeConfig<'_, master_tags::Entity>,
+        ) -> DomeConfig<'_, master_tags::Entity> {
+            t.conventions()
+        }
+
+        async fn before_save(
+            &self,
+            _ctx: &Context,
+            am: &mut master_tags::ActiveModel,
+            _mode: WriteMode,
+            _before: Option<&master_tags::Model>,
+        ) -> Result<(), RepoError> {
+            am.is_active = Set(false);
+            Ok(())
+        }
+    }
+
+    let db = db().await;
+    let mut r = registry();
+    r.add(Deactivating);
+    let ctx = context(&db, identity(ALL), r);
+
+    let saved = ctx
+        .repo::<Deactivating>()
+        .insert(master_tags::ActiveModel {
+            code: Set("a".to_string()),
+            name: Set("タグ".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert!(!saved.is_active);
+}
+
+#[tokio::test]
+async fn a_creation_time_set_by_a_hook_is_saved_on_insert() {
+    let db = db().await;
+    let (ctx, log) = stamping_context(
+        &db,
+        Stamping {
+            created: Some(created_at()),
+            ..Default::default()
+        },
+    );
+
+    let saved = ctx.repo::<Stamping>().insert(new_customer()).await.unwrap();
+
+    let stored = customers::Entity::find_by_id(saved.id)
+        .one(&*db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.created, created_at());
+    assert!(stored.modified > modified_at(), "{}", stored.modified);
+    assert_eq!(log.take(), ["before_save", "after_save"]);
+}
+
+#[tokio::test]
+async fn a_modification_time_set_by_a_hook_is_saved_on_update() {
+    let db = db().await;
+    let customer = insert_customer(&db, "顧客", true).await;
+    let (ctx, _log) = stamping_context(
+        &db,
+        Stamping {
+            modified: Some(modified_at()),
+            ..Default::default()
+        },
+    );
+
+    ctx.repo::<Stamping>()
+        .update(customer.id, renamed())
+        .await
+        .unwrap();
+
+    let stored = customers::Entity::find_by_id(customer.id)
+        .one(&*db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stored.name.as_str(), stored.created, stored.modified),
+        ("改名", past(), modified_at())
+    );
+}
+
+#[tokio::test]
+async fn both_times_set_by_a_hook_are_saved_on_insert_and_update() {
+    let db = db().await;
+    let customer = insert_customer(&db, "顧客", true).await;
+    let (ctx, _log) = stamping_context(
+        &db,
+        Stamping {
+            created: Some(created_at()),
+            modified: Some(modified_at()),
+            ..Default::default()
+        },
+    );
+    let repo = ctx.repo::<Stamping>();
+
+    let added = repo.insert(new_customer()).await.unwrap();
+    repo.update(customer.id, renamed()).await.unwrap();
+
+    for id in [added.id, customer.id] {
+        let stored = customers::Entity::find_by_id(id)
+            .one(&*db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stored.created, stored.modified),
+            (created_at(), modified_at())
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_caller_cannot_set_a_managed_time() {
+    let db = db().await;
+    let customer = insert_customer(&db, "顧客", true).await;
+    let (ctx, log) = stamping_context(&db, Stamping::default());
+    let repo = ctx.repo::<Stamping>();
+
+    let added = repo
+        .insert(customers::ActiveModel {
+            created: Set(created_at()),
+            ..new_customer()
+        })
+        .await;
+    let updated = repo
+        .update(
+            customer.id,
+            customers::ActiveModel {
+                modified: Set(modified_at()),
+                ..renamed()
+            },
+        )
+        .await;
+
+    assert_managed(added, "created");
+    assert_managed(updated, "modified");
+    assert_eq!(
+        customers::Entity::find().all(&*db).await.unwrap(),
+        [customer]
+    );
+    assert!(log.take().is_empty(), "before_save is not called");
 }

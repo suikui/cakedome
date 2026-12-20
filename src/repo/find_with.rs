@@ -37,7 +37,8 @@ where
         }
     }
 
-    /// Adds the associations of `default_contain`, silently dropping levels the caller cannot view.
+    /// Adds the associations of `Dome::default_contain`, silently dropping levels the caller cannot
+    /// view.
     /// `all` fails with `RepoError::Db` if a name is also contained explicitly.
     pub fn contain_default(mut self) -> Self {
         self.defaults = true;

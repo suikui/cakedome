@@ -6,11 +6,12 @@ use sea_orm::{
 };
 
 use super::Repo;
+use crate::association::util::row_id_of;
 use crate::association::{AssociationType, row_id_of_value};
 use crate::clock;
 
 use crate::dome::Dome;
-use crate::key::{Key, RowKey};
+use crate::key::{Key, RowId, RowKey};
 use crate::meta::{Lifecycle, column_named, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
@@ -28,8 +29,27 @@ where
         id: Key<D>,
         purge: bool,
     ) -> Result<(), RepoError> {
-        let parent = self.lock_for_delete(id, purge).await?;
-        self.finish_delete(parent, purge).await
+        let model = self.lock_for_delete(id, purge).await?;
+        self.finish_delete(model, purge).await
+    }
+
+    // Deletes `id`, a row an association operation chose when the columns of `expected` had
+    // those values. A hook of an earlier row may have changed them since: the row locked for the
+    // delete is compared, and on a difference `left()` is returned before `before_delete`.
+    pub(crate) async fn remove_member_without_transaction(
+        &self,
+        id: Key<D>,
+        expected: &[(E::Column, RowId)],
+        left: impl FnOnce() -> RepoError,
+    ) -> Result<(), RepoError> {
+        let model = self.lock_for_delete(id, false).await?;
+        if expected
+            .iter()
+            .any(|(column, value)| row_id_of(&model, *column).as_ref() != Some(value))
+        {
+            return Err(left());
+        }
+        self.finish_delete(model, false).await
     }
 
     async fn lock_for_delete(&self, id: Key<D>, purge: bool) -> Result<E::Model, RepoError> {
@@ -45,20 +65,19 @@ where
             .await?;
         // Locked before the rows the associations manage are read, so that an association
         // operation adding a child to this row commits first and its child is seen.
-        let model = E::find_by_id(id.clone())
+        E::find_by_id(id)
             .filter(condition)
             .filter(found)
             .lock_exclusive()
             .one(ctx.repo_conn().await?.db())
             .await?
-            .ok_or(RepoError::NotFound)?;
-        guard.dome.before_delete(ctx, &model).await?;
-
-        Ok(model)
+            .ok_or(RepoError::NotFound)
     }
 
     async fn finish_delete(&self, model: E::Model, purge: bool) -> Result<(), RepoError> {
         let ctx = self.ctx;
+        let dome = super::registered::<D>(ctx)?;
+        dome.before_delete(ctx, &model).await?;
         let meta = ctx.registry().registered_meta::<D>()?;
         let physical = purge || meta.lifecycle == Lifecycle::HardDelete;
         // An explicit purge deletes physically and does not need the flag.
@@ -68,7 +87,6 @@ where
             soft_delete_column::<E>(meta)?
         };
         let modified = meta.modified_column.and_then(column_named::<E>);
-        let dome = super::registered::<D>(ctx)?;
         let id = crate::association::row_key::<D>(&model)
             .ok_or_else(|| DbErr::Custom("the parent row has no id".into()))?;
         self.check_references(&id, &model, physical).await?;

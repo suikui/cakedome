@@ -4,7 +4,7 @@ use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, IdenStatic, Value};
 
 use super::has_many::Children;
 use super::validation;
-use crate::association::util::{ModelOf, strip_same_values};
+use crate::association::util::ModelOf;
 use crate::association::{HasOneOf, row_key};
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
@@ -40,8 +40,9 @@ where
 /// declaration is read-only, and every operation returns a `Db` error before writing. The
 /// association must be `usable` (`Forbidden`). The row is read and written through the child
 /// Dome, so its permissions, validation, hooks and observers apply; the foreign key is set from
-/// the parent and a `Set` one is a `ManagedColumn`. Validation errors of the row are under
-/// `name`.
+/// the parent and a `Set` one is a `ManagedColumn`. Validation error keys of the row are its
+/// column names, without a prefix; an error of the association itself, such as `duplicate`, is
+/// under `name`.
 ///
 /// Every operation first tells the current row: the row with the parent's value in the foreign
 /// key that is not soft-deleted, read from the table itself. More than one such row is a `Db`
@@ -79,8 +80,12 @@ where
         tx.finish(result).await
     }
 
-    /// Updates the current row and returns it, writing only values that differ from it (no write
-    /// and the current row if none do).
+    /// Updates the current row and returns it.
+    ///
+    /// Every column set in `changes` is checked against the child Dome's column permissions, even
+    /// one equal to the current row (`Forbidden`). Then values equal to the current row are left
+    /// out: if none differ, nothing is written, no hook or observer runs and the current row is
+    /// returned.
     ///
     /// Without a current row it is `NotFound`; a primary key other than the current row's is a
     /// `ManagedColumn`.
@@ -120,7 +125,8 @@ where
     /// it is `NotFound`.
     ///
     /// A foreign key that is not nullable is `required` under `name`; the row is not deleted
-    /// instead. If a hook keeps the foreign key, it is a `Db` error.
+    /// instead. If `before_save` sets the foreign key to another value or leaves it `NotSet`, the
+    /// save goes on and its result is the app's responsibility.
     pub async fn nullify(&self) -> Result<(), RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
         let result = async {
@@ -173,8 +179,7 @@ impl<C: Dome> Children<'_, C> {
             errors.add(self.name, "duplicate", &messages.text("duplicate", &[]));
             validation(errors)?;
         }
-        let result = self.add(&parent, am).await;
-        self.under_name(result)
+        self.add(&parent, am).await
     }
 
     async fn update_one(
@@ -197,19 +202,6 @@ impl<C: Dome> Children<'_, C> {
             return Err(RepoError::ManagedColumn(self.pk.as_str().to_string()));
         }
         changes.try_set(self.pk, key)?;
-        strip_same_values::<C>(&mut changes, &now);
-        let result = self.save_child(changes, &now).await;
-        self.under_name(result)
-    }
-
-    fn under_name<T>(&self, result: Result<T, RepoError>) -> Result<T, RepoError> {
-        result.map_err(|e| match e {
-            RepoError::Validation(errors) => {
-                let mut named = FieldErrors::default();
-                named.merge_prefixed(self.name, errors);
-                RepoError::Validation(named)
-            }
-            e => e,
-        })
+        self.handle().update_child_row(changes).await
     }
 }

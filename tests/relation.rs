@@ -195,8 +195,7 @@ fn registry() -> Registry {
     r.add(DefaultDome::<items::Entity>::new())
         .conventions()
         .association(COLOR)
-        .association(ALT_COLOR)
-        .default_contain(["color"]);
+        .association(ALT_COLOR);
     r
 }
 
@@ -236,14 +235,8 @@ fn belongs_to_reads_column_and_target_from_relation() {
             },
         ]
     );
-    assert_eq!(r.default_contain_of::<items::Entity>().unwrap(), ["color"]);
     assert!(
         r.relations_of::<master_colors::Entity>()
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        r.default_contain_of::<master_colors::Entity>()
             .unwrap()
             .is_empty()
     );
@@ -273,16 +266,6 @@ fn relation_name_same_as_column_panics() {
             "title",
             items::Column::ColorId,
         ));
-}
-
-#[test]
-#[should_panic(expected = "nope")]
-fn default_contain_with_unknown_name_panics() {
-    let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
-        .conventions()
-        .association(COLOR)
-        .default_contain(["color", "nope"]);
 }
 
 #[test]
@@ -330,8 +313,7 @@ fn has_many_reads_child_column_and_table_from_child_relation() {
         .association(HasManyOf::<Colors, Items>::new(
             "alt_items",
             items::Column::AltColorId,
-        ))
-        .default_contain(["items"]);
+        ));
     r.add(DefaultDome::<items::Entity>::new()).conventions();
 
     assert_eq!(
@@ -414,8 +396,7 @@ fn many_to_many_reads_columns_and_tables_from_both_relations() {
     let mut r = common::registry();
     r.add(DefaultDome::<items::Entity>::new())
         .conventions()
-        .association(COLORS.label("色"))
-        .default_contain(["colors"]);
+        .association(COLORS.label("色"));
     r.add(DefaultDome::<master_colors::Entity>::new())
         .conventions();
     r.add(DefaultDome::<setting_item_colors::Entity>::new())
@@ -513,54 +494,6 @@ fn many_to_many_named_label_is_reserved() {
             setting_item_colors::Column::ItemId,
             setting_item_colors::Column::ColorId,
         ));
-}
-
-fn nested_registry(default_contain: &'static str) -> Registry {
-    let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
-        .conventions()
-        .association(ITEMS);
-    r.add(DefaultDome::<items::Entity>::new())
-        .conventions()
-        .association(COLOR)
-        .default_contain([default_contain]);
-    r
-}
-
-#[test]
-fn default_contain_accepts_nested_path() {
-    let r = nested_registry("color.items");
-    r.verify();
-    assert_eq!(
-        r.default_contain_of::<items::Entity>().unwrap(),
-        ["color.items"]
-    );
-}
-
-#[test]
-#[should_panic(expected = "nope")]
-fn default_contain_checks_first_segment_at_registration() {
-    nested_registry("nope.items");
-}
-
-#[test]
-#[should_panic(expected = "color.nope")]
-fn verify_checks_nested_segments_of_default_contain() {
-    // Targets of later levels may be registered afterwards, so check with verify().
-    let r = nested_registry("color.nope");
-    r.verify();
-}
-
-#[test]
-#[should_panic(expected = "3")]
-fn default_contain_deeper_than_three_panics() {
-    nested_registry("color.items.color.items");
-}
-
-#[test]
-#[should_panic(expected = "color..items")]
-fn default_contain_with_empty_segment_panics() {
-    nested_registry("color..items");
 }
 
 // Associations are declared as constants carrying all relation info. Type mismatches are
@@ -730,9 +663,8 @@ mod coded_refs {
 }
 
 #[test]
-#[should_panic(expected = "the target of association target must have a single id column")]
-fn belongs_to_a_target_whose_primary_key_is_not_id_panics() {
-    // A foreign key points at the target's primary key, which must be the single column `id`.
+fn belongs_to_a_target_whose_primary_key_is_not_id_registers() {
+    // The foreign key points at the target's primary key, whatever its name.
     const TARGET: cakedome::association::BelongsToOf<
         DefaultDome<coded_refs::Entity>,
         DefaultDome<coded_targets::Entity>,
@@ -741,6 +673,9 @@ fn belongs_to_a_target_whose_primary_key_is_not_id_panics() {
     r.add(DefaultDome::<coded_refs::Entity>::new())
         .conventions()
         .association(TARGET);
+    r.add(DefaultDome::<coded_targets::Entity>::new())
+        .conventions();
+    r.verify();
 }
 
 /// Items under a Dome type other than the registered `DefaultDome<items::Entity>`.

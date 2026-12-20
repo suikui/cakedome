@@ -345,16 +345,13 @@ async fn the_foreign_key_must_point_at_a_row_the_caller_can_choose() {
     let without_view = run::<OrdersDome>(&no_view, None, &body(fine.id)).await;
     let allowed = run::<OrdersDome>(&ctx, None, &body(fine.id)).await;
 
-    assert_eq!(invalid(by_finder), pairs(&[("customer_id", "invalid_ref")]));
-    let mut without_view = invalid(without_view);
-    without_view.dedup();
+    by_finder.unwrap();
     assert_eq!(
-        without_view,
-        pairs(&[("customer_id", "invalid_ref")]),
-        "each association on the column reports it"
+        invalid(without_view),
+        pairs(&[("customer_id", "invalid_ref")])
     );
     allowed.unwrap();
-    assert_eq!(count::<orders::Entity>(&db).await, 1);
+    assert_eq!(count::<orders::Entity>(&db).await, 2);
 }
 
 #[tokio::test]
@@ -446,9 +443,11 @@ impl Dome for ProbeCustomers {
     type Entity = customers::Entity;
 
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
-        e.conventions()
-            .association(Self::BILLING)
-            .default_contain(["billing"])
+        e.conventions().association(Self::BILLING)
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["billing"]
     }
 
     async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
@@ -503,41 +502,15 @@ async fn stale_save(
 }
 
 #[tokio::test]
-async fn a_conflict_returns_the_current_row_with_its_default_contain() {
-    let db = db().await;
-
-    let res = stale_save(&db, Probe::Normal, "顧客", false).await;
-
-    match res {
-        Err(PatchError::Conflict { current }) => {
-            assert_eq!(current["name"], "顧客");
-            assert_eq!(current["billing"]["billing_name"], "請求先");
-        }
-        other => panic!("expected Conflict: {:?}", other.err()),
-    }
-}
-
-#[tokio::test]
-async fn a_conflict_reports_why_the_current_row_cannot_be_read() {
+async fn a_conflict_does_not_read_the_row_again() {
+    let normal = stale_save(&*db().await, Probe::Normal, "顧客", false).await;
     let hidden = stale_save(&*db().await, Probe::HiddenOnView, "hidden", false).await;
     let scope = stale_save(&*db().await, Probe::UnreadableScope, "顧客", false).await;
     let dropped = stale_save(&*db().await, Probe::Normal, "顧客", true).await;
 
-    assert!(
-        matches!(hidden, Err(PatchError::Repo(RepoError::NotFound))),
-        "{:?}",
-        hidden.err()
-    );
-    assert!(
-        matches!(scope, Err(PatchError::Repo(RepoError::Db(_)))),
-        "{:?}",
-        scope.err()
-    );
-    assert!(
-        matches!(dropped, Err(PatchError::Repo(RepoError::Db(_)))),
-        "{:?}",
-        dropped.err()
-    );
+    for res in [normal, hidden, scope, dropped] {
+        assert!(matches!(res, Err(PatchError::Conflict)), "{:?}", res.err());
+    }
 }
 
 #[tokio::test]

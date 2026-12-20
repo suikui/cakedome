@@ -6,17 +6,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cakedome::Context;
+use cakedome::association::HasManyOf;
 use cakedome::dome::{DefaultDome, Dome};
 use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
-use sea_orm::ColumnTrait;
 use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 use crate::backend::FileDb;
 use crate::common::registry;
-use crate::entities::customers;
-use crate::support::{context, identity, insert_customer, raw_customer};
+use crate::entities::{customer_notes, customers};
+use crate::support::{context, identity, insert_customer, past, raw_customer};
 
 type Customers = DefaultDome<customers::Entity>;
 
@@ -133,6 +134,91 @@ async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+struct NotedCustomers;
+
+impl NotedCustomers {
+    const NOTES: HasManyOf<Self, Notes> =
+        HasManyOf::new("notes", customer_notes::Column::CustomerId);
+}
+
+impl Dome for NotedCustomers {
+    type Entity = customers::Entity;
+
+    fn initialize(
+        t: cakedome::dome::DomeConfig<'_, customers::Entity>,
+    ) -> cakedome::dome::DomeConfig<'_, customers::Entity> {
+        t.conventions().association(Self::NOTES)
+    }
+}
+
+type Notes = DefaultDome<customer_notes::Entity>;
+
+async fn insert_note(db: &sea_orm::DatabaseConnection, customer: i64, body: &str) {
+    customer_notes::ActiveModel {
+        customer_id: Set(Some(customer)),
+        body: Set(body.to_string()),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+}
+
+async fn note_bodies(db: &sea_orm::DatabaseConnection, customer: i64) -> Vec<String> {
+    customer_notes::Entity::find()
+        .filter(customer_notes::Column::CustomerId.eq(customer))
+        .order_by_asc(customer_notes::Column::Id)
+        .all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|note| note.body)
+        .collect()
+}
+
+/// Without row locks the delete cannot wait for an uncommitted child of another transaction; it
+/// fails when it cannot take the write lock, and deletes nothing.
+#[tokio::test]
+async fn a_delete_all_racing_an_uncommitted_child_fails_and_deletes_nothing() {
+    let file = FileDb::new().await;
+    let db = &file.db;
+    let customer = insert_customer(db, "顧客", true).await;
+    insert_note(db, customer.id, "a").await;
+    insert_note(db, customer.id, "b").await;
+    let mut r = registry();
+    r.add(NotedCustomers);
+    r.add(Notes::new()).conventions();
+    let ctx = context(
+        db,
+        identity(&["entity.customers.*", "entity.customer_notes.*"]),
+        r,
+    );
+
+    let adding = ctx.begin().await.unwrap();
+    adding
+        .repo::<NotedCustomers>()
+        .has_many(NotedCustomers::NOTES, customer.id)
+        .insert(customer_notes::ActiveModel {
+            body: Set("追加".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let deleting = ctx.begin().await.unwrap();
+    let res = deleting
+        .repo::<NotedCustomers>()
+        .has_many(NotedCustomers::NOTES, customer.id)
+        .delete_all()
+        .await;
+    assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
+    deleting.rollback().await.unwrap();
+    adding.commit().await.unwrap();
+
+    assert_eq!(note_bodies(db, customer.id).await, ["a", "b", "追加"]);
 }
 
 #[tokio::test]

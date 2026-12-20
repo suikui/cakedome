@@ -20,6 +20,7 @@ use crate::association::Association;
 use crate::context::Connection;
 use crate::defaults::DynamicDefault;
 use crate::dome::{Dome, DomeConfig};
+use crate::json::{TargetOps, ops_of};
 use crate::key::{Key, KeyKind, RowKey};
 use crate::meta::{FieldKind, FieldMeta};
 use crate::observer::ChangeObserver;
@@ -48,6 +49,8 @@ pub(crate) struct Entry {
     pub(crate) meta: EntityMeta,
     /// An `Arc<D>` boxed as `dyn Any`.
     dome: Box<dyn Any + Send + Sync>,
+    /// The operations of the Dome, for callers that know only the name.
+    ops: Arc<dyn TargetOps>,
     pub(crate) dynamic_defaults: Vec<(&'static str, Arc<dyn DynamicDefault>)>,
     /// The registered Dome type, compared by `verify` with the types of typed declarations.
     dome_type: DomeType,
@@ -169,6 +172,7 @@ impl Registry {
         let entry = Entry {
             meta,
             dome: Box::new(dome.clone()),
+            ops: ops_of::<D>(),
             dynamic_defaults: Vec::new(),
             dome_type: DomeType::of::<D>(),
             skipped_observers: Vec::new(),
@@ -226,6 +230,14 @@ impl Registry {
             .values()
             .map(|e| &e.meta)
             .find(|m| m.name == name)
+    }
+
+    /// Returns the operations of the Dome with this name, or `None`.
+    pub(crate) fn ops(&self, name: &str) -> Option<Arc<dyn TargetOps>> {
+        self.entries
+            .values()
+            .find(|e| e.meta.name == name)
+            .map(|e| Arc::clone(&e.ops))
     }
 
     /// Returns the static information of every entity, in registration order.
@@ -299,11 +311,6 @@ impl Registry {
             .filter(move |(_, a)| a.target() == target)
     }
 
-    /// Returns the `default_contain` of `E`, or `None` if unregistered.
-    pub fn default_contain_of<E: EntityTrait>(&self) -> Option<&[&'static str]> {
-        self.meta_of::<E>().map(|m| m.default_contain.as_slice())
-    }
-
     /// Returns the display field column of `E`, or `None` if unregistered.
     pub fn display_field_of<E: EntityTrait>(&self) -> Option<&'static str> {
         self.meta_of::<E>().map(|m| m.display_field)
@@ -313,10 +320,10 @@ impl Registry {
     /// mistake.
     ///
     /// It checks that association targets are registered (with the table name in the message),
-    /// that hasMany children have the foreign key column, the second and later levels of
-    /// `default_contain`, dynamic defaults (`DynamicDefault::verify`), `skip_observer` names, and
-    /// that the Dome types of typed declarations (including those added with
-    /// `DomeConfig::add_association`) match the registered Dome types.
+    /// that hasMany children have the foreign key column, dynamic defaults
+    /// (`DynamicDefault::verify`), `skip_observer` names, and that the Dome types of typed
+    /// declarations (including those added with `DomeConfig::add_association`) match the
+    /// registered Dome types.
     ///
     /// It does not use the DB. With string keys, call `verify_keys` on the connection as well.
     pub fn verify(&self) {
@@ -332,25 +339,6 @@ impl Registry {
             }
             for relation in &entry.relations {
                 relation.verify(entry, self);
-            }
-            for path in &entry.default_contain {
-                let mut current = entry;
-                for (index, segment) in path.split('.').enumerate() {
-                    let Some(relation) = current.relations.iter().find(|r| r.name() == segment)
-                    else {
-                        panic!(
-                            "{}: default_contain {path}: {segment} is not registered on {}",
-                            entry.name, current.name
-                        );
-                    };
-                    if index + 1 == path.split('.').count() {
-                        break;
-                    }
-                    let Some(next) = self.meta(relation.target()) else {
-                        break;
-                    };
-                    current = next;
-                }
             }
         }
     }

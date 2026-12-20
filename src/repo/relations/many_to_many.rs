@@ -9,19 +9,20 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, IdenStatic,
     ModelTrait, QueryFilter, QuerySelect, Value,
 };
+use serde_json::Map;
 
-use super::{rows_of_parent, set_changed, validation, writable};
+use super::{rows_of_parent, validation, writable};
 use crate::association::reference::{binding_values, selectable};
 use crate::association::util::{
-    ColumnOf, ModelOf, left_the_association, require_parent, row_id_of, strip_same_values,
+    ColumnOf, ModelOf, left_the_association, require_parent, row_id_of,
 };
 use crate::association::{ManyToManyOf, primary_column, row_key};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
-use crate::marshal::FieldErrors;
+use crate::marshal::{FieldError, FieldErrors};
 use crate::meta::soft_delete_column;
-use crate::repo::{Repo, RepoEntity, RepoError, shared_lock};
+use crate::repo::{IndexedFieldError, Repo, RepoEntity, RepoError, shared_lock};
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -87,10 +88,12 @@ where
     /// Links the parent to the targets `ids` it is not linked to yet. Pairs that exist are left as
     /// they are, attributes and order included.
     ///
-    /// Before writing: a NULL parent `binding_key` value is `invalid` under `name`, a repeated id
-    /// is `duplicate` under `name.index`, and a new target that is not `selectable` is
-    /// `invalid_ref` under `name.index`. A new join row gets only the two key columns before its
-    /// Dome's hooks run; its validation errors are under `name.index._joinData`.
+    /// Before writing: a NULL parent `binding_key` value is a `Validation` error `invalid` under
+    /// `name`. A repeated id is `duplicate` and a new target that is not `selectable` is
+    /// `invalid_ref`, both in a `RepoError::IndexedValidation` with the position of the id in
+    /// `ids` (counting the ids already linked) and no `field`. A new join row gets only the two key
+    /// columns before its Dome's hooks run; its validation errors are in an `IndexedValidation`
+    /// with the position of the id and the column as `field`, one per error.
     ///
     /// A pair hidden by the join Dome's `row_access(View)` or `before_find` is not a current pair,
     /// so its target gets a second pair. If join rows can be hidden, a unique index on the parent
@@ -110,9 +113,11 @@ where
     /// Unlinks the parent from the targets `ids` by deleting their current pairs in order,
     /// through the join Dome's `Repo::delete`. A target without a current pair is left as it is.
     ///
-    /// Before writing: a NULL parent `binding_key` value is `invalid` under `name`, and a repeated
-    /// id is `duplicate` under `name.index`. If a hook moves a pair away from the parent or its
-    /// target before it is deleted, it is a `Db` error.
+    /// Before writing: a NULL parent `binding_key` value is a `Validation` error `invalid` under
+    /// `name`, and a repeated id is `duplicate` in a `RepoError::IndexedValidation` with its
+    /// position in `ids`. The pairs are those of the start: if a hook of an earlier pair moves a
+    /// later one away from the parent or its target, it is a `Db` error, and if it deletes one, it
+    /// is `NotFound`. Pairs a hook adds are kept.
     pub async fn detach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
         let result = async {
@@ -129,8 +134,9 @@ where
     /// key order, also those whose target is missing or soft-deleted.
     ///
     /// A join row hidden by the join Dome's `row_access(View)` or `before_find` makes it
-    /// `Forbidden` before anything is deleted. If a hook moves a join row away before it is
-    /// deleted, it is a `Db` error.
+    /// `Forbidden` before anything is deleted. The join rows are those of the start: if a hook of
+    /// an earlier row moves a later one away from the parent, it is a `Db` error, and if it
+    /// deletes one, it is `NotFound`. Join rows a hook adds are kept.
     pub async fn detach_all(&self) -> Result<(), RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
         let result = async {
@@ -150,8 +156,12 @@ where
     /// It needs every pair of the parent to be a current pair: a pair or a target hidden by the
     /// `row_access(View)` or `before_find` of its Dome makes it `Forbidden`. A pair whose target
     /// is missing or soft-deleted is not one of its pairs and is kept, so `sync(vec![])` does not
-    /// release every join row; `detach_all` does. The ids are checked like `attach`. If hooks
-    /// move a pair away before it is deleted, or add or remove pairs, it is a `Db` error.
+    /// release every join row; `detach_all` does. The ids are checked like `attach`.
+    ///
+    /// The pairs to delete and add are decided at the start, and the pairs are not read again at
+    /// the end: pairs a hook adds or removes are the app's. If a hook of an earlier pair moves a
+    /// pair to delete away from the parent or its target, it is a `Db` error, and if it deletes
+    /// one, it is `NotFound`.
     pub async fn sync(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
         let result = async {
@@ -164,8 +174,12 @@ where
         tx.finish(result).await
     }
 
-    /// Updates the current pair of the target `target` and returns it, writing only values that
-    /// differ from the current row (no write and the current row if none do).
+    /// Updates the current pair of the target `target` and returns it.
+    ///
+    /// Every column set in `changes` is checked against the join Dome's column permissions, even
+    /// one equal to the current row (`Forbidden`). Then values equal to the current row are left
+    /// out: if none differ, nothing is written, no hook or observer runs and the current row is
+    /// returned.
     ///
     /// A `Set` key column to the parent or the target, or a primary key other than the pair's, is
     /// a `ManagedColumn`. A target without a current pair is `NotFound`. Validation error keys have
@@ -196,7 +210,7 @@ struct Links<'a, J: Dome, T: Dome, TK: RowKey> {
     ctx: &'a Context,
     dome: &'static str,
     name: &'static str,
-    binding_key: Option<&'static str>,
+    binding: &'static str,
     parent_column: ColumnOf<J>,
     target_column: ColumnOf<J>,
     target_binding: ColumnOf<T>,
@@ -217,7 +231,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             ctx,
             dome: <D as Dome>::dome_name(),
             name,
-            binding_key: info.binding_key,
+            binding: registered.binding_column().as_str(),
             parent_column: registered.foreign_key(),
             target_column: registered.target_foreign_key(),
             target_binding: registered.target_binding_column(),
@@ -240,7 +254,8 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             return Ok(());
         }
         let ids = row_ids(ids);
-        let repeated = self.repeated(&ids, &mut errors);
+        let mut inputs = Vec::new();
+        let repeated = self.repeated(&ids, &mut inputs);
         let values = self.target_values(&ids).await?;
         let mut linked: HashSet<RowId> = self
             .pairs(&parent, None)
@@ -249,9 +264,9 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             .filter_map(|pair| self.target_of(pair))
             .collect();
         let adding = self
-            .new_targets(&ids, values, &repeated, &mut linked, &mut errors)
+            .new_targets(&ids, values, &repeated, &mut linked, &mut inputs)
             .await?;
-        validation(errors)?;
+        self.indexed(inputs)?;
         self.add(&parent, adding).await
     }
 
@@ -264,8 +279,9 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             return validation(errors);
         };
         let ids = row_ids(ids);
-        self.repeated(&ids, &mut errors);
-        validation(errors)?;
+        let mut inputs = Vec::new();
+        self.repeated(&ids, &mut inputs);
+        self.indexed(inputs)?;
         let mut seen = HashSet::new();
         let values: Vec<RowId> = self
             .target_values(&ids)
@@ -278,11 +294,9 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             return Ok(());
         }
         let pairs = self.current(&parent, Some(values.as_slice())).await?;
-        let join = self.join();
-        for value in &values {
-            for id in self.keys_of(&pairs, value) {
-                self.check_still_linked(&parent, &id, value).await?;
-                join.remove_without_transaction(id, false).await?;
+        for value in values {
+            for id in self.keys_of(&pairs, &value) {
+                self.remove_pair(id, &parent, Some(value.clone())).await?;
             }
         }
         Ok(())
@@ -310,18 +324,8 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             return Err(RepoError::Forbidden);
         }
         ids.sort();
-        let join = self.join();
         for id in ids {
-            let value: Value = id.clone().into();
-            if rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
-                .filter(primary_column::<J>().eq(value))
-                .one(self.ctx.repo_conn().await?.db())
-                .await?
-                .is_none()
-            {
-                return Err(left_the_association(self.dome, self.name));
-            }
-            join.remove_without_transaction(id, false).await?;
+            self.remove_pair(id, parent, None).await?;
         }
         Ok(())
     }
@@ -333,7 +337,8 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         };
         let current = self.whole_set(&parent).await?;
         let ids = row_ids(ids);
-        let repeated = self.repeated(&ids, &mut errors);
+        let mut inputs = Vec::new();
+        let repeated = self.repeated(&ids, &mut inputs);
         let values = self.target_values(&ids).await?;
         let wanted: HashSet<RowId> = values.iter().flatten().cloned().collect();
         let mut linked: HashSet<RowId> = current
@@ -341,36 +346,19 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             .filter_map(|pair| self.target_of(pair))
             .collect();
         let adding = self
-            .new_targets(&ids, values, &repeated, &mut linked, &mut errors)
+            .new_targets(&ids, values, &repeated, &mut linked, &mut inputs)
             .await?;
-        validation(errors)?;
+        self.indexed(inputs)?;
         let mut left_out: Vec<(Key<J>, RowId)> = current
             .iter()
             .filter_map(|pair| Some((row_key::<J>(pair)?, self.target_of(pair)?)))
             .filter(|(_, value)| !wanted.contains(value))
             .collect();
         left_out.sort();
-        let join = self.join();
         for (id, value) in left_out {
-            self.check_still_linked(&parent, &id, &value).await?;
-            join.remove_without_transaction(id, false).await?;
+            self.remove_pair(id, &parent, Some(value)).await?;
         }
-        self.add(&parent, adding).await?;
-        // Delete and save hooks may have added or removed pairs.
-        let now: HashSet<RowId> = self
-            .all(&parent)
-            .await?
-            .iter()
-            .filter_map(|pair| self.target_of(pair))
-            .collect();
-        if now != wanted {
-            return Err(set_changed(
-                self.dome,
-                self.name,
-                "the pairs changed while being synced",
-            ));
-        }
-        Ok(())
+        self.add(&parent, adding).await
     }
 
     async fn update_join<K: RowKey>(
@@ -406,12 +394,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
         }
         changes.try_set(pk, key)?;
-        strip_same_values::<J>(&mut changes, &now);
-        let fixed = [
-            (self.parent_column, now.get(self.parent_column)),
-            (self.target_column, now.get(self.target_column)),
-        ];
-        self.join().save_fixed_row(changes, false, &fixed).await
+        self.join().update_child_row(changes).await
     }
 
     fn target_of(&self, pair: &ModelOf<J>) -> Option<RowId> {
@@ -434,7 +417,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             self.ctx.registry().messages(),
             self.parent.clone(),
             self.name,
-            self.binding_key,
+            self.binding,
             has_input,
             errors,
         )
@@ -449,19 +432,38 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         Ok(())
     }
 
-    // Adds `duplicate` under `name.index` for an id seen before, and returns which ids repeat one.
-    fn repeated(&self, ids: &[RowId], errors: &mut FieldErrors) -> Vec<bool> {
-        let messages = self.ctx.registry().messages();
+    // Adds `duplicate` for an id seen before, and returns which ids repeat one.
+    fn repeated(&self, ids: &[RowId], errors: &mut Vec<IndexedFieldError>) -> Vec<bool> {
         let mut seen: HashSet<&RowId> = HashSet::new();
         let repeated: Vec<bool> = ids.iter().map(|id| !seen.insert(id)).collect();
         for (index, _) in repeated.iter().enumerate().filter(|(_, r)| **r) {
-            errors.add(
-                &format!("{}.{index}", self.name),
-                "duplicate",
-                &messages.text("duplicate", &[]),
-            );
+            errors.push(self.input_error(index, "duplicate"));
         }
         repeated
+    }
+
+    fn input_error(&self, index: usize, code: &'static str) -> IndexedFieldError {
+        IndexedFieldError {
+            index,
+            field: None,
+            error: FieldError {
+                code,
+                params: Map::new(),
+                message: self.ctx.registry().messages().text(code, &[]),
+            },
+        }
+    }
+
+    // The errors of the inputs, in input order, as `IndexedValidation` under the association name.
+    fn indexed(&self, mut errors: Vec<IndexedFieldError>) -> Result<(), RepoError> {
+        if errors.is_empty() {
+            return Ok(());
+        }
+        errors.sort_by_key(|e| e.index);
+        Err(RepoError::IndexedValidation {
+            association: self.name,
+            errors,
+        })
     }
 
     // The value for the join table's target column of each id: the target's `binding_key` column
@@ -548,23 +550,20 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     }
 
     // Join rows are deleted one by one from a list read first, and a hook of an earlier row may
-    // have moved the join row `id` away from the parent or the target `value`.
-    async fn check_still_linked(
+    // have moved the join row `id` away from the parent or, if `target` is given, that target.
+    async fn remove_pair(
         &self,
+        id: Key<J>,
         parent: &RowId,
-        id: &Key<J>,
-        value: &RowId,
+        target: Option<RowId>,
     ) -> Result<(), RepoError> {
-        let key: Value = id.clone().into();
-        let found = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
-            .filter(primary_column::<J>().eq(key))
-            .filter(self.target_column.eq(Value::from(value)))
-            .one(self.ctx.repo_conn().await?.db())
-            .await?;
-        if found.is_none() {
-            return Err(left_the_association(self.dome, self.name));
-        }
-        Ok(())
+        let mut member = vec![(self.parent_column, parent.clone())];
+        member.extend(target.map(|value| (self.target_column, value)));
+        self.join()
+            .remove_member_without_transaction(id, &member, || {
+                left_the_association(self.dome, self.name)
+            })
+            .await
     }
 
     // The `values` whose target exists and is not soft-deleted, read from the target table itself
@@ -611,17 +610,15 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     }
 
     // Checks the targets of `ids` that have no pair in `linked` and returns them with their
-    // index: one that is not `selectable` is `invalid_ref` under `name.index`. Repeated ids are
-    // skipped.
+    // index: one that is not `selectable` is `invalid_ref`. Repeated ids are skipped.
     async fn new_targets(
         &self,
         ids: &[RowId],
         values: Vec<Option<RowId>>,
         repeated: &[bool],
         linked: &mut HashSet<RowId>,
-        errors: &mut FieldErrors,
+        errors: &mut Vec<IndexedFieldError>,
     ) -> Result<Vec<(usize, RowId)>, RepoError> {
-        let messages = self.ctx.registry().messages();
         let mut adding = Vec::new();
         for (index, (id, value)) in ids.iter().zip(values).enumerate() {
             if repeated[index] {
@@ -641,39 +638,36 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
                     linked.insert(value.clone());
                     adding.push((index, value));
                 }
-                _ => errors.add(
-                    &format!("{}.{index}", self.name),
-                    "invalid_ref",
-                    &messages.text("invalid_ref", &[]),
-                ),
+                _ => errors.push(self.input_error(index, "invalid_ref")),
             }
         }
         Ok(adding)
     }
 
     // Adds a join row with only the two key columns for each target, in order. Validation errors
-    // of a row are collected under `name.index._joinData` and the other rows are still written;
+    // of a row are collected with its index and column, and the other rows are still written;
     // other errors return at once.
     async fn add(&self, parent: &RowId, adding: Vec<(usize, RowId)>) -> Result<(), RepoError> {
         let join = self.join();
-        let mut errors = FieldErrors::default();
+        let mut errors = Vec::new();
         for (index, value) in adding {
             let mut am = <<J::Entity as EntityTrait>::ActiveModel as ActiveModelTrait>::default();
-            let fixed = [
-                (self.parent_column, Value::from(parent)),
-                (self.target_column, Value::from(&value)),
-            ];
-            for (column, key) in &fixed {
-                am.try_set(*column, key.clone())?;
-            }
-            match join.save_fixed_row(am, true, &fixed).await {
+            am.try_set(self.parent_column, Value::from(parent))?;
+            am.try_set(self.target_column, Value::from(&value))?;
+            match join.save_row(am, None, true).await {
                 Ok(_) => {}
                 Err(RepoError::Validation(e)) => {
-                    errors.merge_prefixed(&format!("{}.{index}._joinData", self.name), e);
+                    errors.extend(e.0.into_iter().flat_map(|(field, list)| {
+                        list.into_iter().map(move |error| IndexedFieldError {
+                            index,
+                            field: Some(field.clone()),
+                            error,
+                        })
+                    }));
                 }
                 Err(e) => return Err(e),
             }
         }
-        validation(errors)
+        self.indexed(errors)
     }
 }

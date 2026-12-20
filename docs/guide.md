@@ -57,7 +57,7 @@ has no managed column, and `delete` removes its rows.
 | `activatable(column)` | Rows are deactivated with the flag, never deleted; inactive rows are still read |
 | `hard_delete()` | `delete` removes the row (the default) |
 | `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update |
-| `order_column(column)` | An `i32` column that orders children and join rows when they are read; the application writes it |
+| `order_column(column)` | A column of any sortable type (a number, a name, a date) that orders children and join rows when they are read, then the primary key; the application writes it |
 
 The last of `soft_delete`, `activatable` and `hard_delete` wins, and so does the last setting of
 each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
@@ -121,7 +121,10 @@ impl Dome for OrdersDome {
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
-            .default_contain(["customer", "items"])
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["customer", "items"]
     }
 
     fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
@@ -184,15 +187,20 @@ read-only: an operation through it returns a `Db` error before writing. To write
 declaration without them, such as `items` next to a filtered `bulk_items`. `sort` and `label` do
 not restrict writes, and `sort` never writes the order column.
 
+A belongsTo `finder` applies when the target is read and to `belongs_to(A, id).select(target)`.
+The reference check of a save applies none: it only requires a target the user can select
+through the target's Dome, once per foreign key column. Check a rule every save must follow in
+`validate`. Associations join on each entity's primary key, whatever its column name; it must be a
+single column.
+
 Other settings in `initialize`:
 
 | Method | Purpose |
 |---|---|
 | `label`, `labels`, `field(column, \|f\| f.label(..).default(..))` | Labels and per-field settings |
-| `default(column, json)`, `default_from(column, dynamic)` | Fixed and per-request defaults on an add (`CurrentUserId`, `RefBy` or your `DynamicDefault`) |
+| `default(column, json)`, `default_from(column, dynamic)` | Fixed and per-request defaults on an add (`CurrentUserId`, `RefBy` or your `DynamicDefault`), for omitted columns the caller can write. A column the caller cannot write stays unset: fill it in `before_save` or with a database default |
 | `hidden(column)` | Never read, written or shown |
 | `unique([columns])`, `warn_duplicate([columns])` | Unique checks and duplicate Warnings |
-| `default_contain([names])` | Associations loaded by `get_detail` and `contain_default` |
 | `display_field(column)` | The column used as a row's label |
 | `skip_observer(name)` | Skip an observer for this entity |
 | `extension(value)` | Attach your own value, read with `Registry::extension` |
@@ -368,7 +376,38 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 - Soft-deleted rows are never read. Targets of associations go through their own Dome's
   permissions.
 - `to_json` returns only the columns `column_access` lets this identity read.
-- `get_detail(id)` reads one row with the `default_contain` associations.
+- `get_detail(id)` reads one row with the associations `Dome::default_contain` returns.
+  `find().contain_default()` and a schema without `contain` use the same paths; `get` and
+  `find().all()` read none.
+
+`default_contain` gets the `Context`, so a screen can choose its own associations. A path may be
+as deep as the application needs; cakedome checks each level against the registered associations
+when the path is used (`Db` for an empty or unknown name) and leaves out the levels from the
+first one the user cannot use. `schema_refs` chooses which belongsTo the `ref` of a schema
+foreign key names. A foreign key with exactly one belongsTo needs no choice; one with several
+gets no `ref` unless it is chosen. Use one function for both, so that a screen reads and shows the
+same association:
+
+```rust
+impl OrdersDome {
+    fn customer_for(ctx: &Context) -> BelongsToOf<Self, CustomersDome> {
+        if ctx.extension::<CorporateScreen>().is_some() {
+            Self::CORPORATE_CUSTOMER
+        } else {
+            Self::CUSTOMER
+        }
+    }
+}
+
+// in `impl Dome for OrdersDome`
+fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
+    vec![Self::customer_for(ctx).name(), "items.product"]
+}
+
+fn schema_refs(&self, ctx: &Context) -> SchemaRefs<Self> {
+    SchemaRefs::new().reference(Self::customer_for(ctx))
+}
+```
 
 ## 7. Writing
 
@@ -436,7 +475,10 @@ you catch an error and go on, decide yourself whether to commit what came before
   the item Dome's `before_save`, or in your service, since the order's hooks do not run.
 - cakedome sets the child's foreign key and the join row's two keys from the parent; setting them
   yourself is `ManagedColumn`. A child of another parent is `NotFound`, and a target that cannot be
-  selected is `invalid_ref`.
+  selected is `invalid_ref`. A `before_save` of the child or join Dome may still change those keys;
+  the row is then validated and saved with its values.
+- `update` and `update_join` check every column you set against the column access, also one
+  equal to the current row, and then write only the values that differ.
 - Each child and join row is written through its own Repo, with the permissions, column access,
   validation, hooks and observers of its Dome.
 - belongsTo `select` and `clear` update the row holding the foreign key, with its Edit permission
@@ -445,7 +487,13 @@ you catch an error and go on, decide yourself whether to commit what came before
   a `required` error; the child is not deleted instead.
 - `delete_all`, `detach_all` and `sync` need every row of the parent to be visible to the user
   (`Forbidden` otherwise, before anything is changed). `detach_all` also detaches join rows whose
-  target is soft-deleted or missing.
+  target is soft-deleted or missing. They act on the rows of the start: a row a hook of an earlier
+  row moved away is a `Db` error and one it deleted is `NotFound`, while rows a hook adds are kept.
+- Errors of a single row (`insert`, `update`, `update_join`) are a `Validation` keyed by column
+  name. `attach`, `detach` and `sync` return the errors of their inputs as
+  `RepoError::IndexedValidation`, with the position in the ids passed and, for a join row, the
+  column; a form builds names such as `tags.1._joinData.note` from them. An error of the whole
+  association stays a `Validation` keyed by the association name.
 - To change the order of children, update their order column yourself; the declared
   `order_column` is still used as the default order when reading.
 
@@ -557,7 +605,7 @@ let saved = orders.save_patch(patch).await?;
 | `acceptWarnings` | Warning keys the user has accepted |
 
 To save only if the row is unchanged, pass a condition to `save_patch_if`. It is checked like
-`save_if`, and a false one returns `Conflict { current }` with the current row:
+`save_if`, and a false one returns `Conflict` without reading the row again:
 
 ```rust
 let patch = orders.patch(Some(order.id), &body).await?;
@@ -583,7 +631,7 @@ row. If the form sends only unchanged values, nothing more runs: no `before_save
 UPDATE, change to `modified`, or observer notification. In code, `save` honors an explicit `Set`
 even when the value is unchanged.
 
-`PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict { current }`,
+`PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict`,
 `Warnings(..)`, `BadRequest(..)` or `Repo(RepoError)`. `FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
@@ -624,8 +672,8 @@ saves from request data) are not hooks but run in the same order. A save runs:
 
 Values `before_save` sets are not checked against `column_access`, so it can fill a read-only
 column such as the user who made the change. Take such values from the authenticated identity,
-never from another input column. Changing the primary key of an update, a managed column, or the
-child's foreign key and the join row's keys an association operation set is a `ManagedColumn`.
+never from another input column. Changing the primary key of an update or the soft delete flag is
+a `ManagedColumn`. A `created` or `modified` value the hook sets is written as set.
 An update without a column to write runs none of steps 5 to 9. When a save is tried again after
 a validation error or with accepted Warnings, `before_save` runs again, so keep it free of side
 effects outside the database.

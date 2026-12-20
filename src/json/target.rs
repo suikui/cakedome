@@ -16,7 +16,7 @@ use crate::key::{Key, RowId, RowKey};
 use crate::meta::{FieldMeta, column_named};
 use crate::policy::columns::{table_readable, table_writable};
 use crate::policy::{Action, ColumnAccess};
-use crate::repo::{Loaded, RepoError, load_related, typed_decl_of};
+use crate::repo::{Loaded, RepoError, load_related, registered, typed_decl_of};
 
 /// Operations on the target of an association, run with the target Dome type.
 #[async_trait]
@@ -44,6 +44,13 @@ pub trait TargetOps: Send + Sync {
 
     /// The target's column `name` (`column_named`); `None` when there is none.
     fn column(&self, name: &str) -> Option<Box<dyn DynColumn>>;
+
+    /// The paths of the target's `Dome::default_contain`, unchecked.
+    fn default_contain(&self, ctx: &Context) -> Result<Vec<&'static str>, RepoError>;
+
+    /// The target's `Dome::schema_refs`, checked against its registered associations: the
+    /// association name by foreign key column.
+    fn schema_refs(&self, ctx: &Context) -> Result<HashMap<&'static str, &'static str>, RepoError>;
 }
 
 /// Column access looked up by field (a type-erased `ColumnAccess`).
@@ -155,5 +162,15 @@ impl<D: Dome> TargetOps for OpsFor<D> {
     fn column(&self, name: &str) -> Option<Box<dyn DynColumn>> {
         let column = column_named::<D::Entity>(name)?;
         Some(Box::new(ColumnOf(column)))
+    }
+
+    fn default_contain(&self, ctx: &Context) -> Result<Vec<&'static str>, RepoError> {
+        Ok(registered::<D>(ctx)?.default_contain(ctx))
+    }
+
+    fn schema_refs(&self, ctx: &Context) -> Result<HashMap<&'static str, &'static str>, RepoError> {
+        let dome = registered::<D>(ctx)?;
+        let meta = ctx.registry().registered_meta::<D>()?;
+        dome.schema_refs(ctx).resolve(meta)
     }
 }

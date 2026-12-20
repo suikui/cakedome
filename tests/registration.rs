@@ -1,15 +1,13 @@
 //! Registration checks without a DB: binding key types, `DomeConfig`
-//! settings, association labels, `default_contain` of later levels and the small `layer` functions.
+//! settings, association labels and the small `layer` functions.
 
 mod common;
 
 use crate::common::Conventions;
-use std::any::Any;
 
 use cakedome::DefaultDome;
 use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, ManyToManyOf,
-    RelationInfo, RelationKind, SortOrder,
+    Association, BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, RelationInfo, SortOrder,
 };
 use cakedome::defaults::DynamicDefault;
 use cakedome::dome::DomeConfig;
@@ -707,103 +705,6 @@ fn association_labels_are_read_from_the_declaration() {
     );
 }
 
-// ---- default_contain of later levels ----
-
-fn nested(path: &'static str) -> Registry {
-    let mut r = common::registry();
-    r.add(Accounts::new()).conventions().association(POSTS);
-    r.add(Posts::new())
-        .conventions()
-        .association(AUTHOR)
-        .default_contain([path]);
-    r
-}
-
-#[test]
-fn default_contain_accepts_three_levels() {
-    nested("author.posts.author").verify();
-}
-
-#[test]
-#[should_panic(
-    expected = "posts: default_contain author.posts.nope: nope is not registered on posts"
-)]
-fn default_contain_checks_the_third_level_against_the_second_target() {
-    nested("author.posts.nope").verify();
-}
-
-/// A custom association whose target is never registered and whose `verify` does not check it.
-#[derive(Debug)]
-struct Ghost;
-
-#[async_trait]
-impl Association for Ghost {
-    fn name(&self) -> &'static str {
-        "ghost"
-    }
-
-    fn target(&self) -> &'static str {
-        "nowhere"
-    }
-
-    fn info(&self) -> RelationInfo {
-        RelationInfo {
-            name: "ghost",
-            kind: RelationKind::Custom("ghost"),
-            target: "nowhere",
-            through: None,
-            foreign_key: "id",
-            target_foreign_key: None,
-            binding_key: None,
-            target_binding_key: None,
-            label: None,
-            filtered: false,
-            finder: false,
-            sort: Vec::new(),
-        }
-    }
-
-    fn cardinality(&self) -> Cardinality {
-        Cardinality::One
-    }
-
-    fn verify(&self, _owner: &cakedome::registry::EntityMeta, _registry: &Registry) {}
-
-    async fn usable(&self, _ctx: &Context) -> Result<bool, RepoError> {
-        Ok(true)
-    }
-
-    fn association_type(&self) -> AssociationType {
-        AssociationType::ManyToOne
-    }
-
-    async fn matching_condition(
-        &self,
-        _ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        Ok(target)
-    }
-
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        Box::new(())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-#[test]
-fn default_contain_does_not_check_beyond_an_unregistered_target() {
-    let mut r = common::registry();
-    r.add(Posts::new())
-        .conventions()
-        .add_association(Ghost)
-        .default_contain(["ghost.anything"]);
-    r.verify();
-}
-
 // ---- layer ----
 
 #[test]
@@ -1004,8 +905,7 @@ fn many_to_many_with_another_join_table_type_added_with_add_association_panics()
 }
 
 #[test]
-#[should_panic(expected = "must have a single id column")]
-fn a_target_whose_primary_key_is_not_id_added_with_add_association_panics() {
+fn a_target_whose_primary_key_is_not_id_added_with_add_association_registers() {
     const BAD: BelongsToOf<DefaultDome<coded_refs::Entity>, DefaultDome<coded_targets::Entity>> =
         BelongsToOf::new("bad", coded_refs::Column::TargetKey);
     let mut r = common::registry();

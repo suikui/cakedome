@@ -180,9 +180,10 @@ fn a_modified_column_that_is_not_a_time_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "the order column name must be an integer")]
-fn an_order_column_that_is_not_an_integer_is_refused() {
-    tags_with(|t| t.order_column(master_tags::Column::Name));
+fn an_order_column_of_another_type_than_an_integer_is_accepted() {
+    let r = tags_with(|t| t.order_column(master_tags::Column::Name));
+    let meta = r.meta_of::<master_tags::Entity>().unwrap();
+    assert_eq!(meta.order_column, Some("name"));
 }
 
 #[tokio::test]
