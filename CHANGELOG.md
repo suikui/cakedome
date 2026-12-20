@@ -304,6 +304,9 @@ are written. See "Migrating from 0.2.0" at the end of this section.
     unknown variants when matching them. Applications can construct the existing variants of
     `FieldSchemaKind` and `VirtualKind`. Each `RelationSchema` variant is itself
     `#[non_exhaustive]`, so applications cannot construct it and must use `..` in its pattern.
+- `Cargo.toml` declares `rust-version = "1.94"`, the version sea-orm 2.0.4 needs.
+- cakedome no longer enables the `v4` feature of `uuid`; it uses only `v7`. An application that
+  calls `Uuid::new_v4` enables `v4` on its own `uuid` dependency.
 
 ### Removed
 
