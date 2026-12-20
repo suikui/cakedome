@@ -104,6 +104,8 @@ mod save_order;
 mod schema;
 #[path = "../db/schema_view.rs"]
 mod schema_view;
+#[path = "../db/send.rs"]
+mod send;
 #[path = "../db/string_keys.rs"]
 mod string_keys;
 #[path = "../db/system.rs"]
