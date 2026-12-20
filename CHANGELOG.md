@@ -122,6 +122,29 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   also use `BINARY` for these columns.
 - Enable the `sqlite` feature for string keys on SQLite. It reads column metadata through
   SQLite's native API. Other databases and registries without string keys do not need it.
+- Virtual fields: values a Dome computes per row for the JSON output and the display name of a
+  target. Declare `const FULL_NAME: VirtualField<users::Entity, String> =
+  VirtualField::new("full_name")` and register it with `DomeConfig::virtual_field(Self::FULL_NAME,
+  |f| f.label(..).value(full_name))`. The value function has the shape of an association `finder`:
+  `for<'a> fn(&'a Context, &'a Model) -> VirtualFuture<'a, T>`, so it may read the DB or a
+  `Context` extension. `T` is `String`, `i32`, `i64`, `bool`, `NaiveDate`, `DateTime<Utc>`,
+  `Decimal` (with `decimal(precision, scale)`) or an `Option` of one of them, and sets the schema
+  type and the JSON shape, the same as a column of that type.
+  - `ColumnAccess::hide`, `ColumnAccess::can_read` and `DomeConfig::display_field` take a column or
+    a virtual field of the Entity. A hidden virtual field is not computed, and a hidden display
+    field gives the primary key as `_label`.
+  - `Repo::to_json` and `to_json_one` output the readable virtual fields after the columns, also
+    on contained rows and in `_joinData`, computed one after another and once per row, also when
+    the field is the display field. An error of the value function is returned.
+  - The schema lists the readable virtual fields after the columns (`readOnly: true`,
+    `required: false`), also in the schemas of children and join tables, without computing them.
+    `patch` refuses a virtual field: `read_only` when it is readable, `unknown` when hidden.
+  - A virtual field is never written and cannot be used in conditions, ordering, association keys
+    or unique checks; those take only columns. `EntityMeta::virtual_fields` lists the registered
+    ones (`VirtualFieldMeta`), apart from `fields`.
+  - Registration panics on a name that is reserved (`_label`, `_joinData`) or equals a column, an
+    association or another virtual field, on a missing value function or decimal digits, and
+    `Registry::verify` on a display field that is neither a column nor a registered virtual field.
 
 ### Changed
 
@@ -262,6 +285,11 @@ are written. See "Migrating from 0.2.0" at the end of this section.
   whose values all equal the current row, runs no hook, validation or Warning.
 - **Breaking**. `Transaction` no longer runs hooks after the commit. Send notifications from the
   application after the outermost commit.
+- **Breaking**. `JsonFor::row_label` takes the `Context`, is async and returns a `Result`, as a
+  virtual display field is computed there. `layer::NamedColumns` has the required method
+  `can_read_named`, which also answers for virtual fields. `ColumnAccess::hide`, `can_read` and
+  `DomeConfig::display_field` are generic over `ReadField`; calls with a column compile unchanged.
+
 ### Removed
 
 - `RepoHandle::save_with` with `SaveWith` and `Nested`: the nested saves of children, join rows

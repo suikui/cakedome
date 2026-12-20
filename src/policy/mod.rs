@@ -8,7 +8,7 @@ pub(crate) mod resolve;
 mod table;
 
 pub use authz::AuthzMark;
-pub use columns::ColumnAccess;
+pub use columns::{ColumnAccess, ColumnMark, ReadField, VirtualMark};
 pub(crate) use columns::{table_readable, table_writable};
 pub use identity::{BasicIdentity, Identity};
 pub use permission::{PermissionSet, is_valid_pattern};

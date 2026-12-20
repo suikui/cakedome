@@ -1,6 +1,6 @@
 //! The `relations` part of a schema.
 
-use super::field::{field_schemas, mark_references};
+use super::field::{field_schemas, mark_references, virtual_field_schemas};
 use super::permission::permissions_of;
 use super::{EntityRef, NestedEntityInfo, NestedSchema, RelationSchema, ThroughRef};
 use crate::association::{Association, AssociationType};
@@ -116,8 +116,8 @@ pub(super) async fn relation_schema<D: Dome>(
     }
 }
 
-/// The schema of `ops` as a child (hasMany, hasOne) or join table, without the `hidden` fields.
-/// `None` when the target is not registered.
+/// The schema of `ops` as a child (hasMany, hasOne) or join table, without the `hidden` fields,
+/// with its readable virtual fields after the columns. `None` when the target is not registered.
 async fn nested_schema(
     ctx: &Context,
     ops: &dyn TargetOps,
@@ -133,6 +133,9 @@ async fn nested_schema(
         |f| access.table_writable(f),
     );
     mark_references(ctx, meta, &ops.schema_refs(ctx)?, &mut fields).await?;
+    fields.extend(virtual_field_schemas(&meta.virtual_fields, |name| {
+        access.can_read_named(name)
+    }));
     // The first column of `meta::default_order`.
     let order_by = meta
         .order_column

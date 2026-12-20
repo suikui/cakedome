@@ -114,5 +114,7 @@ mod transactions;
 mod unique_and_warnings;
 #[path = "../db/unordered_links.rs"]
 mod unordered_links;
+#[path = "../db/virtual_fields.rs"]
+mod virtual_fields;
 #[path = "../db/write.rs"]
 mod write;

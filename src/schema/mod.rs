@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use self::field::{field_schemas_for, mark_references};
+use self::field::{field_schemas_for, mark_references, virtual_field_schemas};
 use self::permission::permissions_of;
 use self::relation::relation_schema;
 use crate::association::{Association, Loadable, registered};
@@ -272,9 +272,10 @@ fn not_registered<D: Dome>() -> RepoError {
 
 /// Builds the schema of `D` with `relations` as its associations; no action is checked here.
 ///
-/// Field access and `permissions` follow `Dome::can` and `Dome::column_access`. A foreign key field
-/// gets `ref` from the belongsTo `Dome::schema_refs` chooses or the only one on it, whether
-/// contained or not. `adding` makes a string primary key enterable.
+/// Field access and `permissions` follow `Dome::can` and `Dome::column_access`; the readable virtual
+/// fields follow the columns. A foreign key field gets `ref` from the belongsTo
+/// `Dome::schema_refs` chooses or the only one on it, whether contained or not. `adding` makes a
+/// string primary key enterable.
 pub(crate) async fn build_schema<D: Dome>(
     ctx: &Context,
     adding: bool,
@@ -293,7 +294,10 @@ pub(crate) async fn build_schema<D: Dome>(
         |f| table_writable::<D::Entity>(&access, f),
     );
     mark_references(ctx, meta, &ops.schema_refs(ctx)?, &mut fields).await?;
-    // A display field that is not output would reveal a hidden or unreadable column.
+    fields.extend(virtual_field_schemas(&meta.virtual_fields, |name| {
+        access.can_read_named(name)
+    }));
+    // A display field that is not output would reveal a hidden or unreadable field.
     let display_field = if fields.iter().any(|f| f.name == meta.display_field) {
         meta.display_field
     } else {

@@ -59,4 +59,5 @@ mod target_ops;
 mod transactions;
 mod unique_and_warnings;
 mod unordered_links;
+mod virtual_fields;
 mod write;

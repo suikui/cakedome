@@ -367,6 +367,10 @@ where
     /// Always omits `hidden` columns and applies `can_read` and `read_scope`. Contained
     /// associations are nested, with `_label` on target rows (not the top row). Wrap a bare Model
     /// with `Loaded::from`. Returns one value per row, in order.
+    ///
+    /// The readable virtual fields of each row, also of contained rows and `_joinData`, are
+    /// computed one after another and follow the columns; hidden ones are not computed. A `value`
+    /// error is returned.
     pub async fn to_json(
         &self,
         rows: &[Loaded<E::Model>],

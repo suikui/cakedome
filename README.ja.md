@@ -20,6 +20,7 @@
 - **テーブルの扱い方。** 論理削除・有効無効のフラグと作成・更新日時の列を、各 Dome が指定し、cakedome が管理します。列の名前からは推測しません。
 - **JSON の入出力。** リクエストの値を ActiveModel にし、検証のエラーをコードと値（`required`、`max_length {max}` など）で返します。行は、読める列だけの JSON にします。既定の文言は英語で、表を渡せば訳せます。
 - **フックと observer。** `before_find`・`before_save`・`after_save`・`before_delete`・`after_delete` と、すべての変更で呼ぶ observer。`before_save` で入れた値も、書く前に検証します。
+- **仮想フィールド。** 2つの列から作る氏名のような、行ごとに計算する値を、Rust の型付きで宣言します。JSON に出し、表示名にも使えます。列と同じく `column_access` に従い、隠したものは計算しません。DB には書きません。
 - **条件付きの保存。** `save_if(am, Column::Version.eq(3))` は行をロックし、条件が成り立つときだけ保存します。楽観ロックにも、「下書きの間だけ」のような業務の条件にも使えます。
 - **SQLite・PostgreSQL・MySQL。** テストは3つすべてで回しています。
 

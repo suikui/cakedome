@@ -114,7 +114,7 @@ pub fn to_json<E: EntityTrait>(
     out
 }
 
-fn value_to_json(kind: FieldKind, value: Value) -> Json {
+pub(crate) fn value_to_json(kind: FieldKind, value: Value) -> Json {
     fn opt<T>(v: Value) -> Option<T>
     where
         Option<T>: ValueType,

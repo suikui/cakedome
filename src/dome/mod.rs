@@ -2,8 +2,11 @@
 //! and `DomeConfig`, which `Dome::initialize` uses to configure the Entity.
 
 mod config;
+mod virtual_field;
 
 pub use config::{DomeConfig, FieldConfig};
+pub(crate) use virtual_field::TypedVirtual;
+pub use virtual_field::{VirtualField, VirtualFieldConfig, VirtualFn, VirtualFuture, VirtualType};
 
 use std::marker::PhantomData;
 

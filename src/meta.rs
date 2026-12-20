@@ -168,6 +168,56 @@ pub struct FieldMeta {
     pub default: Option<Value>,
 }
 
+/// A virtual field registered with `DomeConfig::virtual_field`: a value computed per row, shown
+/// read-only beside the columns and never written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualFieldMeta {
+    /// The name, also the JSON key.
+    pub name: &'static str,
+    /// The display name: the `label` of the registration, else the label dictionary given to
+    /// `Registry::new` (looked up by the name), else the name.
+    pub label: String,
+    pub kind: VirtualKind,
+    /// Whether the value type is an `Option`.
+    pub nullable: bool,
+}
+
+/// The type of a virtual field, decided by its Rust value type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VirtualKind {
+    String,
+    /// `i32`.
+    Integer,
+    /// `i64`.
+    BigInteger,
+    Boolean,
+    /// A date (`YYYY-MM-DD`).
+    Date,
+    /// A UTC datetime with microseconds.
+    DateTime,
+    /// A decimal with the digits given to `VirtualFieldConfig::decimal`; JSON is a string padded
+    /// to `scale` digits.
+    Decimal {
+        precision: u32,
+        scale: u32,
+    },
+}
+
+impl VirtualKind {
+    /// Returns the name used as `type` in the schema, the same as `FieldKind::as_str`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VirtualKind::String => "string",
+            VirtualKind::Integer => "integer",
+            VirtualKind::BigInteger => "big_integer",
+            VirtualKind::Boolean => "boolean",
+            VirtualKind::Date => "date",
+            VirtualKind::DateTime => "datetime",
+            VirtualKind::Decimal { .. } => "decimal",
+        }
+    }
+}
+
 /// Builds the `FieldMeta` of every column of `E` in definition order.
 ///
 /// The kind comes from the column type: `String(N)` or `Char(Some(n))` to `String`, `Text`,

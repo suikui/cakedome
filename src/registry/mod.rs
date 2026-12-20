@@ -19,7 +19,7 @@ use sea_orm::{DatabaseConnection, EntityName, EntityTrait, PrimaryKeyTrait};
 use crate::association::Association;
 use crate::context::Connection;
 use crate::defaults::DynamicDefault;
-use crate::dome::{Dome, DomeConfig};
+use crate::dome::{Dome, DomeConfig, TypedVirtual};
 use crate::json::{TargetOps, ops_of};
 use crate::key::{Key, KeyKind, RowKey};
 use crate::meta::{FieldKind, FieldMeta};
@@ -52,6 +52,8 @@ pub(crate) struct Entry {
     /// The operations of the Dome, for callers that know only the name.
     ops: Arc<dyn TargetOps>,
     pub(crate) dynamic_defaults: Vec<(&'static str, Arc<dyn DynamicDefault>)>,
+    /// The virtual fields as a `Vec<TypedVirtual<E>>` boxed as `dyn Any`, in registration order.
+    pub(crate) virtual_values: Box<dyn Any + Send + Sync>,
     /// The registered Dome type, compared by `verify` with the types of typed declarations.
     dome_type: DomeType,
     pub(crate) skipped_observers: Vec<&'static str>,
@@ -79,7 +81,7 @@ impl Registry {
     /// `entity_labels` maps Dome names to entity labels (precedence: `Dome::initialize`'s `label`,
     /// this dictionary, the Dome name). `labels` maps column names to field labels (precedence:
     /// explicit in `Dome::initialize`, this dictionary, the column name), also for foreign key
-    /// columns.
+    /// columns and virtual fields.
     ///
     /// ```text
     /// let mut registry = Registry::new(ENTITY_LABELS, BASE_LABELS);
@@ -113,6 +115,11 @@ impl Registry {
     /// Returns the message table.
     pub fn messages(&self) -> &Messages {
         &self.messages
+    }
+
+    /// Returns the label of the field `name` in the dictionary given to `new`.
+    pub(crate) fn base_label(&self, name: &str) -> Option<&str> {
+        self.base_labels.get(name).map(String::as_str)
     }
 
     /// Registers a Dome and returns its `DomeConfig` after applying `D::initialize` once.
@@ -174,6 +181,7 @@ impl Registry {
             dome: Box::new(dome.clone()),
             ops: ops_of::<D>(),
             dynamic_defaults: Vec::new(),
+            virtual_values: Box::new(Vec::<TypedVirtual<D::Entity>>::new()),
             dome_type: DomeType::of::<D>(),
             skipped_observers: Vec::new(),
             schema_name: table.schema_name().map(str::to_string),
@@ -319,16 +327,25 @@ impl Registry {
     /// Checks the whole registration, to be called once after every entity is added; panics on a
     /// mistake.
     ///
-    /// It checks that association targets are registered (with the table name in the message),
-    /// that hasMany children have the foreign key column, dynamic defaults
-    /// (`DynamicDefault::verify`), `skip_observer` names, and that the Dome types of typed
-    /// declarations (including those added with `DomeConfig::add_association`) match the
-    /// registered Dome types.
+    /// It checks that the display field is a column or a registered virtual field, that
+    /// association targets are registered (with the table name in the message), that hasMany
+    /// children have the foreign key column, dynamic defaults (`DynamicDefault::verify`),
+    /// `skip_observer` names, and that the Dome types of typed declarations (including those added
+    /// with `DomeConfig::add_association`) match the registered Dome types.
     ///
     /// It does not use the DB. With string keys, call `verify_keys` on the connection as well.
     pub fn verify(&self) {
         for full in self.entries.values() {
             let entry = &full.meta;
+            let display = entry.display_field;
+            if !entry.fields.iter().any(|f| f.name == display)
+                && !entry.virtual_fields.iter().any(|v| v.name == display)
+            {
+                panic!(
+                    "{}: display field {display} is not a column or a registered virtual field",
+                    entry.name
+                );
+            }
             for name in &full.skipped_observers {
                 if !self.observers.iter().any(|o| o.name() == *name) {
                     panic!("{}: skip_observer {name} is not registered", entry.name);
@@ -461,6 +478,14 @@ impl Registry {
             .iter()
             .find(|a| a.name() == name)?;
         typed_decl_of::<D>(relation.as_ref())
+    }
+
+    /// Returns the virtual fields of `E` in registration order; empty if unregistered.
+    pub(crate) fn virtual_values<E: EntityTrait>(&self) -> &[TypedVirtual<E>] {
+        self.entries
+            .get(&TypeId::of::<E>())
+            .and_then(|e| e.virtual_values.downcast_ref::<Vec<TypedVirtual<E>>>())
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn dynamic_defaults<E: EntityTrait>(

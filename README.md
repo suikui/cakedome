@@ -45,6 +45,9 @@ Claude) under the maintainer's direction.
 - **Hooks and observers.** `before_find`, `before_save`, `after_save`, `before_delete` and
   `after_delete`, and observers for every change. Values set in `before_save` are validated
   before they are written.
+- **Virtual fields.** Values computed per row, typed by their Rust type, such as a full name from
+  two columns. They are output in JSON and used as display names, and follow `column_access` like
+  columns. A hidden one is not computed, and none is ever written.
 - **Conditional saves.** `save_if(am, Column::Version.eq(3))` locks the row and saves only while
   the condition holds, for optimistic locking or business rules such as "only drafts".
 - **SQLite, PostgreSQL and MySQL.** The test suite runs on all three.

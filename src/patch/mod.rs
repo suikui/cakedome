@@ -103,7 +103,8 @@ impl<D: Dome> Patch<D> {
 /// ```
 #[async_trait]
 pub trait Patching<D: Dome> {
-    /// Converts a single row. Association keys are rejected as unknown fields.
+    /// Converts a single row. Association keys are rejected as unknown fields, and virtual fields
+    /// as `read_only` (`unknown` when hidden).
     ///
     /// The update time column is set by the Repo, and a body with it at the top level (beside
     /// `data`) is a `BadRequest`: to save only if the row is unchanged, pass the expected value to

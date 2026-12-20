@@ -59,6 +59,9 @@ pub trait NamedColumns: Send + Sync {
     fn table_readable(&self, f: &FieldMeta) -> bool;
     /// Whether the field is writable at table level (as `layer::table_writable`).
     fn table_writable(&self, f: &FieldMeta) -> bool;
+    /// Whether the column or virtual field `name` is readable at table level
+    /// (`ColumnAccess::can_read_named`).
+    fn can_read_named(&self, name: &str) -> bool;
     /// The condition of rows where the field is readable (`ColumnAccess::read_scope_named`);
     /// `None` means all rows.
     fn read_scope(&self, f: &FieldMeta) -> Option<Condition>;
@@ -71,6 +74,10 @@ impl<E: EntityTrait> NamedColumns for ColumnAccess<E> {
 
     fn table_writable(&self, f: &FieldMeta) -> bool {
         table_writable(self, f)
+    }
+
+    fn can_read_named(&self, name: &str) -> bool {
+        ColumnAccess::can_read_named(self, name)
     }
 
     fn read_scope(&self, f: &FieldMeta) -> Option<Condition> {
