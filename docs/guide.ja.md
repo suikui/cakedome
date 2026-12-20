@@ -29,7 +29,7 @@ Entity は、ふつうの SeaORM の Entity（`DeriveEntityModel`。`Relation` �
 
 ## 1. 準備
 
-このガイドの例は 0.3 の API を使います。0.3 の公開後に crates.io から導入する場合は、次のように依存を指定します。
+このガイドの例は 0.3 の API を使います。
 
 ```toml
 [dependencies]

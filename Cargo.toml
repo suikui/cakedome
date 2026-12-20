@@ -1,6 +1,6 @@
 [package]
 name = "cakedome"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94"
 description = "An ORM layer on SeaORM that puts every read and write of an entity through its permissions"

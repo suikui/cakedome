@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-20
 
 The trait that defines an Entity is renamed from `Repo` to `Dome`, and the entry point `RepoHandle`,
 returned by `ctx.repo::<D>()`, is renamed to `Repo`. Saving a row no longer writes its associations.
@@ -672,7 +672,7 @@ Migrating from 0.2.0:
 
 First release.
 
-[Unreleased]: https://github.com/suikui/cakedome/compare/v0.2.0...HEAD
+[0.3.0]: https://github.com/suikui/cakedome/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/suikui/cakedome/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/suikui/cakedome/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/suikui/cakedome/compare/v0.1.0...v0.1.1
