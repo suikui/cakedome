@@ -146,7 +146,12 @@ where
         refs: Vec<BelongsToRef>,
     ) -> Result<(), RepoError> {
         for (a, id) in refs {
-            if !a.check_exists(self.ctx, &id).await?
+            let reference = (a.name(), id);
+            let known = self.known_refs.as_ref();
+            if known.is_some_and(|known| known.contains(&reference)) {
+                continue;
+            }
+            if !a.check_exists(self.ctx, &reference.1).await?
                 && let Some(column) = a.owner_foreign_key()
             {
                 errors.add_code(self.ctx.registry().messages(), column, "invalid_ref");

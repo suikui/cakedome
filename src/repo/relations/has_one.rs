@@ -1,9 +1,9 @@
 //! hasOne operations: `insert`, `update`, `delete` and `nullify` of the one current row.
 
-use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, Value};
+use sea_orm::{DbErr, EntityTrait};
 
 use super::has_many::Children;
-use crate::association::util::{ActiveModelOf, ModelOf, check_key};
+use crate::association::util::{ActiveModelOf, ModelOf};
 use crate::association::{HasOneOf, row_key};
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
@@ -19,7 +19,8 @@ where
     ///
     /// Each operation checks and locks the parent like those of `has_many`, in its own transaction
     /// (a savepoint inside one): the parent needs only `can(View)` and `row_access(View)`, and is
-    /// not written.
+    /// not written. As described there, put a unique index on the foreign key to keep the row
+    /// single.
     pub fn has_one<C: Dome, K: RowKey>(
         &self,
         association: HasOneOf<D, C, K>,
@@ -46,7 +47,8 @@ where
 /// Every operation first tells the current row: the row with the parent's value in the foreign
 /// key that is not soft-deleted, read from the table itself. More than one such row is a `Db`
 /// error. A row hidden by the child Dome's `row_access(View)` or `before_find` makes the operation
-/// `Forbidden`.
+/// `Forbidden`. `update`, `delete` and `nullify` then lock the row and are `NotFound` if it is no
+/// longer the parent's.
 pub struct HasOneHandle<'c, D: Dome, C: Dome, K: RowKey> {
     handle: Repo<'c, D>,
     association: HasOneOf<D, C, K>,
@@ -63,7 +65,8 @@ where
     /// Inserts the row with the parent's value in the foreign key and returns it.
     ///
     /// A current row is `duplicate` under `name`, and a NULL parent `binding_key` value is
-    /// `invalid` under `name`.
+    /// `invalid` under `name`. With a unique index on the foreign key, a row saved at the same time
+    /// makes it `Duplicate`.
     pub async fn insert(
         &self,
         am: <C::Entity as EntityTrait>::ActiveModel,
@@ -94,10 +97,7 @@ where
     pub async fn delete(&self) -> Result<(), RepoError> {
         self.run(async |children| {
             let id = children.require_current().await?;
-            children
-                .handle()
-                .remove_without_transaction(id, false)
-                .await
+            children.delete(id).await
         })
         .await
     }
@@ -112,7 +112,7 @@ where
     pub async fn nullify(&self) -> Result<(), RepoError> {
         self.run(async |children| {
             let id = children.require_current().await?;
-            children.nullify(id).await
+            children.release(id).await
         })
         .await
     }
@@ -130,19 +130,26 @@ where
 }
 
 impl<C: Dome> Children<'_, C> {
-    // The one current row of a hasOne. It must be every row the association has, so a hidden row
-    // is `Forbidden` without telling whether one is hidden.
+    // The one current row of a hasOne, not locked. Every row the association has must be current,
+    // so a hidden row is `Forbidden` without telling whether one is hidden. A row committed
+    // between the two reads is only among the current ones, and is not a hidden one.
     async fn the_one(&self, parent: &RowId) -> Result<Option<ModelOf<C>>, RepoError> {
-        let all = self.all(parent).await?;
-        if all.len() > 1 {
-            return Err(RepoError::Db(DbErr::Custom(format!(
+        let several = || {
+            RepoError::Db(DbErr::Custom(format!(
                 "{}: association {} has more than one row for the parent",
                 self.dome, self.name
-            ))));
+            )))
+        };
+        let all = self.all(parent).await?;
+        if all.len() > 1 {
+            return Err(several());
         }
         let current = self.current(parent, None).await?;
-        if current.len() != all.len() || !current.keys().all(|id| all.contains(id)) {
+        if !all.iter().all(|id| current.contains_key(id)) {
             return Err(RepoError::Forbidden);
+        }
+        if current.len() > 1 {
+            return Err(several());
         }
         Ok(current.into_values().next())
     }
@@ -168,17 +175,9 @@ impl<C: Dome> Children<'_, C> {
         self.add(&parent, am).await
     }
 
-    async fn update_one(&self, mut changes: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {
+    async fn update_one(&self, changes: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {
         self.check_foreign_key(&changes)?;
-        let Some(parent) = self.parent.clone() else {
-            return Err(RepoError::NotFound);
-        };
-        let now = self.the_one(&parent).await?.ok_or(RepoError::NotFound)?;
-        let id = row_key::<C>(&now)
-            .ok_or_else(|| DbErr::Custom("the current row has no id".to_string()))?;
-        let key: Value = id.into();
-        check_key::<C>(&changes, &key)?;
-        changes.try_set(self.pk, key)?;
-        self.handle().update_child_row(changes).await
+        let id = self.require_current().await?;
+        self.update(id, changes).await
     }
 }

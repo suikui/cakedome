@@ -501,6 +501,51 @@ fn wrong_types_are_rejected() {
     }
 }
 
+/// MySQL's DATE and DATETIME start at year 0 and end at 9999, and a negative year breaks its driver.
+#[test]
+fn years_outside_1_to_9999_are_rejected_after_the_conversion_to_utc() {
+    for (input, name) in [
+        (json!({"started_on": "-0001-01-01"}), "started_on"),
+        (json!({"started_on": "0000-12-31"}), "started_on"),
+        (json!({"started_on": "+10000-01-01"}), "started_on"),
+        (
+            json!({"happened_at": "0000-12-31T23:59:59Z"}),
+            "happened_at",
+        ),
+        (
+            json!({"happened_at": "0001-01-01T00:00:00+14:00"}),
+            "happened_at",
+        ),
+        (
+            json!({"happened_at": "9999-12-31T23:59:59-10:00"}),
+            "happened_at",
+        ),
+    ] {
+        assert_eq!(edit_err(input.clone()), one(name, "type"), "{input}");
+    }
+    for input in [
+        json!({"started_on": "0001-01-01", "happened_at": "0000-12-31T23:00:00-01:00"}),
+        json!({"started_on": "9999-12-31", "happened_at": "9999-12-31T23:59:59.999999Z"}),
+    ] {
+        assert!(edit(input.clone()).is_ok(), "{input}");
+    }
+}
+
+/// PostgreSQL stores no NUL in text or JSON.
+#[test]
+fn a_nul_is_rejected_in_strings_and_anywhere_in_json() {
+    assert_eq!(edit_err(json!({"name": "a\u{0}b"})), one("name", "type"));
+    for data in [
+        json!({"k": "a\u{0}b"}),
+        json!({"a\u{0}b": 1}),
+        json!([1, {"k": [null, "\u{0}"]}]),
+    ] {
+        let errors = config_edit(json!({"data": data.clone()})).expect_err("validation fails");
+        assert_eq!(codes(&errors), one("data", "type"), "{data}");
+    }
+    assert!(config_edit(json!({"data": {"k": "\\u0000"}})).is_ok());
+}
+
 #[test]
 fn integer_bounds_are_accepted() {
     let am = edit(json!({"credit_limit": 2_147_483_647, "points": i64::MIN})).unwrap();

@@ -46,6 +46,10 @@ mod indexed_errors;
 mod isolation;
 #[path = "../db/keys.rs"]
 mod keys;
+#[path = "../db/large_sets.rs"]
+mod large_sets;
+#[path = "../db/link_checks.rs"]
+mod link_checks;
 #[path = "../db/lookups.rs"]
 mod lookups;
 #[path = "../db/observers.rs"]

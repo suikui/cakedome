@@ -70,7 +70,9 @@ cakedome does:
 
 You write:
 
-- SeaORM entities and the database schema (migrations). cakedome does not create tables.
+- SeaORM entities and the database schema (migrations). cakedome does not create tables. Values
+  that must stay single need a unique index: cakedome's own checks cannot see what another
+  transaction is about to write (see the [guide](docs/guide.md#2-table-settings)).
 - A Dome per entity (`impl Dome`), or `DefaultDome` when the defaults are enough: lifecycle,
   managed columns, labels, defaults, unique groups, associations, permissions, validation and
   hooks. Share your conventions with a function each Dome calls.
@@ -181,9 +183,9 @@ writing, saving request data, hooks and messages.
 
 - On MySQL use `DATETIME(6)` for timestamp columns; `TIMESTAMP` and `DATETIME` round to seconds,
   so a `save_if` on `modified` cannot tell two saves in the same second apart.
-- SQLite has no row locks. A concurrent `save_if` fails with `database is locked` instead of
-  `Conflict`; it never overwrites the first save. Other saves and deletes can fail the
-  same way when another connection writes at the same time; try them again.
+- SQLite has no row locks, only one write lock. A single save or delete waits for it. Begin a
+  transaction that reads before it writes with `begin_immediate`; with `begin` it can fail with
+  `database is locked` when another connection writes at the same time.
 
 ## Development
 

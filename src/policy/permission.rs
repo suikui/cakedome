@@ -25,6 +25,11 @@ pub fn is_valid_pattern(p: &str) -> bool {
     true
 }
 
+/// A permission pattern that `is_valid_pattern` refuses.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid permission pattern: {0}")]
+pub struct InvalidPattern(pub String);
+
 fn matches(pattern: &str, permission: &str) -> bool {
     if pattern == "*" || pattern == permission {
         return true;
@@ -65,6 +70,9 @@ impl PermissionSet {
     }
 
     /// Replaces the deny patterns, dropping invalid ones; stored sorted and deduplicated.
+    ///
+    /// A dropped pattern denies nothing, so what it was meant to deny stays allowed. Use
+    /// `try_with_denied` for patterns that are not known to be valid.
     pub fn with_denied<I, S>(mut self, denied: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -79,6 +87,19 @@ impl PermissionSet {
         denied.dedup();
         self.denied = denied;
         self
+    }
+
+    /// Replaces the deny patterns like `with_denied`, but returns the first invalid one as an error.
+    pub fn try_with_denied<I, S>(self, denied: I) -> Result<Self, InvalidPattern>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let denied: Vec<String> = denied.into_iter().map(Into::into).collect();
+        if let Some(invalid) = denied.iter().find(|p| !is_valid_pattern(p)) {
+            return Err(InvalidPattern(invalid.clone()));
+        }
+        Ok(self.with_denied(denied))
     }
 
     /// Returns a set that allows nothing.

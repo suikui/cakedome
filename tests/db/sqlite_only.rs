@@ -118,7 +118,8 @@ async fn race(
     tokio::join!(save("a"), save("b"))
 }
 
-/// Each save runs in its own transaction, so the one that writes second cannot take the write lock.
+/// Each save takes the write lock before it reads the row, so the second one waits and then checks
+/// its condition on the row the first one wrote.
 #[tokio::test]
 async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
     let file = FileDb::new().await;
@@ -129,11 +130,68 @@ async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
 
     let stored = raw_customer(db, row.id).await.unwrap().name;
     match results {
-        (Ok(won), Err(RepoError::Db(_))) | (Err(RepoError::Db(_)), Ok(won)) => {
+        (Ok(won), Err(RepoError::Conflict)) | (Err(RepoError::Conflict), Ok(won)) => {
             assert_eq!(stored, won);
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_single_save_waits_for_another_connection_to_commit() {
+    let file = FileDb::new().await;
+    let db = &file.db;
+    let row = insert_customer(db, "row", true).await;
+    let ctx = context(db, identity(ALL), full_registry());
+
+    let first = ctx.begin_immediate().await.unwrap();
+    first
+        .repo::<Customers>()
+        .save(rename(row.id, "first"))
+        .await
+        .unwrap();
+    let racing = context(db, identity(ALL), full_registry());
+    let second = tokio::spawn(async move {
+        racing
+            .repo::<Customers>()
+            .save(rename(row.id, "second"))
+            .await
+            .map(|m| m.name)
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!second.is_finished());
+    first.commit().await.unwrap();
+
+    assert_eq!(second.await.unwrap().unwrap(), "second");
+    assert_eq!(raw_customer(db, row.id).await.unwrap().name, "second");
+}
+
+/// With `begin`, both would read the same value and the one that writes second would fail.
+#[tokio::test]
+async fn transactions_of_begin_immediate_read_and_write_one_after_the_other() {
+    let file = FileDb::new().await;
+    let db = &file.db;
+    let row = insert_customer(db, "row", true).await;
+
+    let add_one = || {
+        let ctx = context(db, identity(ALL), full_registry());
+        async move {
+            let tx = ctx.begin_immediate().await.unwrap();
+            let repo = tx.repo::<Customers>();
+            let read = repo.get(row.id).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let added = customers::ActiveModel {
+                account_no: Set(Some(read.account_no.unwrap_or(0) + 1)),
+                ..Default::default()
+            };
+            repo.update(row.id, added).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    tokio::join!(add_one(), add_one());
+
+    let stored = raw_customer(db, row.id).await.unwrap();
+    assert_eq!(stored.account_no, Some(2));
 }
 
 struct NotedCustomers;

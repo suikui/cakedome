@@ -14,6 +14,7 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, DbErr, QueryFilter, Value};
 use serde_json::{Map, Value as Json};
 
+use crate::association::util::IN_LIST_MAX;
 use crate::association::{Association, Cardinality, primary_column, row_key};
 use crate::context::Context;
 use crate::dome::Dome;
@@ -63,8 +64,8 @@ pub(crate) trait JsonTarget: Send + Sync {
 /// ids).
 ///
 /// Columns without `read_where` are absent and readable in every row. The conditions are SQL, so
-/// one query per such column runs for all displayed ids (no N+1), and none for entities without
-/// `read_where`. Columns not readable at table level are not queried.
+/// one query per such column runs for every 30,000 displayed ids (no N+1), and none for entities
+/// without `read_where`. Columns not readable at table level are not queried.
 pub struct Readability<D: Dome> {
     access: Arc<ColumnAccess<D::Entity>>,
     scoped: HashMap<&'static str, HashSet<Key<D>>>,
@@ -123,8 +124,9 @@ where
     /// Resolves column access (`Dome::column_access`) for `models` and reads, per column with
     /// `read_where`, the ids of the rows that can read it.
     ///
-    /// One query `primary key IN (ids) AND read_where` runs per column, without permissions as the
-    /// rows are already readable. No DB read when no column has `read_where`.
+    /// One query `primary key IN (ids) AND read_where` runs per column for every 30,000 rows,
+    /// without permissions as the rows are already readable. No DB read when no column has
+    /// `read_where`.
     pub async fn row_readability(
         &self,
         ctx: &Context,
@@ -154,12 +156,16 @@ where
         let mut readable: HashMap<&'static str, HashSet<Key<D>>> = HashMap::new();
         if !scoped.is_empty() && !ids.is_empty() {
             for (name, condition) in scoped {
-                let rows = E::find()
-                    .filter(primary_column::<D>().is_in(ids.iter().cloned()))
-                    .filter(condition)
-                    .all(ctx.repo_conn().await?.db())
-                    .await?;
-                readable.insert(name, rows.iter().filter_map(row_key::<D>).collect());
+                let mut matching = HashSet::new();
+                for ids in ids.chunks(IN_LIST_MAX) {
+                    let rows = E::find()
+                        .filter(primary_column::<D>().is_in(ids.iter().cloned()))
+                        .filter(condition.clone())
+                        .all(ctx.repo_conn().await?.db())
+                        .await?;
+                    matching.extend(rows.iter().filter_map(row_key::<D>));
+                }
+                readable.insert(name, matching);
             }
         }
         Ok(Readability {

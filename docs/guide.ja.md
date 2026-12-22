@@ -75,6 +75,14 @@ fn tracked<E: EntityTrait>(
 
 並び順の列の名前は自由です（`seq` はこの例の決まりです）。並び順の列の無い中間テーブルは並び順を持たず、組は主キーの順に読みます。
 
+**一意索引。** cakedome は索引を作りません。2つのトランザクションが同時に書いても値を1つに保てるのは、DB だけです。次に付けてください。
+
+- hasOne の外部キー
+- 多対多の中間テーブルの、2つのキーの組
+- `unique` で宣言した組
+
+cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、削除済みの行を索引から除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です。
+
 ## 3. Dome
 
 Entity ごとに Dome（`impl Dome`）を書きます。設定・権限・検証・フックをまとめて書きます。どのメソッドにも既定があるので、何も要らない Dome は Entity を指定するだけです。`DefaultDome<E>` は、すべてが既定の Dome です。Entity の行は、`ctx.repo::<D>()` が返す `Repo` を通して読み書きします（[6章](#6-読む)）。
@@ -275,6 +283,8 @@ e.virtual_field(Self::FULL_NAME, |f| f.label("氏名").value(full_name))
 
 Identity: アプリのユーザーの型に `Identity`（`user_id`・`has_permission`）を実装するか、`BasicIdentity::user(id, role, PermissionSet::new(["entity.orders.*"]))`・`anonymous()`・`system()` を使います。`identity.can(..)` は、システムなら常に true、未ログインなら常に false です。
 
+`with_denied(patterns)` は、`new` のパターンで許した権限の一部を拒否します。`*` を使えるのは最後の区切りだけで、`entity.*.delete` のような無効なパターンは捨てるので、何も拒否しません。パターンを DB や設定ファイルから読むなら、最初の無効なパターンをエラーで返す `try_with_denied` を使ってください。
+
 シード・バッチ・ログイン前の照会は、`BasicIdentity::system()` で専用の `Context` を作って行います。権限のメソッドを飛ばす方法はありません。システムは既定の `can` を通りますが、Dome の独自の `can`・`row_access`・`column_access`・フック・検査は効きます。`user_id()` は `None` なので、利用者の ID で決める判定では、`is_system()` でシステムを扱います。利用者から届いた値でシステムに切り替えず、システムが読んだ結果をそのまま利用者に返さないでください。
 
 ## 5. Registry と Context
@@ -338,7 +348,7 @@ let recent = orders
 let n = orders.find().count().await?;
 ```
 
-関連は `contain` で読み（関連ごとに `IN` の1回のクエリ）、`related` で取り出します。
+関連は `contain` で読み（関連ごとに `IN` の1回のクエリ。30,000 行を超えれば、30,000 行ごとに1回）、`related` で取り出します。
 
 ```rust
 let rows = orders
@@ -432,7 +442,7 @@ tags.attach(vec![tag.id]).await?;
 | 多対多 | `belongs_to_many(A, id)` | `attach(ids)`・`detach(ids)`・`detach_all()`・`sync(ids)`・`update_join(target, changes)` |
 
 - 操作で指定しなかった行は、そのまま残ります。子を削除するのは `delete` と `delete_all` だけです。`sync` が消すのは中間テーブルの行だけで、タグ自体は残ります。
-- 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。操作の間は親をロックしますが、親は書きません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`save_if`・`touch` を呼びます。
+- 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。親は、操作の間に消されないようにトランザクションの終わりまでロックしますが、書きません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`save_if`・`touch` を呼びます。
 - 「確定した注文には明細を足せない」のような決まりはアプリが書きます。親のフックは呼ばれないので、明細の Dome の `before_save` かサービスで注文を確かめます。
 - 子の外部キーと、中間テーブルの行の2つのキーは、cakedome が親から入れます。自分で入れると `ManagedColumn` です。別の親の子は `NotFound`、選べない相手は `invalid_ref` になります。子や中間テーブルの Dome の `before_save` は、そのキーを変えられます。そのときは、変えた値で検証して保存します。
 - `update`・`update_join` は、入れた列をすべて列の権限で確かめます（今の行と同じ値の列も）。その後、今の行と違う値だけを書きます。
@@ -456,9 +466,14 @@ tx.repo::<OrdersDome>()
 tx.commit().await?;
 ```
 
-`save_if(am, 条件)` は、行が条件を満たすときだけ更新します。行をロックし、ふだんの権限・`row_access`・列の権限を確かめた後、`before_save` の前に、同じトランザクションで条件を確かめます。条件が偽なら `Conflict` で、何も変えず、フックも observer も呼びません。条件には、バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）、DB から読んだ `modified`、`Column::Status.eq("draft")` のような業務の条件、またそれらを `Condition::all()` でまとめたものを使えます。`save` と `update` は条件を確かめません。
+`save_if(am, 条件)` は、行が条件を満たすときだけ更新します。行をロックし、ふだんの権限・`row_access`・列の権限を確かめた後、`before_save` の前に、同じトランザクションで条件を確かめます。条件が偽なら `Conflict` で、何も変えず、フックも observer も呼びません。条件には、バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）、DB から読んだ `modified`、`Column::Status.eq("draft")` のような業務の条件、またそれらを `Condition::all()` でまとめたものを使えます。`save` と `update` は条件を確かめませんが、`row_access` を確かめる前に行をロックするので、書き込むまでに別の接続がその行を変えることはありません。
 
 自分で確かめたいことがあるときは、`find().lock_exclusive()` で行を `SELECT … FOR UPDATE` で読み、トランザクションの終わりまでロックできます（SQLite には行のロックがありません）。例えば、親を更新せずに子を変えるとき、先に親の条件を確かめるのに使えます。
+
+子を変えるトランザクションの順番で結果が変わるときも、トランザクションの最初の読み取りとして、この方法で親をロックしてください。cakedome は順番を決めません。関連の操作は、同じ親への別の操作を待ちますが、子や中間テーブルの行をその Repo で直接保存する処理は待ちません。MySQL では、次の点にも気を付けてください。
+
+- 先に何かを読んだトランザクションの中の操作には、子や中間テーブルの行が、その最初の読み取りの時点の内容に見えます。READ COMMITTED（`begin_with`）のトランザクションなら、最新の内容に見えます。
+- 子を保存してから同じ親への関連の操作をするトランザクションが2つ重なると、デッドロックになります。先に親をロックすれば避けられます。
 
 cakedome も、書き込みを決めるために読む行をロックします。更新する行、関連の操作の親、保存が参照する行（belongsTo の参照先と、`select`・`attach`・`sync` の対象。共有ロック）です。PostgreSQL は、DB のロールがその表の少なくとも1列に `UPDATE` 権限を持たないと、共有ロックでも行のロックを拒否します。書き込む表だけでなく、保存が参照する表にも `UPDATE` 権限を与えてください。`SELECT` 権限だけでは、保存が `permission denied` で失敗します。
 
@@ -484,11 +499,20 @@ let db = Database::connect(options).await?;
 
 MySQL のデッドロックなどで、トランザクションが使えなくなることがあります。その後の Repo の操作と `commit` はエラーになるので、取り消して、トランザクションの最初からやり直してください。
 
-cakedome がトランザクションの消失に気づくのは、保存・削除が savepoint を開くときです。MySQL では、それ以外の文（ロック付きの読み取り、`touch`、`ctx.conn()` で直接実行した SQL）のデッドロックでもトランザクションが終わりますが、その時点では気づきません。アプリがそのエラーを無視して続けると、次の保存・削除までの読み取りと `touch` はトランザクションの外で実行され、その `touch` が書いた値は残ります。トランザクションの中のエラーは無視せず、取り消して最初からやり直してください。
+`ctx.conn()` で直接実行した SQL のエラーは、cakedome からは見えません。そのデッドロックでトランザクションが終わり、アプリがエラーを無視すると、次の保存・削除・`touch`・`commit` までの読み取りはトランザクションの外で実行されます（この4つはエラーになります）。トランザクションの中のエラーは無視せず、取り消して最初からやり直してください。
 
 MySQL では、Repo の操作を途中で打ち切った（`tokio::time::timeout` や `select!` などで future を破棄した）トランザクションを、その後に使わないでください。sqlx-mysql（0.9.1 で確認）は、文の実行中に打ち切られると接続の状態を見失うことがあり、そのトランザクションの次の操作が戻らなくなることがあります。トランザクションを破棄して（取り消されます）、最初からやり直してください。
 
-SQLite では、保存・削除の読み取りと書き込みの間に別の接続が書くと、待たずに `database is locked` で失敗することがあります。もう一度実行してください。
+SQLite では、1回の保存・削除は、読む前に書き込みのロックを取り、別の接続が書き終わるのを待ちます（busy timeout まで。既定は5秒）。`begin` で始めたトランザクションがこのロックを取るのは、最初に書くときです。それまでに何かを読んでいて、その後に別の接続が書いていると、待たずに `database is locked` で失敗します。読んでから書くトランザクションは、`begin_immediate` で始めてください。
+
+```rust
+let tx = ctx.begin_immediate().await?;
+let current = tx.repo::<OrdersDome>().get(order.id).await?;
+// decide from `current`, then save through `tx`
+tx.commit().await?;
+```
+
+PostgreSQL と MySQL では `begin` と同じです。保存やこのトランザクションがロックを持っている間は、フックの中でも、その `Context` で書いてください。別の接続からの書き込みは、ロックが外れるのを待ちます。
 
 削除:
 
@@ -540,6 +564,8 @@ let saved = orders
 ```
 
 `patch` は、本文の最上位の `modified` を読みません。あれば `BadRequest` にします。まだ送ってくるクライアントが、確かめが無くなったことに気づかないまま保存しないようにするためです。値は本文から取り出して、条件として渡します。
+
+年が（UTC で）1〜9999 の外にある日付・日時と、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust のコードで入れた値には、この確かめは働きません。
 
 `patch` が変換するのは1行だけです。`data` に関連の名前があれば `unknown` の項目エラーに、本文に `associated` があれば `BadRequest` になります。関連は、行の保存の後に [7章](#7-書く)の操作で保存します。一緒に確定するものは同じトランザクションで呼びます。JSON に固有の加工は、`patch` の前にアプリが行います。cakedome は型の変換と入力の検査を行います。
 

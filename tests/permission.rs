@@ -1,6 +1,6 @@
 //! Permission string matching (allow / deny) and Identity. No DB.
 
-use cakedome::policy::{BasicIdentity, PermissionSet, is_valid_pattern};
+use cakedome::policy::{BasicIdentity, InvalidPattern, PermissionSet, is_valid_pattern};
 
 fn set(patterns: &[&str]) -> PermissionSet {
     PermissionSet::new(patterns.iter().copied())
@@ -167,6 +167,29 @@ fn invalid_deny_pattern_denies_nothing() {
 
     assert!(p.allows("entity.orders.view"));
     assert!(p.denied().is_empty());
+}
+
+#[test]
+fn try_with_denied_refuses_an_invalid_pattern() {
+    let refused =
+        set(&["entity.*"]).try_with_denied(["entity.orders.delete", "entity.*.delete", ""]);
+
+    let error = refused.unwrap_err();
+    assert_eq!(error, InvalidPattern("entity.*.delete".to_string()));
+    assert_eq!(
+        error.to_string(),
+        "invalid permission pattern: entity.*.delete"
+    );
+}
+
+#[test]
+fn try_with_denied_denies_the_same_as_with_denied() {
+    let denied = ["entity.orders.delete", "a.*", "a.*"];
+
+    let p = set(&["*"]).try_with_denied(denied).unwrap();
+
+    assert_eq!(p, set(&["*"]).with_denied(denied));
+    assert!(!p.allows("entity.orders.delete"));
 }
 
 #[test]

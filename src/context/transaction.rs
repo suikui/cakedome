@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sea_orm::{
     ConnectionTrait, DatabaseConnectionType, DatabaseTransaction, DbBackend, DbErr, IsolationLevel,
-    TransactionTrait,
+    SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
 
 use tokio::sync::OwnedMutexGuard;
@@ -36,6 +36,29 @@ async fn check_not_aborted(tx: &DatabaseTransaction) -> Result<(), DbErr> {
     Ok(())
 }
 
+// COMMIT alone does not tell: PostgreSQL answers it with a silent ROLLBACK after a failed statement
+// and with a warning outside a transaction, and MySQL with success. SQLite's own COMMIT fails.
+async fn check_still_open(tx: &DatabaseTransaction) -> Result<(), DbErr> {
+    match tx.get_database_backend() {
+        DbBackend::Postgres => tx
+            .execute_unprepared("SAVEPOINT cakedome_probe")
+            .await
+            .map(drop),
+        DbBackend::MySql if mysql_transaction_ended(tx).await? => Err(lost_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether MySQL no longer holds the transaction of `tx`, as for the victim of a deadlock. Outside
+/// a transaction MySQL accepts a savepoint but does not keep it, so releasing it fails.
+async fn mysql_transaction_ended(tx: &DatabaseTransaction) -> Result<bool, DbErr> {
+    tx.execute_unprepared("SAVEPOINT cakedome_probe").await?;
+    Ok(tx
+        .execute_unprepared("RELEASE SAVEPOINT cakedome_probe")
+        .await
+        .is_err())
+}
+
 /// Whether SQLite no longer holds the transaction of `tx`. sqlx (from 0.9.1) reports a savepoint
 /// rollback as done once the transaction has ended. SQL cannot ask SQLite directly, but `BEGIN`
 /// fails only inside a transaction; a `BEGIN` that succeeds is rolled back at once.
@@ -62,9 +85,10 @@ impl Context {
     /// [`Self::conn`] and manual savepoints separately. Use the innermost transaction until it
     /// commits or rolls back.
     ///
-    /// Once a save or delete finds that the database ended the transaction (such as a MySQL
-    /// deadlock), or is cancelled while it opens its savepoint, the transaction is lost: later Repo
-    /// operations and `commit` return an `Err`. Roll back and start over.
+    /// Once a save, delete, `touch` or failed `lock_exclusive` read finds that the database ended
+    /// the transaction (such as a MySQL deadlock), or a write is cancelled while it opens its
+    /// savepoint, the transaction is lost: later Repo operations and `commit` return an `Err`.
+    /// `commit` also checks this itself. Roll back and start over.
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
@@ -90,13 +114,52 @@ impl Context {
         Ok(self.transaction(savepoint, Arc::clone(lost)))
     }
 
+    /// Begins a transaction that takes SQLite's write lock at once (`BEGIN IMMEDIATE`); otherwise
+    /// the same as [`Self::begin`].
+    ///
+    /// Use it for a transaction that reads and then writes. On SQLite it waits, up to the busy
+    /// timeout, for another connection to finish writing. With `begin`, the write fails with
+    /// `database is locked` if another connection wrote after the read.
+    ///
+    /// On other databases, and inside a transaction, it is the same as `begin`. Inside one, how the
+    /// outermost transaction was begun decides when the write lock is taken.
+    ///
+    /// ```text
+    /// let tx = ctx.begin_immediate().await?;
+    /// let product = tx.repo::<ProductsDome>().get(42).await?;
+    /// // check the row, then save it through `tx`
+    /// tx.commit().await?;
+    /// ```
+    pub async fn begin_immediate(&self) -> Result<Transaction, DbErr> {
+        let Conn::Pool(pool) = &self.conn else {
+            return self.begin().await;
+        };
+        let options = TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        };
+        let tx = pool.begin_with_options(options).await?;
+        Ok(self.transaction(tx, Arc::default()))
+    }
+
     // Hold the parent's lock until the savepoint ends.
     // Each child has its own lock so hooks can read or save through their Context.
     pub(crate) async fn begin_write(&self) -> Result<Transaction, DbErr> {
         let guard = self.lock_operations().await;
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_immediate().await?;
         tx.write_guard = guard;
         Ok(tx)
+    }
+
+    /// Call after a locking read failed, still holding its `RepoConnection`. Unlike a write, the
+    /// read has no savepoint whose rollback would tell that MySQL ended the transaction.
+    pub(crate) async fn note_failed_lock(&self) {
+        if let Conn::Tx { tx, lost, .. } = &self.conn
+            && tx.get_database_backend() == DbBackend::MySql
+            && !matches!(mysql_transaction_ended(tx).await, Ok(false))
+        {
+            lost.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Begins a transaction with the isolation level `isolation`; otherwise the same as `begin`.
@@ -166,8 +229,9 @@ pub struct Transaction {
 impl Transaction {
     /// Commits.
     ///
-    /// On PostgreSQL, returns an `Err` and commits nothing if the error of a failed statement was
-    /// ignored. An `Err` here rolls back.
+    /// Returns an `Err` and commits nothing if the database has ended the transaction (such as on a
+    /// MySQL deadlock) or, on PostgreSQL, if the error of a failed statement was ignored. An `Err`
+    /// here rolls back.
     pub async fn commit(self) -> Result<(), DbErr> {
         self.check_not_lost()?;
         let Transaction {
@@ -175,14 +239,20 @@ impl Transaction {
             nested,
             write_guard: _guard,
         } = self;
-        let Conn::Tx { tx, .. } = ctx.conn else {
+        let Conn::Tx { tx, lost, .. } = ctx.conn else {
             unreachable!("a Transaction always holds a transaction connection")
         };
         if !nested {
-            // PostgreSQL answers COMMIT with a silent ROLLBACK after a failed statement.
-            check_not_aborted(&tx).await?;
+            check_still_open(&tx).await?;
         }
-        tx.commit().await
+        let backend = tx.get_database_backend();
+        let result = tx.commit().await;
+        // Not on PostgreSQL, where releasing a savepoint also fails after a failed statement in it,
+        // and the outer transaction can go on once the savepoint is rolled back.
+        if result.is_err() && nested && backend != DbBackend::Postgres {
+            lost.store(true, Ordering::SeqCst);
+        }
+        result
     }
 
     /// Rolls back.

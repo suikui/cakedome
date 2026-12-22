@@ -36,7 +36,7 @@ cakedome がすること:
 
 アプリが書くこと:
 
-- SeaORM の Entity と、DB の表（migration）。cakedome は表を作りません。
+- SeaORM の Entity と、DB の表（migration）。cakedome は表を作りません。重複してはいけない値には一意索引を付けてください。cakedome の確かめでは、別のトランザクションがこれから書く値は分かりません（[ガイド](docs/guide.ja.md#2-テーブルの設定)）。
 - Entity ごとの Dome（`impl Dome`）。既定でよければ `DefaultDome`。削除の方式・cakedome が入れる列・ラベル・既定値・一意の組・関連・権限・検証・フックを書きます。共通の決まりは、各 Dome から呼ぶ関数にまとめます。
 - ユーザーの型（`impl Identity`）。または、権限の文字列で判定する `BasicIdentity`。
 - 起動のとき: `Registry` を作り、必要なら訳した文言（`set_messages`）と observer を足して、`verify()` を呼びます。
@@ -138,7 +138,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 ## DB ごとの注意
 
 - MySQL では、日時の列を `DATETIME(6)` にしてください。`TIMESTAMP`・`DATETIME` は秒に丸めるので、`modified` を条件にした `save_if` で、同じ秒の2つの保存を区別できません。
-- SQLite には行のロックがありません。同時の `save_if` は、`Conflict` ではなく `database is locked` で失敗します。先の保存を上書きはしません。ほかの保存・削除も、別の接続が同時に書くと同じエラーになることがあります。もう一度実行してください。
+- SQLite には行のロックが無く、DB 全体で1つの書き込みのロックだけがあります。1回の保存・削除は、このロックが空くのを待ちます。読んでから書くトランザクションは `begin_immediate` で始めてください。`begin` だと、別の接続が同時に書いたときに `database is locked` で失敗することがあります。
 
 ## 開発
 

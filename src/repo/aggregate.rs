@@ -10,6 +10,7 @@ use sea_orm::sea_query::{Alias, Expr, ExprTrait, JoinType, Query, SelectStatemen
 use sea_orm::{ConnectionTrait, DbErr, EntityName, ModelTrait, Value as DbValue};
 
 use super::{Loaded, RepoError};
+use crate::association::util::IN_LIST_MAX;
 use crate::association::{Arity, HasOf, ModelOf, key_value, primary_column, resolve, row_key};
 use crate::context::Context;
 use crate::key::{Key, KeyKind, RowKey};
@@ -60,20 +61,23 @@ impl<D: Dome, T: Dome, K: RowKey, C: Arity> ErasedAggregate<D> for HasOf<D, T, K
         // values. The parent table is aliased in case it is also the child table.
         let parent = Alias::new("cakedome_parent");
         let child = Alias::new("cakedome_children");
-        let mut statement = Query::select();
-        statement
-            .column((parent.clone(), primary))
-            .expr(Expr::cust("COUNT(*)"))
-            .from_as(D::Entity::default().table_ref(), parent.clone())
-            .join_subquery(
-                JoinType::InnerJoin,
-                children,
-                child.clone(),
-                Expr::col((parent.clone(), binding)).equals((child, foreign_key)),
-            )
-            .and_where(Expr::col((parent.clone(), primary)).is_in(ids))
-            .group_by_col((parent, primary));
-        let counts = counts_by_id::<Key<D>>(ctx, &statement).await?;
+        let mut counts: HashMap<Key<D>, u64> = HashMap::new();
+        for ids in ids.chunks(IN_LIST_MAX) {
+            let mut statement = Query::select();
+            statement
+                .column((parent.clone(), primary))
+                .expr(Expr::cust("COUNT(*)"))
+                .from_as(D::Entity::default().table_ref(), parent.clone())
+                .join_subquery(
+                    JoinType::InnerJoin,
+                    children.clone(),
+                    child.clone(),
+                    Expr::col((parent.clone(), binding)).equals((child.clone(), foreign_key)),
+                )
+                .and_where(Expr::col((parent.clone(), primary)).is_in(ids.iter().cloned()))
+                .group_by_col((parent.clone(), primary));
+            counts.extend(counts_by_id::<Key<D>>(ctx, &statement).await?);
+        }
         Ok(rows
             .iter()
             .map(|row| {

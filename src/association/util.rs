@@ -1,7 +1,7 @@
 //! Helpers shared by typed loading and by the hasMany and many-to-many writers.
 
 use crate::messages::{Messages, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use sea_orm::Value;
@@ -72,10 +72,17 @@ pub(crate) fn left_the_association(dome: &str, name: &str) -> RepoError {
     )))
 }
 
-/// Reads the rows of `D` with `column IN ids AND condition` in one query, in `orders` order.
+/// The most values put in one `IN`. A statement takes 32,766 values on SQLite and 65,535 on
+/// PostgreSQL and MySQL; the rest is left for the values of the other conditions.
+pub(crate) const IN_LIST_MAX: usize = 30_000;
+
+/// Reads the rows of `D` with `column IN ids AND condition`, in `orders` order.
 ///
 /// `D`'s `can(View)`, `row_access` and soft delete apply. Reads nothing for empty `ids`. The
-/// caller supplies the complete order; no default order is added.
+/// caller supplies the complete order; no default order is added. Each row is returned once.
+///
+/// With `orders` it is one query, which fails if `ids` holds more values than the database takes
+/// in a statement. Without, it is one query for every 30,000 ids.
 pub async fn read_in<D: Dome, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<D>,
@@ -83,9 +90,42 @@ pub async fn read_in<D: Dome, K: RowKey>(
     condition: Option<Condition>,
     orders: Vec<(ColumnOf<D>, Order)>,
 ) -> Result<Vec<ModelOf<D>>, RepoError> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
+    if orders.is_empty() || ids.is_empty() {
+        return read_in_parts::<D, K>(ctx, column, ids, condition, orders).await;
     }
+    read_part::<D, K>(ctx, column, ids, condition, &orders).await
+}
+
+/// Like `read_in`, but with one query for every `IN_LIST_MAX` ids also with `orders`. The rows of
+/// one id come from one query, so they are in `orders` order; the order between rows of different
+/// ids is undefined when there are several queries.
+pub(crate) async fn read_in_parts<D: Dome, K: RowKey>(
+    ctx: &Context,
+    column: ColumnOf<D>,
+    ids: &[K],
+    condition: Option<Condition>,
+    orders: Vec<(ColumnOf<D>, Order)>,
+) -> Result<Vec<ModelOf<D>>, RepoError> {
+    let mut rows = Vec::new();
+    for ids in ids.chunks(IN_LIST_MAX) {
+        rows.extend(read_part::<D, K>(ctx, column, ids, condition.clone(), &orders).await?);
+    }
+    if ids.len() > IN_LIST_MAX {
+        // Two queries can return one row: the database may find ids equal that differ in Rust, such
+        // as `a` and `A` in many collations of MySQL.
+        let mut seen = HashSet::new();
+        rows.retain(|row| row_key::<D>(row).is_none_or(|key| seen.insert(key)));
+    }
+    Ok(rows)
+}
+
+async fn read_part<D: Dome, K: RowKey>(
+    ctx: &Context,
+    column: ColumnOf<D>,
+    ids: &[K],
+    condition: Option<Condition>,
+    orders: &[(ColumnOf<D>, Order)],
+) -> Result<Vec<ModelOf<D>>, RepoError> {
     let mut find = ctx
         .repo::<D>()
         .find()
@@ -95,7 +135,7 @@ pub async fn read_in<D: Dome, K: RowKey>(
         find = find.filter(condition);
     }
     for (order_column, order) in orders {
-        find = find.order_by(order_column, order);
+        find = find.order_by(*order_column, order.clone());
     }
     find.all().await
 }

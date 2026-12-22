@@ -4,14 +4,14 @@
 use crate::dome::Dome;
 use std::collections::{HashMap, HashSet};
 
+use sea_orm::sea_query::SimpleExpr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect, Value};
 
-use super::util::{ColumnOf, primary_column, row_id_of, row_key};
+use super::util::{ColumnOf, IN_LIST_MAX, can_view, primary_column, row_id_of, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::{active_filter, soft_delete_column};
-use crate::policy::{Action, resolve};
-use crate::repo::{RepoError, all_shared};
+use crate::repo::{Find, RepoError, all_shared};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
@@ -33,27 +33,55 @@ pub(crate) async fn selectable_by<D: Dome, K: RowKey>(
     let Some(id) = K::from_row_id(value) else {
         return Ok(false);
     };
-    let viewable = match ctx.registry().dome::<D>() {
-        Some(dome) => resolve::can(ctx, &*dome, Action::View).await?,
-        None => false,
-    };
-    if !viewable {
+    let Some(mut find) = find_selectable::<D>(ctx, column.eq(id)).await? else {
         return Ok(false);
+    };
+    if let Some(extra) = extra {
+        find = find.filter(extra);
+    }
+    Ok(!find.limit(1).all().await?.is_empty())
+}
+
+/// Returns those of `ids` that are `selectable`.
+pub(crate) async fn selectable_among<D: Dome>(
+    ctx: &Context,
+    ids: &[RowId],
+) -> Result<HashSet<RowId>, RepoError> {
+    let ids: Vec<Key<D>> = ids.iter().filter_map(Key::<D>::from_row_id).collect();
+    let mut found = HashSet::new();
+    for ids in ids.chunks(IN_LIST_MAX) {
+        let among = primary_column::<D>().is_in(ids.iter().cloned());
+        let Some(find) = find_selectable::<D>(ctx, among).await? else {
+            break;
+        };
+        let rows = find.all().await?;
+        found.extend(
+            rows.iter()
+                .filter_map(row_key::<D>)
+                .map(RowKey::into_row_id),
+        );
+    }
+    Ok(found)
+}
+
+// The rows matching `condition` that `selectable` accepts; `None` without `can(View)`.
+async fn find_selectable<D: Dome>(
+    ctx: &Context,
+    condition: SimpleExpr,
+) -> Result<Option<Find<'_, D>>, RepoError> {
+    if !can_view::<D>(ctx).await? {
+        return Ok(None);
     }
     let mut find = ctx
         .repo::<D>()
         .find()
         .for_association()
-        .filter(column.eq(id))
-        .limit(1)
+        .filter(condition)
         .lock_shared();
-    if let Some(extra) = extra {
-        find = find.filter(extra);
-    }
     if let Some(active) = active_filter::<D::Entity>(ctx.registry().registered_meta::<D>()?) {
         find = find.filter(active);
     }
-    Ok(!find.all().await?.is_empty())
+    Ok(Some(find))
 }
 
 /// Returns the `column` values among `ids` whose rows match the association condition.
@@ -85,15 +113,16 @@ pub(crate) async fn binding_values<D: Dome>(
 ) -> Result<HashMap<RowId, RowId>, RepoError> {
     ctx.check_usable()?;
     let ids: Vec<Key<D>> = ids.iter().filter_map(Key::<D>::from_row_id).collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
+    let mut values = HashMap::new();
+    for ids in ids.chunks(IN_LIST_MAX) {
+        let select = D::Entity::find().filter(primary_column::<D>().is_in(ids.iter().cloned()));
+        let rows = all_shared(ctx, select).await?;
+        values.extend(
+            rows.iter()
+                .filter_map(|m| Some((row_key::<D>(m)?.into_row_id(), row_id_of(m, column)?))),
+        );
     }
-    let select = D::Entity::find().filter(primary_column::<D>().is_in(ids));
-    let rows = all_shared(ctx, select).await?;
-    Ok(rows
-        .iter()
-        .filter_map(|m| Some((row_key::<D>(m)?.into_row_id(), row_id_of(m, column)?)))
-        .collect())
+    Ok(values)
 }
 
 // A locking read sees the latest rows even in an older MySQL snapshot. A single reference

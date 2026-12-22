@@ -4,10 +4,11 @@
 //!
 //! A hasMany, hasOne or many-to-many operation runs in its own transaction (a savepoint inside
 //! one). It needs only the parent's View: `can(View)`, and the parent row within
-//! `row_access(View)`, soft delete and `before_find`, locked with `SELECT … FOR UPDATE`. The
-//! parent's Edit permission, save hooks and observers are not involved, and the parent is not
-//! written. The children and join rows are written through their own Dome. A belongsTo operation
-//! updates the row that holds the foreign key, like `Repo::update`.
+//! `row_access(View)`, soft delete and `before_find`, locked as an UPDATE of it locks it so that it
+//! is not deleted meanwhile. The parent's Edit permission, save hooks and observers are not
+//! involved, and the parent is not written. The children and join rows are written through their
+//! own Dome. A belongsTo operation updates the row that holds the foreign key, like
+//! `Repo::update`.
 //!
 //! To run several operations as one, or to change the parent as well, begin a transaction and
 //! call them on its Dome:
@@ -30,10 +31,12 @@ pub use has_many::HasManyHandle;
 pub use has_one::HasOneHandle;
 pub use many_to_many::ManyToManyHandle;
 
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, Select, Value};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, Select, Value,
+};
 
 use super::guard::{authorize, registered};
-use super::{Repo, RepoEntity, RepoError};
+use super::{Repo, RepoEntity, RepoError, update_lock};
 use crate::association::util::ColumnOf;
 use crate::association::{Association, RelationInfo, resolve};
 use crate::context::{Context, Transaction};
@@ -63,12 +66,12 @@ where
         let ctx = self.context();
         let guard = authorize::<D>(ctx, Action::View).await?;
         let condition = self.row_condition(&guard, Action::View, true).await?;
-        E::find_by_id(id)
-            .filter(condition)
-            .lock_exclusive()
-            .one(ctx.repo_conn().await?.db())
-            .await?
-            .ok_or(RepoError::NotFound)
+        let mut select = E::find_by_id(id).filter(condition);
+        let conn = ctx.repo_conn().await?;
+        if let Some(lock) = update_lock(conn.db().get_database_backend()) {
+            select = select.lock(lock);
+        }
+        select.one(conn.db()).await?.ok_or(RepoError::NotFound)
     }
 }
 
@@ -104,5 +107,5 @@ fn rows_of_parent<C: Dome>(
     if let Some(flag) = soft {
         select = select.filter(flag.eq(true));
     }
-    Ok(select.lock_exclusive())
+    Ok(select)
 }

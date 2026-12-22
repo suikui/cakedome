@@ -25,6 +25,8 @@ mod hook_integrity;
 mod hooks;
 mod indexed_errors;
 mod keys;
+mod large_sets;
+mod link_checks;
 mod lookups;
 mod observers;
 mod order_columns;

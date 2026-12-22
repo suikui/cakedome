@@ -113,6 +113,17 @@ fn shared_lock(backend: DbBackend) -> Option<LockType> {
     }
 }
 
+/// The row lock for reading a row that is about to be updated: as strong as the UPDATE itself
+/// takes. PostgreSQL's `FOR NO KEY UPDATE` does not wait for the shared lock (`FOR KEY SHARE`) of a
+/// save whose row refers to this one, as `FOR UPDATE` would.
+pub(crate) fn update_lock(backend: DbBackend) -> Option<LockType> {
+    match backend {
+        DbBackend::Postgres => Some(LockType::NoKeyUpdate),
+        DbBackend::MySql => Some(LockType::Update),
+        _ => None,
+    }
+}
+
 // Reads the rows of `select` with the shared lock of the connection's database.
 pub(crate) async fn all_shared<E: EntityTrait>(
     ctx: &Context,
@@ -181,7 +192,8 @@ where
     /// outside one, the lock is released when the statement ends. On PostgreSQL and MySQL the
     /// read is `SELECT … FOR UPDATE`, and other transactions that lock or update the rows wait
     /// until this one ends. SQLite has no row lock: nothing is locked, and a write that races
-    /// another connection fails at the write with `Db` (`database is locked`).
+    /// another connection fails at the write with `Db` (`database is locked`). A transaction begun
+    /// with `Context::begin_immediate` waits for the other connection instead.
     ///
     /// Only the rows of this Dome that `all` returns are locked, also after `contain`,
     /// `contain_default`, `with_count`, `with_exists` and in each page of `chunk_by_id`. The
@@ -275,17 +287,25 @@ where
         for (column, order) in orders {
             select = select.order_by(column, order);
         }
+        let conn = ctx.repo_conn().await?;
+        let backend = conn.db().get_database_backend();
         if let Some(limit) = limit {
             select = select.limit(limit);
+        } else if offset.is_some() && backend != DbBackend::Postgres {
+            // MySQL and SQLite accept no OFFSET without a LIMIT.
+            select = select.limit(i64::MAX as u64);
         }
         if let Some(offset) = offset {
             select = select.offset(offset);
         }
-        let conn = ctx.repo_conn().await?;
-        if let Some(lock) = lock.and_then(|lock| lock.on(conn.db().get_database_backend())) {
+        if let Some(lock) = lock.and_then(|lock| lock.on(backend)) {
             select = select.lock(lock);
         }
-        Ok(select.all(conn.db()).await?)
+        let rows = select.all(conn.db()).await;
+        if rows.is_err() && lock.is_some() {
+            ctx.note_failed_lock().await;
+        }
+        Ok(rows?)
     }
 
     /// Reads with `association` contained. Set conditions, ordering and limits before this.
@@ -328,11 +348,11 @@ where
     /// Uses the association registered on this Dome under the same name and type (otherwise
     /// `RepoError::Db`). Before reading any row, `all` fails with `Forbidden` if the association is
     /// not `usable`. The children are counted with their `row_access`, soft delete, `before_find`
-    /// and the association `filter` and `finder`, in one statement per association whatever the
-    /// number of rows. A child belongs to a row when the DB finds their key columns equal, as in
+    /// and the association `filter` and `finder`, in one statement per association for every
+    /// 30,000 rows. A child belongs to a row when the DB finds their key columns equal, as in
     /// `has`.
-    /// It is a statement apart from the rows, so read inside `Context::begin_with` when both must
-    /// see the same point in time.
+    /// These statements are apart from that of the rows, so read inside `Context::begin_with` when
+    /// both must see the same point in time.
     pub fn with_count<T: Dome, K: RowKey>(
         self,
         association: HasManyOf<D, T, K>,

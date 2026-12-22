@@ -1,24 +1,21 @@
 //! `Repo`, the entry point for reading, saving and deleting rows through a Dome.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue, Condition, DbErr, IntoActiveModel, QueryFilter, Value,
-};
+use sea_orm::{ActiveModelTrait, ActiveValue, Condition, DbErr, QueryFilter, Value};
 
 use super::before_find::run_before_find;
 use super::guard::{Guard, authorize, registered, scoped_condition};
 use super::{Find, FindOptions, Loaded, RepoEntity, RepoError};
 use crate::association::util::check_key;
 use crate::association::{LoadQuery, Loadable};
-use crate::clock;
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::key::Key;
-use crate::meta::column_named;
+use crate::key::{Key, RowId};
 use crate::policy::resolve as policy_resolve;
 use crate::policy::{Action, ColumnAccess};
 
@@ -26,6 +23,9 @@ mod checks;
 mod delete;
 mod notify;
 mod save;
+
+/// The name of a belongsTo and a value of its foreign key.
+type Reference = (&'static str, RowId);
 
 /// Reads and writes the rows of Dome `D`'s Entity through its permissions. Created by
 /// `ctx.repo::<D>()`.
@@ -42,6 +42,9 @@ pub struct Repo<'c, D: Dome> {
     _dome: PhantomData<fn() -> D>,
     // Set only when saving from request data; `None` skips Warning checks.
     accepted_warnings: Option<Vec<String>>,
+    // Set only while one association operation adds its rows: references it has already checked,
+    // which a save does not check again.
+    known_refs: Option<Arc<HashSet<Reference>>>,
     options: FindOptions,
 }
 
@@ -55,6 +58,7 @@ where
             ctx,
             _dome: PhantomData,
             accepted_warnings: None,
+            known_refs: None,
             options: FindOptions::default(),
         }
     }
@@ -83,6 +87,7 @@ where
             ctx,
             _dome: PhantomData,
             accepted_warnings: self.accepted_warnings.clone(),
+            known_refs: self.known_refs.clone(),
             options: self.options.clone(),
         }
     }
@@ -105,6 +110,13 @@ where
     pub(crate) fn accepting_warnings(self, accepted: Vec<String>) -> Self {
         Self {
             accepted_warnings: Some(accepted),
+            ..self
+        }
+    }
+
+    pub(crate) fn with_known_refs(self, known: HashSet<Reference>) -> Self {
+        Self {
+            known_refs: Some(Arc::new(known)),
             ..self
         }
     }
@@ -161,7 +173,9 @@ where
             .ok_or(RepoError::NotFound)
     }
 
-    /// Loads an association for `rows`, reading the targets with one `IN` query.
+    /// Loads an association for `rows`, reading the targets with one `IN` query for every 30,000
+    /// keys. The targets of a many-to-many with an order (`sort`, `finder` or `load_where`) are
+    /// read in one query, which fails if the database does not take that many values.
     ///
     /// belongsTo returns target id to model (rows with a null foreign key are skipped); hasMany and
     /// many-to-many return parent id to `Vec` in the target's default order. Targets are read
@@ -223,11 +237,12 @@ where
     /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), `before_save` and the
     ///   validation. Sets the primary key (`new_key`), `created` and `modified` unless
     ///   `before_save` wrote them, and, for soft delete, `is_active` before the write.
-    /// - Update: `can(Edit)`, then reads the current row under `row_access(Edit)`, soft delete and
-    ///   `before_find` (`NotFound` if missing), then `can_write` per `Set` column (primary key
-    ///   excluded). Without `Set` columns it returns the current row and calls neither the hooks
-    ///   nor the validation; otherwise it runs `before_save` and the validation, then sets
-    ///   `modified` unless `before_save` set it. `created` changes only if `before_save` sets it.
+    /// - Update: `can(Edit)`, then reads and locks the current row under `row_access(Edit)`, soft
+    ///   delete and `before_find` (`NotFound` if missing), then `can_write` per `Set` column
+    ///   (primary key excluded). Without `Set` columns it returns the current row and calls neither
+    ///   the hooks nor the validation; otherwise it runs `before_save` and the validation, then
+    ///   sets `modified` unless `before_save` set it. `created` changes only if `before_save` sets
+    ///   it.
     ///
     /// The validation sees the values after `before_save`: `Dome::validate`, belongsTo targets
     /// (`invalid_ref`, without any association `finder`), unique groups and string keys. Errors are returned together as
@@ -239,9 +254,11 @@ where
     /// failed save inside a transaction rolls back only its savepoint, and the outer transaction
     /// can go on unless it was lost (see `Context::begin`).
     ///
-    /// On SQLite the write follows the reads, so if another connection writes in between, the save
-    /// fails at once with `Db` (`database is locked`) instead of waiting. Retry it, or the whole
-    /// transaction it is in.
+    /// The row lock of an update holds until the transaction ends. SQLite has no row lock: a save
+    /// outside a transaction, or in one from `Context::begin_immediate`, waits for another
+    /// connection that is writing (up to the busy timeout). In one from `Context::begin` the write
+    /// follows the reads, so if another connection writes in between, the save fails at once with
+    /// `Db` (`database is locked`). Retry the whole transaction then.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
@@ -297,10 +314,11 @@ where
     /// validation, `modified`, `after_save` and observers. A `Conflict` changes nothing and runs
     /// no hook.
     ///
-    /// Runs in one transaction as `save`. The row lock holds until that transaction ends, so on
-    /// MySQL and PostgreSQL another `save_if` of the same row waits for it, then checks its own
-    /// condition against the committed row. SQLite has no row lock: the later save fails with
-    /// `Db` (`database is locked`) instead, and never overwrites.
+    /// Runs in one transaction as `save`. The row lock holds until that transaction ends, so
+    /// another `save_if` of the same row waits for it, then checks its own condition against the
+    /// committed row. SQLite has no row lock, but there too the later save waits, except in a
+    /// transaction from `Context::begin`: it then fails with `Db` (`database is locked`) instead,
+    /// and never overwrites.
     ///
     /// ```text
     /// let changes = products::ActiveModel {
@@ -391,29 +409,14 @@ where
     ///
     /// Checks `can(Edit)` and reads the row under `row_access(Edit)` (`NotFound` if missing); skips
     /// `can_write` and `validate`. Writes nothing when there is no `modified` column.
+    ///
+    /// Like `save`, it runs in one transaction (a savepoint inside one) and locks the row until
+    /// that transaction ends; see `save` for its failures.
     pub async fn touch(&self, id: Key<D>) -> Result<E::Model, RepoError> {
-        let guard = authorize::<D>(self.ctx, Action::Edit).await?;
-        let modified = self
-            .ctx
-            .registry()
-            .registered_meta::<D>()?
-            .modified_column
-            .and_then(column_named::<E>);
-        let condition = self.row_condition(&guard, Action::Edit, true).await?;
-        // Keep the read and update together, after the permission methods and before_find, which
-        // can call other Repos.
-        let conn = self.ctx.repo_conn().await?;
-        let before = E::find_by_id(id)
-            .filter(condition)
-            .one(conn.db())
-            .await?
-            .ok_or(RepoError::NotFound)?;
-        let Some(modified) = modified else {
-            return Ok(before);
-        };
-        let mut am = before.into_active_model();
-        am.try_set(modified, Value::from(clock::now()))?;
-        Ok(am.update(conn.db()).await?)
+        registered::<D>(self.ctx)?;
+        let tx = self.ctx.begin_write().await?;
+        let result = self.with_context(&tx).touch_without_transaction(id).await;
+        tx.finish(result).await
     }
 
     /// Deletes a row, depending on its lifecycle.
@@ -449,7 +452,7 @@ where
     /// Runs in one transaction (a savepoint inside one), so an `Err` from `after_delete` or an
     /// observer leaves no change. A failed delete inside a transaction rolls back only its
     /// savepoint, and the outer transaction can go on unless it was lost (see
-    /// `Context::begin`). On SQLite it can fail like `save`.
+    /// `Context::begin`). On SQLite it waits for another connection, or fails, like `save`.
     pub async fn delete(&self, id: Key<D>) -> Result<(), RepoError> {
         registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;

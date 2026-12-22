@@ -60,6 +60,7 @@ fn the_futures_of_repo_operations_are_send() {
     assert_send(orders.update(1, Default::default()));
     assert_send(orders.save_if(Default::default(), orders::Column::Id.eq(1)));
     assert_send(orders.touch(1));
+    assert_send(ctx.begin_immediate());
     assert_send(orders.delete(1));
     assert_send(orders.purge(1));
 

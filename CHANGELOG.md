@@ -4,6 +4,60 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `PermissionSet::try_with_denied` returns `InvalidPattern` for a deny pattern that is not valid,
+  such as `entity.*.delete`. `with_denied` still drops such a pattern, and then what it was meant
+  to deny stays allowed.
+- `Context::begin_immediate` begins a transaction that takes the write lock of SQLite at once
+  (`BEGIN IMMEDIATE`), for transactions that read before they write. On the other databases it is
+  the same as `begin`.
+
+### Fixed
+
+- `save`, `update` and `touch` read the row without a lock. Another connection could move the row
+  out of `row_access(Edit)` or soft-delete it before the update was written, and the update went
+  through. On MySQL a transaction that had read the row earlier checked that old version even
+  without a race. The row is now locked when it is read (`FOR NO KEY UPDATE` on PostgreSQL, which
+  does not wait for rows that refer to it, and `FOR UPDATE` on MySQL). A row deleted in between is
+  now `NotFound` instead of a `Db` error.
+- `Transaction::commit` returned `Ok` although the database had already ended the transaction and
+  its changes were gone, such as after an ignored deadlock of `touch` or `lock_exclusive` on MySQL.
+  It is now an error. On MySQL each outermost commit runs two more statements for this. A failed
+  read with `lock_exclusive` and a failed `touch` now also mark such a transaction as lost.
+- On SQLite a single save, delete or association operation failed at once with `database is locked`
+  when another connection wrote between its read and its write. It now takes the write lock first
+  and waits up to the busy timeout. Two racing `save_if` calls now end in `Conflict`, as on the
+  other databases.
+- `contain`, `load`, `with_count`, `with_exists`, `to_json` with a `read_where` column and the
+  many-to-many operations failed when they had more rows than the database takes as values of one
+  statement (32,766 on SQLite, 65,535 on PostgreSQL and MySQL). They now read 30,000 at a time.
+  Only the targets of a many-to-many with an order of their own (`sort`, or an order from a
+  `finder` or a `contain` query) are still read in one statement.
+- A date or time in the input with a negative year passed the checks, and on MySQL the save then
+  never returned and its connection was lost to the pool. Years outside 1 to 9999 (in UTC) are now
+  a `type` error, and so is a NUL character in a string or in JSON, which PostgreSQL refused with a
+  `Db` error. PostgreSQL and SQLite accepted such years before, and MySQL and SQLite the NUL.
+- `offset` without `limit` was a syntax error on MySQL and SQLite.
+- On MySQL, `attach`, `sync` and `insert` of a hasOne on different new parents at the same time ended
+  in deadlocks. On PostgreSQL, so did two transactions that each saved a child and then ran an
+  association operation on its parent.
+
+### Changed
+
+- `touch` runs in its own transaction (a savepoint inside one), like a save. On PostgreSQL a failed
+  `touch` no longer makes the rest of the transaction unusable.
+- `attach` and `sync` check the new targets in one statement instead of one per target, and do not
+  repeat the check for a belongsTo of the join table's Dome to the same parent or target.
+- The association operations no longer keep a hasOne or a pair single by themselves when another
+  transaction saves such a row directly through its own Repo. **Add a unique index** on the foreign
+  key of a hasOne and on the two keys of a join table; the later row is then `Duplicate`. The
+  operations still wait for one another on the same parent. They read the current rows without a
+  lock, so on MySQL a transaction that has already read something sees them as of that read, unless
+  it is READ COMMITTED.
+
 ## [0.3.0] - 2026-12-20
 
 The trait that defines an Entity is renamed from `Repo` to `Dome`, and the entry point `RepoHandle`,
@@ -672,6 +726,7 @@ Migrating from 0.2.0:
 
 First release.
 
+[Unreleased]: https://github.com/suikui/cakedome/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/suikui/cakedome/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/suikui/cakedome/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/suikui/cakedome/compare/v0.1.1...v0.1.2

@@ -17,13 +17,14 @@ use tokio::time::timeout;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{context, db, identity, insert_customer};
+use crate::support::{context, db, identity, insert_customer, raw_customer};
 
 /// Extension: reads of `Customers` save a row first.
 struct SavesOnFind;
 
 /// - `after_save` ignores a failed statement for the name `careless`, and ends the transaction
-///   behind the Context for the name `lost`, as MySQL does on a deadlock.
+///   behind the Context for the name `lost`, as MySQL does on a deadlock. `unnoticed` does the same
+///   without returning an error.
 /// - `before_save` of `heedless` and `before_delete` of `doomed` save `lost` and ignore its error.
 struct Customers;
 
@@ -83,6 +84,9 @@ impl Dome for Customers {
             "lost" => {
                 ctx.conn().execute_unprepared("ROLLBACK").await?;
                 return Err(RepoError::Forbidden);
+            }
+            "unnoticed" => {
+                ctx.conn().execute_unprepared("ROLLBACK").await?;
             }
             "paused" => {
                 // A read through the hook's own Context must see the insert without waiting.
@@ -221,6 +225,77 @@ async fn a_save_after_the_database_ended_the_transaction_loses_it() {
 }
 
 #[tokio::test]
+async fn a_commit_after_the_database_ended_the_transaction_is_an_error() {
+    let db = db().await;
+    let ctx = customers_context(&db);
+    let tx = ctx.begin().await.unwrap();
+    tx.repo::<Customers>().save(customer("a")).await.unwrap();
+    tx.conn().execute_unprepared("ROLLBACK").await.unwrap();
+
+    assert!(tx.commit().await.is_err());
+
+    assert!(names(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_commit_after_a_hook_ended_the_transaction_unnoticed_is_an_error() {
+    let db = db().await;
+    let ctx = customers_context(&db);
+    let tx = ctx.begin().await.unwrap();
+    tx.repo::<Customers>().save(customer("a")).await.unwrap();
+
+    let saved = tx.repo::<Customers>().save(customer("unnoticed")).await;
+    assert!(saved.is_err(), "{saved:?}");
+    assert!(tx.commit().await.is_err());
+    assert!(names(&db).await.is_empty());
+
+    let alone = ctx.repo::<Customers>().save(customer("unnoticed")).await;
+    assert!(alone.is_err(), "{alone:?}");
+    assert!(names(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_touch_after_the_database_ended_the_transaction_writes_nothing() {
+    let db = db().await;
+    let row = insert_customer(&db, "row", true).await;
+    let ctx = customers_context(&db);
+    let tx = ctx.begin().await.unwrap();
+    tx.conn().execute_unprepared("ROLLBACK").await.unwrap();
+
+    assert!(tx.repo::<Customers>().touch(row.id).await.is_err());
+    assert!(tx.commit().await.is_err());
+
+    assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
+}
+
+#[tokio::test]
+async fn begin_immediate_commits_and_rolls_back_like_begin() {
+    let db = db().await;
+    let ctx = customers_context(&db);
+
+    let tx = ctx.begin_immediate().await.unwrap();
+    tx.repo::<Customers>().save(customer("kept")).await.unwrap();
+    let inner = tx.begin_immediate().await.unwrap();
+    inner
+        .repo::<Customers>()
+        .save(customer("undone"))
+        .await
+        .unwrap();
+    inner.rollback().await.unwrap();
+    tx.commit().await.unwrap();
+
+    let dropped = ctx.begin_immediate().await.unwrap();
+    dropped
+        .repo::<Customers>()
+        .save(customer("dropped"))
+        .await
+        .unwrap();
+    drop(dropped);
+
+    assert_eq!(names(&db).await, ["kept"]);
+}
+
+#[tokio::test]
 async fn a_hook_that_ignores_a_lost_transaction_does_not_let_its_row_be_written() {
     let db = db().await;
     let ctx = customers_context(&db);
@@ -356,27 +431,32 @@ async fn cancelled_after<F: Future>(polls: usize, future: F) -> bool {
 async fn a_save_cancelled_at_any_point_leaves_later_saves_in_the_transaction() {
     let db = db().await;
     let ctx = customers_context(&db);
-    // The first poll is still opening the savepoint. sqlx-mysql loses track of the connection if a
-    // later statement is cancelled while it is prepared, which no transaction survives.
-    let last = match db.get_database_backend() {
-        DbBackend::MySql => 1,
-        _ => 200,
-    };
-    for polls in 1..=last {
+    // On MySQL only the opening of the savepoint is cancelled, which the first poll normally does.
+    // If the server answers fast enough, that poll goes on to prepare a statement. sqlx-mysql loses
+    // track of a connection cancelled there and the next statement on it never returns, so such a
+    // round is tried again.
+    let mysql = db.get_database_backend() == DbBackend::MySql;
+    let last = if mysql { 3 } else { 200 };
+    for round in 1..=last {
+        let polls = if mysql { 1 } else { round };
         let tx = ctx.begin().await.unwrap();
         let repo = tx.repo::<Customers>();
         let finished = cancelled_after(polls, repo.save(customer("cancelled"))).await;
-        let _ = repo.save(customer("later")).await;
+        let later = timeout(Duration::from_secs(5), repo.save(customer("later"))).await;
         drop(tx);
+        if later.is_err() {
+            assert!(mysql, "the later save waits after {polls} polls");
+            continue;
+        }
 
         let stored = names(&db).await;
         assert!(
             stored.is_empty(),
             "cancelled after {polls} polls: {stored:?}"
         );
-        if finished {
+        if finished || mysql {
             return;
         }
     }
-    assert_eq!(last, 1, "the save did not finish");
+    panic!("no round was conclusive");
 }

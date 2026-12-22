@@ -85,6 +85,19 @@ fn tracked<E: EntityTrait>(
 The order column can have any name (`seq` is only this example's convention). A join table without
 one keeps no order, and its links are read in key order.
 
+**Unique indexes.** cakedome does not create them, and only the database can keep a value single
+when two transactions write at the same time. Add one for
+
+- the foreign key of a hasOne,
+- the two keys of a many-to-many's join table together,
+- each group of `unique`.
+
+cakedome checks these before it writes, to return an error the user can read. When two
+transactions pass the check together, the index refuses the later row and the save returns
+`RepoError::Duplicate`; without the index both rows stay. With `soft_delete`, leave the deleted rows
+out of the index: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
+and SQLite, `… ON billings ((CASE WHEN is_active THEN customer_id END))` on MySQL.
+
 ## 3. Domes
 
 Each entity has a Dome (`impl Dome`): configuration, permissions, validation and hooks. Every
@@ -318,6 +331,11 @@ Identities: implement `Identity` on your user type (`user_id`, `has_permission`)
 `BasicIdentity::user(id, role, PermissionSet::new(["entity.orders.*"]))`, `anonymous()` or
 `system()`. `identity.can(..)` is always true for the system and false for anonymous.
 
+`with_denied(patterns)` denies permissions that the patterns of `new` allow. A `*` is only valid as
+the last segment, and an invalid pattern such as `entity.*.delete` is dropped, so it denies
+nothing. If the patterns come from a database or a settings file, use `try_with_denied`, which
+returns the first invalid one as an error.
+
 Seeds, batches and lookups before login use a `Context` of their own with
 `BasicIdentity::system()`. Nothing skips the permission methods: the system passes the default
 `can`, but the Dome's own `can`, `row_access`, `column_access`, hooks and checks still apply. Its
@@ -392,7 +410,8 @@ let recent = orders
 let n = orders.find().count().await?;
 ```
 
-Load associations with `contain` (one `IN` query per association) and read them with `related`:
+Load associations with `contain` (one `IN` query per association, or one per 30,000 rows) and
+read them with `related`:
 
 ```rust
 let rows = orders
@@ -505,9 +524,10 @@ you catch an error and go on, decide yourself whether to commit what came before
 - Rows an operation does not name are kept. A child is deleted only by `delete` or `delete_all`.
   `sync` deletes join rows only; the tags themselves are kept.
 - An operation on children or join rows needs only the parent's View: `can(View)` and the parent
-  within `row_access(View)`, otherwise `Forbidden` or `NotFound`. The parent is locked during the
-  operation but never written: its Edit, its save hooks and its `modified` are not involved. To
-  change the parent as well, call `update`, `save_if` or `touch` on it in the same transaction.
+  within `row_access(View)`, otherwise `Forbidden` or `NotFound`. The parent is locked until the
+  transaction ends, so that it is not deleted meanwhile, but never written: its Edit, its save
+  hooks and its `modified` are not involved. To change the parent as well, call `update`, `save_if`
+  or `touch` on it in the same transaction.
 - A rule such as "no items on a confirmed order" belongs to the application: check the order in
   the item Dome's `before_save`, or in your service, since the order's hooks do not run.
 - cakedome sets the child's foreign key and the join row's two keys from the parent; setting them
@@ -553,11 +573,22 @@ transaction, before `before_save`. A false condition is `Conflict`: nothing chan
 observer runs. The condition can be
 a version column (`Column::Version.eq(read)`, with the next version set in `am`), the `modified`
 value read from the database, a business rule such as `Column::Status.eq("draft")`, or several of
-them with `Condition::all()`. `save` and `update` check no condition.
+them with `Condition::all()`. `save` and `update` check no condition, but they also lock the row
+before they check `row_access`, so another connection cannot change it before it is written.
 
 For checks of your own, `find().lock_exclusive()` reads rows with `SELECT … FOR UPDATE` until the
 transaction ends (SQLite has no row lock). Use it, for example, to check a condition on the parent
 before changing its children without updating it.
+
+Lock the parent this way, as the first read of the transaction, when the result depends on the
+order in which transactions change its children. cakedome does not order them for you: an
+association operation waits for another one on the same parent, but not for a child or join row
+that is saved directly through its own Repo. On MySQL,
+
+- an operation in a transaction that has already read something sees the children and join rows as
+  they were at that first read, unless the transaction is READ COMMITTED (`begin_with`);
+- two transactions that each save a child and then run an association operation on the same parent
+  end in a deadlock, unless they lock the parent first.
 
 cakedome also locks the rows it reads to decide a write: the row it updates, the parent of an
 association operation, and the rows a save refers to (belongsTo targets and the targets of
@@ -596,19 +627,31 @@ cannot prevent the panic or detect transactions that SQLx does not track, such a
 A transaction can become unusable, such as after a deadlock on MySQL. Every later Repo operation
 on it and `commit` then return an error. Roll back and start the whole transaction again.
 
-cakedome notices the lost transaction when a save or delete opens its savepoint. On MySQL, a
-deadlock in any other statement (a locking read, a `touch`, a direct query through `ctx.conn()`)
-ends the transaction without that. If the application ignores the error and carries on, the reads
-and `touch` calls before the next save or delete run outside any transaction, and what such a
-`touch` writes stays. Do not ignore an error inside a transaction: roll back and start again.
+cakedome does not see the error of a direct query through `ctx.conn()`. If a deadlock in one ends
+the transaction and the application ignores it, the reads up to the next save, delete, `touch` or
+`commit` run outside any transaction; those four then return an error. Do not ignore an error
+inside a transaction: roll back and start again.
 
 On MySQL, do not use a transaction again after one of its Repo operations was cancelled partway
 (its future was dropped, as `tokio::time::timeout` and `select!` do). sqlx-mysql (seen with
 0.9.1) can lose track of the connection when a statement is cancelled, and the next operation on
 the transaction may never return. Drop the transaction, which rolls it back, and start again.
 
-On SQLite, a save or delete can fail at once with `database is locked` when another connection
-writes between its read and its write. Try it again.
+On SQLite, a single save or delete takes the write lock before it reads, and waits for another
+connection to finish writing (up to the busy timeout, 5 seconds by default). A transaction from
+`begin` takes that lock only at its first write. If it has read something by then and another
+connection has written since, it fails at once with `database is locked`. Begin a transaction that
+reads before it writes with `begin_immediate`:
+
+```rust
+let tx = ctx.begin_immediate().await?;
+let current = tx.repo::<OrdersDome>().get(order.id).await?;
+// decide from `current`, then save through `tx`
+tx.commit().await?;
+```
+
+On PostgreSQL and MySQL it is the same as `begin`. While a save or such a transaction holds the
+lock, write through its own `Context`, also in hooks: a write on another connection waits for it.
 
 Deleting:
 
@@ -672,6 +715,10 @@ let saved = orders
 `patch` does not read a `modified` key at the top level of the body: a body with one is a
 `BadRequest`, so a client that still sends it does not silently lose its check. Take the value out
 of the body and pass it as the condition.
+
+Dates and times outside the years 1 to 9999 (in UTC) and strings or JSON with a NUL character are a
+`type` error, since not every database can store them. Values you set in Rust are not checked for
+this.
 
 `patch` converts one row. An association name in `data` is an `unknown` field error, and a body
 with `associated` is a `BadRequest`. Save the associations with the operations of

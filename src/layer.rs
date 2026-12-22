@@ -29,6 +29,9 @@ pub use crate::repo::contain_by_name::{NameTree, load_related};
 
 /// Converts a JSON value to a value of the column's type.
 ///
+/// The year of a date or datetime, in UTC, is 1 to 9999, and neither a string nor json may hold a
+/// NUL character.
+///
 /// The error is (error code, message, values used in the message).
 pub fn json_to_value(
     f: &FieldMeta,

@@ -10,7 +10,7 @@ use sea_orm::{Condition, DbErr, EntityTrait, IdenStatic, Order};
 
 use super::belongs_to::foreign_key_readable;
 use super::typed::{BelongsToOf, Finder, HasOf, ManyToManyOf};
-use super::util::{ColumnOf, ModelOf, first_by_key, key_value, link_order, read_in};
+use super::util::{ColumnOf, ModelOf, first_by_key, key_value, link_order, read_in, read_in_parts};
 use super::{Arity, Association, SortOrder, unique};
 use crate::context::Context;
 use crate::dome::Dome;
@@ -130,7 +130,7 @@ where
         let (condition, orders) = registered.association_query(ctx).await?;
         let query = with_association::<T>(condition, orders, query);
         let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
-        let found = read_target::<T, _>(ctx, target_column, &unique(&keys), query).await?;
+        let found = read_target::<T, _>(ctx, target_column, &unique(&keys), query, true).await?;
         // With several targets for one value, the first in read order is used.
         Ok(first_by_key(found, |m| key_value::<K, _>(m, target_column)))
     }
@@ -167,7 +167,7 @@ where
             .iter()
             .filter_map(|r| key_value::<K, _>(r, parent_column))
             .collect();
-        let children = read_target::<T, _>(ctx, column, &unique_ids(&parents), query).await?;
+        let children = read_target::<T, _>(ctx, column, &unique_ids(&parents), query, true).await?;
         Ok(C::group(&parents, children, |m| {
             key_value::<K, _>(m, column)
         }))
@@ -233,7 +233,7 @@ where
             .iter()
             .filter_map(|r| key_value::<K, _>(r, own_column))
             .collect();
-        let links = read_in::<J, _>(
+        let links = read_in_parts::<J, _>(
             ctx,
             parent_column,
             &unique_ids(&parents),
@@ -268,7 +268,8 @@ where
             ))
         });
         let ordered = !query.orders.is_empty();
-        let read = read_target::<T, _>(ctx, pk, &target_ids, query).await?;
+        // An explicit order compares the targets with each other, so they are read in one query.
+        let read = read_target::<T, _>(ctx, pk, &target_ids, query, !ordered).await?;
         let position: HashMap<TK, usize> = read
             .iter()
             .enumerate()
@@ -418,11 +419,13 @@ fn unique_ids<K: RowKey>(ids: &[K]) -> Vec<K> {
     unique(&ids.iter().map(|id| Some(id.clone())).collect::<Vec<_>>())
 }
 
+// `in_parts` allows several queries, which keep the order only among the rows of one id.
 async fn read_target<T: Dome, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<T>,
     ids: &[K],
     query: LoadQuery<T>,
+    in_parts: bool,
 ) -> Result<Vec<ModelOf<T>>, RepoError> {
     let LoadQuery {
         condition,
@@ -431,5 +434,9 @@ async fn read_target<T: Dome, K: RowKey>(
     orders.extend(default_order::<T::Entity>(
         ctx.registry().registered_meta::<T>()?,
     ));
-    read_in::<T, _>(ctx, column, ids, Some(condition), orders).await
+    if in_parts {
+        read_in_parts::<T, _>(ctx, column, ids, Some(condition), orders).await
+    } else {
+        read_in::<T, _>(ctx, column, ids, Some(condition), orders).await
+    }
 }

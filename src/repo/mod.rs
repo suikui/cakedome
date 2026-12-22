@@ -23,7 +23,7 @@ pub use contain_by_name::typed_contain;
 pub(crate) use contain_by_name::{NameTree, load_related};
 pub(crate) use contain_by_name::{TypedDecl, typed_decl_of};
 pub use find::Find;
-pub(crate) use find::all_shared;
+pub(crate) use find::{all_shared, update_lock};
 pub use find_with::FindWith;
 pub(crate) use guard::registered;
 pub use handle::Repo;

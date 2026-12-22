@@ -178,6 +178,26 @@ async fn inactive_rows_of_activatable_table_are_read() {
 }
 
 #[tokio::test]
+async fn an_offset_without_a_limit_reads_all_the_rows_after_it() {
+    let db = db().await;
+    for name in ["n1", "n2", "n3"] {
+        insert_customer(&db, name, true).await;
+    }
+    let ctx = context(
+        &db,
+        identity(&["entity.customers.view"]),
+        customers_registry(),
+    );
+    let find = || {
+        let repo = ctx.repo::<Customers>();
+        repo.find().order_by_asc(customers::Column::Name)
+    };
+
+    assert_eq!(names(&find().offset(1).all().await.unwrap()), ["n2", "n3"]);
+    assert!(find().offset(3).all().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn count_ignores_limit_and_offset() {
     let db = db().await;
     for name in ["n1", "n2", "n3", "n4", "n5"] {

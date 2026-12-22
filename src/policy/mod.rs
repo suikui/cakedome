@@ -11,5 +11,5 @@ pub use authz::AuthzMark;
 pub use columns::{ColumnAccess, ColumnMark, ReadField, VirtualMark};
 pub(crate) use columns::{table_readable, table_writable};
 pub use identity::{BasicIdentity, Identity};
-pub use permission::{PermissionSet, is_valid_pattern};
+pub use permission::{InvalidPattern, PermissionSet, is_valid_pattern};
 pub use table::{Action, entity_permission};

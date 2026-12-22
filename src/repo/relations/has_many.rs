@@ -26,14 +26,25 @@ where
     /// Each operation runs in its own transaction (a savepoint inside one) and rolls back on
     /// `Err`. It first checks the parent's `can(View)` (`Forbidden`, or `Unauthenticated` if not
     /// logged in) and locks the parent row within `row_access(View)`, soft delete and
-    /// `before_find` with `SELECT … FOR UPDATE` (`NotFound` if missing). The parent's Edit
-    /// permission, save hooks and observers are not involved and the parent is not written; to
-    /// change it as well, call `update`, `save_if` or `touch` in the same transaction. Values
-    /// passed with `option` reach the read of the parent.
+    /// `before_find` (`NotFound` if missing) as an UPDATE of it does (`FOR NO KEY UPDATE` on
+    /// PostgreSQL, `FOR UPDATE` on MySQL). The parent's Edit permission, save hooks and observers
+    /// are not involved and the parent is not written; to change it as well, call `update`,
+    /// `save_if` or `touch` in the same transaction. Values passed with `option` reach the read of
+    /// the parent.
     ///
-    /// On MySQL and PostgreSQL an operation on the same parent waits for the transaction of the
-    /// first to end. SQLite has no row lock: a write that races another connection fails with `Db`
-    /// (`database is locked`).
+    /// The lock holds until the transaction ends. An operation on the same parent and a delete of
+    /// the parent wait for it. SQLite has no row lock, but there too they wait for another
+    /// connection that is writing, except in a transaction from `Context::begin`: a write that
+    /// races another connection then fails with `Db` (`database is locked`).
+    ///
+    /// A child or join row saved directly, such as with `Repo::save`, does not wait for it. Put a
+    /// unique index on the foreign key of a hasOne and on the two keys of a many-to-many: the
+    /// second of two rows saved at the same time is then `Duplicate`.
+    ///
+    /// On MySQL, an operation in a transaction that has already read something sees the children
+    /// and join rows as they were at that first read, unless the transaction is READ COMMITTED.
+    /// There, two transactions that each `save` a child and then run an operation on the same
+    /// parent can also deadlock. Read the parent with `lock_exclusive` first to avoid that.
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
@@ -118,8 +129,8 @@ where
     ///
     /// A child hidden by the child Dome's `row_access(View)` or `before_find` makes it `Forbidden`
     /// before anything is deleted. The children are those of the start: if a hook of an earlier
-    /// child moves a later one away from the parent, it is a `Db` error, and if it deletes one, it
-    /// is `NotFound`. Children a hook adds are kept.
+    /// child or another transaction moves a later one away from the parent, it is a `Db` error, and
+    /// if it deletes one, it is `NotFound`. Children they add are kept.
     pub async fn delete_all(&self) -> Result<(), RepoError> {
         self.run(async |children| children.delete_all().await).await
     }
@@ -206,7 +217,7 @@ impl<'a, C: Dome> Children<'a, C> {
         self.add(&parent, am).await
     }
 
-    async fn update(
+    pub(super) async fn update(
         &self,
         id: Key<C>,
         mut changes: ActiveModelOf<C>,
@@ -221,7 +232,7 @@ impl<'a, C: Dome> Children<'a, C> {
         self.handle().update_child_row(changes).await
     }
 
-    async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
+    pub(super) async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
         if self.current_one(&id).await?.is_none() {
             return Err(RepoError::NotFound);
         }
@@ -249,7 +260,7 @@ impl<'a, C: Dome> Children<'a, C> {
         Ok(())
     }
 
-    async fn release(&self, id: Key<C>) -> Result<(), RepoError> {
+    pub(super) async fn release(&self, id: Key<C>) -> Result<(), RepoError> {
         if self.current_one(&id).await?.is_none() {
             return Err(RepoError::NotFound);
         }
@@ -273,8 +284,10 @@ impl<'a, C: Dome> Children<'a, C> {
         self.handle().save_row(am, None, true).await
     }
 
-    // Read as the current children of a save, but locked, so that MySQL does not take them from
-    // an older snapshot. `only` narrows them to the given keys.
+    // The children within the child Dome's `row_access(View)` and `before_find`. `only` narrows
+    // them to the given keys and locks them, as they are about to be written. A list is not
+    // locked: where MySQL finds no row it locks the gap, and the first children of two parents
+    // would deadlock.
     pub(super) async fn current(
         &self,
         parent: &RowId,
@@ -284,10 +297,11 @@ impl<'a, C: Dome> Children<'a, C> {
             .handle()
             .find()
             .for_association()
-            .filter(self.fk.eq(Value::from(parent)))
-            .lock_exclusive();
+            .filter(self.fk.eq(Value::from(parent)));
         if let Some(ids) = only {
-            find = find.filter(self.pk.is_in(ids.iter().cloned()));
+            find = find
+                .filter(self.pk.is_in(ids.iter().cloned()))
+                .lock_exclusive();
         }
         Ok(find
             .all()
@@ -308,7 +322,7 @@ impl<'a, C: Dome> Children<'a, C> {
     }
 
     // Every child of the parent, read from the table itself so that neither the child Dome's
-    // `row_access` nor its `before_find` leaves one out. Locked like `current`.
+    // `row_access` nor its `before_find` leaves one out.
     pub(super) async fn all(&self, parent: &RowId) -> Result<HashSet<Key<C>>, RepoError> {
         let rows = rows_of_parent::<C>(self.ctx, self.fk, parent)?
             .all(self.ctx.repo_conn().await?.db())
@@ -316,18 +330,19 @@ impl<'a, C: Dome> Children<'a, C> {
         Ok(rows.iter().filter_map(row_key::<C>).collect())
     }
 
-    // The current children, if they are every child of the parent. Otherwise `Forbidden`, without
-    // telling which or how many are hidden.
+    // The current children, if every child of the parent is one. Otherwise `Forbidden`, without
+    // telling which or how many are hidden. A child committed between the two reads is only among
+    // the current ones, and is not a hidden one.
     async fn whole_set(&self, parent: &RowId) -> Result<HashMap<Key<C>, ModelOf<C>>, RepoError> {
         let all = self.all(parent).await?;
         let current = self.current(parent, None).await?;
-        if all.len() != current.len() || !current.keys().all(|id| all.contains(id)) {
+        if !all.iter().all(|id| current.contains_key(id)) {
             return Err(RepoError::Forbidden);
         }
         Ok(current)
     }
 
-    pub(super) async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
+    async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
         if !self.fk.def().is_null() {
             return Err(RepoError::invalid(
                 self.ctx.registry().messages(),

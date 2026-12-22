@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, SubsecRound, Utc};
 use sea_orm::prelude::Decimal;
 use sea_orm::sea_query::ValueType;
 use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, ModelTrait, Value};
@@ -182,8 +182,10 @@ fn decimal_digits(s: &str) -> (usize, usize) {
 ///   column (also an empty string there; for a nullable string it becomes NULL); `type` for a
 ///   wrong type.
 /// - Integers must be JSON integers in range. Dates are `YYYY-MM-DD`; datetimes are RFC 3339 with
-///   an offset, converted to UTC and truncated to microseconds. json accepts an object or array
-///   only, double any JSON number, decimal `-?[0-9]+(\.[0-9]+)?` as a string or number.
+///   an offset, converted to UTC and truncated to microseconds. The year of both, in UTC, is 1 to
+///   9999. json accepts an object or array only, double any JSON number, decimal
+///   `-?[0-9]+(\.[0-9]+)?` as a string or number.
+/// - A NUL character in a string, or anywhere in json, is a `type` error.
 /// - `decimal_places` if the fraction exceeds `scale`, `max_digits` if the integer part exceeds
 ///   `precision - scale` (no rounding; trailing zeros do not count). `max_length` if a string
 ///   exceeds its length, or TEXT exceeds 65,535 bytes.
@@ -282,6 +284,23 @@ fn apply<E: EntityTrait>(
 /// A failed conversion: error code, message, and the values used in the message.
 pub(crate) type Rejected = (&'static str, String, Map<String, Json>);
 
+// MySQL's DATE and DATETIME end at 9999, and a negative year breaks the connection of sqlx-mysql,
+// which cannot encode it.
+fn storable_year(date: &impl Datelike) -> bool {
+    (1..=9999).contains(&date.year())
+}
+
+// PostgreSQL stores no NUL in text and json.
+fn has_nul(value: &Json) -> bool {
+    match value {
+        Json::String(s) => s.contains('\0'),
+        Json::Array(items) => items.iter().any(has_nul),
+        Json::Object(map) => map.iter().any(|(key, v)| key.contains('\0') || has_nul(v)),
+        Json::Null | Json::Bool(_) | Json::Number(_) => false,
+    }
+}
+
+/// Converts one value under the rules of `from_json`.
 pub(crate) fn json_to_value(
     f: &FieldMeta,
     value: &Json,
@@ -297,6 +316,9 @@ pub(crate) fn json_to_value(
             return Err(required());
         }
         return Ok(null_value(f.kind));
+    }
+    if has_nul(value) {
+        return Err(invalid());
     }
 
     match f.kind {
@@ -355,7 +377,7 @@ pub(crate) fn json_to_value(
         FieldKind::Date => {
             let s = value.as_str().ok_or_else(invalid)?;
             let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| invalid())?;
-            if d.format("%Y-%m-%d").to_string() != s {
+            if !storable_year(&d) || d.format("%Y-%m-%d").to_string() != s {
                 return Err(invalid());
             }
             Ok(if f.nullable {
@@ -368,6 +390,9 @@ pub(crate) fn json_to_value(
             let s = value.as_str().ok_or_else(invalid)?;
             let t = DateTime::parse_from_rfc3339(s).map_err(|_| invalid())?;
             let t = t.with_timezone(&Utc).trunc_subsecs(6);
+            if !storable_year(&t) {
+                return Err(invalid());
+            }
             Ok(if f.nullable {
                 Value::from(Some(t))
             } else {

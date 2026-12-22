@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use sea_orm::sea_query::ValueType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, Condition, DbErr, EntityTrait, IdenStatic, Iterable, ModelTrait,
-    PrimaryKeyTrait, QueryFilter, QuerySelect, Value,
+    ActiveModelTrait, ActiveValue, Condition, ConnectionTrait, DbErr, EntityTrait, IdenStatic,
+    IntoActiveModel, Iterable, ModelTrait, PrimaryKeyTrait, QueryFilter, QuerySelect, Value,
 };
 
 use super::Repo;
@@ -20,8 +20,8 @@ use crate::meta::{Lifecycle, column_named, flag_column, resolve_groups};
 use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
-use crate::repo::guard::authorize;
-use crate::repo::{RepoEntity, RepoError};
+use crate::repo::guard::{Guard, authorize};
+use crate::repo::{RepoEntity, RepoError, update_lock};
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -62,6 +62,47 @@ where
     // The update of an association operation.
     pub(crate) async fn update_child_row(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         self.save_patch_row(am, None, false).await
+    }
+
+    // `touch` for callers that already hold a transaction, so no savepoint is added.
+    pub(super) async fn touch_without_transaction(
+        &self,
+        id: Key<D>,
+    ) -> Result<E::Model, RepoError> {
+        let guard = authorize::<D>(self.ctx, Action::Edit).await?;
+        let modified = self
+            .ctx
+            .registry()
+            .registered_meta::<D>()?
+            .modified_column
+            .and_then(column_named::<E>);
+        let before = self.lock_for_update(&guard, id, false).await?;
+        let Some(modified) = modified else {
+            return Ok(before);
+        };
+        let mut am = before.into_active_model();
+        am.try_set(modified, Value::from(clock::now()))?;
+        Ok(am.update(self.ctx.repo_conn().await?.db()).await?)
+    }
+
+    // Always locked, so that the row written is the one `row_access` and soft delete were checked
+    // on, and so that MySQL returns the latest committed row rather than the transaction's
+    // snapshot. `exclusive` takes `FOR UPDATE` instead of the lock of the UPDATE itself.
+    async fn lock_for_update(
+        &self,
+        guard: &Guard<D>,
+        id: Key<D>,
+        exclusive: bool,
+    ) -> Result<E::Model, RepoError> {
+        let condition = self.row_condition(guard, Action::Edit, true).await?;
+        let mut select = E::find_by_id(id).filter(condition);
+        let conn = self.ctx.repo_conn().await?;
+        if exclusive {
+            select = select.lock_exclusive();
+        } else if let Some(lock) = update_lock(conn.db().get_database_backend()) {
+            select = select.lock(lock);
+        }
+        select.one(conn.db()).await?.ok_or(RepoError::NotFound)
     }
 
     // A locking read, so that MySQL sees the latest committed row rather than the transaction's
@@ -202,17 +243,8 @@ where
             self.check_string_keys(&am, KeyCheck::Lookup)?;
         }
         let id = primary_key_value::<D>(&am, pk)?;
-        let mut select =
-            E::find_by_id(id.clone()).filter(self.row_condition(&guard, Action::Edit, true).await?);
-        // Values are compared with this row, so read it under a lock: MySQL then gives the latest
-        // committed row rather than the transaction's snapshot.
-        if condition.is_some() || skip_unchanged {
-            select = select.lock_exclusive();
-        }
-        let before = select
-            .one(self.ctx.repo_conn().await?.db())
-            .await?
-            .ok_or(RepoError::NotFound)?;
+        let exclusive = condition.is_some() || skip_unchanged;
+        let before = self.lock_for_update(&guard, id.clone(), exclusive).await?;
         let access = guard.column_access(self.ctx).await?;
         let changed = check_writable::<E>(&access, &am, pk, false)?;
         if let Some(condition) = condition {
