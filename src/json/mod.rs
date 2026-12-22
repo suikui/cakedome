@@ -161,7 +161,7 @@ where
                     let rows = E::find()
                         .filter(primary_column::<D>().is_in(ids.iter().cloned()))
                         .filter(condition.clone())
-                        .all(ctx.repo_conn().await?.db())
+                        .all(&ctx.repo_conn().await?)
                         .await?;
                     matching.extend(rows.iter().filter_map(row_key::<D>));
                 }

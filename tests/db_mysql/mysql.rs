@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use cakedome::dome::DefaultDome;
 use cakedome::patch::{PatchError, Patching};
+use sea_orm::sqlx::Executor as _;
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Set, Statement,
 };
@@ -185,4 +186,31 @@ async fn warn_duplicate_does_not_compare_a_row_with_itself_when_only_the_case_ch
         }
         other => panic!("expected Warnings: {other:?}"),
     }
+}
+
+/// The pool setting of the usage guide.
+#[tokio::test]
+async fn transactions_are_read_committed_with_the_pool_setting_of_the_guide() {
+    let url = std::env::var("CAKEDOME_TEST_MYSQL_URL").expect("CAKEDOME_TEST_MYSQL_URL is not set");
+    let mut options = ConnectOptions::new(url);
+    options.max_connections(1).sqlx_logging(false);
+    options.map_sqlx_mysql_pool_opts(|pool| {
+        pool.after_connect(|conn, _| {
+            Box::pin(async move {
+                conn.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    .await?;
+                Ok(())
+            })
+        })
+    });
+    let db = Database::connect(options).await.unwrap();
+
+    let ctx = context(&db, identity(&[]), registry());
+    let tx = ctx.begin().await.unwrap();
+    let level = Statement::from_string(db.get_database_backend(), "SELECT @@transaction_isolation");
+    let row = tx.conn().query_one_raw(level).await.unwrap().unwrap();
+    tx.rollback().await.unwrap();
+
+    let level: String = row.try_get_by_index(0).unwrap();
+    assert_eq!(level, "READ-COMMITTED");
 }

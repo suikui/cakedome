@@ -25,8 +25,7 @@ All notable changes to this project are documented in this file. The format is b
   now `NotFound` instead of a `Db` error.
 - `Transaction::commit` returned `Ok` although the database had already ended the transaction and
   its changes were gone, such as after an ignored deadlock of `touch` or `lock_exclusive` on MySQL.
-  It is now an error. On MySQL each outermost commit runs two more statements for this. A failed
-  read with `lock_exclusive` and a failed `touch` now also mark such a transaction as lost.
+  It is now an error, like every commit after a failure (see Changed).
 - On SQLite a single save, delete or association operation failed at once with `database is locked`
   when another connection wrote between its read and its write. It now takes the write lock first
   and waits up to the busy timeout. Two racing `save_if` calls now end in `Conflict`, as on the
@@ -40,6 +39,10 @@ All notable changes to this project are documented in this file. The format is b
   never returned and its connection was lost to the pool. Years outside 1 to 9999 (in UTC) are now
   a `type` error, and so is a NUL character in a string or in JSON, which PostgreSQL refused with a
   `Db` error. PostgreSQL and SQLite accepted such years before, and MySQL and SQLite the NUL.
+- An answer of `can`, `row_access` or `column_access` found inside a transaction was still used
+  after the transaction was rolled back. A permission read from rows that the transaction had
+  written stayed granted for the rest of the `Context`. Such answers now go away with the rollback of
+  the transaction or savepoint.
 - `offset` without `limit` was a syntax error on MySQL and SQLite.
 - On MySQL, `attach`, `sync` and `insert` of a hasOne on different new parents at the same time ended
   in deadlocks. On PostgreSQL, so did two transactions that each saved a child and then ran an
@@ -47,8 +50,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
-- `touch` runs in its own transaction (a savepoint inside one), like a save. On PostgreSQL a failed
-  `touch` no longer makes the rest of the transaction unusable.
+- **Breaking**. A transaction in which a statement or a write failed or was cancelled can only be
+  rolled back: every later read, write, `begin` and `commit` on it is an error, on every database.
+  This includes validation errors, `Conflict` and statements run directly through `Context::conn`.
+  Before, a failed save undid only itself and the transaction could go on. To go on, run the part
+  that may fail in a savepoint (`begin`) and end it with `finish` or `rollback`. A savepoint that
+  is dropped after a failure fails the outer transaction too.
+- **Breaking**. Saves, deletes, `touch` and association operations inside a transaction join it
+  instead of opening a savepoint each.
+- **Breaking**. `Context::conn` returns `context::ContextConnection` instead of SeaORM's
+  `DatabaseExecutor`. It implements `ConnectionTrait` but not `TransactionTrait`: open a savepoint
+  with `Context::begin`. In a transaction its statements now wait for a write that is running.
+- `touch` outside a transaction runs in its own, like a save.
 - `attach` and `sync` check the new targets in one statement instead of one per target, and do not
   repeat the check for a belongsTo of the join table's Dome to the same parent or target.
 - The association operations no longer keep a hasOne or a pair single by themselves when another

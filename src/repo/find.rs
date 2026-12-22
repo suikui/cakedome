@@ -130,10 +130,10 @@ pub(crate) async fn all_shared<E: EntityTrait>(
     mut select: Select<E>,
 ) -> Result<Vec<E::Model>, RepoError> {
     let conn = ctx.repo_conn().await?;
-    if let Some(lock) = shared_lock(conn.db().get_database_backend()) {
+    if let Some(lock) = shared_lock(conn.get_database_backend()) {
         select = select.lock(lock);
     }
-    Ok(select.all(conn.db()).await?)
+    Ok(select.all(&conn).await?)
 }
 
 #[derive(Clone)]
@@ -288,7 +288,7 @@ where
             select = select.order_by(column, order);
         }
         let conn = ctx.repo_conn().await?;
-        let backend = conn.db().get_database_backend();
+        let backend = conn.get_database_backend();
         if let Some(limit) = limit {
             select = select.limit(limit);
         } else if offset.is_some() && backend != DbBackend::Postgres {
@@ -301,11 +301,7 @@ where
         if let Some(lock) = lock.and_then(|lock| lock.on(backend)) {
             select = select.lock(lock);
         }
-        let rows = select.all(conn.db()).await;
-        if rows.is_err() && lock.is_some() {
-            ctx.note_failed_lock().await;
-        }
-        Ok(rows?)
+        Ok(select.all(&conn).await?)
     }
 
     /// Reads with `association` contained. Set conditions, ordering and limits before this.
@@ -374,7 +370,7 @@ where
     pub async fn count(self) -> Result<u64, RepoError> {
         let ctx = self.ctx;
         let (select, _) = self.select().await?;
-        Ok(select.count(ctx.repo_conn().await?.db()).await?)
+        Ok(select.count(&ctx.repo_conn().await?).await?)
     }
 
     /// Builds `SELECT column FROM E WHERE row_access AND soft delete AND filter` without running

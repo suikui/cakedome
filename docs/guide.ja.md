@@ -44,6 +44,24 @@ use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 ```
 
+MySQL では、分離レベルを READ COMMITTED（PostgreSQL の既定と同じ）にしてください。MySQL の既定のままだと、先に何かを読んだトランザクションには、子や中間テーブルの行がその最初の読み取りの時点の内容に見えます。親をロックした後の `sync` でも、古い一覧を使うことがあります。DB サーバー（`transaction_isolation`）か、接続プールで設定します。
+
+```rust
+use sea_orm::{ConnectOptions, Database, sqlx::Executor as _};
+
+let mut options = ConnectOptions::new(url);
+options.map_sqlx_mysql_pool_opts(|pool| {
+    pool.after_connect(|conn, _| {
+        Box::pin(async move {
+            conn.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .await?;
+            Ok(())
+        })
+    })
+});
+let db = Database::connect(options).await?;
+```
+
 ## 2. テーブルの設定
 
 cakedome は、表や列の名前から何も推測しません。各 Dome が、管理する列を `Dome::initialize` か、`Registry::add` が返す `DomeConfig` で指定します。何も指定しない表には管理する列が無く、`delete` は行を消します。
@@ -278,7 +296,7 @@ e.virtual_field(Self::FULL_NAME, |f| f.label("氏名").value(full_name))
 - 一覧・件数・1件・関連・集計は、同じ View の条件を使います。追加には既存の行が無いので、`row_access` を使いません。
 - 1行ごとの判定は `before_save`・`before_delete` に書き、`Err(RepoError::Forbidden)` を返します（[9章](#9-フックと-observer)）。
 - 関連は相手の Dome に従います。相手（多対多なら中間テーブルも）を閲覧でき、belongsTo なら外部キーの列を読めるとき、その関連を使えます。
-- `can`・`row_access`・`column_access` の答えは、1つの `Context` と、そこから始めたトランザクションの中で使い回します。`with_extension` で作り直します。フックは行ごとに呼びます。
+- `can`・`row_access`・`column_access` の答えは、1つの `Context` と、そこから始めたトランザクションの中で使い回します。トランザクションや savepoint の中で得た答えは、取り消すと捨てます。`with_extension` で作り直します。フックは行ごとに呼びます。
 - `ctx.repo::<D>().can(action)` と `.column_access()` で、操作をせずに答えだけを読めます（ボタンを出すかどうか、など）。照会だけでは認可の印を付けません。`can(Edit)` は、特定の行を変えられるかまでは答えません。
 
 Identity: アプリのユーザーの型に `Identity`（`user_id`・`has_permission`）を実装するか、`BasicIdentity::user(id, role, PermissionSet::new(["entity.orders.*"]))`・`anonymous()`・`system()` を使います。`identity.can(..)` は、システムなら常に true、未ログインなら常に false です。
@@ -432,7 +450,7 @@ tags.detach(vec![tag.id]).await?;
 tags.attach(vec![tag.id]).await?;
 ```
 
-途中の `?` で関数を抜けると、トランザクションを捨て、その中の操作をすべて取り消します。エラーを捕まえて続けるときは、それまでの操作を確定するか取り消すかをアプリが決めます。
+途中の `?` で関数を抜けると、トランザクションを捨て、その中の操作をすべて取り消します。エラーの後のトランザクションは確定できません。続けたいときは、その操作を savepoint の中で呼びます（下で説明します）。
 
 | 種類 | ハンドル | 操作 |
 |---|---|---|
@@ -472,16 +490,41 @@ tx.commit().await?;
 
 子を変えるトランザクションの順番で結果が変わるときも、トランザクションの最初の読み取りとして、この方法で親をロックしてください。cakedome は順番を決めません。関連の操作は、同じ親への別の操作を待ちますが、子や中間テーブルの行をその Repo で直接保存する処理は待ちません。MySQL では、次の点にも気を付けてください。
 
-- 先に何かを読んだトランザクションの中の操作には、子や中間テーブルの行が、その最初の読み取りの時点の内容に見えます。READ COMMITTED（`begin_with`）のトランザクションなら、最新の内容に見えます。
+- 先に何かを読んだトランザクションの中の操作には、子や中間テーブルの行が、その最初の読み取りの時点の内容に見えます。READ COMMITTED（[準備](#1-準備)）なら、最新の内容に見えます。
 - 子を保存してから同じ親への関連の操作をするトランザクションが2つ重なると、デッドロックになります。先に親をロックすれば避けられます。
 
 cakedome も、書き込みを決めるために読む行をロックします。更新する行、関連の操作の親、保存が参照する行（belongsTo の参照先と、`select`・`attach`・`sync` の対象。共有ロック）です。PostgreSQL は、DB のロールがその表の少なくとも1列に `UPDATE` 権限を持たないと、共有ロックでも行のロックを拒否します。書き込む表だけでなく、保存が参照する表にも `UPDATE` 権限を与えてください。`SELECT` 権限だけでは、保存が `permission denied` で失敗します。
 
-`commit` せずに `Transaction` を捨てると、取り消されます。入れ子の `begin` は savepoint になります。
+`commit` せずに `Transaction` を捨てると、取り消されます。保存・削除・`touch`・関連の操作は、呼んだトランザクションに加わります。トランザクションの外では、1つずつ別のトランザクションで動きます。入れ子の `begin` は savepoint を開きます。
 
-同じトランザクションで Repo の保存・削除と並行して読み取り・保存・削除・`touch` を呼ぶと、先の処理が savepoint を確定するか取り消すまで、次の処理は SQL の実行を待ちます。失敗した処理の変更だけが取り消されます。フック内の読み書きには、フックに渡された `Context` を使ってください。自分で savepoint を開くときは、先にほかの処理の完了を待ち、確定または取り消しまで、いちばん内側のトランザクションを使ってください。
+**中で何かが失敗したトランザクションは、取り消すしかありません。** 文が失敗する（`ctx.conn()` で直接流した文も）、書き込みが `Err` を返す（検証エラーや `Conflict` も）、またはそのどちらかが途中で打ち切られると、そのトランザクションの後の読み書き・`begin`・`commit` はすべてエラーになります。ふつうは `?` で抜ければ、トランザクションが捨てられて取り消されます。デッドロックのときは、トランザクションを最初からやり直してください。
 
-`ctx.conn()` で直接 SQL を実行すると、このロックを通りません。フックや権限のメソッドの中でも、同じトランザクションのほかの処理と順に await してください。直接実行した SQL が接続を使用中に保存が打ち切られると、SeaORM が panic し、トランザクションが開いたままの接続がプールに戻ることがあります。
+失敗の後も続けたいときは、失敗しうる部分を savepoint の中で実行し、`finish` か `rollback` で終えます。
+
+```rust
+let tx = ctx.begin().await?;
+let mut skipped = Vec::new();
+for name in names {
+    let customer = customers::ActiveModel {
+        name: Set(name),
+        ..Default::default()
+    };
+    let savepoint = tx.begin().await?;
+    let added = savepoint.repo::<CustomersDome>().insert(customer).await;
+    match savepoint.finish(added).await {
+        Ok(_) => {}
+        Err(RepoError::Validation(errors)) => skipped.push(errors),
+        Err(error) => return Err(error),
+    }
+}
+tx.commit().await?;
+```
+
+外側のトランザクションを続けられるのは、この取り消しが成功したときだけです。MySQL のデッドロックはトランザクション全体を終わらせるので、取り消しも失敗します。失敗した savepoint を捨てたり `commit` したりすると、外側も失敗した扱いになります。
+
+1つのトランザクションの操作は、`tokio::join!` などで重ねて呼べますが、1つずつ順に動きます。1つが失敗すると、待っていた操作もエラーになり、すべて一緒に取り消されます。フックの中では、渡された `Context` で読み書きしてください。savepoint を開くときは、先にほかの処理の完了を待ち、終えるまでいちばん内側を使ってください。ほかの文が接続を使っている間に savepoint を捨てると、SeaORM が panic し、トランザクションが開いたままの接続がプールに戻ることがあります。
+
+`ctx.conn()` で `BEGIN`・`COMMIT`・`ROLLBACK` を流さないでください。MySQL では DDL も同じです。cakedome はトランザクションが終わったことに気づけず、その後の文はトランザクションの外で動きます。
 
 PostgreSQL では、プール作成時に次の検査を追加することを推奨します。接続を返すときに、SQLx がトランザクションの継続を検出したら、その接続を閉じます。
 
@@ -497,11 +540,7 @@ let db = Database::connect(options).await?;
 
 すでに `after_release` を使っている場合は、既存のコールバックに検査を加えてください。この検査で panic 自体は防げません。SQL で直接 `BEGIN` した場合など、SQLx が追跡していないトランザクションは検出できません。
 
-MySQL のデッドロックなどで、トランザクションが使えなくなることがあります。その後の Repo の操作と `commit` はエラーになるので、取り消して、トランザクションの最初からやり直してください。
-
-`ctx.conn()` で直接実行した SQL のエラーは、cakedome からは見えません。そのデッドロックでトランザクションが終わり、アプリがエラーを無視すると、次の保存・削除・`touch`・`commit` までの読み取りはトランザクションの外で実行されます（この4つはエラーになります）。トランザクションの中のエラーは無視せず、取り消して最初からやり直してください。
-
-MySQL では、Repo の操作を途中で打ち切った（`tokio::time::timeout` や `select!` などで future を破棄した）トランザクションを、その後に使わないでください。sqlx-mysql（0.9.1 で確認）は、文の実行中に打ち切られると接続の状態を見失うことがあり、そのトランザクションの次の操作が戻らなくなることがあります。トランザクションを破棄して（取り消されます）、最初からやり直してください。
+MySQL では、操作を途中で打ち切った（`tokio::time::timeout` や `select!` などで future を破棄した）トランザクションは、`rollback` を待たずに捨ててください。sqlx-mysql（0.9.1 で確認）は、文の実行中に打ち切られると接続の状態を見失うことがあり、`rollback` が戻らなくなることがあります。
 
 SQLite では、1回の保存・削除は、読む前に書き込みのロックを取り、別の接続が書き終わるのを待ちます（busy timeout まで。既定は5秒）。`begin` で始めたトランザクションがこのロックを取るのは、最初に書くときです。それまでに何かを読んでいて、その後に別の接続が書いていると、待たずに `database is locked` で失敗します。読んでから書くトランザクションは、`begin_immediate` で始めてください。
 
@@ -628,7 +667,7 @@ impl ChangeObserver for AuditLog {
 
 `change.before` と `change.after` に、行が JSON で入ります。observer の中では SeaORM で直接書いてください。Repo を通して書くと、その書き込みでもう一度 observer が呼ばれます。
 
-フックと observer は、保存のトランザクションの中で動きます。PostgreSQL では、文が1つ失敗するとトランザクション全体が使えなくなるので、フックがエラーを無視しても、保存は失敗します。エラーの後も続けたいときは、savepoint の中で実行してください。
+フックと observer は、保存のトランザクションの中で動きます。その中で文や保存が失敗すると、フックがエラーを無視しても、保存全体が失敗します。エラーの後も続けたいときは、savepoint の中で実行してください。
 
 ```rust
 let savepoint = ctx.begin().await?;

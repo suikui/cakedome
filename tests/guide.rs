@@ -215,6 +215,29 @@ fn build_registry() -> Arc<Registry> {
     Arc::new(registry)
 }
 
+async fn insert_all(
+    ctx: &Context,
+    names: impl IntoIterator<Item = String>,
+) -> Result<Vec<FieldErrors>, RepoError> {
+    let tx = ctx.begin().await?;
+    let mut skipped = Vec::new();
+    for name in names {
+        let customer = customers::ActiveModel {
+            name: Set(name),
+            ..Default::default()
+        };
+        let savepoint = tx.begin().await?;
+        let added = savepoint.repo::<CustomersDome>().insert(customer).await;
+        match savepoint.finish(added).await {
+            Ok(_) => {}
+            Err(RepoError::Validation(errors)) => skipped.push(errors),
+            Err(error) => return Err(error),
+        }
+    }
+    tx.commit().await?;
+    Ok(skipped)
+}
+
 #[tokio::test]
 async fn guide_examples_run() {
     let db = support::db().await;
@@ -276,6 +299,9 @@ async fn guide_examples_run() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+
+    let names = ["Bolt", "Nut"].map(String::from);
+    assert!(insert_all(&ctx, names).await.unwrap().is_empty());
 
     let one = orders.get(order.id).await.unwrap();
     let recent = orders

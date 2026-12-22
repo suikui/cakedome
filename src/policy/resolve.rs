@@ -1,14 +1,14 @@
 //! Reuses the results of the permission methods of `Dome` within one `Context`.
 //!
 //! Every call of `Dome::can`, `row_access` and `column_access` in cakedome goes through these
-//! functions. The key is the Dome type, the method and its argument. The cache lives in `Context`
-//! and is shared with transactions begun from it. No lock is held across a call, and `Err` is not
-//! cached.
+//! functions. The key is the Dome type, the method and its argument. The cache lives in `Context`.
+//! A transaction reads through to the cache of the Context it was begun from, and hands over its own
+//! answers when it commits. No lock is held across a call, and `Err` is not cached.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sea_orm::Condition;
 
@@ -30,26 +30,51 @@ struct CacheKey {
     what: What,
 }
 
+type Answers = HashMap<CacheKey, Arc<dyn Any + Send + Sync>>;
+
 #[derive(Default)]
 pub(crate) struct PolicyCache {
-    map: Mutex<HashMap<CacheKey, Arc<dyn Any + Send + Sync>>>,
+    answers: Mutex<Answers>,
+    outer: Option<Arc<PolicyCache>>,
 }
 
 impl PolicyCache {
-    fn get<T: Clone + 'static>(&self, key: &CacheKey) -> Option<T> {
+    /// The cache of a transaction or savepoint. Its answers may come from rows that are rolled back,
+    /// so `outer` gets them only from `commit`.
+    pub(crate) fn inside(outer: &Arc<Self>) -> Self {
+        Self {
+            answers: Mutex::default(),
+            outer: Some(Arc::clone(outer)),
+        }
+    }
+
+    /// Hands the answers over to `outer`. An answer it already has stays.
+    pub(crate) fn commit(&self) {
+        let Some(outer) = &self.outer else {
+            return;
+        };
+        let answers = std::mem::take(&mut *self.answers());
+        let mut known = outer.answers();
+        for (key, value) in answers {
+            known.entry(key).or_insert(value);
+        }
+    }
+
+    fn answers(&self) -> MutexGuard<'_, Answers> {
         // A poisoned lock still holds usable data.
-        let map = self
-            .map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(key).and_then(|v| v.downcast_ref::<T>()).cloned()
+        self.answers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get<T: Clone + 'static>(&self, key: &CacheKey) -> Option<T> {
+        let own = self.answers().get(key).cloned();
+        match own {
+            Some(value) => value.downcast_ref::<T>().cloned(),
+            None => self.outer.as_ref()?.get(key),
+        }
     }
 
     fn put<T: Send + Sync + 'static>(&self, key: CacheKey, value: T) {
-        self.map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, Arc::new(value));
+        self.answers().insert(key, Arc::new(value));
     }
 }
 

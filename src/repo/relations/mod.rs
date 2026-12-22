@@ -2,8 +2,8 @@
 //! `belongs_to` and `belongs_to_many`. Saving a row never writes its associations; the caller
 //! picks each operation.
 //!
-//! A hasMany, hasOne or many-to-many operation runs in its own transaction (a savepoint inside
-//! one). It needs only the parent's View: `can(View)`, and the parent row within
+//! A hasMany, hasOne or many-to-many operation runs in its own transaction, or joins the one it is
+//! called in. It needs only the parent's View: `can(View)`, and the parent row within
 //! `row_access(View)`, soft delete and `before_find`, locked as an UPDATE of it locks it so that it
 //! is not deleted meanwhile. The parent's Edit permission, save hooks and observers are not
 //! involved, and the parent is not written. The children and join rows are written through their
@@ -50,8 +50,8 @@ where
     D: Dome<Entity = E>,
     E: RepoEntity,
 {
-    // Opens the transaction of one association operation and locks the parent `id` in it. A
-    // failed check rolls the transaction back.
+    // Opens or joins the transaction of one association operation and locks the parent `id` in it.
+    // A failed check rolls it back.
     async fn lock_parent(&self, id: Key<D>) -> Result<(Transaction, E::Model), RepoError> {
         registered::<D>(self.context())?;
         let tx = self.context().begin_write().await?;
@@ -68,10 +68,10 @@ where
         let condition = self.row_condition(&guard, Action::View, true).await?;
         let mut select = E::find_by_id(id).filter(condition);
         let conn = ctx.repo_conn().await?;
-        if let Some(lock) = update_lock(conn.db().get_database_backend()) {
+        if let Some(lock) = update_lock(conn.get_database_backend()) {
             select = select.lock(lock);
         }
-        select.one(conn.db()).await?.ok_or(RepoError::NotFound)
+        select.one(&conn).await?.ok_or(RepoError::NotFound)
     }
 }
 

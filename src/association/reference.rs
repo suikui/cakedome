@@ -140,7 +140,7 @@ pub(super) async fn restrict<D: Dome>(
     }
     if query
         .lock_exclusive()
-        .one(ctx.repo_conn().await?.db())
+        .one(&ctx.repo_conn().await?)
         .await?
         .is_some()
     {

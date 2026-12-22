@@ -10,12 +10,12 @@ use cakedome::policy::{Action, ColumnAccess, entity_permission};
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, Condition};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait};
 use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{Log, context, db, identity, insert_customer, raw_customer};
+use crate::support::{Log, context, db, identity, insert_customer, past, raw_customer};
 
 /// Nothing but the Entity: every operation needs `entity.customers.<action>`.
 struct Plain;
@@ -94,6 +94,43 @@ impl Dome for Columned {
         Ok(ColumnAccess::all()
             .hide(customers::Column::Email)
             .read_only(customers::Column::Name))
+    }
+}
+
+/// Allows an add once a customer exists, so the answer comes from the DB. Logs each call of `can`.
+#[derive(Default)]
+struct Granted {
+    log: Log,
+}
+
+#[async_trait]
+impl Dome for Granted {
+    type Entity = customers::Entity;
+
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        self.log.push(action.as_str());
+        Ok(action != Action::Add || customers::Entity::find().count(&ctx.conn()).await? > 0)
+    }
+}
+
+/// Writes the row that makes `Granted` allow an add.
+async fn grant(ctx: &Context) {
+    customers::ActiveModel {
+        name: Set("granted".to_string()),
+        is_active: Set(true),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+    .insert(&ctx.conn())
+    .await
+    .unwrap();
+}
+
+fn new_customer(name: &str) -> customers::ActiveModel {
+    customers::ActiveModel {
+        name: Set(name.to_string()),
+        ..Default::default()
     }
 }
 
@@ -309,4 +346,86 @@ async fn can_and_column_access_need_a_registered_dome() {
         matches!(columns, Err(RepoError::NotRegistered(_))),
         "{columns:?}"
     );
+}
+
+#[tokio::test]
+async fn an_answer_found_in_a_transaction_goes_away_with_a_rollback() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Granted::default()).conventions();
+    let ctx = context(&db, identity(&[]), r);
+
+    for dropped in [false, true] {
+        let tx = ctx.begin().await.unwrap();
+        grant(&tx).await;
+        assert!(tx.repo::<Granted>().can(Action::Add).await.unwrap());
+        if dropped {
+            drop(tx);
+        } else {
+            tx.rollback().await.unwrap();
+        }
+
+        let saved = ctx.repo::<Granted>().save(new_customer("b")).await;
+        assert!(matches!(saved, Err(RepoError::Forbidden)), "{saved:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_found_in_a_savepoint_goes_away_with_its_rollback() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Granted::default()).conventions();
+    let ctx = context(&db, identity(&[]), r);
+
+    let tx = ctx.begin().await.unwrap();
+    let savepoint = tx.begin().await.unwrap();
+    grant(&savepoint).await;
+    assert!(savepoint.repo::<Granted>().can(Action::Add).await.unwrap());
+    savepoint.rollback().await.unwrap();
+    assert!(!tx.repo::<Granted>().can(Action::Add).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_answer_found_in_a_committed_savepoint_goes_away_with_the_transaction() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Granted::default()).conventions();
+    let ctx = context(&db, identity(&[]), r);
+
+    let tx = ctx.begin().await.unwrap();
+    let savepoint = tx.begin().await.unwrap();
+    grant(&savepoint).await;
+    assert!(savepoint.repo::<Granted>().can(Action::Add).await.unwrap());
+    savepoint.commit().await.unwrap();
+    assert!(tx.repo::<Granted>().can(Action::Add).await.unwrap());
+    tx.rollback().await.unwrap();
+
+    assert!(!ctx.repo::<Granted>().can(Action::Add).await.unwrap());
+}
+
+#[tokio::test]
+async fn answers_are_reused_across_commits() {
+    let db = db().await;
+    let log = Log::default();
+    let mut r = registry();
+    r.add(Granted { log: log.clone() }).conventions();
+    let ctx = context(&db, identity(&[]), r);
+    grant(&ctx).await;
+
+    // Each save outside a transaction runs in one of its own.
+    ctx.repo::<Granted>().save(new_customer("b")).await.unwrap();
+    ctx.repo::<Granted>().save(new_customer("c")).await.unwrap();
+    let tx = ctx.begin().await.unwrap();
+    let savepoint = tx.begin().await.unwrap();
+    savepoint
+        .repo::<Granted>()
+        .save(new_customer("d"))
+        .await
+        .unwrap();
+    assert!(savepoint.repo::<Granted>().can(Action::Edit).await.unwrap());
+    savepoint.commit().await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(ctx.repo::<Granted>().can(Action::Edit).await.unwrap());
+
+    assert_eq!(log.take(), ["add", "edit"]);
 }

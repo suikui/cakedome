@@ -95,7 +95,7 @@ async fn counts_by_id<K: RowKey>(
     ctx: &Context,
     statement: &SelectStatement,
 ) -> Result<HashMap<K, u64>, RepoError> {
-    let rows = ctx.repo_conn().await?.db().query_all(statement).await?;
+    let rows = ctx.repo_conn().await?.query_all(statement).await?;
     rows.iter()
         .map(|row| {
             let id: DbValue = match K::KIND {

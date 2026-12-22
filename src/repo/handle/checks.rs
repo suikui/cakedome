@@ -239,10 +239,7 @@ where
         if let Some(flag) = alive {
             select = select.filter(flag.eq(true));
         }
-        Ok(select
-            .one(self.ctx.repo_conn().await?.db())
-            .await?
-            .is_some())
+        Ok(select.one(&self.ctx.repo_conn().await?).await?.is_some())
     }
 
     pub(super) async fn run_rules(

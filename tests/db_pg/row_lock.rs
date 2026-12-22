@@ -654,7 +654,12 @@ async fn another_connection_cannot_change_a_row_between_its_check_and_its_update
 #[tokio::test]
 async fn an_update_and_a_touch_in_an_older_transaction_check_the_latest_row() {
     let db = db().await;
-    for sql in [LOCK_ROWS, DELETE_SOFTLY] {
+    for (sql, touching) in [
+        (LOCK_ROWS, false),
+        (LOCK_ROWS, true),
+        (DELETE_SOFTLY, false),
+        (DELETE_SOFTLY, true),
+    ] {
         let row = insert_customer(&db, "row", true).await;
         let ctx = guarded_context(&db, None);
         let tx = ctx.begin().await.unwrap();
@@ -662,17 +667,16 @@ async fn an_update_and_a_touch_in_an_older_transaction_check_the_latest_row() {
         repo.get(row.id).await.unwrap();
         db.execute_unprepared(sql).await.unwrap();
 
-        let updated = repo.update(row.id, numbered()).await;
-        let touched = repo.touch(row.id).await;
-        tx.commit().await.unwrap();
+        let written = if touching {
+            repo.touch(row.id).await
+        } else {
+            repo.update(row.id, numbered()).await
+        };
+        tx.rollback().await.unwrap();
 
         assert!(
-            matches!(updated, Err(RepoError::NotFound)),
-            "{sql}: {updated:?}"
-        );
-        assert!(
-            matches!(touched, Err(RepoError::NotFound)),
-            "{sql}: {touched:?}"
+            matches!(written, Err(RepoError::NotFound)),
+            "{sql}, touching: {touching}: {written:?}"
         );
         let stored = raw_customer(&db, row.id).await.unwrap();
         assert_eq!((stored.account_no, stored.modified), (None, row.modified));
@@ -739,26 +743,59 @@ struct AfterWaiting {
     commits: bool,
 }
 
-async fn wait_for(tx: Transaction, id: i64, touching: bool) -> AfterWaiting {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Waiting {
+    Touch,
+    LockedRead,
+    DirectStatement,
+    TouchInSavepoint,
+    TouchBesideSave,
+}
+
+async fn wait_for(tx: Transaction, id: i64, how: Waiting) -> AfterWaiting {
     let repo = tx.repo::<Customers>();
-    let waited = if touching {
-        repo.touch(id).await.map(drop)
-    } else {
-        let find = repo.find().filter(customers::Column::Id.eq(id));
-        find.lock_exclusive().all().await.map(drop)
+    let failed = match how {
+        Waiting::Touch => repo.touch(id).await.is_err(),
+        Waiting::LockedRead => {
+            let find = repo.find().filter(customers::Column::Id.eq(id));
+            find.lock_exclusive().all().await.is_err()
+        }
+        Waiting::DirectStatement => {
+            let update = format!("UPDATE customers SET email = 'direct' WHERE id = {id}");
+            tx.conn().execute_unprepared(&update).await.is_err()
+        }
+        Waiting::TouchInSavepoint => {
+            let savepoint = tx.begin().await.unwrap();
+            let touched = savepoint.repo::<Customers>().touch(id).await;
+            savepoint.finish(touched).await.is_err()
+        }
+        Waiting::TouchBesideSave => {
+            let beside = customers::ActiveModel {
+                name: Set(format!("beside {id}")),
+                ..Default::default()
+            };
+            let (touched, _) = tokio::join!(repo.touch(id), repo.save(beside));
+            touched.is_err()
+        }
     };
     AfterWaiting {
-        failed: waited.is_err(),
+        failed,
         reads: repo.find().all().await.is_ok(),
         commits: tx.commit().await.is_ok(),
     }
 }
 
-/// MySQL ends the whole transaction of the victim, and the application ignores the error here.
-/// PostgreSQL undoes only the savepoint of a `touch`, so what came before it can be committed.
+/// The application ignores the error of the victim here. MySQL ends the whole transaction of the
+/// victim, so there not even a savepoint keeps what came before it.
 #[tokio::test]
 async fn a_commit_after_an_ignored_deadlock_succeeds_only_if_the_earlier_rows_are_kept() {
-    for touching in [false, true] {
+    for how in [
+        Waiting::Touch,
+        Waiting::LockedRead,
+        Waiting::DirectStatement,
+        Waiting::TouchInSavepoint,
+        Waiting::TouchBesideSave,
+    ] {
         let db = db().await;
         let x = insert_customer(&db, "x", true).await;
         let y = insert_customer(&db, "y", true).await;
@@ -774,20 +811,22 @@ async fn a_commit_after_an_ignored_deadlock_succeeds_only_if_the_earlier_rows_ar
             repo.touch(held).await.unwrap();
         }
 
-        let (a, b) = tokio::join!(wait_for(a, y.id, touching), wait_for(b, x.id, touching));
+        let (a, b) = tokio::join!(wait_for(a, y.id, how), wait_for(b, x.id, how));
 
-        assert!(a.failed != b.failed, "one of the two is the victim");
+        assert!(
+            a.failed != b.failed,
+            "{how:?}: one of the two is the victim"
+        );
         let on_mysql = db.get_database_backend() == sea_orm::DbBackend::MySql;
         let stored = customers::Entity::find().all(&*db).await.unwrap();
-        for (result, name) in [(a, "a"), (b, "b")] {
+        for (result, name, waited) in [(a, "a", y.id), (b, "b", x.id)] {
             let kept = stored.iter().any(|c| c.name == name);
-            assert_eq!(result.commits, kept, "{name}, touching: {touching}");
-            assert_eq!(result.reads, kept, "{name}, touching: {touching}");
-            if result.failed {
-                assert_eq!(kept, touching && !on_mysql);
-            } else {
-                assert!(kept);
-            }
+            let beside = stored.iter().any(|c| c.name == format!("beside {waited}"));
+            assert_eq!(beside, kept && how == Waiting::TouchBesideSave, "{name}");
+            let undone_alone = how == Waiting::TouchInSavepoint && !on_mysql;
+            assert_eq!(kept, !result.failed || undone_alone, "{name}, {how:?}");
+            assert_eq!(result.commits, kept, "{name}, {how:?}");
+            assert_eq!(result.reads, kept, "{name}, {how:?}");
         }
     }
 }
@@ -898,8 +937,14 @@ async fn the_first_rows_of_one_parent_do_not_hold_back_those_of_another() {
     let insert_or_update = async |ctx: &Context, customer: i64| {
         let repo = ctx.repo::<Accounts>();
         let one = repo.has_one(Accounts::BILLING, customer);
-        let updated = one.update(billing("changed")).await;
+        let savepoint = ctx.begin().await.unwrap();
+        let updated = savepoint
+            .repo::<Accounts>()
+            .has_one(Accounts::BILLING, customer)
+            .update(billing("changed"))
+            .await;
         assert!(matches!(updated, Err(RepoError::NotFound)), "{updated:?}");
+        savepoint.rollback().await.unwrap();
         one.insert(billing("new")).await.unwrap();
     };
     let (x, y) = (insert_order(&db, "x").await, insert_order(&db, "y").await);

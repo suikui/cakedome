@@ -3,61 +3,16 @@
 
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use sea_orm::{
     ConnectionTrait, DatabaseConnectionType, DatabaseTransaction, DbBackend, DbErr, IsolationLevel,
     SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
-
 use tokio::sync::OwnedMutexGuard;
 
-use super::{Conn, Context, lost_error};
-
-/// Sets `lost` when dropped before `done`, as a cancelled future is only seen by its drop.
-struct LostUnlessDone<'a> {
-    lost: &'a AtomicBool,
-    done: bool,
-}
-
-impl Drop for LostUnlessDone<'_> {
-    fn drop(&mut self) {
-        if !self.done {
-            self.lost.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-/// Returns the error of an aborted PostgreSQL transaction; other databases have no such state.
-async fn check_not_aborted(tx: &DatabaseTransaction) -> Result<(), DbErr> {
-    if tx.get_database_backend() == DbBackend::Postgres {
-        tx.execute_unprepared("SELECT 1").await?;
-    }
-    Ok(())
-}
-
-// COMMIT alone does not tell: PostgreSQL answers it with a silent ROLLBACK after a failed statement
-// and with a warning outside a transaction, and MySQL with success. SQLite's own COMMIT fails.
-async fn check_still_open(tx: &DatabaseTransaction) -> Result<(), DbErr> {
-    match tx.get_database_backend() {
-        DbBackend::Postgres => tx
-            .execute_unprepared("SAVEPOINT cakedome_probe")
-            .await
-            .map(drop),
-        DbBackend::MySql if mysql_transaction_ended(tx).await? => Err(lost_error()),
-        _ => Ok(()),
-    }
-}
-
-/// Whether MySQL no longer holds the transaction of `tx`, as for the victim of a deadlock. Outside
-/// a transaction MySQL accepts a savepoint but does not keep it, so releasing it fails.
-async fn mysql_transaction_ended(tx: &DatabaseTransaction) -> Result<bool, DbErr> {
-    tx.execute_unprepared("SAVEPOINT cakedome_probe").await?;
-    Ok(tx
-        .execute_unprepared("RELEASE SAVEPOINT cakedome_probe")
-        .await
-        .is_err())
-}
+use super::{Conn, Context, FailOnDrop, Level};
+use crate::policy::resolve::PolicyCache;
 
 /// Whether SQLite no longer holds the transaction of `tx`. sqlx (from 0.9.1) reports a savepoint
 /// rollback as done once the transaction has ended. SQL cannot ask SQLite directly, but `BEGIN`
@@ -80,38 +35,55 @@ impl Context {
     /// Identity, authz mark and registry are inherited. Dropping the `Transaction` without
     /// `commit` rolls back, including an early return through `?`.
     ///
-    /// Repo queries on the same transaction wait for a save or delete to finish its savepoint.
-    /// Hooks can read and write through the Context they receive. Await direct queries through
-    /// [`Self::conn`] and manual savepoints separately. Use the innermost transaction until it
-    /// commits or rolls back.
-    ///
-    /// Once a save, delete, `touch` or failed `lock_exclusive` read finds that the database ended
-    /// the transaction (such as a MySQL deadlock), or a write is cancelled while it opens its
-    /// savepoint, the transaction is lost: later Repo operations and `commit` return an `Err`.
-    /// `commit` also checks this itself. Roll back and start over.
-    ///
     /// ```text
     /// let tx = ctx.begin().await?;
     /// tx.repo::<OrdersDome>().save(order).await?;
     /// tx.repo::<OrderItemsDome>().save(item).await?;
     /// tx.commit().await?;
     /// ```
+    ///
+    /// Operations that write (a save, delete, `touch` or association operation) join the
+    /// transaction they are called in. Once one of them returns an `Err`, such as a validation
+    /// error or a `Conflict`, or any statement in the transaction fails, or either is cancelled,
+    /// the transaction can only be rolled back: every later read, write, `begin` and `commit` in
+    /// it is an `Err`. A read that returns `NotFound` or `Forbidden` changes nothing.
+    ///
+    /// To go on after a failure, call the operation in a savepoint and end that with `rollback` or
+    /// `finish`. A failed savepoint that is only dropped, or that `commit` refuses, fails the
+    /// transaction around it too, as the database may not have been able to undo it alone.
+    ///
+    /// ```text
+    /// for row in rows {
+    ///     let savepoint = tx.begin().await?;
+    ///     let added = savepoint.repo::<ProductsDome>().insert(row).await;
+    ///     match savepoint.finish(added).await {
+    ///         Ok(_) => {}
+    ///         Err(RepoError::Validation(errors)) => skipped.push(errors),
+    ///         Err(error) => return Err(error),
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Operations on one transaction may be called concurrently, but they run one after another: a
+    /// write holds back every other operation and statement until it ends, hooks included. If one
+    /// fails, those still waiting return an `Err`, and all of them are undone. While a savepoint is
+    /// open, use only the innermost one until it ends.
     pub async fn begin(&self) -> Result<Transaction, DbErr> {
-        let Conn::Tx { tx, lost, .. } = &self.conn else {
-            let tx = self.conn().begin().await?;
-            return Ok(self.transaction(tx, Arc::default()));
+        let (tx, level, operations) = match &self.conn {
+            Conn::Pool(pool) => return Ok(self.transaction(pool.begin().await?, None)),
+            Conn::Tx {
+                tx,
+                level,
+                operations,
+            } => (tx, level, operations),
         };
-        self.check_not_lost()?;
-        // SeaORM rolls back one level too many if the savepoint fails, so stop before it.
-        check_not_aborted(tx).await?;
-        let mut opening = LostUnlessDone { lost, done: false };
-        // sqlx would begin a new transaction in place of the savepoint and commit it on its own.
-        if sqlite_transaction_ended(tx).await {
-            return Err(lost_error());
-        }
+        let _operation = operations.lock().await;
+        level.check()?;
+        // SeaORM rolls back one level too many if the savepoint fails or is cancelled.
+        let on_drop = FailOnDrop::new(level, Level::fail_all);
         let savepoint = tx.begin().await?;
-        opening.done = true;
-        Ok(self.transaction(savepoint, Arc::clone(lost)))
+        on_drop.disarm();
+        Ok(self.transaction(savepoint, Some(Arc::clone(level))))
     }
 
     /// Begins a transaction that takes SQLite's write lock at once (`BEGIN IMMEDIATE`); otherwise
@@ -139,27 +111,35 @@ impl Context {
             ..Default::default()
         };
         let tx = pool.begin_with_options(options).await?;
-        Ok(self.transaction(tx, Arc::default()))
+        Ok(self.transaction(tx, None))
     }
 
-    // Hold the parent's lock until the savepoint ends.
-    // Each child has its own lock so hooks can read or save through their Context.
+    // Inside a transaction the write joins it, without a savepoint, and holds back the other
+    // operations until it ends. One of them could otherwise be undone by a savepoint of its hooks.
     pub(crate) async fn begin_write(&self) -> Result<Transaction, DbErr> {
-        let guard = self.lock_operations().await;
-        let mut tx = self.begin_immediate().await?;
-        tx.write_guard = guard;
-        Ok(tx)
-    }
-
-    /// Call after a locking read failed, still holding its `RepoConnection`. Unlike a write, the
-    /// read has no savepoint whose rollback would tell that MySQL ended the transaction.
-    pub(crate) async fn note_failed_lock(&self) {
-        if let Conn::Tx { tx, lost, .. } = &self.conn
-            && tx.get_database_backend() == DbBackend::MySql
-            && !matches!(mysql_transaction_ended(tx).await, Ok(false))
-        {
-            lost.store(true, Ordering::SeqCst);
-        }
+        let Conn::Tx {
+            tx,
+            level,
+            operations,
+        } = &self.conn
+        else {
+            return self.begin_immediate().await;
+        };
+        let operation = Arc::clone(operations).lock_owned().await;
+        level.check()?;
+        Ok(Transaction {
+            ctx: self.on(
+                Conn::Tx {
+                    tx: Arc::clone(tx),
+                    level: Arc::clone(level),
+                    operations: Arc::default(),
+                },
+                Arc::clone(&self.policy_cache),
+            ),
+            joined: true,
+            on_drop: FailOnDrop::new(level, Level::fail),
+            _operation: Some(operation),
+        })
     }
 
     /// Begins a transaction with the isolation level `isolation`; otherwise the same as `begin`.
@@ -189,27 +169,40 @@ impl Context {
                 "begin_with: SQLite does not support setting the isolation level".to_string(),
             ));
         }
-        let tx = self.conn().begin_with_config(Some(isolation), None).await?;
-        Ok(self.transaction(tx, Arc::default()))
+        let tx = pool.begin_with_config(Some(isolation), None).await?;
+        Ok(self.transaction(tx, None))
     }
 
-    fn transaction(&self, tx: DatabaseTransaction, lost: Arc<AtomicBool>) -> Transaction {
+    fn transaction(&self, tx: DatabaseTransaction, outer: Option<Arc<Level>>) -> Transaction {
+        let level = Arc::new(Level {
+            failed: AtomicBool::new(false),
+            outer,
+        });
+        let on_drop = FailOnDrop::new(&level, Level::fail_outer_if_failed);
         Transaction {
-            ctx: Context {
-                identity: Arc::clone(&self.identity),
-                conn: Conn::Tx {
-                    tx,
+            ctx: self.on(
+                Conn::Tx {
+                    tx: Arc::new(tx),
+                    level,
                     operations: Arc::default(),
-                    lost,
                 },
-                verified_keys: self.verified_keys.clone(),
-                authz: self.authz.clone(),
-                registry: self.registry.clone(),
-                policy_cache: Arc::clone(&self.policy_cache),
-                extensions: Arc::clone(&self.extensions),
-            },
-            nested: matches!(self.conn, Conn::Tx { .. }),
-            write_guard: None,
+                Arc::new(PolicyCache::inside(&self.policy_cache)),
+            ),
+            joined: false,
+            on_drop,
+            _operation: None,
+        }
+    }
+
+    fn on(&self, conn: Conn, policy_cache: Arc<PolicyCache>) -> Context {
+        Context {
+            identity: Arc::clone(&self.identity),
+            conn,
+            verified_keys: self.verified_keys.clone(),
+            authz: self.authz.clone(),
+            registry: self.registry.clone(),
+            policy_cache,
+            extensions: Arc::clone(&self.extensions),
         }
     }
 }
@@ -217,56 +210,66 @@ impl Context {
 /// A Context for an open transaction, usable as a `Context` through `Deref` (`tx.repo::<D>()`).
 ///
 /// `commit` commits and `rollback` cancels; dropping it rolls back. Inside a transaction they
-/// release or roll back the savepoint.
+/// release or roll back the savepoint. End a savepoint in which something failed with `rollback` or
+/// `finish`: otherwise the transaction around it cannot go on (see [`Context::begin`]).
 pub struct Transaction {
     ctx: Context,
-    /// A savepoint inside another transaction.
-    nested: bool,
-    // Drop after the DB transaction, also when a pending save is cancelled.
-    write_guard: Option<OwnedMutexGuard<()>>,
+    /// A write that joined the transaction of its caller, which is the one to end it.
+    joined: bool,
+    on_drop: FailOnDrop,
+    /// The `operations` of the joined transaction. Dropped after `on_drop`, so that those waiting
+    /// see the failure.
+    _operation: Option<OwnedMutexGuard<()>>,
 }
 
 impl Transaction {
     /// Commits.
     ///
-    /// Returns an `Err` and commits nothing if the database has ended the transaction (such as on a
-    /// MySQL deadlock) or, on PostgreSQL, if the error of a failed statement was ignored. An `Err`
-    /// here rolls back.
+    /// Returns an `Err` and commits nothing if something in the transaction failed or was
+    /// cancelled (see [`Context::begin`]), even if its error was ignored. An `Err` here rolls back.
     pub async fn commit(self) -> Result<(), DbErr> {
-        self.check_not_lost()?;
-        let Transaction {
-            ctx,
-            nested,
-            write_guard: _guard,
-        } = self;
-        let Conn::Tx { tx, lost, .. } = ctx.conn else {
-            unreachable!("a Transaction always holds a transaction connection")
-        };
-        if !nested {
-            check_still_open(&tx).await?;
+        self.check_not_failed()?;
+        if self.joined {
+            self.on_drop.disarm();
+            return Ok(());
         }
-        let backend = tx.get_database_backend();
-        let result = tx.commit().await;
-        // Not on PostgreSQL, where releasing a savepoint also fails after a failed statement in it,
-        // and the outer transaction can go on once the savepoint is rolled back.
-        if result.is_err() && nested && backend != DbBackend::Postgres {
-            lost.store(true, Ordering::SeqCst);
-        }
-        result
+        let policy_cache = Arc::clone(&self.ctx.policy_cache);
+        let (tx, on_drop) = self.end()?;
+        tx.commit().await?;
+        on_drop.disarm();
+        policy_cache.commit();
+        Ok(())
     }
 
-    /// Rolls back.
+    /// Rolls back. The transaction around a savepoint can then go on, unless this is an `Err` or the
+    /// database had ended the whole transaction, such as on a MySQL deadlock.
     pub async fn rollback(self) -> Result<(), DbErr> {
-        let Conn::Tx { tx, lost, .. } = self.ctx.conn else {
+        if self.joined {
+            return Ok(());
+        }
+        let failed_savepoint = match &self.ctx.conn {
+            Conn::Tx { level, .. } => level.failed() && level.outer.is_some(),
+            Conn::Pool(_) => false,
+        };
+        let (tx, on_drop) = self.end()?;
+        let ended = failed_savepoint && sqlite_transaction_ended(&tx).await;
+        tx.rollback().await?;
+        if !ended {
+            on_drop.disarm();
+        }
+        Ok(())
+    }
+
+    // Counts as failed from here on, so that the transaction around a savepoint fails unless the
+    // database confirms the end.
+    fn end(self) -> Result<(DatabaseTransaction, FailOnDrop), DbErr> {
+        let Conn::Tx { tx, level, .. } = self.ctx.conn else {
             unreachable!("a Transaction always holds a transaction connection")
         };
-        let ended = self.nested && sqlite_transaction_ended(&tx).await;
-        let result = tx.rollback().await;
-        // The savepoint is gone because the database ended the whole transaction.
-        if (result.is_err() || ended) && self.nested {
-            lost.store(true, Ordering::SeqCst);
-        }
-        result
+        level.fail();
+        let tx = Arc::try_unwrap(tx)
+            .map_err(|_| DbErr::Custom("the transaction is still in use".to_string()))?;
+        Ok((tx, self.on_drop))
     }
 
     /// Commits if `result` is `Ok`; otherwise rolls back and returns the error.

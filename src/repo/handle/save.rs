@@ -40,7 +40,7 @@ where
         self.finish_save(saved).await
     }
 
-    // `save` for callers that already hold a transaction, so no savepoint is added.
+    // `save` for callers that already hold a transaction.
     pub(crate) async fn save_without_transaction(
         &self,
         am: E::ActiveModel,
@@ -64,7 +64,7 @@ where
         self.save_patch_row(am, None, false).await
     }
 
-    // `touch` for callers that already hold a transaction, so no savepoint is added.
+    // `touch` for callers that already hold a transaction.
     pub(super) async fn touch_without_transaction(
         &self,
         id: Key<D>,
@@ -82,7 +82,7 @@ where
         };
         let mut am = before.into_active_model();
         am.try_set(modified, Value::from(clock::now()))?;
-        Ok(am.update(self.ctx.repo_conn().await?.db()).await?)
+        Ok(am.update(&self.ctx.repo_conn().await?).await?)
     }
 
     // Always locked, so that the row written is the one `row_access` and soft delete were checked
@@ -99,10 +99,10 @@ where
         let conn = self.ctx.repo_conn().await?;
         if exclusive {
             select = select.lock_exclusive();
-        } else if let Some(lock) = update_lock(conn.db().get_database_backend()) {
+        } else if let Some(lock) = update_lock(conn.get_database_backend()) {
             select = select.lock(lock);
         }
-        select.one(conn.db()).await?.ok_or(RepoError::NotFound)
+        select.one(&conn).await?.ok_or(RepoError::NotFound)
     }
 
     // A locking read, so that MySQL sees the latest committed row rather than the transaction's
@@ -111,7 +111,7 @@ where
         let held = E::find_by_id(id)
             .filter(condition)
             .lock_exclusive()
-            .one(self.ctx.repo_conn().await?.db())
+            .one(&self.ctx.repo_conn().await?)
             .await?;
         match held {
             Some(_) => Ok(()),
@@ -220,7 +220,7 @@ where
         {
             self.check_new_primary_key(&am).await?;
         }
-        let model = am.insert(self.ctx.repo_conn().await?.db()).await?;
+        let model = am.insert(&self.ctx.repo_conn().await?).await?;
         Ok(Saved {
             model,
             written: true,
@@ -296,7 +296,7 @@ where
         {
             am.try_set(column, Value::from(clock::now()))?;
         }
-        let model = am.update(self.ctx.repo_conn().await?.db()).await?;
+        let model = am.update(&self.ctx.repo_conn().await?).await?;
         Ok(Saved {
             model,
             written: true,

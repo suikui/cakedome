@@ -182,7 +182,8 @@ writing, saving request data, hooks and messages.
 ## Database notes
 
 - On MySQL use `DATETIME(6)` for timestamp columns; `TIMESTAMP` and `DATETIME` round to seconds,
-  so a `save_if` on `modified` cannot tell two saves in the same second apart.
+  so a `save_if` on `modified` cannot tell two saves in the same second apart. Use the isolation
+  level READ COMMITTED (see the [guide](docs/guide.md#1-setup)).
 - SQLite has no row locks, only one write lock. A single save or delete waits for it. Begin a
   transaction that reads before it writes with `begin_immediate`; with `begin` it can fail with
   `database is locked` when another connection writes at the same time.

@@ -1,4 +1,4 @@
-//! What a transaction commits when a statement in it fails, it is lost, or a save is cancelled.
+//! A transaction in which something failed or was cancelled can only be rolled back.
 
 use crate::common::Conventions;
 use std::pin::pin;
@@ -17,14 +17,14 @@ use tokio::time::timeout;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{context, db, identity, insert_customer, raw_customer};
+use crate::support::{context, db, identity, insert_customer};
 
 /// Extension: reads of `Customers` save a row first.
 struct SavesOnFind;
 
-/// - `after_save` ignores a failed statement for the name `careless`, and ends the transaction
-///   behind the Context for the name `lost`, as MySQL does on a deadlock. `unnoticed` does the same
-///   without returning an error.
+/// - `after_save` ignores a failed statement for the name `careless`, and for the name `lost` ends
+///   the transaction and fails, as a deadlock does on MySQL.
+/// - `after_save` of `audited` rolls back a savepoint of its own while another save is waiting.
 /// - `before_save` of `heedless` and `before_delete` of `doomed` save `lost` and ignore its error.
 struct Customers;
 
@@ -85,8 +85,12 @@ impl Dome for Customers {
                 ctx.conn().execute_unprepared("ROLLBACK").await?;
                 return Err(RepoError::Forbidden);
             }
-            "unnoticed" => {
-                ctx.conn().execute_unprepared("ROLLBACK").await?;
+            "audited" => {
+                let savepoint = ctx.begin().await?;
+                fail_a_statement(&savepoint).await;
+                ctx.extension::<Notify>().unwrap().notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                savepoint.rollback().await?;
             }
             "paused" => {
                 // A read through the hook's own Context must see the insert without waiting.
@@ -137,57 +141,105 @@ async fn names(db: &DatabaseConnection) -> Vec<String> {
         .collect()
 }
 
-/// PostgreSQL refuses everything after a failed statement; the others keep the transaction.
-fn aborts(db: &DatabaseConnection) -> bool {
-    db.get_database_backend() == DbBackend::Postgres
-}
-
 #[tokio::test]
-async fn a_save_is_an_error_when_a_hook_ignored_a_failure_that_undid_it() {
+async fn a_save_is_an_error_when_a_hook_ignored_a_failed_statement() {
     let db = db().await;
     let ctx = customers_context(&db);
 
     let saved = ctx.repo::<Customers>().save(customer("careless")).await;
 
-    assert_eq!(saved.is_err(), aborts(&db), "{saved:?}");
-    let stored: &[&str] = if aborts(&db) { &[] } else { &["careless"] };
-    assert_eq!(names(&db).await, stored);
+    assert!(saved.is_err(), "{saved:?}");
+    assert!(names(&db).await.is_empty());
 }
 
 #[tokio::test]
-async fn a_commit_is_an_error_when_a_failed_statement_undid_the_transaction() {
+async fn a_commit_after_a_failed_statement_is_an_error() {
     let db = db().await;
     let ctx = customers_context(&db);
     let tx = ctx.begin().await.unwrap();
     tx.repo::<Customers>().save(customer("a")).await.unwrap();
     fail_a_statement(&tx).await;
 
-    let committed = tx.commit().await;
+    assert!(tx.commit().await.is_err());
 
-    assert_eq!(committed.is_err(), aborts(&db), "{committed:?}");
-    let stored: &[&str] = if aborts(&db) { &[] } else { &["a"] };
-    assert_eq!(names(&db).await, stored);
+    assert!(names(&db).await.is_empty());
 }
 
 #[tokio::test]
-async fn work_after_a_failed_statement_is_rolled_back_with_the_transaction() {
+async fn a_transaction_with_a_failed_statement_refuses_further_work() {
     let db = db().await;
     let ctx = customers_context(&db);
     let tx = ctx.begin().await.unwrap();
     fail_a_statement(&tx).await;
+    let repo = tx.repo::<Customers>();
 
-    for name in ["a", "b"] {
-        let saved = tx.repo::<Customers>().save(customer(name)).await;
-        assert_eq!(saved.is_err(), aborts(&db), "{name}: {saved:?}");
-    }
-    let written = tx
-        .conn()
-        .execute_unprepared("UPDATE customers SET name = 'raw'")
-        .await;
-    assert_eq!(written.is_err(), aborts(&db), "{written:?}");
+    assert!(repo.save(customer("a")).await.is_err());
+    assert!(repo.find().all().await.is_err());
+    assert!(tx.begin().await.is_err());
+    let raw = "UPDATE customers SET name = 'raw'";
+    assert!(tx.conn().execute_unprepared(raw).await.is_err());
     tx.rollback().await.unwrap();
 
     assert!(names(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_savepoint_rolled_back_after_a_failure_leaves_the_outer_transaction() {
+    let db = db().await;
+    let ctx = customers_context(&db);
+    let tx = ctx.begin().await.unwrap();
+    tx.repo::<Customers>().save(customer("a")).await.unwrap();
+
+    let inner = tx.begin().await.unwrap();
+    let repo = inner.repo::<Customers>();
+    repo.save(customer("undone")).await.unwrap();
+    fail_a_statement(&inner).await;
+    assert!(repo.save(customer("refused")).await.is_err());
+    inner.rollback().await.unwrap();
+
+    tx.repo::<Customers>().save(customer("b")).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(names(&db).await, ["a", "b"]);
+}
+
+/// Dropping a savepoint does not tell whether the database could roll it back.
+#[tokio::test]
+async fn a_failed_savepoint_that_is_not_rolled_back_fails_the_outer_transaction() {
+    for committed in [false, true] {
+        let db = db().await;
+        let ctx = customers_context(&db);
+        let tx = ctx.begin().await.unwrap();
+        tx.repo::<Customers>().save(customer("a")).await.unwrap();
+        let inner = tx.begin().await.unwrap();
+        fail_a_statement(&inner).await;
+
+        if committed {
+            assert!(inner.commit().await.is_err());
+        } else {
+            drop(inner);
+        }
+
+        let later = tx.repo::<Customers>().save(customer("later")).await;
+        assert!(later.is_err(), "{later:?}");
+        assert!(tx.commit().await.is_err());
+        assert!(names(&db).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_savepoint_dropped_without_a_failure_leaves_the_outer_transaction() {
+    let db = db().await;
+    let ctx = customers_context(&db);
+    let tx = ctx.begin().await.unwrap();
+    tx.repo::<Customers>().save(customer("a")).await.unwrap();
+    let inner = tx.begin().await.unwrap();
+    let undone = inner.repo::<Customers>().save(customer("undone")).await;
+    undone.unwrap();
+    drop(inner);
+
+    tx.repo::<Customers>().save(customer("b")).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(names(&db).await, ["a", "b"]);
 }
 
 #[tokio::test]
@@ -207,65 +259,6 @@ async fn a_lost_transaction_refuses_further_work() {
     assert!(tx.begin().await.is_err());
     assert!(tx.commit().await.is_err());
     assert!(names(&db).await.is_empty());
-}
-
-/// The database can end a transaction outside a save, as MySQL does on a deadlock of a read.
-#[tokio::test]
-async fn a_save_after_the_database_ended_the_transaction_loses_it() {
-    let db = db().await;
-    let ctx = customers_context(&db);
-    let tx = ctx.begin().await.unwrap();
-    tx.conn().execute_unprepared("ROLLBACK").await.unwrap();
-    let repo = tx.repo::<Customers>();
-
-    assert!(repo.save(customer("first")).await.is_err());
-    assert!(repo.find().all().await.is_err());
-    assert!(tx.commit().await.is_err());
-    assert!(names(&db).await.is_empty());
-}
-
-#[tokio::test]
-async fn a_commit_after_the_database_ended_the_transaction_is_an_error() {
-    let db = db().await;
-    let ctx = customers_context(&db);
-    let tx = ctx.begin().await.unwrap();
-    tx.repo::<Customers>().save(customer("a")).await.unwrap();
-    tx.conn().execute_unprepared("ROLLBACK").await.unwrap();
-
-    assert!(tx.commit().await.is_err());
-
-    assert!(names(&db).await.is_empty());
-}
-
-#[tokio::test]
-async fn a_commit_after_a_hook_ended_the_transaction_unnoticed_is_an_error() {
-    let db = db().await;
-    let ctx = customers_context(&db);
-    let tx = ctx.begin().await.unwrap();
-    tx.repo::<Customers>().save(customer("a")).await.unwrap();
-
-    let saved = tx.repo::<Customers>().save(customer("unnoticed")).await;
-    assert!(saved.is_err(), "{saved:?}");
-    assert!(tx.commit().await.is_err());
-    assert!(names(&db).await.is_empty());
-
-    let alone = ctx.repo::<Customers>().save(customer("unnoticed")).await;
-    assert!(alone.is_err(), "{alone:?}");
-    assert!(names(&db).await.is_empty());
-}
-
-#[tokio::test]
-async fn a_touch_after_the_database_ended_the_transaction_writes_nothing() {
-    let db = db().await;
-    let row = insert_customer(&db, "row", true).await;
-    let ctx = customers_context(&db);
-    let tx = ctx.begin().await.unwrap();
-    tx.conn().execute_unprepared("ROLLBACK").await.unwrap();
-
-    assert!(tx.repo::<Customers>().touch(row.id).await.is_err());
-    assert!(tx.commit().await.is_err());
-
-    assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
 }
 
 #[tokio::test]
@@ -329,6 +322,25 @@ async fn a_touch_can_run_a_before_find_that_saves_on_the_same_transaction() {
     assert_eq!(names(&db).await, ["touched", "found"]);
 }
 
+/// Otherwise the rollback of the savepoint would undo the other save without an error.
+#[tokio::test]
+async fn a_save_waits_for_a_savepoint_in_the_hook_of_an_overlapping_save() {
+    let db = db().await;
+    let ctx = customers_context(&db).with_extension(Notify::new());
+    let tx = ctx.begin().await.unwrap();
+    let repo = tx.repo::<Customers>();
+
+    let (audited, other) = tokio::join!(repo.save(customer("audited")), async {
+        tx.extension::<Notify>().unwrap().notified().await;
+        repo.save(customer("other")).await
+    });
+
+    audited.unwrap();
+    other.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(names(&db).await, ["audited", "other"]);
+}
+
 struct RedirectEdit(i64);
 
 #[tokio::test]
@@ -346,8 +358,7 @@ async fn a_hook_cannot_redirect_an_edit_to_another_row() {
     assert_eq!(names(&db).await, ["first", "second"]);
 }
 
-/// Cancel a save while other Repo operations on the parent transaction are pending.
-/// Without serialization a read can hold SeaORM's connection lock during savepoint drop.
+/// Cancels a save while other Repo operations on its transaction are pending.
 async fn cancel_during_reads(tx: &Context, id: i64) {
     let repo = tx.repo::<Customers>();
     let mut save = Box::pin(repo.save(customer("paused")));
@@ -363,7 +374,7 @@ async fn cancel_during_reads(tx: &Context, id: i64) {
             repo.touch(id)
         )
     });
-    // Poll once to start all four operations, then drop the save first.
+    // Poll once to start the operations, then drop the save first.
     std::future::poll_fn(|cx| {
         assert!(reads.as_mut().poll(cx).is_pending());
         Poll::Ready(())
@@ -371,14 +382,11 @@ async fn cancel_during_reads(tx: &Context, id: i64) {
     .await;
     drop(save);
     let (row, rows, count, touched) = reads.await;
-    assert_eq!(row.unwrap().id, id);
-    assert_eq!(rows.unwrap().len(), 1);
-    assert_eq!(count.unwrap(), 1);
-    assert_eq!(touched.unwrap().id, id);
+    assert!(row.is_err() && rows.is_err() && count.is_err() && touched.is_err());
 }
 
 #[tokio::test]
-async fn reads_during_a_cancelled_save_leave_the_connection_reusable() {
+async fn a_save_cancelled_during_reads_fails_the_transaction_and_frees_the_connection() {
     let db = db().await;
     let ctx = customers_context(&db);
     let ctx = ctx.with_extension(Notify::new());
@@ -397,7 +405,7 @@ async fn reads_during_a_cancelled_save_leave_the_connection_reusable() {
     timeout(Duration::from_secs(5), cancel_during_reads(&tx, row.id))
         .await
         .expect("a read or hook waited for itself");
-    tx.rollback().await.unwrap();
+    assert!(tx.commit().await.is_err());
 
     assert!(names(&db).await.is_empty());
     let next = ctx
@@ -428,35 +436,30 @@ async fn cancelled_after<F: Future>(polls: usize, future: F) -> bool {
 }
 
 #[tokio::test]
-async fn a_save_cancelled_at_any_point_leaves_later_saves_in_the_transaction() {
+async fn a_save_cancelled_at_any_point_fails_its_transaction() {
     let db = db().await;
+    // sqlx-mysql loses track of a connection cancelled while it prepares a statement.
+    if db.get_database_backend() == DbBackend::MySql {
+        return;
+    }
     let ctx = customers_context(&db);
-    // On MySQL only the opening of the savepoint is cancelled, which the first poll normally does.
-    // If the server answers fast enough, that poll goes on to prepare a statement. sqlx-mysql loses
-    // track of a connection cancelled there and the next statement on it never returns, so such a
-    // round is tried again.
-    let mysql = db.get_database_backend() == DbBackend::MySql;
-    let last = if mysql { 3 } else { 200 };
-    for round in 1..=last {
-        let polls = if mysql { 1 } else { round };
+    for polls in 1..=200 {
         let tx = ctx.begin().await.unwrap();
         let repo = tx.repo::<Customers>();
-        let finished = cancelled_after(polls, repo.save(customer("cancelled"))).await;
-        let later = timeout(Duration::from_secs(5), repo.save(customer("later"))).await;
-        drop(tx);
-        if later.is_err() {
-            assert!(mysql, "the later save waits after {polls} polls");
-            continue;
+        if cancelled_after(polls, repo.save(customer("cancelled"))).await {
+            repo.save(customer("later")).await.unwrap();
+            return;
         }
 
+        let later = timeout(Duration::from_secs(5), repo.save(customer("later"))).await;
+        let later = later.expect("the later save waits");
+        assert!(later.is_err(), "cancelled after {polls} polls: {later:?}");
+        assert!(tx.commit().await.is_err(), "cancelled after {polls} polls");
         let stored = names(&db).await;
         assert!(
             stored.is_empty(),
             "cancelled after {polls} polls: {stored:?}"
         );
-        if finished || mysql {
-            return;
-        }
     }
-    panic!("no round was conclusive");
+    panic!("the save never finished");
 }

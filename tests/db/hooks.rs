@@ -337,22 +337,41 @@ async fn an_after_delete_error_outside_a_transaction_keeps_the_row() {
 }
 
 #[tokio::test]
-async fn a_failed_save_inside_a_transaction_rolls_back_only_itself() {
+async fn a_failed_save_fails_the_transaction_it_is_in() {
+    for name in ["ng", "after_ng"] {
+        let db = db().await;
+        let (ctx, _) = hooked(&db);
+        let tx = ctx.begin().await.unwrap();
+        let repo = tx.repo::<Hooked>();
+        repo.save(new_customer("a")).await.unwrap();
+
+        assert!(repo.save(new_customer(name)).await.is_err());
+
+        assert!(repo.save(new_customer("later")).await.is_err());
+        assert!(tx.commit().await.is_err());
+        assert!(names(&db).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_failed_save_in_a_savepoint_can_be_left_out() {
     let db = db().await;
     let (ctx, _) = hooked(&db);
 
     let tx = ctx.begin().await.unwrap();
-    let repo = tx.repo::<Hooked>();
-    repo.save(new_customer("kept")).await.unwrap();
-    let failed = repo.save(new_customer("after_ng")).await;
+    for name in ["a", "ng", "after_ng", "b"] {
+        let savepoint = tx.begin().await.unwrap();
+        let saved = savepoint.repo::<Hooked>().save(new_customer(name)).await;
+        let saved = savepoint.finish(saved).await;
+        assert_eq!(saved.is_ok(), name.len() == 1, "{name}: {saved:?}");
+    }
     tx.commit().await.unwrap();
 
-    assert!(matches!(failed, Err(RepoError::Forbidden)), "{failed:?}");
-    assert_eq!(names(&db).await, ["kept"]);
+    assert_eq!(names(&db).await, ["a", "b"]);
 }
 
-/// Try to open the second savepoint before the first rolls back (after its INSERT)
-/// or commits (before its INSERT). A serialized second save waits outside the hook.
+/// Starts a second operation while the first save is running: after its INSERT if it fails, before
+/// its INSERT otherwise. The second one waits outside the hook.
 #[derive(Default)]
 struct Race {
     first: &'static str,
@@ -368,46 +387,39 @@ impl Race {
     }
 }
 
-async fn overlapping_saves(first: &'static str, second: &'static str) {
-    let db = db().await;
-    let (ctx, _) = hooked(&db);
-    let ctx = ctx.with_extension(Race {
-        first,
-        ..Race::default()
-    });
-    let race = ctx.extension::<Race>().unwrap();
-    let tx = ctx.begin().await.unwrap();
-    let repo = tx.repo::<Hooked>();
-    let (a, b) = tokio::join!(
-        async {
-            let result = repo.save(new_customer(first)).await;
-            race.first_done.notify_one();
-            result
-        },
-        async {
-            race.ready.notified().await;
-            repo.save(new_customer(second)).await
-        }
-    );
-    let (kept, failed) = if first == "kept" { (a, b) } else { (b, a) };
-    assert_eq!(kept.unwrap().name, "kept");
-    assert!(matches!(failed, Err(RepoError::Forbidden)));
-    tx.commit().await.unwrap();
-    assert_eq!(names(&db).await, ["kept"]);
+#[tokio::test]
+async fn overlapping_saves_are_undone_together_when_one_fails() {
+    for (first, second) in [("after_ng", "kept"), ("kept", "after_ng")] {
+        let db = db().await;
+        let (ctx, _) = hooked(&db);
+        let ctx = ctx.with_extension(Race {
+            first,
+            ..Race::default()
+        });
+        let race = ctx.extension::<Race>().unwrap();
+        let tx = ctx.begin().await.unwrap();
+        let repo = tx.repo::<Hooked>();
+        let (a, b) = tokio::join!(
+            async {
+                let result = repo.save(new_customer(first)).await;
+                race.first_done.notify_one();
+                result
+            },
+            async {
+                race.ready.notified().await;
+                repo.save(new_customer(second)).await
+            }
+        );
+
+        let failed = if first == "after_ng" { a } else { b };
+        assert!(matches!(failed, Err(RepoError::Forbidden)), "{failed:?}");
+        assert!(tx.commit().await.is_err());
+        assert!(names(&db).await.is_empty());
+    }
 }
 
 #[tokio::test]
-async fn overlapping_saves_do_not_commit_a_failed_insert() {
-    overlapping_saves("after_ng", "kept").await;
-}
-
-#[tokio::test]
-async fn overlapping_saves_do_not_undo_a_successful_insert() {
-    overlapping_saves("kept", "after_ng").await;
-}
-
-#[tokio::test]
-async fn a_touch_is_not_undone_by_an_overlapping_save_that_fails() {
+async fn a_touch_that_waited_for_a_save_that_failed_is_refused() {
     let db = db().await;
     let row = insert_customer(&db, "touched", true).await;
     let (ctx, _) = hooked(&db);
@@ -422,17 +434,15 @@ async fn a_touch_is_not_undone_by_an_overlapping_save_that_fails() {
         race.ready.notified().await;
         repo.touch(row.id).await
     });
-    assert!(matches!(failed, Err(RepoError::Forbidden)), "{failed:?}");
-    let touched = touched.unwrap();
-    tx.commit().await.unwrap();
 
-    assert!(touched.modified > row.modified);
-    let stored = raw_customer(&db, row.id).await.unwrap();
-    assert_eq!(stored.modified, touched.modified);
+    assert!(matches!(failed, Err(RepoError::Forbidden)), "{failed:?}");
+    assert!(touched.is_err(), "{touched:?}");
+    assert!(tx.commit().await.is_err());
+    assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
 }
 
 #[tokio::test]
-async fn a_save_from_a_hook_can_open_its_own_savepoint() {
+async fn a_save_from_a_hook_joins_the_transaction_of_the_outer_save() {
     let db = db().await;
     let (ctx, _) = hooked(&db);
     let tx = ctx.begin().await.unwrap();

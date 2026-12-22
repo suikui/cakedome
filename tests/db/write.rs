@@ -259,8 +259,9 @@ async fn save_if_rejects_a_stale_modified() {
     let ctx = context(&db, identity(ALL), full_registry());
 
     let tx = ctx.begin().await.unwrap();
+    let savepoint = tx.begin().await.unwrap();
     let stale = past() - chrono::Duration::seconds(1);
-    let res = tx
+    let res = savepoint
         .repo::<Customers>()
         .save_if(
             rename(row.id, "stale"),
@@ -268,6 +269,7 @@ async fn save_if_rejects_a_stale_modified() {
         )
         .await;
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
+    savepoint.rollback().await.unwrap();
     let saved = tx
         .repo::<Customers>()
         .save_if(

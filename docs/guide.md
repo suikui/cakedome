@@ -47,6 +47,27 @@ use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 ```
 
+On MySQL, use the isolation level READ COMMITTED, the default of PostgreSQL. With MySQL's own
+default, a transaction that has already read something sees the children and join rows as they were
+at that first read, so a `sync` can work from an old list even after it locked the parent. Set it
+on the server (`transaction_isolation`) or on the pool:
+
+```rust
+use sea_orm::{ConnectOptions, Database, sqlx::Executor as _};
+
+let mut options = ConnectOptions::new(url);
+options.map_sqlx_mysql_pool_opts(|pool| {
+    pool.after_connect(|conn, _| {
+        Box::pin(async move {
+            conn.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .await?;
+            Ok(())
+        })
+    })
+});
+let db = Database::connect(options).await?;
+```
+
 ## 2. Table settings
 
 cakedome guesses nothing from table or column names. Each Dome names its managed columns in
@@ -322,7 +343,8 @@ These methods go in the same `impl Dome for OrdersDome` as section 3:
 - Associations follow the target's Dome: an association is usable when the target (and the join
   table) may be viewed and, for belongsTo, the foreign key column is readable.
 - The answers of `can`, `row_access` and `column_access` are reused within one `Context` and the
-  transactions begun from it. `with_extension` starts over. Hooks run for every row.
+  transactions begun from it. An answer found inside a transaction or savepoint is dropped when that
+  is rolled back. `with_extension` starts over. Hooks run for every row.
 - `ctx.repo::<D>().can(action)` and `.column_access()` read the answers without acting, for
   example to show or hide buttons. They do not mark the request as authorized, and `can(Edit)`
   does not say whether one particular row may be edited.
@@ -511,8 +533,9 @@ tags.detach(vec![tag.id]).await?;
 tags.attach(vec![tag.id]).await?;
 ```
 
-If a `?` returns early, the transaction is dropped and every operation in it is rolled back. If
-you catch an error and go on, decide yourself whether to commit what came before.
+If a `?` returns early, the transaction is dropped and every operation in it is rolled back. After
+an error the transaction cannot be committed; to go on, run the operation in a savepoint (see
+below).
 
 | Kind | Handle | Operations |
 |---|---|---|
@@ -586,7 +609,7 @@ association operation waits for another one on the same parent, but not for a ch
 that is saved directly through its own Repo. On MySQL,
 
 - an operation in a transaction that has already read something sees the children and join rows as
-  they were at that first read, unless the transaction is READ COMMITTED (`begin_with`);
+  they were at that first read, unless the transaction is READ COMMITTED ([Setup](#1-setup));
 - two transactions that each save a child and then run an association operation on the same parent
   end in a deadlock, unless they lock the parent first.
 
@@ -597,16 +620,50 @@ one, unless the database role has the `UPDATE` privilege on at least one column 
 it on the tables a save refers to as well as the ones it writes; with `SELECT` alone the save
 fails with `permission denied`.
 
-Dropping a `Transaction` without `commit` rolls back. Nested `begin` uses a savepoint.
+Dropping a `Transaction` without `commit` rolls back. Saves, deletes, `touch` and association
+operations join the transaction they are called on; outside one, each runs in its own. A nested
+`begin` opens a savepoint.
 
-On the same transaction, Repo reads, saves, deletes and `touch` wait for a save or delete to
-finish its savepoint. A failed operation rolls back only its own changes. Use the `Context`
-passed to a hook to read or save inside that savepoint. If you open a savepoint yourself, await
-other work first and use the innermost transaction until you commit or roll it back.
+**A transaction in which something failed can only be rolled back.** Once a statement fails (one
+through `ctx.conn()` included), a write returns an `Err` (a validation error or `Conflict`
+included), or either is cancelled partway, every later read, write, `begin` and `commit` on that
+transaction is an error. Usually `?` is all it takes, since it drops the transaction. After a
+deadlock, run the transaction again from its start.
 
-Direct queries through `ctx.conn()` bypass this lock. Await them separately from other work on
-the same transaction, including in hooks and permission methods. If a save is cancelled while a direct query
-holds the connection, SeaORM can panic and return an open transaction to the pool.
+To go on after a failure, run the part that may fail in a savepoint, and end it with `finish` or
+`rollback`:
+
+```rust
+let tx = ctx.begin().await?;
+let mut skipped = Vec::new();
+for name in names {
+    let customer = customers::ActiveModel {
+        name: Set(name),
+        ..Default::default()
+    };
+    let savepoint = tx.begin().await?;
+    let added = savepoint.repo::<CustomersDome>().insert(customer).await;
+    match savepoint.finish(added).await {
+        Ok(_) => {}
+        Err(RepoError::Validation(errors)) => skipped.push(errors),
+        Err(error) => return Err(error),
+    }
+}
+tx.commit().await?;
+```
+
+The outer transaction can go on only if that rollback succeeds. It fails after a deadlock on MySQL,
+which ends the whole transaction. A savepoint that is dropped or committed after a failure fails
+the outer transaction too.
+
+Operations on one transaction may overlap, as with `tokio::join!`, but run one after the other. If
+one fails, those that wait for it fail too, and all are undone together. In a hook, read and save through the `Context` it receives. Before you open a savepoint,
+await other work on the transaction, and use the innermost one until you end it: if a savepoint is
+dropped while another statement uses the connection, SeaORM panics and can return an open
+transaction to the pool.
+
+Do not run `BEGIN`, `COMMIT`, `ROLLBACK` or, on MySQL, DDL through `ctx.conn()`. cakedome cannot
+tell that they ended the transaction, and what follows runs outside it.
 
 For PostgreSQL, we recommend this additional check when creating the pool. It closes a connection
 if SQLx still tracks an open transaction when the connection returns to the pool.
@@ -624,18 +681,10 @@ let db = Database::connect(options).await?;
 If you already use `after_release`, include the check in your existing callback. This check
 cannot prevent the panic or detect transactions that SQLx does not track, such as a raw `BEGIN`.
 
-A transaction can become unusable, such as after a deadlock on MySQL. Every later Repo operation
-on it and `commit` then return an error. Roll back and start the whole transaction again.
-
-cakedome does not see the error of a direct query through `ctx.conn()`. If a deadlock in one ends
-the transaction and the application ignores it, the reads up to the next save, delete, `touch` or
-`commit` run outside any transaction; those four then return an error. Do not ignore an error
-inside a transaction: roll back and start again.
-
-On MySQL, do not use a transaction again after one of its Repo operations was cancelled partway
-(its future was dropped, as `tokio::time::timeout` and `select!` do). sqlx-mysql (seen with
-0.9.1) can lose track of the connection when a statement is cancelled, and the next operation on
-the transaction may never return. Drop the transaction, which rolls it back, and start again.
+On MySQL, drop a transaction after one of its operations was cancelled partway (its future was
+dropped, as `tokio::time::timeout` and `select!` do) instead of awaiting `rollback`. sqlx-mysql
+(seen with 0.9.1) can lose track of the connection when a statement is cancelled, and the rollback
+may then never return.
 
 On SQLite, a single save or delete takes the write lock before it reads, and waits for another
 connection to finish writing (up to the busy timeout, 5 seconds by default). A transaction from
@@ -809,9 +858,9 @@ impl ChangeObserver for AuditLog {
 `change.before` and `change.after` hold the row as JSON. Write with SeaORM directly inside an
 observer; writing through a Repo would call the observers again.
 
-Hooks and observers run in the transaction of the save. On PostgreSQL, a failed statement makes
-that whole transaction unusable, so a hook that ignores the error still makes the save fail. To go
-on after an error, run the statement in a savepoint:
+Hooks and observers run in the transaction of the save, so a statement or save that fails in one
+makes the whole save fail, even if the hook ignores the error. To go on after an error, run it in a
+savepoint:
 
 ```rust
 let savepoint = ctx.begin().await?;

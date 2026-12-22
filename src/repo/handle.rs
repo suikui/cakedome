@@ -154,7 +154,7 @@ where
         let condition = self.row_condition(&guard, Action::View, true).await?;
         let model = E::find_by_id(id)
             .filter(condition)
-            .one(self.ctx.repo_conn().await?.db())
+            .one(&self.ctx.repo_conn().await?)
             .await?
             .ok_or(RepoError::NotFound)?;
         Ok(model)
@@ -249,10 +249,10 @@ where
     /// `Validation` and nothing is written. For a caller-chosen primary key on insert, use
     /// `insert`.
     ///
-    /// After the write, `after_save` and the observers run. It all runs in one transaction (a
-    /// savepoint inside one), so an `Err` from `after_save` or an observer leaves no change. A
-    /// failed save inside a transaction rolls back only its savepoint, and the outer transaction
-    /// can go on unless it was lost (see `Context::begin`).
+    /// After the write, `after_save` and the observers run. It all runs in one transaction, so an
+    /// `Err` from `after_save` or an observer leaves no change. Inside a transaction the save joins
+    /// it: after any `Err` of the save, validation errors included, that transaction can only be
+    /// rolled back. To go on without the row, save it in a savepoint (see `Context::begin`).
     ///
     /// The row lock of an update holds until the transaction ends. SQLite has no row lock: a save
     /// outside a transaction, or in one from `Context::begin_immediate`, waits for another
@@ -410,8 +410,8 @@ where
     /// Checks `can(Edit)` and reads the row under `row_access(Edit)` (`NotFound` if missing); skips
     /// `can_write` and `validate`. Writes nothing when there is no `modified` column.
     ///
-    /// Like `save`, it runs in one transaction (a savepoint inside one) and locks the row until
-    /// that transaction ends; see `save` for its failures.
+    /// Like `save`, it runs in one transaction, or joins the one it is called in, and locks the
+    /// row until that transaction ends; see `save` for its failures.
     pub async fn touch(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
@@ -449,10 +449,9 @@ where
     /// The row is read with `SELECT … FOR UPDATE` before the references are checked, so an
     /// association operation that adds a child to the row commits before they are read.
     ///
-    /// Runs in one transaction (a savepoint inside one), so an `Err` from `after_delete` or an
-    /// observer leaves no change. A failed delete inside a transaction rolls back only its
-    /// savepoint, and the outer transaction can go on unless it was lost (see
-    /// `Context::begin`). On SQLite it waits for another connection, or fails, like `save`.
+    /// Runs in one transaction, so an `Err` from `after_delete` or an observer leaves no change.
+    /// Inside a transaction it joins it and fails it on an `Err`, `Restricted` included, like
+    /// `save`. On SQLite it waits for another connection, or fails, like `save`.
     pub async fn delete(&self, id: Key<D>) -> Result<(), RepoError> {
         registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;

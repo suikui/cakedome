@@ -23,7 +23,7 @@ where
     D: Dome<Entity = E>,
     E: RepoEntity,
 {
-    // `delete` or `purge` for callers that already hold a transaction, so no savepoint is added.
+    // `delete` or `purge` for callers that already hold a transaction.
     pub(crate) async fn remove_without_transaction(
         &self,
         id: Key<D>,
@@ -65,7 +65,7 @@ where
         E::find_by_id(id)
             .filter(condition)
             .lock_exclusive()
-            .one(ctx.repo_conn().await?.db())
+            .one(&ctx.repo_conn().await?)
             .await?
             .ok_or(RepoError::NotFound)
     }
@@ -93,11 +93,11 @@ where
                 if let Some(modified) = modified {
                     am.try_set(modified, Value::from(clock::now()))?;
                 }
-                am.update(ctx.repo_conn().await?.db()).await?;
+                am.update(&ctx.repo_conn().await?).await?;
             }
             None => {
                 E::delete_by_id(id.clone())
-                    .exec(ctx.repo_conn().await?.db())
+                    .exec(&ctx.repo_conn().await?)
                     .await?;
             }
         }

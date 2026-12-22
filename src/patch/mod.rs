@@ -110,6 +110,9 @@ pub trait Patching<D: Dome> {
 
     /// Saves a converted body in one transaction, checking Warnings.
     ///
+    /// Inside a transaction it joins it, and an `Err` fails it like that of `Repo::save`, Warnings
+    /// included.
+    ///
     /// On update, values equal to the current row are omitted after the column permissions are
     /// checked, before `before_save`. This includes values set on `Patch::am` in code. With no
     /// changed column, the current row is returned without calling `before_save`, the

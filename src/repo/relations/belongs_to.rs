@@ -39,11 +39,11 @@ where
 /// only set the row's foreign key; add or change the target row through its own Dome first.
 ///
 /// The declaration must match the registered one (`Db` error), and the association must be
-/// `usable` (`Forbidden`). The row is updated like `Repo::update`, in its own transaction (a
-/// savepoint inside one): its `can(Edit)`, `row_access(Edit)` and `before_find` (`NotFound` if
-/// missing), the column permission of the foreign key, validation (the reference check of a save
-/// included, which applies no `finder`), hooks and observers apply. The target row is never
-/// changed.
+/// `usable` (`Forbidden`). The row is updated like `Repo::update`, in its own transaction or the
+/// one it is called in, which an `Err` fails: its `can(Edit)`, `row_access(Edit)` and `before_find`
+/// (`NotFound` if missing), the column permission of the foreign key, validation (the reference
+/// check of a save included, which applies no `finder`), hooks and observers apply. The target row
+/// is never changed.
 pub struct BelongsToHandle<'c, D: Dome, T: Dome, K: RowKey> {
     handle: Repo<'c, D>,
     association: BelongsToOf<D, T, K>,

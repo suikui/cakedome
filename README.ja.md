@@ -137,7 +137,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
 ## DB ごとの注意
 
-- MySQL では、日時の列を `DATETIME(6)` にしてください。`TIMESTAMP`・`DATETIME` は秒に丸めるので、`modified` を条件にした `save_if` で、同じ秒の2つの保存を区別できません。
+- MySQL では、日時の列を `DATETIME(6)` にしてください。`TIMESTAMP`・`DATETIME` は秒に丸めるので、`modified` を条件にした `save_if` で、同じ秒の2つの保存を区別できません。分離レベルは READ COMMITTED にしてください（[ガイド](docs/guide.ja.md#1-準備)）。
 - SQLite には行のロックが無く、DB 全体で1つの書き込みのロックだけがあります。1回の保存・削除は、このロックが空くのを待ちます。読んでから書くトランザクションは `begin_immediate` で始めてください。`begin` だと、別の接続が同時に書いたときに `database is locked` で失敗することがあります。
 
 ## 開発

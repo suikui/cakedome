@@ -18,9 +18,9 @@ where
     /// Returns the hasOne operations of `association` on the row `parent_id`.
     ///
     /// Each operation checks and locks the parent like those of `has_many`, in its own transaction
-    /// (a savepoint inside one): the parent needs only `can(View)` and `row_access(View)`, and is
-    /// not written. As described there, put a unique index on the foreign key to keep the row
-    /// single.
+    /// or the one it is called in: the parent needs only `can(View)` and `row_access(View)`, and is
+    /// not written. As described there, an `Err` fails the transaction it joined, and a unique
+    /// index on the foreign key keeps the row single.
     pub fn has_one<C: Dome, K: RowKey>(
         &self,
         association: HasOneOf<D, C, K>,

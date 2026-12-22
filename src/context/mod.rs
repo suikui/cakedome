@@ -10,9 +10,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sea_orm::{DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbErr};
-
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbBackend, DbErr,
+    ExecResult, QueryResult, Statement,
+};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::dome::Dome;
 use crate::policy::resolve::PolicyCache;
@@ -62,31 +65,136 @@ impl fmt::Debug for Connection {
 
 enum Conn {
     Pool(DatabaseConnection),
-    /// A transaction; every operation uses the same connection until commit or rollback.
+    /// A transaction; every operation uses the same connection until commit or rollback. `tx` and
+    /// `level` are shared with the writes that join it.
     Tx {
-        tx: DatabaseTransaction,
+        tx: Arc<DatabaseTransaction>,
+        level: Arc<Level>,
+        /// Held by a write until it ends and by any other statement while it runs. A write that
+        /// joins has its own, so that its hooks do not wait for it.
         operations: Arc<AsyncMutex<()>>,
-        /// The database no longer holds the whole transaction. Shared by all its levels.
-        lost: Arc<AtomicBool>,
     },
 }
 
-fn lost_error() -> DbErr {
-    DbErr::Custom(
-        "the transaction was lost, so its changes cannot be committed; roll it back and start over"
-            .to_string(),
-    )
+/// One transaction or savepoint: whether it can still go on.
+struct Level {
+    failed: AtomicBool,
+    outer: Option<Arc<Level>>,
 }
 
-/// Keeps the transaction lock until the Repo finishes using the executor.
-pub(crate) struct RepoConnection<'a> {
-    db: DatabaseExecutor<'a>,
-    _guard: Option<OwnedMutexGuard<()>>,
+impl Level {
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    fn check(&self) -> Result<(), DbErr> {
+        if self.failed() {
+            return Err(DbErr::Custom(
+                "the transaction can only be rolled back, because a statement or an operation in \
+                 it failed or was cancelled"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+    }
+
+    fn fail_all(&self) {
+        self.fail();
+        if let Some(outer) = &self.outer {
+            outer.fail_all();
+        }
+    }
+
+    fn fail_outer_if_failed(&self) {
+        if let Some(outer) = &self.outer
+            && self.failed()
+        {
+            outer.fail();
+        }
+    }
 }
 
-impl RepoConnection<'_> {
-    pub(crate) fn db(&self) -> &DatabaseExecutor<'_> {
-        &self.db
+/// Calls `fail` on the level when dropped before `disarm`, as a cancelled future is only seen by
+/// its drop.
+struct FailOnDrop {
+    level: Option<Arc<Level>>,
+    fail: fn(&Level),
+}
+
+impl FailOnDrop {
+    fn new(level: &Arc<Level>, fail: fn(&Level)) -> Self {
+        Self {
+            level: Some(Arc::clone(level)),
+            fail,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.level = None;
+    }
+}
+
+impl Drop for FailOnDrop {
+    fn drop(&mut self) {
+        if let Some(level) = &self.level {
+            (self.fail)(level);
+        }
+    }
+}
+
+/// The connection of a [`Context`], from [`Context::conn`].
+///
+/// SeaORM statements run on it. In a transaction, a statement waits for the write in progress, and
+/// one that fails or is cancelled fails the transaction (see [`Context::begin`]). It cannot begin a
+/// transaction itself.
+pub struct ContextConnection<'c> {
+    db: DatabaseExecutor<'c>,
+    /// In a transaction, its `operations` and `level`.
+    tx: Option<(&'c AsyncMutex<()>, &'c Arc<Level>)>,
+}
+
+impl ContextConnection<'_> {
+    async fn run<T>(
+        &self,
+        statement: impl Future<Output = Result<T, DbErr>> + Send,
+    ) -> Result<T, DbErr> {
+        let Some((operations, level)) = self.tx else {
+            return statement.await;
+        };
+        // Released after `on_drop`, so that those waiting see the failure.
+        let _operation = operations.lock().await;
+        level.check()?;
+        let on_drop = FailOnDrop::new(level, Level::fail);
+        let value = statement.await?;
+        on_drop.disarm();
+        Ok(value)
+    }
+}
+
+#[async_trait]
+impl ConnectionTrait for ContextConnection<'_> {
+    fn get_database_backend(&self) -> DbBackend {
+        self.db.get_database_backend()
+    }
+
+    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+        self.run(self.db.execute_raw(stmt)).await
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        self.run(self.db.execute_unprepared(sql)).await
+    }
+
+    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        self.run(self.db.query_one_raw(stmt)).await
+    }
+
+    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        self.run(self.db.query_all_raw(stmt)).await
     }
 }
 
@@ -100,7 +208,7 @@ pub struct Context {
     verified_keys: Option<Arc<StringKeys>>,
     authz: AuthzMark,
     registry: Arc<Registry>,
-    /// Shared with Contexts made by `begin`.
+    /// A Context made by `begin` has its own, on top of this one.
     policy_cache: Arc<PolicyCache>,
     extensions: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
@@ -166,40 +274,37 @@ impl Context {
         self.identity().downcast_ref::<T>()
     }
 
-    /// Returns the connection (pool or transaction) that Repo operations use.
+    /// Returns the connection (pool or transaction) that Repo operations use, for SeaORM statements
+    /// of your own. They skip the permission checks.
     ///
-    /// Direct queries bypass the Repo lock. On a transaction, await them separately from other
-    /// work on that transaction. Cancelling a save while a direct query holds the connection
-    /// can panic and return the connection to the pool with its transaction still open.
+    /// In a transaction, a statement waits for the write in progress on it, such as a save, to end.
+    /// One that fails or is cancelled fails the transaction, even if its error is ignored: only a
+    /// rollback is left (see [`Self::begin`]). To go on after such an error, run the statement in a
+    /// savepoint.
     ///
-    /// On PostgreSQL a failed statement makes the whole transaction unusable. To ignore its error,
-    /// run it inside a savepoint from `begin`.
-    pub fn conn(&self) -> DatabaseExecutor<'_> {
+    /// Do not run `BEGIN`, `COMMIT` or `ROLLBACK` on it, nor, in a transaction on MySQL, a statement
+    /// that commits implicitly, such as DDL. They succeed without cakedome noticing, and what
+    /// follows runs outside the transaction.
+    pub fn conn(&self) -> ContextConnection<'_> {
         match &self.conn {
-            Conn::Pool(db) => DatabaseExecutor::Connection(db),
-            Conn::Tx { tx, .. } => DatabaseExecutor::Transaction(tx),
+            Conn::Pool(db) => ContextConnection {
+                db: DatabaseExecutor::Connection(db),
+                tx: None,
+            },
+            Conn::Tx {
+                tx,
+                level,
+                operations,
+            } => ContextConnection {
+                db: DatabaseExecutor::Transaction(tx),
+                tx: Some((operations, level)),
+            },
         }
     }
 
-    // SeaORM needs exclusive access to the connection to roll back a dropped savepoint.
-    // A sibling read holding it at that point would cause a panic and skip the rollback.
-    async fn lock_operations(&self) -> Option<OwnedMutexGuard<()>> {
-        match &self.conn {
-            Conn::Pool(_) => None,
-            Conn::Tx { operations, .. } => Some(operations.clone().lock_owned().await),
-        }
-    }
-
-    /// Acquire only for DB work. Permission methods and hooks may call another Repo on this
-    /// Context.
-    pub(crate) async fn repo_conn(&self) -> Result<RepoConnection<'_>, RepoError> {
-        let guard = self.lock_operations().await;
-        // A sibling may have lost the transaction while this operation waited.
+    pub(crate) async fn repo_conn(&self) -> Result<ContextConnection<'_>, RepoError> {
         self.check_usable()?;
-        Ok(RepoConnection {
-            db: self.conn(),
-            _guard: guard,
-        })
+        Ok(self.conn())
     }
 
     /// Returns the authz mark shared with the request.
@@ -212,17 +317,17 @@ impl Context {
         &self.registry
     }
 
-    fn check_not_lost(&self) -> Result<(), DbErr> {
+    fn check_not_failed(&self) -> Result<(), DbErr> {
         match &self.conn {
-            Conn::Tx { lost, .. } if lost.load(Ordering::SeqCst) => Err(lost_error()),
-            _ => Ok(()),
+            Conn::Pool(_) => Ok(()),
+            Conn::Tx { level, .. } => level.check(),
         }
     }
 
-    /// Fails in a lost transaction, and when the registry has string keys that its `verify_keys`
+    /// Fails in a failed transaction, and when the registry has string keys that its `verify_keys`
     /// has not checked on this connection. Call it before reading or writing any row.
     pub(crate) fn check_usable(&self) -> Result<(), RepoError> {
-        self.check_not_lost()?;
+        self.check_not_failed()?;
         let keys = self.registry.string_keys();
         let verified = self
             .verified_keys

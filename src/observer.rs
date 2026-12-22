@@ -48,7 +48,8 @@ pub trait ChangeObserver: Send + Sync + 'static {
     /// The observer's unique name, used by `DomeConfig::skip_observer`.
     fn name(&self) -> &'static str;
 
-    /// Receives the change of one row. It always runs in a transaction, so see `Context::conn`
-    /// before ignoring the error of a statement.
+    /// Receives the change of one row. It always runs in a transaction, so ignoring the error of a
+    /// statement does not let the save or delete succeed. To go on after one, run it in a savepoint
+    /// from `Context::begin`.
     async fn on_change(&self, ctx: &Context, change: &Change<'_>) -> Result<(), RepoError>;
 }

@@ -839,24 +839,20 @@ async fn an_error_in_a_transaction_rolls_back_every_operation() {
 }
 
 #[tokio::test]
-async fn an_operation_inside_a_transaction_is_a_savepoint() {
+async fn a_failed_operation_fails_the_transaction_it_is_in() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let (ctx, _) = edit_context(&db, ALL);
 
     let tx = ctx.begin().await.unwrap();
     let items = tx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
-    items.insert(item("kept")).await.unwrap();
+    items.insert(item("a")).await.unwrap();
     let res = items.insert(item("ng")).await;
     assert_eq!(codes(res), [("name".to_string(), "ng")]);
-    tx.commit().await.unwrap();
+    assert!(items.insert(item("later")).await.is_err());
+    assert!(tx.commit().await.is_err());
 
-    let names: Vec<String> = items_of(&db, order.id)
-        .await
-        .into_iter()
-        .map(|i| i.name)
-        .collect();
-    assert_eq!(names, ["kept"]);
+    assert!(items_of(&db, order.id).await.is_empty());
 }
 
 #[tokio::test]

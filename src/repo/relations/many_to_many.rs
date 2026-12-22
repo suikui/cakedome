@@ -33,9 +33,9 @@ where
     /// Returns the many-to-many operations of `association` on the row `parent_id`.
     ///
     /// Each operation checks and locks the parent like those of `has_many`, in its own transaction
-    /// (a savepoint inside one): the parent needs only `can(View)` and `row_access(View)`, and is
-    /// not written. As described there, put a unique index on the two keys of the join table to
-    /// keep each pair single.
+    /// or the one it is called in: the parent needs only `can(View)` and `row_access(View)`, and is
+    /// not written. As described there, an `Err` fails the transaction it joined, and a unique
+    /// index on the two keys of the join table keeps each pair single.
     ///
     /// To delete a row, release its join rows first in the same transaction:
     ///
@@ -309,7 +309,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             return Ok(());
         };
         let all = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
-            .all(self.ctx.repo_conn().await?.db())
+            .all(&self.ctx.repo_conn().await?)
             .await?;
         let mut ids: Vec<_> = all.iter().filter_map(row_key::<J>).collect();
         let visible: HashSet<_> = self
@@ -533,7 +533,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     // nor `before_find` leaves one out, with a target that exists and is not soft-deleted.
     async fn all(&self, parent: &RowId) -> Result<Vec<ModelOf<J>>, RepoError> {
         let pairs = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
-            .all(self.ctx.repo_conn().await?.db())
+            .all(&self.ctx.repo_conn().await?)
             .await?;
         let targets: Vec<RowId> = pairs
             .iter()

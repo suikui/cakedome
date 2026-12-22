@@ -39,7 +39,8 @@ use crate::validate::{ValidationInput, Warning};
 ///
 /// Within one `Context` (and the transactions begun from it), `can`, `row_access` and
 /// `column_access` are called once per Dome type and argument and the result is reused, even if
-/// the permission table changes in between. The save and delete hooks run for every row.
+/// the permission table changes in between. A result found inside a transaction or savepoint is
+/// dropped when that is rolled back. The save and delete hooks run for every row.
 ///
 /// The hooks are `before_find`, `before_save`, `after_save`, `before_delete` and `after_delete`.
 /// A save checks `can`, reads the current row on update and checks the caller's columns, then
@@ -288,12 +289,11 @@ pub trait Dome: Send + Sync + 'static {
     /// the row that holds the foreign key.
     ///
     /// `model` is the row after the write. `before` is the row before the save (`None` on insert).
-    /// `Err` is returned to the caller and rolls back the save's transaction (a savepoint inside
-    /// one), so nothing is left; inside an association operation it rolls back the whole
-    /// operation.
+    /// `Err` is returned to the caller and undoes the save, with the whole association operation or
+    /// transaction it is part of (see `Context::begin`).
     ///
-    /// The hook always runs in a transaction, so see `Context::conn` before ignoring the error of a
-    /// statement.
+    /// The hook always runs in a transaction, so ignoring the error of a statement or a write does
+    /// not let the save succeed. To go on after one, run it in a savepoint from `Context::begin`.
     async fn after_save(
         &self,
         _ctx: &Context,
@@ -321,8 +321,8 @@ pub trait Dome: Send + Sync + 'static {
     /// Runs right after a delete, before the Registry observers. Does nothing by default.
     ///
     /// `model` is the row read before the delete (also for soft delete). `Err` is returned to the
-    /// caller and rolls back the delete's transaction (a savepoint inside one), so nothing is
-    /// left; inside an association operation it rolls back the whole operation.
+    /// caller and undoes the delete, with the whole association operation or transaction it is
+    /// part of.
     async fn after_delete(
         &self,
         _ctx: &Context,

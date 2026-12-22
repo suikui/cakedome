@@ -23,14 +23,15 @@ where
 {
     /// Returns the hasMany operations of `association` on the row `parent_id`.
     ///
-    /// Each operation runs in its own transaction (a savepoint inside one) and rolls back on
-    /// `Err`. It first checks the parent's `can(View)` (`Forbidden`, or `Unauthenticated` if not
-    /// logged in) and locks the parent row within `row_access(View)`, soft delete and
-    /// `before_find` (`NotFound` if missing) as an UPDATE of it does (`FOR NO KEY UPDATE` on
-    /// PostgreSQL, `FOR UPDATE` on MySQL). The parent's Edit permission, save hooks and observers
-    /// are not involved and the parent is not written; to change it as well, call `update`,
-    /// `save_if` or `touch` in the same transaction. Values passed with `option` reach the read of
-    /// the parent.
+    /// Each operation runs in its own transaction and rolls back on `Err`. Inside a transaction it
+    /// joins it, and after an `Err` that transaction can only be rolled back (see
+    /// `Context::begin`). It first checks the parent's `can(View)` (`Forbidden`, or
+    /// `Unauthenticated` if not logged in) and locks the parent row within `row_access(View)`, soft
+    /// delete and `before_find` (`NotFound` if missing) as an UPDATE of it does (`FOR NO KEY
+    /// UPDATE` on PostgreSQL, `FOR UPDATE` on MySQL). The parent's Edit permission, save hooks and
+    /// observers are not involved and the parent is not written; to change it as well, call
+    /// `update`, `save_if` or `touch` in the same transaction. Values passed with `option` reach
+    /// the read of the parent.
     ///
     /// The lock holds until the transaction ends. An operation on the same parent and a delete of
     /// the parent wait for it. SQLite has no row lock, but there too they wait for another
@@ -325,7 +326,7 @@ impl<'a, C: Dome> Children<'a, C> {
     // `row_access` nor its `before_find` leaves one out.
     pub(super) async fn all(&self, parent: &RowId) -> Result<HashSet<Key<C>>, RepoError> {
         let rows = rows_of_parent::<C>(self.ctx, self.fk, parent)?
-            .all(self.ctx.repo_conn().await?.db())
+            .all(&self.ctx.repo_conn().await?)
             .await?;
         Ok(rows.iter().filter_map(row_key::<C>).collect())
     }
