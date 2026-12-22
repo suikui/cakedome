@@ -14,10 +14,6 @@ use crate::registry::EntityMeta;
 use crate::repo::FindOptions;
 use crate::repo::RepoEntity;
 use crate::repo::RepoError;
-pub(super) struct SaveBody {
-    data: Map<String, Json>,
-    accepted: Vec<String>,
-}
 
 impl<D, E> Marshaller<D>
 where
@@ -30,13 +26,13 @@ where
         meta: &EntityMeta,
         id: Option<&Key<D>>,
         body: &Json,
-    ) -> Result<SaveBody, PatchError> {
+    ) -> Result<Map<String, Json>, PatchError> {
         if body.get("associated").is_some() {
             return Err(PatchError::BadRequest(
                 "associated is not supported; patch accepts one row".into(),
             ));
         }
-        let original = body
+        let data = body
             .get("data")
             .and_then(Json::as_object)
             .ok_or_else(|| PatchError::BadRequest("data is not an object".into()))?;
@@ -60,22 +56,7 @@ where
                 WriteMode::Add => Action::Add,
             })
             .await?;
-        let data = original.clone();
-        let accepted = match body.get("acceptWarnings") {
-            None => Vec::new(),
-            Some(value) => value
-                .as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .map(|v| v.as_str().map(str::to_string))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .ok_or_else(|| {
-                    PatchError::BadRequest("acceptWarnings is not an array of strings".into())
-                })?,
-        };
-
-        Ok(SaveBody { data, accepted })
+        Ok(data.clone())
     }
 
     pub(super) async fn marshal(
@@ -83,9 +64,8 @@ where
         ctx: &Context,
         meta: &EntityMeta,
         id: Option<&Key<D>>,
-        body: SaveBody,
+        mut data: Map<String, Json>,
     ) -> Result<Patch<D>, PatchError> {
-        let SaveBody { mut data, accepted } = body;
         let mode = if id.is_some() {
             WriteMode::Edit
         } else {
@@ -151,7 +131,6 @@ where
         Ok(Patch {
             am,
             id: id.cloned(),
-            accepted,
         })
     }
 
@@ -162,13 +141,12 @@ where
         patch: Patch<D>,
         condition: Option<Condition>,
     ) -> Result<E::Model, PatchError> {
-        let Patch { am, id, accepted } = patch;
+        let Patch { am, id } = patch;
         let conditional = condition.is_some();
         let tx = ctx.begin_write().await?;
         let written = tx
             .repo::<D>()
             .with_find_options(options.clone())
-            .accepting_warnings(accepted)
             .save_patch_row(am, condition, id.is_none())
             .await;
         match (tx.finish(written).await, id) {

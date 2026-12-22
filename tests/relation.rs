@@ -214,7 +214,6 @@ fn belongs_to_reads_column_and_target_from_relation() {
                 target_foreign_key: None,
                 binding_key: None,
                 target_binding_key: None,
-                label: None,
                 filtered: false,
                 finder: false,
                 sort: Vec::new(),
@@ -228,7 +227,6 @@ fn belongs_to_reads_column_and_target_from_relation() {
                 target_foreign_key: None,
                 binding_key: None,
                 target_binding_key: None,
-                label: None,
                 filtered: false,
                 finder: false,
                 sort: Vec::new(),
@@ -309,7 +307,7 @@ fn has_many_reads_child_column_and_table_from_child_relation() {
     let mut r = common::registry();
     r.add(DefaultDome::<master_colors::Entity>::new())
         .conventions()
-        .association(ITEMS.label("品目"))
+        .association(ITEMS)
         .association(HasManyOf::<Colors, Items>::new(
             "alt_items",
             items::Column::AltColorId,
@@ -328,7 +326,6 @@ fn has_many_reads_child_column_and_table_from_child_relation() {
                 target_foreign_key: None,
                 binding_key: None,
                 target_binding_key: None,
-                label: Some("品目"),
                 filtered: false,
                 finder: false,
                 sort: Vec::new(),
@@ -342,7 +339,6 @@ fn has_many_reads_child_column_and_table_from_child_relation() {
                 target_foreign_key: None,
                 binding_key: None,
                 target_binding_key: None,
-                label: None,
                 filtered: false,
                 finder: false,
                 sort: Vec::new(),
@@ -396,7 +392,7 @@ fn many_to_many_reads_columns_and_tables_from_both_relations() {
     let mut r = common::registry();
     r.add(DefaultDome::<items::Entity>::new())
         .conventions()
-        .association(COLORS.label("色"));
+        .association(COLORS);
     r.add(DefaultDome::<master_colors::Entity>::new())
         .conventions();
     r.add(DefaultDome::<setting_item_colors::Entity>::new())
@@ -413,7 +409,6 @@ fn many_to_many_reads_columns_and_tables_from_both_relations() {
             target_foreign_key: Some("color_id"),
             binding_key: None,
             target_binding_key: None,
-            label: Some("色"),
             filtered: false,
             finder: false,
             sort: Vec::new(),
@@ -497,10 +492,9 @@ fn many_to_many_named_label_is_reserved() {
 }
 
 // Associations are declared as constants carrying all relation info. Type mismatches are
-// compile errors; these tests cover the runtime checks (target table name, save strategy).
+// compile errors; these tests cover what a declaration registers.
 
-const COLOR_ITEMS: HasManyOf<Colors, Items> =
-    HasManyOf::new("items", items::Column::ColorId).label("品目");
+const COLOR_ITEMS: HasManyOf<Colors, Items> = HasManyOf::new("items", items::Column::ColorId);
 const ITEM_COLORS: ManyToManyOf<Items, ItemColors, Colors> = COLORS;
 
 #[test]
@@ -519,7 +513,6 @@ fn belongs_to_is_registered_from_a_typed_declaration() {
             target_foreign_key: None,
             binding_key: None,
             target_binding_key: None,
-            label: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),
@@ -529,7 +522,7 @@ fn belongs_to_is_registered_from_a_typed_declaration() {
 }
 
 #[test]
-fn has_many_is_registered_from_a_typed_declaration_with_its_settings() {
+fn has_many_is_registered_from_a_typed_declaration() {
     let mut r = common::registry();
     r.add(Colors::new()).conventions().association(COLOR_ITEMS);
 
@@ -544,12 +537,10 @@ fn has_many_is_registered_from_a_typed_declaration_with_its_settings() {
             target_foreign_key: None,
             binding_key: None,
             target_binding_key: None,
-            label: Some("品目"),
             filtered: false,
             finder: false,
             sort: Vec::new(),
-        }],
-        "includes the declared label and save strategy"
+        }]
     );
 }
 
@@ -569,7 +560,6 @@ fn many_to_many_is_registered_from_a_typed_declaration() {
             target_foreign_key: Some("color_id"),
             binding_key: None,
             target_binding_key: None,
-            label: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),

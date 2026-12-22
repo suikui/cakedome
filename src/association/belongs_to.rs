@@ -79,7 +79,6 @@ where
             target_foreign_key: None,
             binding_key: Association::binding_key(self),
             target_binding_key: None,
-            label: None,
             filtered: false,
             finder: self.finder.is_some(),
             sort: Vec::new(),

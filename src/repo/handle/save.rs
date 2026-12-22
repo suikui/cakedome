@@ -16,7 +16,7 @@ use crate::clock;
 use crate::dome::Dome;
 use crate::key::{Key, KeyKind, RowKey};
 use crate::marshal::WriteMode;
-use crate::meta::{Lifecycle, column_named, flag_column, resolve_groups};
+use crate::meta::{Lifecycle, column_named, flag_column, resolve_uniques};
 use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
@@ -139,8 +139,7 @@ where
     fn save_setup(&self, am: &E::ActiveModel, adding: bool) -> Result<SaveSetup<E>, RepoError> {
         let meta = self.ctx.registry().registered_meta::<D>()?;
         let flag = flag_column::<E>(meta)?;
-        let uniques = resolve_groups::<E>(&meta.uniques, "unique")?;
-        let warn_duplicates = resolve_groups::<E>(&meta.warn_duplicates, "warn_duplicates")?;
+        let uniques = resolve_uniques::<E>(&meta.uniques)?;
         let created_column = meta.created_column.and_then(column_named::<E>);
         let modified_column = meta.modified_column.and_then(column_named::<E>);
         let managed: Vec<E::Column> = managed_columns(meta)
@@ -153,7 +152,6 @@ where
             lifecycle: meta.lifecycle,
             flag,
             uniques,
-            warn_duplicates,
             created_column,
             modified_column,
         })
@@ -175,15 +173,6 @@ where
         check_hook_changes::<E>(setup, &am, true)?;
         self.run_rules(&guard.dome, &setup.uniques, WriteMode::Add, None, &am)
             .await?;
-        self.check_warnings(
-            &guard.dome,
-            setup.soft_delete_column(),
-            &setup.warn_duplicates,
-            WriteMode::Add,
-            None,
-            &am,
-        )
-        .await?;
         let checked_key = (Key::<D>::KIND == KeyKind::String).then(|| am.get(pk).into_value());
         let now = Value::from(clock::now());
         for column in [setup.created_column, setup.modified_column]
@@ -282,15 +271,6 @@ where
             &am,
         )
         .await?;
-        self.check_warnings(
-            &guard.dome,
-            setup.soft_delete_column(),
-            &setup.warn_duplicates,
-            WriteMode::Edit,
-            Some(&before),
-            &am,
-        )
-        .await?;
         if let Some(column) = setup.modified_column
             && !is_written(&am.get(column), false)
         {
@@ -347,7 +327,6 @@ struct SaveSetup<E: EntityTrait> {
     /// The flag column of `lifecycle`.
     flag: Option<E::Column>,
     uniques: Vec<Vec<E::Column>>,
-    warn_duplicates: Vec<Vec<E::Column>>,
     created_column: Option<E::Column>,
     modified_column: Option<E::Column>,
 }

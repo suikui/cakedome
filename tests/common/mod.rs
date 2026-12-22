@@ -10,7 +10,7 @@ use sea_orm::EntityTrait;
 use serde_json::json;
 
 pub fn registry() -> Registry {
-    Registry::new(&[], &[])
+    Registry::new()
 }
 
 /// The settings the tests' tables share, chosen by the table name and columns:
@@ -68,7 +68,6 @@ pub fn context(identity: impl cakedome::policy::Identity) -> cakedome::Context {
     cakedome::Context::new(
         identity,
         sea_orm::DatabaseConnection::default(),
-        cakedome::policy::AuthzMark::default(),
         std::sync::Arc::new(registry()),
     )
 }

@@ -1,6 +1,6 @@
 //! The order of a save: permissions, the current row, the caller's columns, the condition,
-//! `before_save`, then validation of the values it produced, Warnings, the write and the hooks
-//! after it. And the order of a delete: `before_delete` comes before the reference check.
+//! `before_save`, then validation of the values it produced, the write and the hooks after it. And
+//! the order of a delete: `before_delete` comes before the reference check.
 
 use crate::common::Conventions;
 
@@ -13,7 +13,7 @@ use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
-use cakedome::validate::{ValidationInput, Warning};
+use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait};
@@ -27,8 +27,7 @@ const ALL: &[&str] = &["entity.*"];
 
 /// `account_no` is read-only for callers; `before_save` fills it in: -1 for a customer named
 /// "negative", 7 otherwise, and sets an email taken by another row for one named "dup".
-/// `validate` refuses a negative `account_no`; a Warning is raised for `account_no` 7 on a
-/// customer named "warn". Every step is logged.
+/// `validate` refuses a negative `account_no`. Every step is logged.
 struct Stamped {
     log: Log,
 }
@@ -72,21 +71,6 @@ impl Dome for Stamped {
         if matches!(input.after.account_no, Set(Some(n)) if n < 0) {
             errors.add("account_no", "negative", "負の口座番号");
         }
-    }
-
-    async fn warnings(
-        &self,
-        _ctx: &Context,
-        input: &ValidationInput<'_, customers::Entity>,
-    ) -> Result<Vec<Warning>, RepoError> {
-        self.log.push("warnings");
-        let warn = matches!(&input.after.name, Set(name) if name == "warn")
-            && input.after.account_no == Set(Some(7));
-        Ok(if warn {
-            vec![Warning::new("account_no", "check", "口座番号を確かめる")]
-        } else {
-            Vec::new()
-        })
     }
 
     async fn after_save(
@@ -262,44 +246,6 @@ async fn values_from_before_save_are_validated() {
     assert_eq!(validation(res), [("email".to_string(), "unique")]);
     assert_eq!(log.take(), ["before_save", "validate"]);
     assert_eq!(raw_customer(&db, c.id).await, Some(c));
-}
-
-#[tokio::test]
-async fn warnings_see_the_values_from_before_save() {
-    let db = db().await;
-    let c = insert_customer(&db, "a", true).await;
-    let log = Log::default();
-    let ctx = stamped_context(&db, &log);
-    let repo = ctx.repo::<Stamped>();
-
-    let patch = repo
-        .patch(Some(c.id), &json!({"data": {"name": "warn"}}))
-        .await
-        .unwrap();
-    let res = repo.save_patch(patch).await;
-    match res {
-        Err(PatchError::Warnings(warnings)) => {
-            let keys: Vec<&str> = warnings.iter().map(|w| w.key.as_str()).collect();
-            assert_eq!(keys, ["account_no.check"]);
-        }
-        other => panic!("expected Warnings: {other:?}"),
-    }
-    assert_eq!(log.take(), ["before_save", "validate", "warnings"]);
-
-    let body = json!({"data": {"name": "warn"}, "acceptWarnings": ["account_no.check"]});
-    let patch = repo.patch(Some(c.id), &body).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
-    assert_eq!(saved.account_no, Some(7));
-    assert_eq!(
-        log.take(),
-        [
-            "before_save",
-            "validate",
-            "warnings",
-            "after_save",
-            "observer"
-        ]
-    );
 }
 
 #[tokio::test]

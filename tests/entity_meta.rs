@@ -73,7 +73,6 @@ fn meta_collects_the_static_information_of_an_entity() {
     let mut r = common::registry();
     r.add(DefaultDome::<master_colors::Entity>::new())
         .conventions()
-        .label("色")
         .display_field(master_colors::Column::Name)
         .association(HasManyOf::<Colors, Items>::new(
             "items",
@@ -81,7 +80,6 @@ fn meta_collects_the_static_information_of_an_entity() {
         ));
     r.add(DefaultDome::<items::Entity>::new())
         .conventions()
-        .label("品目")
         .display_field(items::Column::Title)
         .association(BelongsToOf::<Items, Colors>::new(
             "color",
@@ -91,7 +89,6 @@ fn meta_collects_the_static_information_of_an_entity() {
 
     let colors = r.meta_of::<master_colors::Entity>().unwrap();
     assert_eq!(colors.name, "master_colors");
-    assert_eq!(colors.label, "色");
     assert_eq!(colors.lifecycle, Lifecycle::Activatable("is_active"));
     assert_eq!(colors.display_field, "name");
     assert_eq!(colors.relations.len(), 1);
@@ -109,10 +106,9 @@ fn meta_collects_the_static_information_of_an_entity() {
 fn meta_can_be_looked_up_by_table_name() {
     let mut r = common::registry();
     r.add(DefaultDome::<master_colors::Entity>::new())
-        .conventions()
-        .label("色");
+        .conventions();
 
-    assert_eq!(r.meta("master_colors").unwrap().label, "色");
+    assert_eq!(r.meta("master_colors").unwrap().name, "master_colors");
     assert!(r.meta("items").is_none());
     assert!(r.meta_of::<items::Entity>().is_none());
 }
@@ -122,11 +118,9 @@ fn accessors_read_the_same_meta() {
     let mut r = common::registry();
     r.add(DefaultDome::<items::Entity>::new())
         .conventions()
-        .label("品目")
         .display_field(items::Column::Title);
 
     let meta = r.meta_of::<items::Entity>().unwrap();
-    assert_eq!(r.label_of::<items::Entity>(), Some(meta.label.as_str()));
     assert_eq!(
         r.fields_of::<items::Entity>().unwrap(),
         meta.fields.as_slice()

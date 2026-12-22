@@ -40,8 +40,6 @@ pub struct Repo<'c, D: Dome> {
     ctx: &'c Context,
     // Ties `D` to the `Repo`. `fn() -> D` keeps `Send`/`Sync` independent of `D`.
     _dome: PhantomData<fn() -> D>,
-    // Set only when saving from request data; `None` skips Warning checks.
-    accepted_warnings: Option<Vec<String>>,
     // Set only while one association operation adds its rows: references it has already checked,
     // which a save does not check again.
     known_refs: Option<Arc<HashSet<Reference>>>,
@@ -57,7 +55,6 @@ where
         Self {
             ctx,
             _dome: PhantomData,
-            accepted_warnings: None,
             known_refs: None,
             options: FindOptions::default(),
         }
@@ -86,7 +83,6 @@ where
         Repo {
             ctx,
             _dome: PhantomData,
-            accepted_warnings: self.accepted_warnings.clone(),
             known_refs: self.known_refs.clone(),
             options: self.options.clone(),
         }
@@ -105,13 +101,6 @@ where
             .await?
             .condition;
         Ok(Condition::all().add(scope).add(found))
-    }
-
-    pub(crate) fn accepting_warnings(self, accepted: Vec<String>) -> Self {
-        Self {
-            accepted_warnings: Some(accepted),
-            ..self
-        }
     }
 
     pub(crate) fn with_known_refs(self, known: HashSet<Reference>) -> Self {
@@ -350,7 +339,7 @@ where
         tx.finish(result).await
     }
 
-    /// Checks only registration and `can(action)`, and marks the request as authorized.
+    /// Checks only registration and `can(action)`.
     ///
     /// For operations that read or write no row, such as a "new" form.
     pub async fn check(&self, action: Action) -> Result<(), RepoError> {
@@ -360,8 +349,7 @@ where
 
     /// Returns whether `action` is allowed in this Context (`Dome::can`), e.g. to show a button.
     ///
-    /// Does not mark the request as authorized. Returns `NotRegistered` if the Dome is not
-    /// registered.
+    /// Returns `NotRegistered` if the Dome is not registered.
     pub async fn can(&self, action: Action) -> Result<bool, RepoError> {
         let dome = registered::<D>(self.ctx)?;
         policy_resolve::can(self.ctx, &*dome, action).await
@@ -370,8 +358,7 @@ where
     /// Returns the readable and writable columns and the per-row hiding conditions
     /// (`Dome::column_access`), without checking `can`.
     ///
-    /// Does not mark the request as authorized. Returns `NotRegistered` if the Dome is not
-    /// registered.
+    /// Returns `NotRegistered` if the Dome is not registered.
     pub async fn column_access(&self) -> Result<Arc<ColumnAccess<E>>, RepoError> {
         let dome = registered::<D>(self.ctx)?;
         policy_resolve::column_access(self.ctx, &*dome).await

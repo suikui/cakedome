@@ -9,21 +9,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig, VirtualField, VirtualFuture};
-use cakedome::meta::VirtualKind;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::{Loaded, RepoError};
-use cakedome::schema::FieldSchemaKind;
 use chrono::{DateTime, NaiveDate, Utc};
 use sea_orm::prelude::Decimal;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, ColumnType, DatabaseConnection, DbErr, Set};
 use serde_json::{Value, json};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::schema_view::{Field, field, fields, find_field, names, nested, string};
+use crate::schema_view::{
+    Field, computed, computed_string, field, fields, find_field, names, nested, string,
+};
 use crate::support::{context, db, identity, insert_customer, insert_tag, past};
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
@@ -71,7 +71,7 @@ impl Dome for Customers {
 
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions()
-            .virtual_field(Self::CAPTION, |f| f.label("表示名").value(caption))
+            .virtual_field(Self::CAPTION, |f| f.value(caption))
             .display_field(Self::CAPTION)
     }
 
@@ -114,8 +114,7 @@ impl Dome for Items {
     type Entity = order_items::Entity;
 
     fn initialize(t: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
-        t.conventions()
-            .virtual_field(Self::LINE, |f| f.label("明細").value(line))
+        t.conventions().virtual_field(Self::LINE, |f| f.value(line))
     }
 }
 
@@ -143,7 +142,7 @@ impl Dome for Links {
         t: DomeConfig<'_, setting_order_tags::Entity>,
     ) -> DomeConfig<'_, setting_order_tags::Entity> {
         t.conventions()
-            .virtual_field(Self::NOTE_TEXT, |f| f.label("メモ").value(note_text))
+            .virtual_field(Self::NOTE_TEXT, |f| f.value(note_text))
     }
 }
 
@@ -261,14 +260,6 @@ async fn order_json(ctx: &Context, id: i64) -> Result<Value, RepoError> {
     ctx.repo::<Orders>().to_json_one(&row).await
 }
 
-fn virtual_field(name: &'static str, kind: VirtualKind) -> Field<'static> {
-    Field::new(name, FieldSchemaKind::Virtual(kind)).read_only()
-}
-
-fn virtual_string(name: &'static str) -> Field<'static> {
-    virtual_field(name, VirtualKind::String)
-}
-
 #[tokio::test]
 async fn a_visible_virtual_field_is_output_and_labels_a_target_once_per_row() {
     let db = db().await;
@@ -347,14 +338,10 @@ async fn the_schema_shows_a_visible_virtual_field_read_only_without_computing_it
             "caption"
         ]
     );
+    assert_eq!(field(&schema.fields, "caption"), computed_string("caption"));
     assert_eq!(
-        field(&schema.fields, "caption"),
-        virtual_string("caption").label("表示名")
-    );
-    assert_eq!(
-        field(&schema.fields, "name").kind,
-        string(50),
-        "a column and a virtual field of the same type are told apart"
+        field(&schema.fields, "name"),
+        Field::new("name", string(50))
     );
     assert_eq!(schema.entity.display_field, "caption");
 
@@ -409,13 +396,10 @@ async fn the_join_data_and_the_nested_schemas_show_the_virtual_fields_of_their_d
         names(items),
         ["id", "name", "tag_id", "seq", "created", "modified", "line"]
     );
-    assert_eq!(field(items, "line"), virtual_string("line").label("明細"));
+    assert_eq!(field(items, "line"), computed_string("line"));
     let join = &nested(&schema, "tags").fields;
     assert_eq!(names(join), ["id", "seq", "note", "note_text"]);
-    assert_eq!(
-        field(join, "note_text"),
-        virtual_string("note_text").label("メモ")
-    );
+    assert_eq!(field(join, "note_text"), computed_string("note_text"));
 }
 
 /// Every type a virtual field can have, computed from a customer.
@@ -529,25 +513,21 @@ async fn each_type_of_virtual_field_has_its_json_value_and_schema_type() {
     let column_names = ["id", "name", "email", "account_no", "created", "modified"];
     let (columns, virtuals) = schema.fields.split_at(column_names.len());
     assert_eq!(names(columns), column_names);
-    assert!(
-        columns
-            .iter()
-            .all(|f| matches!(f.kind, FieldSchemaKind::Column(_)))
-    );
+    assert!(columns.iter().all(|f| !f.is_virtual));
 
-    let decimal = |precision, scale| VirtualKind::Decimal { precision, scale };
+    let decimal = |precision, scale| ColumnType::Decimal(Some((precision, scale)));
     assert_eq!(
         fields(virtuals),
         [
-            virtual_field("name_length", VirtualKind::Integer),
-            virtual_field("big_id", VirtualKind::BigInteger),
-            virtual_field("active", VirtualKind::Boolean),
-            virtual_field("created_on", VirtualKind::Date),
-            virtual_field("created_at", VirtualKind::DateTime),
-            virtual_field("points", decimal(10, 2)),
-            virtual_string("mail").nullable(),
-            virtual_field("account", VirtualKind::BigInteger).nullable(),
-            virtual_field("rate", decimal(5, 1)).nullable(),
+            computed("name_length", ColumnType::Integer),
+            computed("big_id", ColumnType::BigInteger),
+            computed("active", ColumnType::Boolean),
+            computed("created_on", ColumnType::Date),
+            computed("created_at", ColumnType::TimestampWithTimeZone),
+            computed("points", decimal(10, 2)),
+            computed_string("mail").nullable(),
+            computed("account", ColumnType::BigInteger).nullable(),
+            computed("rate", decimal(5, 1)).nullable(),
         ]
     );
 }
@@ -610,8 +590,7 @@ impl Dome for Ranked {
     type Entity = customers::Entity;
 
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
-        t.conventions()
-            .virtual_field(Self::RANK, |f| f.label("ランク").value(rank))
+        t.conventions().virtual_field(Self::RANK, |f| f.value(rank))
     }
 }
 

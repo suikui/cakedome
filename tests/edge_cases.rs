@@ -143,7 +143,6 @@ impl Association for Plain {
             target_foreign_key: None,
             binding_key: None,
             target_binding_key: None,
-            label: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),
@@ -186,7 +185,6 @@ async fn an_association_with_only_the_required_methods_gets_the_defaults() {
     let ctx = context();
     let plain = Plain;
 
-    assert_eq!(plain.label(), None);
     assert_eq!(plain.owner_foreign_key(), None);
     assert_eq!(plain.child_foreign_key(), None);
     assert_eq!(plain.binding_key(), None);

@@ -313,22 +313,14 @@ async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
 }
 
 #[tokio::test]
-async fn accept_warnings_must_be_an_array_of_strings() {
+async fn accept_warnings_from_an_older_client_is_not_read() {
     let db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
     let ctx = all_context(&db);
-    let body = |accept: Value| json!({"data": {"customer_id": c.id, "title": "注文"}, "acceptWarnings": accept});
+    let body = json!({"data": {"customer_id": c.id, "title": "注文"}, "acceptWarnings": 1});
 
-    let bad = run::<OrdersDome>(&ctx, None, &body(json!("x"))).await;
-    let bad_item = run::<OrdersDome>(&ctx, None, &body(json!([1]))).await;
-    let ok = run::<OrdersDome>(&ctx, None, &body(json!(["a.b"]))).await;
+    run::<OrdersDome>(&ctx, None, &body).await.unwrap();
 
-    assert!(matches!(bad, Err(PatchError::BadRequest(_))), "{bad:?}");
-    assert!(
-        matches!(bad_item, Err(PatchError::BadRequest(_))),
-        "{bad_item:?}"
-    );
-    ok.unwrap();
     assert_eq!(count::<orders::Entity>(&db).await, 1);
 }
 

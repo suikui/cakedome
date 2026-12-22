@@ -152,8 +152,7 @@ impl Dome for OrdersDome {
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         use orders::Column::{Created, IsActive, Modified};
         tracked(e, IsActive, Created, Modified)
-            .label("Order")
-            .field(orders::Column::Title, |f| f.label("Title"))
+            .display_field(orders::Column::Title)
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -210,9 +209,9 @@ Associations are constants on the Dome, so foreign keys are typed columns:
 | Declaration | The foreign key is on | Options |
 |---|---|---|
 | `BelongsToOf<S, T>` | `S` (this entity) | `binding_key`, `finder` |
-| `HasManyOf<S, T>` | `T` (the children) | `filter`, `sort`, `label`, `binding_key`, `finder` |
-| `HasOneOf<S, T>` | `T` (the child) | `filter`, `label`, `binding_key`, `finder` |
-| `ManyToManyOf<S, J, T>` | `J` (the join table) | `filter`, `sort`, `label`, `binding_key`, `target_binding_key`, `finder` |
+| `HasManyOf<S, T>` | `T` (the children) | `filter`, `sort`, `binding_key`, `finder` |
+| `HasOneOf<S, T>` | `T` (the child) | `filter`, `binding_key`, `finder` |
+| `ManyToManyOf<S, J, T>` | `J` (the join table) | `filter`, `sort`, `binding_key`, `target_binding_key`, `finder` |
 
 A declaration says how the tables are joined and how the rows are read; it holds no save or delete
 setting. Saving a row never writes its associations: the application calls each association
@@ -220,8 +219,8 @@ operation explicitly ([section 7](#7-writing)).
 
 `filter` and `finder` narrow the rows read and make a hasMany, hasOne or many-to-many declaration
 read-only: an operation through it returns a `Db` error before writing. To write, use a
-declaration without them, such as `items` next to a filtered `bulk_items`. `sort` and `label` do
-not restrict writes, and `sort` never writes the order column.
+declaration without them, such as `items` next to a filtered `bulk_items`. `sort` does not
+restrict writes and never writes the order column.
 
 A belongsTo `finder` applies when the target is read and to `belongs_to(A, id).select(target)`.
 The reference check of a save applies none: it only requires a target the user can select
@@ -233,12 +232,11 @@ Other settings in `initialize`:
 
 | Method | Purpose |
 |---|---|
-| `label`, `labels`, `field(column, \|f\| f.label(..).default(..))` | Labels and per-field settings |
 | `default(column, json)`, `default_from(column, dynamic)` | Fixed and per-request defaults on an add (`CurrentUserId`, `RefBy` or your `DynamicDefault`), for omitted columns the caller can write. A column the caller cannot write stays unset: fill it in `before_save` or with a database default |
 | `hidden(column)` | Never read, written or shown |
-| `unique([columns])`, `warn_duplicate([columns])` | Unique checks and duplicate Warnings |
-| `display_field(field)` | The column or virtual field used as a row's label |
-| `virtual_field(field, \|f\| f.label(..).value(..))` | A value computed per row for the JSON output (below) |
+| `unique([columns])` | Unique checks |
+| `display_field(field)` | The column or virtual field that stands for a row, output as `_label` on the rows of an association |
+| `virtual_field(field, \|f\| f.value(..))` | A value computed per row for the JSON output (below) |
 | `skip_observer(name)` | Skip an observer for this entity |
 | `extension(value)` | Attach your own value, read with `Registry::extension` |
 
@@ -262,9 +260,9 @@ impl Dome for NotesDome {
 ### Virtual fields
 
 A virtual field is a value the Dome computes for each row it turns into JSON, such as a full name
-from two columns. Its Rust type decides its JSON shape and its kind in the schema, a `VirtualKind`
-(`FieldSchemaKind::Virtual`): `String`, `i32`, `i64`, `bool`, `NaiveDate`, `DateTime<Utc>`,
-`Decimal` or an `Option` of one of them. A `Decimal` needs `f.decimal(precision, scale)`.
+from two columns. Its Rust type decides its JSON shape and its `column_type` in the schema:
+`String`, `i32`, `i64`, `bool`, `NaiveDate`, `DateTime<Utc>`, `Decimal` or an `Option` of one of
+them. A `Decimal` needs `f.decimal(precision, scale)`.
 
 ```rust
 impl UsersDome {
@@ -276,7 +274,7 @@ fn full_name<'a>(_ctx: &'a Context, row: &'a users::Model) -> VirtualFuture<'a, 
 }
 
 // in initialize
-e.virtual_field(Self::FULL_NAME, |f| f.label("Full name").value(full_name))
+e.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
     .display_field(Self::FULL_NAME)
 ```
 
@@ -286,8 +284,8 @@ e.virtual_field(Self::FULL_NAME, |f| f.label("Full name").value(full_name))
 - `ColumnAccess::hide(Self::FULL_NAME)` hides it like a column: it is not computed, and a hidden
   display field gives the primary key as `_label`. Hiding the columns a value is computed from
   does not hide the value: hide both.
-- The schema lists it as `read_only` without computing it, and `patch` refuses it (`read_only`,
-  or `unknown` when hidden). It is never written, and conditions and ordering take only columns.
+- The schema lists it with `read_only` and `is_virtual` set, without computing it, and `patch`
+  refuses it (`read_only`, or `unknown` when hidden). It is never written, and conditions and ordering take only columns.
 - The value function is async and gets the `Context`, so it may read the DB. A row-by-row query is
   not batched: for a list, read what the rows need once, put it on the `Context` with
   `with_extension`, and read it in the function.
@@ -370,7 +368,7 @@ straight to a user.
 Build the registry once at startup:
 
 ```rust
-let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
+let mut registry = Registry::new();
 tracked(
     registry.add(CustomersDome::new()),
     customers::Column::IsActive,
@@ -398,18 +396,15 @@ registry.verify();
 let registry = Arc::new(registry);
 ```
 
-The two slices map entity names and column names to labels. `verify()` panics on mistakes such as
-an association whose target is not registered or a foreign key whose type does not match.
+`verify()` panics on mistakes such as an association whose target is not registered or a foreign
+key whose type does not match.
 
 Create a `Context` per request:
 
 ```rust
 let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
-let ctx = Context::new(identity, db.clone(), AuthzMark::default(), registry.clone());
+let ctx = Context::new(identity, db.clone(), registry.clone());
 ```
-
-`AuthzMark` records that some operation passed authorization; a request handler can check
-`ctx.authz().is_marked()` and reject handlers that never checked anything.
 
 Look up associations by registered Dome name with `registry.associations("orders")`, or
 one by name with `registry.association("orders", "items")`. Use
@@ -460,11 +455,7 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 `default_contain` gets the `Context`, so a screen can choose its own associations. A path may be
 as deep as the application needs; cakedome checks each level against the registered associations
 when the path is used (`Db` for an empty or unknown name) and leaves out the levels from the
-first one the user cannot use. `schema_refs` chooses which belongsTo a foreign key refers to.
-With exactly one belongsTo, cakedome selects it automatically. With several, the Dome must
-choose one for the field to get a `reference`. In either case, an unusable association or one
-with a `binding_key` leaves `reference` empty. Use one function for both choices so that a screen
-reads and shows the same association.
+first one the user cannot use.
 
 ```rust
 impl OrdersDome {
@@ -480,10 +471,6 @@ impl OrdersDome {
 // in `impl Dome for OrdersDome`
 fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
     vec![Self::customer_for(ctx).name(), "items.product"]
-}
-
-fn schema_refs(&self, ctx: &Context) -> SchemaRefs<Self> {
-    SchemaRefs::new().reference(Self::customer_for(ctx))
 }
 ```
 
@@ -749,7 +736,6 @@ let saved = orders.save_patch(patch).await?;
 | Key | Meaning |
 |---|---|
 | `data` | Column values of the one row |
-| `acceptWarnings` | Warning keys the user has accepted |
 
 To save only if the row is unchanged, pass a condition to `save_patch_if`. It is checked like
 `save_if`, and a false one returns `Conflict` without reading the row again:
@@ -782,8 +768,8 @@ row. If the form sends only unchanged values, nothing more runs: no `before_save
 UPDATE, change to `modified`, or observer notification. In code, `save` honors an explicit `Set`
 even when the value is unchanged.
 
-`PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict`,
-`Warnings(..)`, `BadRequest(..)` or `Repo(RepoError)`. `FieldErrors` serializes as
+`PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict`, `BadRequest(..)` or
+`Repo(RepoError)`. `FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
@@ -797,6 +783,47 @@ If the application needs the latest values, reload the order after saving with
 `let current = orders.get(saved.id).await?;`. This read uses the usual view permissions and
 `before_find` filters. Use the reloaded values and their `modified` together for the next edit.
 
+### Asking before a save
+
+A question such as "a customer with this name exists, save anyway?" belongs to the application.
+Save inside a transaction, look at the result, and roll back if a person has to confirm. The check
+sees the saved row, so it also covers the values `before_save` changed.
+
+```rust
+enum Added {
+    Saved(customers::Model),
+    /// Nothing is saved; ask the user, then call again with `confirmed`.
+    NeedsConfirmation(&'static str),
+}
+
+async fn add_customer(
+    ctx: &Context,
+    customer: customers::ActiveModel,
+    confirmed: bool,
+) -> Result<Added, RepoError> {
+    let tx = ctx.begin().await?;
+    let repo = tx.repo::<CustomersDome>();
+    let saved = repo.insert(customer).await?;
+    let same_name = repo
+        .find()
+        .filter(customers::Column::Name.eq(saved.name.as_str()))
+        .filter(customers::Column::Id.ne(saved.id))
+        .count()
+        .await?;
+    if same_name > 0 && !confirmed {
+        tx.rollback().await?;
+        return Ok(Added::NeedsConfirmation("name.duplicate"));
+    }
+    tx.commit().await?;
+    Ok(Added::Saved(saved))
+}
+```
+
+A check through `tx.repo` leaves out soft-deleted rows and rows outside `row_access`. To count rows
+the user cannot see as well, query through `tx.conn()`. `after_save` and the observers also run for
+the save that is rolled back. A rule that must always hold belongs in `validate` or `unique`, not in
+a question.
+
 ## 9. Hooks and observers
 
 | Hook | When |
@@ -807,8 +834,7 @@ If the application needs the latest values, reload the order after saving with
 | `before_delete` | After the row is found within `row_access(Delete)`, before the reference check: refuse with `Err(RepoError::Forbidden)` |
 | `after_delete` | After a delete or purge, inside the transaction, before the observers |
 
-`validate` (business rules on every save) and `warnings` (things a person should confirm, for
-saves from request data) are not hooks but run in the same order. A save runs:
+`validate` (business rules on every save) is not a hook but runs in the same order. A save runs:
 
 1. `can(Add)` or `can(Edit)`.
 2. For an update, the current row within `row_access(Edit)`, soft delete and `before_find`
@@ -817,17 +843,16 @@ saves from request data) are not hooks but run in the same order. A save runs:
 4. The condition of `save_if` and `save_patch_if` (`Conflict`).
 5. `before_save`.
 6. `validate`, reference and unique checks, on the values from `before_save` too.
-7. Warnings, on the values that passed validation.
-8. The write, with `created`, `modified` and the key set by cakedome.
-9. `after_save` and the observers.
+7. The write, with `created`, `modified` and the key set by cakedome.
+8. `after_save` and the observers.
 
 Values `before_save` sets are not checked against `column_access`, so it can fill a read-only
 column such as the user who made the change. Take such values from the authenticated identity,
 never from another input column. Changing the primary key of an update or the soft delete flag is
 a `ManagedColumn`. A `created` or `modified` value the hook sets is written as set.
-An update without a column to write runs none of steps 5 to 9. When a save is tried again after
-a validation error or with accepted Warnings, `before_save` runs again, so keep it free of side
-effects outside the database.
+An update without a column to write runs none of steps 5 to 8. When a save is tried again after
+a validation error, `before_save` runs again, so keep it free of side effects outside the
+database.
 
 **Hooks and association operations.** Saving a row runs only its own hooks. An association
 operation runs the hooks and observers of each child or join row it writes, never the parent's.
@@ -891,7 +916,7 @@ struct RequestInfo {
     locale: String,
 }
 
-let ctx = Context::new(identity, db, AuthzMark::default(), registry)
+let ctx = Context::new(identity, db, registry)
     .with_extension(RequestInfo { locale: "ja".into() });
 let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 ```
@@ -911,24 +936,59 @@ the value conversions. They may change during 0.x. Business code does not need t
 A generic layer can use `layer::schema_for_response` to build the same type. The schema types
 do not implement `Serialize`. The application chooses the JSON keys, type names and nesting.
 
-When matching `FieldSchemaKind`, `VirtualKind` or `RelationSchema`, handle future variants with a
-wildcard arm. All three enums are `#[non_exhaustive]`. You can construct and match the existing
-variants of `FieldSchemaKind` and `VirtualKind` directly. Each `RelationSchema` variant is also
-`#[non_exhaustive]`, so only cakedome can construct it. Include `..` when matching one, as in
+| Field | Content |
+|---|---|
+| `entity` | The name of the Dome, its `display_field` and the kind of its primary key |
+| `fields` | The readable columns and virtual fields. `column_type` is SeaORM's `ColumnType`, with the length of a string and the digits of a decimal |
+| `belongs_to` | Every usable belongsTo on a foreign key in `fields`, contained or not |
+| `relations` | The contained hasMany, hasOne and many-to-many associations, with the schema of the child or join table |
+| `permissions` | Whether the identity may view, add, edit and delete |
+
+Hidden and unreadable columns and unusable associations are left out. A schema holds no display
+names: look them up by name in the application. When several belongsTo share a foreign key,
+`belongs_to` lists them all and the application decides which one offers the choices. One with a
+`binding_key` refers to its target by that column instead of the primary key.
+
+The schema types are `#[non_exhaustive]`. When matching `ColumnType` or `RelationSchema`, handle
+future variants with a wildcard arm, and include `..` in a pattern of `RelationSchema`, as in
 `RelationSchema::HasMany { target, .. }`.
 
-This example uses `serde_json = "1"` to return three properties of each field.
+This example uses `serde_json = "1"` to describe the input of each field.
 
 ```rust
-use cakedome::schema::{FieldSchema, FieldSchemaKind};
+use cakedome::schema::{FieldSchema, Schema};
+use sea_orm::entity::prelude::*;
 use serde_json::{Value, json};
 
-fn field_summary(field: &FieldSchema) -> Result<Value, &'static str> {
-    let kind = match &field.kind {
-        FieldSchemaKind::Column(kind) => kind.as_str(),
-        FieldSchemaKind::Virtual(kind) => kind.as_str(),
-        _ => return Err("unsupported field kind"),
+fn label<'a>(entity: &str, field: &'a str) -> &'a str {
+    match (entity, field) {
+        ("orders", "title") => "Title",
+        ("orders", "customer_id") => "Customer",
+        _ => field,
+    }
+}
+
+fn field_json(schema: &Schema, field: &FieldSchema) -> Result<Value, &'static str> {
+    let (kind, max_length) = match &field.column_type {
+        ColumnType::String(StringLen::N(max)) => ("string", Some(*max)),
+        ColumnType::String(_) | ColumnType::Text => ("text", None),
+        ColumnType::Integer | ColumnType::BigInteger => ("integer", None),
+        ColumnType::TimestampWithTimeZone => ("datetime", None),
+        _ => return Err("unsupported column type"),
     };
-    Ok(json!({"name": field.name, "type": kind, "readOnly": field.read_only}))
+    let choices = schema
+        .belongs_to
+        .iter()
+        .find(|b| b.foreign_key == field.name && b.binding_key.is_none())
+        .map(|b| b.target.as_str());
+    Ok(json!({
+        "name": field.name,
+        "label": label(&schema.entity.name, &field.name),
+        "type": kind,
+        "maxLength": max_length,
+        "readOnly": field.read_only,
+        "required": !field.nullable && !field.read_only,
+        "choices": choices,
+    }))
 }
 ```

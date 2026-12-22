@@ -24,7 +24,7 @@ pub trait TargetOps: Send + Sync {
     /// Registered name of the target (`Dome::dome_name`).
     fn name(&self) -> &'static str;
 
-    /// The target's `Dome::can` (no authorization mark).
+    /// The target's `Dome::can`.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError>;
 
     /// The target's column access (`Dome::column_access`), type-erased.
@@ -47,10 +47,6 @@ pub trait TargetOps: Send + Sync {
 
     /// The paths of the target's `Dome::default_contain`, unchecked.
     fn default_contain(&self, ctx: &Context) -> Result<Vec<&'static str>, RepoError>;
-
-    /// The target's `Dome::schema_refs`, checked against its registered associations: the
-    /// association name by foreign key column.
-    fn schema_refs(&self, ctx: &Context) -> Result<HashMap<&'static str, &'static str>, RepoError>;
 }
 
 /// Column access looked up by field (a type-erased `ColumnAccess`).
@@ -173,11 +169,5 @@ impl<D: Dome> TargetOps for OpsFor<D> {
 
     fn default_contain(&self, ctx: &Context) -> Result<Vec<&'static str>, RepoError> {
         Ok(registered::<D>(ctx)?.default_contain(ctx))
-    }
-
-    fn schema_refs(&self, ctx: &Context) -> Result<HashMap<&'static str, &'static str>, RepoError> {
-        let dome = registered::<D>(ctx)?;
-        let meta = ctx.registry().registered_meta::<D>()?;
-        dome.schema_refs(ctx).resolve(meta)
     }
 }

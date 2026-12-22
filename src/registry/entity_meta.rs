@@ -37,9 +37,6 @@ impl fmt::Debug for Extensions {
 pub struct EntityMeta {
     /// The table name (such as `"customers"`), used to find an entity by name.
     pub name: String,
-    /// The display name; defaults to the entity label dictionary given to `Registry::new`, else the
-    /// table name.
-    pub label: String,
     /// The kind of the primary key.
     pub key: KeyKind,
     /// How rows are deleted (`DomeConfig::hard_delete`, `soft_delete`, `activatable`); defaults to
@@ -54,9 +51,6 @@ pub struct EntityMeta {
     /// Groups of columns that must be unique, checked before saving like DB UNIQUE indexes
     /// (`DomeConfig::unique`). A string primary key is one.
     pub uniques: Vec<Vec<&'static str>>,
-    /// Groups of columns that raise a warning on a duplicate row, without blocking the save
-    /// (`DomeConfig::warn_duplicate`).
-    pub warn_duplicates: Vec<Vec<&'static str>>,
     /// The fields, built from column definitions and adjusted by `DomeConfig`.
     pub fields: Vec<FieldMeta>,
     /// The registered associations, in registration order.
@@ -64,57 +58,37 @@ pub struct EntityMeta {
     /// The virtual fields (`DomeConfig::virtual_field`), in registration order. They are not in
     /// `fields`.
     pub virtual_fields: Vec<VirtualFieldMeta>,
-    /// The column or virtual field used for the `label` of choices and associations; defaults to
-    /// the primary key. `DomeConfig::display_field` sets it.
+    /// The column or virtual field whose value is the `_label` of a contained row in the JSON
+    /// output; defaults to the primary key. `DomeConfig::display_field` sets it.
     pub display_field: &'static str,
-    /// Whether the entity is exposed to generic layers (such as a JSON API); false for tables
-    /// registered only for associations. Set with `DomeConfig::api`.
-    pub api: bool,
     /// Writable during registration only.
     extensions: Extensions,
 }
 
 impl EntityMeta {
-    /// Builds the meta from the column definitions and dictionaries, with no managed column.
+    /// Builds the meta from the column definitions, with no managed column.
     ///
     /// Panics if a column type is unsupported or does not fit the Rust type, or a column is named
     /// `_label`.
-    pub(crate) fn new<E: EntityTrait>(
-        name: &str,
-        key: KeyKind,
-        entity_labels: &HashMap<String, String>,
-        labels: &HashMap<String, String>,
-    ) -> Self {
+    pub(crate) fn new<E: EntityTrait>(name: &str, key: KeyKind) -> Self {
         let name = name.to_string();
-        let mut fields = fields_of::<E>();
+        let fields = fields_of::<E>();
         if fields.iter().any(|f| f.name == LABEL_KEY) {
             panic!("{name}: column name {LABEL_KEY} is reserved");
         }
         check_value_types::<E>(&name, &fields);
-        for field in &mut fields {
-            if let Some(label) = labels.get(field.name) {
-                field.label = label.clone();
-            }
-        }
-        let label = entity_labels
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(|| name.clone());
         EntityMeta {
             name,
-            label,
             key,
             lifecycle: Lifecycle::HardDelete,
             created_column: None,
             modified_column: None,
             order_column: None,
             uniques: Vec::new(),
-            warn_duplicates: Vec::new(),
             fields,
             relations: Vec::new(),
             virtual_fields: Vec::new(),
             display_field: primary_key_of::<E>(),
-            api: true,
             extensions: Extensions::default(),
         }
     }
@@ -169,12 +143,6 @@ impl EntityMeta {
         }
     }
 
-    pub(crate) fn add_warn_duplicate(&mut self, group: Vec<&'static str>) {
-        if !group.is_empty() && !self.warn_duplicates.contains(&group) {
-            self.warn_duplicates.push(group);
-        }
-    }
-
     fn check_kind(
         &self,
         column: &'static str,
@@ -207,10 +175,6 @@ impl EntityMeta {
             field.managed =
                 field.internal || self.created_column == name || self.modified_column == name;
         }
-    }
-
-    pub(crate) fn set_label(&mut self, column: &'static str, label: &str) {
-        self.field_mut(column).label = label.to_string();
     }
 
     pub(crate) fn set_default(&mut self, column: &'static str, value: Value) {

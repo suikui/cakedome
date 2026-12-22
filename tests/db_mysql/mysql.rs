@@ -135,15 +135,11 @@ async fn tag(db: &DatabaseConnection, code: &str, name: &str) -> master_tags::Mo
 
 async fn edit(
     db: &DatabaseConnection,
-    warn_duplicate: bool,
     id: i64,
     body: serde_json::Value,
 ) -> Result<master_tags::Model, PatchError> {
     let mut r = registry();
-    let config = r.add(Tags::new()).conventions();
-    if warn_duplicate {
-        config.warn_duplicate([master_tags::Column::Name]);
-    }
+    r.add(Tags::new()).conventions();
     let ctx = context(db, identity(&["entity.master_tags.*"]), r);
     let repo = ctx.repo::<Tags>();
     let patch = repo.patch(Some(id), &body).await?;
@@ -156,35 +152,14 @@ async fn unique_does_not_compare_a_row_with_itself_when_only_the_case_changes() 
     let own = tag(&db, "abc", "own").await;
     let other = tag(&db, "xyz", "other").await;
 
-    let saved = edit(&db, false, own.id, json!({"data": {"code": "ABC"}}))
+    let saved = edit(&db, own.id, json!({"data": {"code": "ABC"}}))
         .await
         .unwrap();
     assert_eq!(saved.code, "ABC");
 
-    match edit(&db, false, other.id, json!({"data": {"code": "abc"}})).await {
+    match edit(&db, other.id, json!({"data": {"code": "abc"}})).await {
         Err(PatchError::Invalid(errors)) => assert_eq!(errors.0["code"][0].code, "unique"),
         other => panic!("expected Invalid: {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn warn_duplicate_does_not_compare_a_row_with_itself_when_only_the_case_changes() {
-    let db = db().await;
-    let own = tag(&db, "c1", "abc").await;
-    let other = tag(&db, "c2", "xyz").await;
-    let body = |name: &str| json!({"data": {"name": name}, "acceptWarnings": []});
-
-    let saved = edit(&db, true, own.id, body("ABC")).await.unwrap();
-    assert_eq!(saved.name, "ABC");
-
-    match edit(&db, true, other.id, body("abc")).await {
-        Err(PatchError::Warnings(w)) => {
-            assert_eq!(
-                w.into_iter().map(|w| w.key).collect::<Vec<_>>(),
-                ["name.duplicate"]
-            );
-        }
-        other => panic!("expected Warnings: {other:?}"),
     }
 }
 

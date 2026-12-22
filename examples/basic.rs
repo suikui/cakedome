@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
+use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
@@ -37,7 +37,7 @@ impl Dome for OrdersDome {
 }
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
-    let mut registry = Registry::new(&[], &[]);
+    let mut registry = Registry::new();
     registry
         .add(CustomersDome::new())
         .soft_delete(customers::Column::IsActive)
@@ -49,7 +49,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
     // One Context per request: who is asking, and which connection to use.
     let identity = BasicIdentity::user(1, None, PermissionSet::new(["entity.customers.*"]));
-    let ctx = Context::new(identity, db, AuthzMark::default(), registry);
+    let ctx = Context::new(identity, db, registry);
 
     let customer = ctx
         .repo::<CustomersDome>()

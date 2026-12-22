@@ -1,5 +1,5 @@
 //! Registration checks without a DB: binding key types, `DomeConfig`
-//! settings, association labels and the small `layer` functions.
+//! settings and the small `layer` functions.
 
 mod common;
 
@@ -7,7 +7,7 @@ use crate::common::Conventions;
 
 use cakedome::DefaultDome;
 use cakedome::association::{
-    Association, BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, RelationInfo, SortOrder,
+    BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, RelationInfo, SortOrder,
 };
 use cakedome::defaults::DynamicDefault;
 use cakedome::dome::DomeConfig;
@@ -615,15 +615,6 @@ fn extension_is_read_by_table_name_and_by_meta() {
 }
 
 #[test]
-fn api_is_true_by_default_and_api_false_hides_the_entity() {
-    let mut r = common::registry();
-    r.add(Products::new()).conventions();
-    r.add(Lines::new()).conventions().api(false);
-    assert!(r.meta_of::<products::Entity>().unwrap().api);
-    assert!(!r.meta_of::<lines::Entity>().unwrap().api);
-}
-
-#[test]
 fn unique_ignores_empty_and_repeated_groups_and_survives_other_settings() {
     let mut r = common::registry();
     r.add(Products::new())
@@ -651,58 +642,6 @@ fn an_empty_unique_adds_nothing() {
     let mut r = common::registry();
     r.add(Products::new()).conventions().unique([]);
     assert!(r.meta_of::<products::Entity>().unwrap().uniques.is_empty());
-}
-
-#[test]
-fn association_labels_are_read_from_the_declaration() {
-    const POSTS_LABELLED: HasManyOf<Accounts, Posts> =
-        HasManyOf::new("posts", posts::Column::AccountId).label("投稿");
-    const LATEST: HasOneOf<Accounts, Posts> =
-        HasOneOf::new("latest", posts::Column::AccountId).label("最新の投稿");
-    const GROUPS_LABELLED: ManyToManyOf<Accounts, AccountGroups, Groups> = ManyToManyOf::new(
-        "groups",
-        account_groups::Column::PublicId,
-        account_groups::Column::GroupCode,
-    )
-    .label("所属");
-    const PLAIN_POSTS: HasManyOf<Accounts, Posts> =
-        HasManyOf::new("plain_posts", posts::Column::AccountId);
-    const PLAIN_LATEST: HasOneOf<Accounts, Posts> =
-        HasOneOf::new("plain_latest", posts::Column::AccountId);
-    const PLAIN_GROUPS: ManyToManyOf<Accounts, AccountGroups, Groups> = ManyToManyOf::new(
-        "plain_groups",
-        account_groups::Column::PublicId,
-        account_groups::Column::GroupCode,
-    );
-
-    let mut r = common::registry();
-    r.add(Accounts::new())
-        .conventions()
-        .association(POSTS_LABELLED)
-        .association(LATEST)
-        .association(GROUPS_LABELLED)
-        .association(PLAIN_POSTS)
-        .association(PLAIN_LATEST)
-        .association(PLAIN_GROUPS);
-    r.add(Posts::new()).conventions().association(AUTHOR);
-
-    let label_of = |entity: &[std::sync::Arc<dyn Association>], name: &str| {
-        let a = entity.iter().find(|a| a.name() == name).unwrap();
-        assert_eq!(a.label(), a.info().label);
-        a.label()
-    };
-    let accounts = r.relations_of::<accounts::Entity>().unwrap();
-    assert_eq!(label_of(accounts, "posts"), Some("投稿"));
-    assert_eq!(label_of(accounts, "latest"), Some("最新の投稿"));
-    assert_eq!(label_of(accounts, "groups"), Some("所属"));
-    assert_eq!(label_of(accounts, "plain_posts"), None);
-    assert_eq!(label_of(accounts, "plain_latest"), None);
-    assert_eq!(label_of(accounts, "plain_groups"), None);
-    // belongsTo has no label of its own
-    assert_eq!(
-        label_of(r.relations_of::<posts::Entity>().unwrap(), "author"),
-        None
-    );
 }
 
 // ---- layer ----

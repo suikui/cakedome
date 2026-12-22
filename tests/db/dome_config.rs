@@ -15,7 +15,7 @@ use crate::support::{context, db, identity, insert_customer, insert_tag, system_
 type Tags = DefaultDome<master_tags::Entity>;
 
 fn bare() -> Registry {
-    Registry::new(&[], &[])
+    Registry::new()
 }
 
 fn tags_with(
@@ -55,7 +55,6 @@ async fn a_dome_without_settings_manages_no_column_by_its_name() {
     let tags = r.meta_of::<master_tags::Entity>().unwrap();
     assert_eq!(tags.lifecycle, Lifecycle::HardDelete);
     assert!(tags.uniques.is_empty());
-    assert!(tags.warn_duplicates.is_empty());
     let meta = r.meta_of::<customers::Entity>().unwrap();
     assert_eq!(
         (meta.created_column, meta.modified_column, meta.order_column),
@@ -133,30 +132,24 @@ async fn hard_delete_after_soft_delete_leaves_no_flag_behind() {
 }
 
 #[test]
-fn settings_keep_labels_defaults_and_checks_in_any_order() {
+fn settings_keep_defaults_and_checks_in_any_order() {
     use master_tags::Column::{Code, IsActive, Name};
     let first = tags_with(|t| {
-        t.field(Name, |f| f.label("品名").default(json!("無名")))
+        t.field(Name, |f| f.default(json!("無名")))
             .unique([Code])
-            .warn_duplicate([Name])
             .soft_delete(IsActive)
     });
     let second = tags_with(|t| {
         t.soft_delete(IsActive)
-            .warn_duplicate([Name])
             .unique([Code])
             .unique([Code])
-            .field(Name, |f| f.label("品名").default(json!("無名")))
+            .field(Name, |f| f.default(json!("無名")))
     });
     for r in [&first, &second] {
         let meta = r.meta_of::<master_tags::Entity>().unwrap();
         let name = meta.fields.iter().find(|f| f.name == "name").unwrap();
-        assert_eq!(
-            (name.label.as_str(), name.default.clone()),
-            ("品名", Some(json!("無名")))
-        );
+        assert_eq!(name.default, Some(json!("無名")));
         assert_eq!(meta.uniques, vec![vec!["code"]]);
-        assert_eq!(meta.warn_duplicates, vec![vec!["name"]]);
         assert_eq!(meta.lifecycle, Lifecycle::SoftDelete("is_active"));
     }
 }

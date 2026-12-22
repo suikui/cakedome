@@ -24,9 +24,6 @@ pub(super) type Marker<X> = PhantomData<fn() -> X>;
 /// `K` is the value type of the foreign key (default: the primary key type of `T`); set it with
 /// `.binding_key` when pointing at a non-primary-key column.
 ///
-/// There is no `.label`: the label of a belongsTo is the label of its foreign key field
-/// (`DomeConfig::field`), so the association and the field cannot disagree.
-///
 /// ```text
 /// const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 ///     BelongsToOf::new("customer", orders::Column::CustomerId);
@@ -48,7 +45,6 @@ pub struct HasOf<S: Dome, T: Dome, K: RowKey, C: Arity> {
     pub(super) name: &'static str,
     pub(super) foreign_key: ColumnOf<T>,
     pub(super) binding_key: Option<ColumnOf<S>>,
-    pub(super) label: Option<&'static str>,
     pub(super) filter: Option<fn() -> Condition>,
     pub(super) sort: &'static [(ColumnOf<T>, SortOrder)],
     pub(super) finder: Option<Finder<T>>,
@@ -82,7 +78,6 @@ pub struct ManyToManyOf<S: Dome, J: Dome, T: Dome, K: RowKey = Key<S>, TK: RowKe
     pub(super) target_foreign_key: ColumnOf<J>,
     pub(super) binding_key: Option<ColumnOf<S>>,
     pub(super) target_binding_key: Option<ColumnOf<T>>,
-    pub(super) label: Option<&'static str>,
     pub(super) filter: Option<fn() -> Condition>,
     pub(super) sort: &'static [(ColumnOf<T>, SortOrder)],
     pub(super) finder: Option<Finder<T>>,
@@ -161,7 +156,6 @@ impl<S: Dome, T: Dome, C: Arity> HasOf<S, T, Key<S>, C> {
             name,
             foreign_key,
             binding_key: None,
-            label: None,
             filter: None,
             sort: &[],
             finder: None,
@@ -184,7 +178,6 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> HasOf<S, T, K, C> {
             name: self.name,
             foreign_key: self.foreign_key,
             binding_key: Some(column),
-            label: self.label,
             filter: self.filter,
             sort: self.sort,
             finder: self.finder,
@@ -194,12 +187,6 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> HasOf<S, T, K, C> {
 
     pub(crate) fn binding_column(&self) -> ColumnOf<S> {
         self.binding_key.unwrap_or_else(primary_column::<S>)
-    }
-
-    /// Sets the label (default: the target entity's label).
-    pub const fn label(mut self, label: &'static str) -> Self {
-        self.label = Some(label);
-        self
     }
 
     /// Sets a condition on the children, as a function because `Condition` cannot be a const.
@@ -270,7 +257,6 @@ impl<S: Dome, J: Dome, T: Dome> ManyToManyOf<S, J, T> {
             target_foreign_key,
             binding_key: None,
             target_binding_key: None,
-            label: None,
             filter: None,
             sort: &[],
             finder: None,
@@ -294,7 +280,6 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, 
             target_foreign_key: self.target_foreign_key,
             binding_key: Some(column),
             target_binding_key: self.target_binding_key,
-            label: self.label,
             filter: self.filter,
             sort: self.sort,
             finder: self.finder,
@@ -315,7 +300,6 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, 
             target_foreign_key: self.target_foreign_key,
             binding_key: self.binding_key,
             target_binding_key: Some(column),
-            label: self.label,
             filter: self.filter,
             sort: self.sort,
             finder: self.finder,
@@ -333,12 +317,6 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, 
 
     pub(crate) fn target_binding_column(&self) -> ColumnOf<T> {
         self.target_binding_key.unwrap_or_else(primary_column::<T>)
-    }
-
-    /// Sets the label (default: the target entity's label).
-    pub const fn label(mut self, label: &'static str) -> Self {
-        self.label = Some(label);
-        self
     }
 
     /// Sets a condition on the targets, as a function because `Condition` cannot be a const.

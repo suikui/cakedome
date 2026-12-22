@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
+use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 use sea_orm::{ConnectOptions, Database, Schema, Set};
@@ -78,14 +78,6 @@ impl Dome for OrdersDome {
         }
     }
 
-    async fn warnings(
-        &self,
-        _ctx: &Context,
-        _input: &ValidationInput<'_, orders::Entity>,
-    ) -> Result<Vec<Warning>, RepoError> {
-        Ok(Vec::new())
-    }
-
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
         Ok(action != Action::Delete && ctx.identity().is_authenticated())
     }
@@ -143,7 +135,7 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
     )
     .await
     .unwrap();
-    let mut registry = Registry::new(&[], &[]);
+    let mut registry = Registry::new();
     registry
         .add(Customers::new())
         .soft_delete(customers::Column::IsActive)
@@ -157,7 +149,7 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
         None,
         PermissionSet::new(["entity.customers.*", "entity.orders.*"]),
     );
-    let ctx = Context::new(identity, db, AuthzMark::default(), Arc::new(registry));
+    let ctx = Context::new(identity, db, Arc::new(registry));
     let _: &dyn Identity = ctx.identity();
 
     let tx: Transaction = ctx.begin().await.unwrap();

@@ -18,8 +18,8 @@ use sea_orm::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::dome::Dome;
+use crate::policy::Identity;
 use crate::policy::resolve::PolicyCache;
-use crate::policy::{AuthzMark, Identity};
 use crate::registry::{Registry, StringKeys};
 use crate::repo::{Repo, RepoError};
 
@@ -198,7 +198,7 @@ impl ConnectionTrait for ContextConnection<'_> {
     }
 }
 
-/// Holds the identity, connection, authz mark and registry that Repo operations need.
+/// Holds the identity, connection and registry that Repo operations need.
 ///
 /// Create one per request, then get a `Repo` with `repo::<D>()`.
 pub struct Context {
@@ -206,7 +206,6 @@ pub struct Context {
     conn: Conn,
     /// The string keys `Registry::verify_keys` checked on the connection.
     verified_keys: Option<Arc<StringKeys>>,
-    authz: AuthzMark,
     registry: Arc<Registry>,
     /// A Context made by `begin` has its own, on top of this one.
     policy_cache: Arc<PolicyCache>,
@@ -221,17 +220,15 @@ impl Context {
     pub fn new(
         identity: impl Identity,
         db: impl Into<Connection>,
-        authz: AuthzMark,
         registry: Arc<Registry>,
     ) -> Self {
-        Self::new_shared(Arc::new(identity), db, authz, registry)
+        Self::new_shared(Arc::new(identity), db, registry)
     }
 
     /// Like `new`, from an `Arc<dyn Identity>`.
     pub fn new_shared(
         identity: Arc<dyn Identity>,
         db: impl Into<Connection>,
-        authz: AuthzMark,
         registry: Arc<Registry>,
     ) -> Self {
         let Connection { db, keys } = db.into();
@@ -239,7 +236,6 @@ impl Context {
             identity,
             conn: Conn::Pool(db),
             verified_keys: keys,
-            authz,
             registry,
             policy_cache: Arc::default(),
             extensions: Arc::default(),
@@ -305,11 +301,6 @@ impl Context {
     pub(crate) async fn repo_conn(&self) -> Result<ContextConnection<'_>, RepoError> {
         self.check_usable()?;
         Ok(self.conn())
-    }
-
-    /// Returns the authz mark shared with the request.
-    pub fn authz(&self) -> &AuthzMark {
-        &self.authz
     }
 
     /// Returns the registry.

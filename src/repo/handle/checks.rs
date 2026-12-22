@@ -1,4 +1,4 @@
-//! The checks before a save: `validate`, belongsTo references, uniqueness and duplicate warnings.
+//! The checks before a save: `validate`, belongsTo references and uniqueness.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -15,10 +15,9 @@ use crate::association::{Association, primary_column, row_id_of_value};
 use crate::dome::Dome;
 use crate::key::RowId;
 use crate::marshal::{FieldErrors, WriteMode, too_long};
-use crate::messages::params;
 use crate::meta::column_named;
 use crate::repo::{RepoEntity, RepoError, typed_decl_of};
-use crate::validate::{ValidationInput, Warning};
+use crate::validate::ValidationInput;
 
 pub(super) enum KeyCheck {
     Lookup,
@@ -70,7 +69,7 @@ where
     // A key supplied by new_key was not part of the validation.
     pub(super) async fn check_new_primary_key(&self, am: &E::ActiveModel) -> Result<(), RepoError> {
         let mut errors = FieldErrors::default();
-        let checks = Self::set_checks(&[vec![primary_column::<D>()]], None, am, None);
+        let checks = Self::set_checks(&[vec![primary_column::<D>()]], None, am, &errors);
         self.run_unique(None, checks, &mut errors).await?;
         errors.into_result()
     }
@@ -164,13 +163,11 @@ where
         sets: &[Vec<E::Column>],
         before: Option<&E::Model>,
         am: &E::ActiveModel,
-        invalid_keys: Option<&FieldErrors>,
+        invalid_keys: &FieldErrors,
     ) -> Vec<(&'static str, Condition)> {
         let mut checks = Vec::new();
         for set in sets {
-            if let Some(errors) = invalid_keys
-                && set.iter().any(|c| errors.0.contains_key(c.as_str()))
-            {
+            if set.iter().any(|c| invalid_keys.0.contains_key(c.as_str())) {
                 continue;
             }
             let mut values = Vec::new();
@@ -216,30 +213,17 @@ where
         checks: Vec<(&'static str, Condition)>,
         errors: &mut FieldErrors,
     ) -> Result<(), RepoError> {
+        let pk = primary_column::<D>();
         for (key, condition) in checks {
-            if self.another_row_exists(before, condition, None).await? {
+            let mut select = E::find().filter(condition);
+            if let Some(before) = before {
+                select = select.filter(pk.ne(before.get(pk)));
+            }
+            if select.one(&self.ctx.repo_conn().await?).await?.is_some() {
                 errors.add_code(self.ctx.registry().messages(), key, "unique");
             }
         }
         Ok(())
-    }
-
-    // Whether a row other than `before` meets `condition`. `alive` leaves soft-deleted rows out.
-    async fn another_row_exists(
-        &self,
-        before: Option<&E::Model>,
-        condition: Condition,
-        alive: Option<E::Column>,
-    ) -> Result<bool, RepoError> {
-        let pk = primary_column::<D>();
-        let mut select = E::find().filter(condition);
-        if let Some(before) = before {
-            select = select.filter(pk.ne(before.get(pk)));
-        }
-        if let Some(flag) = alive {
-            select = select.filter(flag.eq(true));
-        }
-        Ok(select.one(&self.ctx.repo_conn().await?).await?.is_some())
     }
 
     pub(super) async fn run_rules(
@@ -253,58 +237,9 @@ where
         let invalid_keys = self.string_key_errors(am, KeyCheck::Write(mode));
         let (mut errors, refs) = self.pre_validate(dome, mode, before, am, &invalid_keys);
         self.finish_validate(&mut errors, refs).await?;
-        let checks = Self::set_checks(uniques, before, am, Some(&invalid_keys));
+        let checks = Self::set_checks(uniques, before, am, &invalid_keys);
         errors.merge(invalid_keys);
         self.run_unique(before, checks, &mut errors).await?;
         errors.into_result()
-    }
-
-    // Duplicate Warnings ignore soft-deleted rows.
-    pub(super) async fn check_warnings(
-        &self,
-        dome: &D,
-        soft_delete_column: Option<E::Column>,
-        warn_duplicates: &[Vec<E::Column>],
-        mode: WriteMode,
-        before: Option<&E::Model>,
-        am: &E::ActiveModel,
-    ) -> Result<(), RepoError> {
-        let Some(accepted) = &self.accepted_warnings else {
-            return Ok(());
-        };
-        let mut warnings = Vec::new();
-        for (key, condition) in Self::set_checks(warn_duplicates, before, am, None) {
-            if self
-                .another_row_exists(before, condition, soft_delete_column)
-                .await?
-            {
-                let label = self
-                    .ctx
-                    .registry()
-                    .meta_of::<E>()
-                    .and_then(|m| m.fields.iter().find(|f| f.name == key))
-                    .map_or(key, |f| f.label.as_str());
-                let params = params([("label", label.into())]);
-                let message = self
-                    .ctx
-                    .registry()
-                    .messages()
-                    .text_params("warning.duplicate", &params);
-                warnings.push(Warning::new(key, "duplicate", &message).with_params(params));
-            }
-        }
-        let input = ValidationInput {
-            identity: self.ctx.identity(),
-            mode,
-            before,
-            after: am,
-        };
-        warnings.extend(dome.warnings(self.ctx, &input).await?);
-        warnings.retain(|w| !accepted.contains(&w.key));
-        if warnings.is_empty() {
-            Ok(())
-        } else {
-            Err(RepoError::Warnings(warnings))
-        }
     }
 }

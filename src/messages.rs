@@ -1,4 +1,4 @@
-//! Message tables for errors and warnings, set through `Registry::set_messages`.
+//! Message tables for errors, set through `Registry::set_messages`.
 
 use std::collections::HashMap;
 
@@ -81,9 +81,5 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (
         "invalid.parent_key",
         "Cannot be saved because the parent's {key} is empty",
-    ),
-    (
-        "warning.duplicate",
-        "A row with the same {label} already exists",
     ),
 ];

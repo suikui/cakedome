@@ -29,8 +29,6 @@ pub enum PatchError {
     Conflict,
     /// The body has a wrong shape.
     BadRequest(String),
-    /// There are Warnings not listed in `acceptWarnings`.
-    Warnings(Vec<crate::validate::Warning>),
 }
 
 impl From<RepoError> for PatchError {
@@ -38,7 +36,6 @@ impl From<RepoError> for PatchError {
     fn from(e: RepoError) -> Self {
         match e {
             RepoError::Validation(errors) => PatchError::Invalid(errors),
-            RepoError::Warnings(warnings) => PatchError::Warnings(warnings),
             other => PatchError::Repo(other),
         }
     }
@@ -78,7 +75,6 @@ pub struct Patch<D: Dome> {
     /// The values to write (including the primary key on update). May be changed in code.
     pub am: <D::Entity as EntityTrait>::ActiveModel,
     pub(super) id: Option<Key<D>>,
-    pub(super) accepted: Vec<String>,
 }
 
 impl<D: Dome> Patch<D> {
@@ -108,26 +104,21 @@ pub trait Patching<D: Dome> {
     /// `save_patch_if` as a condition.
     async fn patch(&self, id: Option<Key<D>>, body: &Json) -> Result<Patch<D>, PatchError>;
 
-    /// Saves a converted body in one transaction, checking Warnings.
+    /// Saves a converted body in one transaction.
     ///
-    /// Inside a transaction it joins it, and an `Err` fails it like that of `Repo::save`, Warnings
-    /// included.
+    /// Inside a transaction it joins it, and an `Err` fails it like that of `Repo::save`.
     ///
     /// On update, values equal to the current row are omitted after the column permissions are
     /// checked, before `before_save`. This includes values set on `Patch::am` in code. With no
     /// changed column, the current row is returned without calling `before_save`, the
-    /// validation, the Warnings, `after_save` or the observers.
-    ///
-    /// Otherwise the order is that of `Repo::save`, with the Warnings checked after the
-    /// validation, on the values after `before_save`.
+    /// validation, `after_save` or the observers. Otherwise the order is that of `Repo::save`.
     async fn save_patch(
         &self,
         patch: Patch<D>,
     ) -> Result<<D::Entity as EntityTrait>::Model, PatchError>;
 
     /// Saves a converted update like `save_patch`, only if the row meets `condition`, checked as
-    /// `Repo::save_if` does. The target row is the primary key of `patch.am` when it is saved, and
-    /// the accepted Warnings come from `patch`.
+    /// `Repo::save_if` does. The target row is the primary key of `patch.am` when it is saved.
     ///
     /// Updates only: a patch for a new row is a `Db` error. If the condition does not hold it
     /// returns `Conflict` without reading the row again; to show the latest row, read it with the
@@ -152,8 +143,8 @@ impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
             .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
         let meta = marshaller.meta(ctx)?;
         ctx.check_usable()?;
-        let read = marshaller.read_body(ctx, meta, id.as_ref(), body).await?;
-        marshaller.marshal(ctx, meta, id.as_ref(), read).await
+        let data = marshaller.read_body(ctx, meta, id.as_ref(), body).await?;
+        marshaller.marshal(ctx, meta, id.as_ref(), data).await
     }
 
     async fn save_patch(

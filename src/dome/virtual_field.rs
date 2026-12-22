@@ -6,11 +6,12 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use sea_orm::EntityTrait;
 use sea_orm::prelude::Decimal;
+use sea_orm::sea_query::StringLen;
+use sea_orm::{ColumnType, EntityTrait};
 
 use crate::context::Context;
-use crate::meta::{VirtualFieldMeta, VirtualKind};
+use crate::meta::{FieldKind, VirtualFieldMeta, kind_of};
 use crate::repo::{RepoEntity, RepoError};
 
 /// Future returned by the value function of a virtual field (`VirtualFn`).
@@ -69,7 +70,7 @@ pub type VirtualFn<E, T> =
 ///     type Entity = customers::Entity;
 ///
 ///     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
-///         t.virtual_field(Self::FULL_NAME, |f| f.label("Full name").value(full_name))
+///         t.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
 ///             .display_field(Self::FULL_NAME)
 ///     }
 ///
@@ -88,7 +89,7 @@ pub type VirtualFn<E, T> =
 ///     }
 /// }
 ///
-/// let mut registry = Registry::new(&[], &[]);
+/// let mut registry = Registry::new();
 /// registry.add(CustomersDome);
 /// registry.verify();
 /// assert_eq!(registry.display_field_of::<customers::Entity>(), Some("full_name"));
@@ -152,7 +153,7 @@ pub type VirtualFn<E, T> =
 ///     Box::pin(async move { Ok(1) })
 /// }
 ///
-/// let mut registry = Registry::new(&[], &[]);
+/// let mut registry = Registry::new();
 /// registry
 ///     .add(DefaultDome::<customers::Entity>::new())
 ///     .virtual_field(CAPTION, |f| f.value(number));
@@ -217,25 +218,10 @@ impl<E, T> fmt::Debug for VirtualField<E, T> {
 }
 
 mod sealed {
-    /// The kind of a value type, without the digits of a decimal.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Base {
-        String,
-        Integer,
-        BigInteger,
-        Boolean,
-        Date,
-        DateTime,
-        Decimal,
-    }
-
-    pub trait Sealed: Into<sea_orm::Value> {
-        const BASE: Base;
-        const NULLABLE: bool;
-    }
+    pub trait Sealed: Into<sea_orm::Value> + sea_orm::sea_query::ValueType {}
 }
 
-use sealed::{Base, Sealed};
+use sealed::Sealed;
 
 /// A value type of a virtual field: `String`, `i32`, `i64`, `bool`, `NaiveDate`,
 /// `DateTime<Utc>`, `Decimal`, or an `Option` of one of them (nullable in the schema, `null` in
@@ -246,36 +232,21 @@ use sealed::{Base, Sealed};
 pub trait VirtualType: Sealed + Send + Sync + 'static {}
 
 macro_rules! virtual_types {
-    ($($t:ty => $base:ident),* $(,)?) => {$(
-        impl Sealed for $t {
-            const BASE: Base = Base::$base;
-            const NULLABLE: bool = false;
-        }
+    ($($t:ty),*) => {$(
+        impl Sealed for $t {}
 
         impl VirtualType for $t {}
 
-        impl Sealed for Option<$t> {
-            const BASE: Base = Base::$base;
-            const NULLABLE: bool = true;
-        }
+        impl Sealed for Option<$t> {}
 
         impl VirtualType for Option<$t> {}
     )*};
 }
 
-virtual_types! {
-    String => String,
-    i32 => Integer,
-    i64 => BigInteger,
-    bool => Boolean,
-    NaiveDate => Date,
-    DateTime<Utc> => DateTime,
-    Decimal => Decimal,
-}
+virtual_types!(String, i32, i64, bool, NaiveDate, DateTime<Utc>, Decimal);
 
 /// Settings of one virtual field, received by the closure of `DomeConfig::virtual_field`.
 pub struct VirtualFieldConfig<E: EntityTrait, T> {
-    label: Option<String>,
     value: Option<VirtualFn<E, T>>,
     digits: Option<(u32, u32)>,
 }
@@ -283,7 +254,6 @@ pub struct VirtualFieldConfig<E: EntityTrait, T> {
 impl<E: EntityTrait, T> VirtualFieldConfig<E, T> {
     pub(super) fn new() -> Self {
         Self {
-            label: None,
             value: None,
             digits: None,
         }
@@ -291,12 +261,6 @@ impl<E: EntityTrait, T> VirtualFieldConfig<E, T> {
 }
 
 impl<E: EntityTrait, T: VirtualType> VirtualFieldConfig<E, T> {
-    /// Sets the display name.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
     /// Sets the function that computes the value of a row. Required.
     pub fn value(mut self, value: VirtualFn<E, T>) -> Self {
         self.value = Some(value);
@@ -324,46 +288,38 @@ impl<E: EntityTrait> VirtualFieldConfig<E, Option<Decimal>> {
 }
 
 impl<E: RepoEntity, T: VirtualType> VirtualFieldConfig<E, T> {
-    /// Checks the settings and builds the meta and the value with its type erased. `base_label` is
-    /// the label dictionary entry of the name.
+    /// Checks the settings and builds the meta and the value with its type erased.
     pub(super) fn build(
         self,
         table: &str,
         name: &'static str,
-        base_label: Option<&str>,
     ) -> (VirtualFieldMeta, TypedVirtual<E>) {
         let Some(value) = self.value else {
             panic!("{table}: virtual field {name} has no value");
         };
-        let kind = match (T::BASE, self.digits) {
-            (Base::String, _) => VirtualKind::String,
-            (Base::Integer, _) => VirtualKind::Integer,
-            (Base::BigInteger, _) => VirtualKind::BigInteger,
-            (Base::Boolean, _) => VirtualKind::Boolean,
-            (Base::Date, _) => VirtualKind::Date,
-            (Base::DateTime, _) => VirtualKind::DateTime,
-            (Base::Decimal, None) => {
+        let column_type = match (T::column_type(), self.digits) {
+            (ColumnType::Decimal(_), None) => {
                 panic!("{table}: decimal virtual field {name} needs decimal(precision, scale)")
             }
-            (Base::Decimal, Some((precision, scale))) => {
+            (ColumnType::Decimal(_), Some((precision, scale))) => {
                 if precision == 0 || scale > precision {
                     panic!(
                         "{table}: decimal virtual field {name} has decimal({precision}, {scale})"
                     );
                 }
-                VirtualKind::Decimal { precision, scale }
+                ColumnType::Decimal(Some((precision, scale)))
             }
+            (other, _) => other,
         };
-        let typed = TypedVirtual::new(name, value, &kind);
-        let label = self
-            .label
-            .or_else(|| base_label.map(str::to_string))
-            .unwrap_or_else(|| name.to_string());
+        let kind = match &column_type {
+            ColumnType::String(StringLen::None) => FieldKind::Text,
+            other => kind_of(other).expect("every VirtualType has a kind"),
+        };
+        let typed = TypedVirtual::new(name, value, kind);
         let meta = VirtualFieldMeta {
             name,
-            label,
-            kind,
-            nullable: T::NULLABLE,
+            column_type,
+            nullable: T::is_option(),
         };
         (meta, typed)
     }
@@ -380,7 +336,7 @@ mod erased {
     use super::{VirtualFn, VirtualFuture, VirtualType};
     use crate::context::Context;
     use crate::marshal::value_to_json;
-    use crate::meta::{FieldKind, VirtualKind};
+    use crate::meta::FieldKind;
     use crate::repo::RepoEntity;
 
     /// A registered virtual field of `E` with its value type erased. The registry holds them in
@@ -394,19 +350,8 @@ mod erased {
         pub(crate) fn new<T: VirtualType>(
             name: &'static str,
             value: VirtualFn<E, T>,
-            kind: &VirtualKind,
+            kind: FieldKind,
         ) -> Self {
-            let kind = match *kind {
-                VirtualKind::String => FieldKind::Text,
-                VirtualKind::Integer => FieldKind::Integer,
-                VirtualKind::BigInteger => FieldKind::BigInteger,
-                VirtualKind::Boolean => FieldKind::Boolean,
-                VirtualKind::Date => FieldKind::Date,
-                VirtualKind::DateTime => FieldKind::DateTime,
-                VirtualKind::Decimal { precision, scale } => {
-                    FieldKind::Decimal { precision, scale }
-                }
-            };
             Self {
                 name,
                 value: Arc::new(Typed { value, kind }),

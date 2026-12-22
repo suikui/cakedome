@@ -45,12 +45,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self.registry.entry_mut::<E>()
     }
 
-    /// Sets the display name of the entity.
-    pub fn label(mut self, label: &str) -> Self {
-        self.meta().label = label.to_string();
-        self
-    }
-
     /// Sets a per-entity extension value, replacing one of the same type.
     ///
     /// Read it with `Registry::extension::<T>(name)` or `EntityMeta::extension`.
@@ -61,15 +55,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     pub(crate) fn dome_of<D: Dome<Entity = E>>(&self) -> Arc<D> {
         self.registry.dome::<D>().expect("registered by add()")
-    }
-
-    /// Sets whether generic layers (such as a JSON API) expose the entity (default true).
-    ///
-    /// A hidden entity still works through the ORM (`ctx.repo`, associations, permissions, hooks); use
-    /// it for tables registered only for associations, such as join tables.
-    pub fn api(mut self, exposed: bool) -> Self {
-        self.meta().api = exposed;
-        self
     }
 
     /// Configures a field: `f` receives a `FieldConfig` and returns it.
@@ -104,7 +89,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// # use cakedome::DefaultDome;
     /// # use cakedome::meta::Lifecycle;
     /// # use cakedome::registry::Registry;
-    /// let mut registry = Registry::new(&[], &[]);
+    /// let mut registry = Registry::new();
     /// registry
     ///     .add(DefaultDome::<customers::Entity>::new())
     ///     .activatable(customers::Column::IsActive);
@@ -143,7 +128,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// # }
     /// # use cakedome::DefaultDome;
     /// # use cakedome::registry::Registry;
-    /// let mut registry = Registry::new(&[], &[]);
+    /// let mut registry = Registry::new();
     /// registry
     ///     .add(DefaultDome::<customers::Entity>::new())
     ///     .activatable(orders::Column::IsActive);
@@ -193,14 +178,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Sets field labels, `[(column, "label"), ..]`; other fields keep the column name.
-    pub fn labels<'l>(mut self, labels: impl IntoIterator<Item = (E::Column, &'l str)>) -> Self {
-        for (column, label) in labels {
-            self.meta().set_label(column.as_str(), label);
-        }
-        self
-    }
-
     /// Adds a group of columns that must be unique (like a DB UNIQUE index), checked before saving.
     ///
     /// A duplicate becomes a `unique` validation error on the first column. Groups add up; an
@@ -208,17 +185,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     pub fn unique(mut self, columns: impl IntoIterator<Item = E::Column>) -> Self {
         let group = columns.into_iter().map(|c| c.as_str()).collect();
         self.meta().add_unique(group);
-        self
-    }
-
-    /// Adds a group of columns that raises a warning on a duplicate row (the confirming counterpart
-    /// of `unique`).
-    ///
-    /// Only layers that check warnings enforce it; an unaccepted warning is returned as an error.
-    /// Groups add up like `unique`.
-    pub fn warn_duplicate(mut self, columns: impl IntoIterator<Item = E::Column>) -> Self {
-        let group = columns.into_iter().map(|c| c.as_str()).collect();
-        self.meta().add_warn_duplicate(group);
         self
     }
 
@@ -308,8 +274,8 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Sets the field used for the `label` of choices and associations (default: the primary key):
-    /// a column or a virtual field of `E`.
+    /// Sets the field whose value is the `_label` of a contained row in the JSON output (default:
+    /// the primary key): a column or a virtual field of `E`.
     ///
     /// A virtual field may be registered before or after this call; `Registry::verify` panics if
     /// it is not registered.
@@ -324,8 +290,7 @@ impl<E: RepoEntity> DomeConfig<'_, E> {
     /// and shown read-only in the schema after the columns, in registration order. `configure`
     /// receives a `VirtualFieldConfig` and returns it.
     ///
-    /// The label is the `label` given here, else the label dictionary of `Registry::new` (by the
-    /// name), else the name. A field of another entity than `E` fails to compile.
+    /// A field of another entity than `E` fails to compile.
     ///
     /// Panics, naming the field, if the name is reserved (`_label`, `_joinData`) or equals a
     /// column, a registered association or a registered virtual field, if there is no `value`,
@@ -333,7 +298,7 @@ impl<E: RepoEntity> DomeConfig<'_, E> {
     /// a `precision` of 0 or a `scale` over `precision`.
     ///
     /// ```text
-    /// .virtual_field(Self::FULL_NAME, |f| f.label("Full name").value(full_name))
+    /// .virtual_field(Self::FULL_NAME, |f| f.value(full_name))
     /// .virtual_field(Self::POINTS, |f| f.decimal(10, 2).value(points))
     /// ```
     pub fn virtual_field<T: VirtualType>(
@@ -355,11 +320,7 @@ impl<E: RepoEntity> DomeConfig<'_, E> {
         if self.meta().virtual_fields.iter().any(|v| v.name == name) {
             panic!("{table}: virtual field name {name} is duplicated");
         }
-        let (meta, typed) = configure(VirtualFieldConfig::new()).build(
-            &table,
-            name,
-            self.registry.base_label(name),
-        );
+        let (meta, typed) = configure(VirtualFieldConfig::new()).build(&table, name);
         let entry = self.entry();
         entry.meta.virtual_fields.push(meta);
         entry
@@ -375,12 +336,6 @@ impl<E: RepoEntity> DomeConfig<'_, E> {
 pub struct FieldConfig(FieldMeta);
 
 impl FieldConfig {
-    /// Sets the field label.
-    pub fn label(mut self, label: &str) -> Self {
-        self.0.label = label.to_string();
-        self
-    }
-
     /// Sets the default (JSON) used when the field is omitted on an add.
     pub fn default(mut self, default: Value) -> Self {
         self.0.default = Some(default);

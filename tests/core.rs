@@ -1,4 +1,4 @@
-//! Column lookup, permission defaults, Registry, AuthzMark and clock. No DB.
+//! Column lookup, permission defaults, Registry and clock. No DB.
 
 mod common;
 
@@ -6,7 +6,7 @@ use crate::common::Conventions;
 use cakedome::dome::{DefaultDome, Dome};
 use cakedome::marshal::WriteMode;
 use cakedome::meta::column_named;
-use cakedome::policy::{Action, AuthzMark, BasicIdentity, PermissionSet, entity_permission};
+use cakedome::policy::{Action, BasicIdentity, PermissionSet, entity_permission};
 
 mod widgets {
     use sea_orm::entity::prelude::*;
@@ -163,17 +163,6 @@ fn registering_the_same_entity_twice_panics() {
     let mut r = common::registry();
     r.add(DefaultDome::<widgets::Entity>::new()).conventions();
     r.add(DefaultDome::<widgets::Entity>::new()).conventions();
-}
-
-#[test]
-fn authz_mark_is_shared_between_clones() {
-    let mark = AuthzMark::default();
-    let copy = mark.clone();
-    assert!(!mark.is_marked());
-
-    copy.mark();
-
-    assert!(mark.is_marked());
 }
 
 #[test]

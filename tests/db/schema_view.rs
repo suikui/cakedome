@@ -3,17 +3,17 @@
 //! and compares every value the schema carries.
 
 use cakedome::key::KeyKind;
-use cakedome::meta::FieldKind;
 use cakedome::schema::{
-    FieldSchema, FieldSchemaKind, NestedSchema, Permissions, RelationSchema, Schema,
+    BelongsToSchema, FieldSchema, NestedSchema, Permissions, RelationSchema, Schema,
 };
+use sea_orm::ColumnType;
+use sea_orm::sea_query::StringLen;
 
 pub const ALL_PERMISSIONS: [bool; 4] = [true; 4];
 
 #[derive(Debug, PartialEq)]
 pub struct Entity<'a> {
     pub name: &'a str,
-    pub label: &'a str,
     pub display_field: &'a str,
     pub key: KeyKind,
 }
@@ -21,7 +21,6 @@ pub struct Entity<'a> {
 pub fn entity(schema: &Schema) -> Entity<'_> {
     Entity {
         name: &schema.entity.name,
-        label: &schema.entity.label,
         display_field: &schema.entity.display_field,
         key: schema.entity.key,
     }
@@ -30,37 +29,21 @@ pub fn entity(schema: &Schema) -> Entity<'_> {
 #[derive(Debug, PartialEq)]
 pub struct Field<'a> {
     pub name: &'a str,
-    pub kind: FieldSchemaKind,
-    pub label: &'a str,
-    pub required: bool,
+    pub column_type: ColumnType,
     pub nullable: bool,
     pub read_only: bool,
-    /// The target and the association of the reference.
-    pub reference: Option<(&'a str, &'a str)>,
+    pub is_virtual: bool,
 }
 
 impl Field<'static> {
-    /// A writable, non-null field labelled by its name, not required and without a reference.
-    pub fn new(name: &'static str, kind: FieldSchemaKind) -> Self {
+    /// A writable, non-null column.
+    pub fn new(name: &'static str, column_type: ColumnType) -> Self {
         Field {
             name,
-            kind,
-            label: name,
-            required: false,
+            column_type,
             nullable: false,
             read_only: false,
-            reference: None,
-        }
-    }
-
-    pub fn label(self, label: &'static str) -> Self {
-        Field { label, ..self }
-    }
-
-    pub fn required(self) -> Self {
-        Field {
-            required: true,
-            ..self
+            is_virtual: false,
         }
     }
 
@@ -77,48 +60,45 @@ impl Field<'static> {
             ..self
         }
     }
-
-    pub fn refers(self, target: &'static str, relation: &'static str) -> Self {
-        Field {
-            reference: Some((target, relation)),
-            ..self
-        }
-    }
 }
 
 impl<'a> From<&'a FieldSchema> for Field<'a> {
     fn from(f: &'a FieldSchema) -> Self {
         Field {
             name: &f.name,
-            kind: f.kind.clone(),
-            label: &f.label,
-            required: f.required,
+            column_type: f.column_type.clone(),
             nullable: f.nullable,
             read_only: f.read_only,
-            reference: f
-                .reference
-                .as_ref()
-                .map(|r| (r.target.as_str(), r.relation.as_str())),
+            is_virtual: f.is_virtual,
         }
     }
 }
 
-pub fn column(kind: FieldKind) -> FieldSchemaKind {
-    FieldSchemaKind::Column(kind)
-}
-
-pub fn string(max_length: u32) -> FieldSchemaKind {
-    column(FieldKind::String { max_length })
+pub fn string(max_length: u32) -> ColumnType {
+    ColumnType::String(StringLen::N(max_length))
 }
 
 /// The integer primary key `id`.
 pub fn id_field() -> Field<'static> {
-    Field::new("id", column(FieldKind::BigInteger)).read_only()
+    Field::new("id", ColumnType::BigInteger).read_only()
 }
 
 /// A created or modified column.
 pub fn managed(name: &'static str) -> Field<'static> {
-    Field::new(name, column(FieldKind::DateTime)).read_only()
+    Field::new(name, ColumnType::TimestampWithTimeZone).read_only()
+}
+
+/// A virtual field.
+pub fn computed(name: &'static str, column_type: ColumnType) -> Field<'static> {
+    Field {
+        is_virtual: true,
+        ..Field::new(name, column_type).read_only()
+    }
+}
+
+/// A virtual field of the type `String`.
+pub fn computed_string(name: &'static str) -> Field<'static> {
+    computed(name, ColumnType::String(StringLen::None))
 }
 
 pub fn fields(fields: &[FieldSchema]) -> Vec<Field<'_>> {
@@ -143,10 +123,52 @@ pub fn permissions(p: &Permissions) -> [bool; 4] {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct BelongsTo<'a> {
+    pub name: &'a str,
+    pub foreign_key: &'a str,
+    pub target: &'a str,
+    pub binding_key: Option<&'a str>,
+}
+
+impl BelongsTo<'static> {
+    /// An association with the primary key of the target.
+    pub fn new(name: &'static str, foreign_key: &'static str, target: &'static str) -> Self {
+        BelongsTo {
+            name,
+            foreign_key,
+            target,
+            binding_key: None,
+        }
+    }
+
+    pub fn binding_key(self, column: &'static str) -> Self {
+        BelongsTo {
+            binding_key: Some(column),
+            ..self
+        }
+    }
+}
+
+impl<'a> From<&'a BelongsToSchema> for BelongsTo<'a> {
+    fn from(b: &'a BelongsToSchema) -> Self {
+        BelongsTo {
+            name: &b.name,
+            foreign_key: &b.foreign_key,
+            target: &b.target,
+            binding_key: b.binding_key.as_deref(),
+        }
+    }
+}
+
+pub fn belongs_to(list: &[BelongsToSchema]) -> Vec<BelongsTo<'_>> {
+    list.iter().map(BelongsTo::from).collect()
+}
+
+#[derive(Debug, PartialEq)]
 pub struct Nested<'a> {
     pub name: &'a str,
-    pub label: &'a str,
     pub fields: Vec<Field<'a>>,
+    pub belongs_to: Vec<BelongsTo<'a>>,
     pub permissions: [bool; 4],
 }
 
@@ -154,8 +176,8 @@ impl<'a> From<&'a NestedSchema> for Nested<'a> {
     fn from(n: &'a NestedSchema) -> Self {
         Nested {
             name: &n.entity.name,
-            label: &n.entity.label,
             fields: fields(&n.fields),
+            belongs_to: belongs_to(&n.belongs_to),
             permissions: permissions(&n.permissions),
         }
     }
@@ -163,30 +185,20 @@ impl<'a> From<&'a NestedSchema> for Nested<'a> {
 
 #[derive(Debug, PartialEq)]
 pub enum Relation<'a> {
-    BelongsTo {
-        name: &'a str,
-        label: &'a str,
-        foreign_key: &'a str,
-        target: &'a str,
-    },
     HasMany {
         name: &'a str,
-        label: &'a str,
         foreign_key: &'a str,
         target: &'a str,
-        order_by: &'a str,
         schema: Nested<'a>,
     },
     HasOne {
         name: &'a str,
-        label: &'a str,
         foreign_key: &'a str,
         target: &'a str,
         schema: Nested<'a>,
     },
     ManyToMany {
         name: &'a str,
-        label: &'a str,
         target: &'a str,
         through: &'a str,
         join_schema: Nested<'a>,
@@ -196,58 +208,38 @@ pub enum Relation<'a> {
 impl<'a> From<&'a RelationSchema> for Relation<'a> {
     fn from(r: &'a RelationSchema) -> Self {
         match r {
-            RelationSchema::BelongsTo {
-                name,
-                label,
-                foreign_key,
-                target,
-                ..
-            } => Relation::BelongsTo {
-                name,
-                label,
-                foreign_key,
-                target,
-            },
             RelationSchema::HasMany {
                 name,
-                label,
                 foreign_key,
                 target,
-                order_by,
                 schema,
                 ..
             } => Relation::HasMany {
                 name,
-                label,
                 foreign_key,
                 target,
-                order_by,
                 schema: schema.into(),
             },
             RelationSchema::HasOne {
                 name,
-                label,
                 foreign_key,
                 target,
                 schema,
                 ..
             } => Relation::HasOne {
                 name,
-                label,
                 foreign_key,
                 target,
                 schema: schema.into(),
             },
             RelationSchema::ManyToMany {
                 name,
-                label,
                 target,
                 through,
                 join_schema,
                 ..
             } => Relation::ManyToMany {
                 name,
-                label,
                 target,
                 through,
                 join_schema: join_schema.into(),
@@ -266,8 +258,7 @@ pub fn relation_names(schema: &Schema) -> Vec<&str> {
         .relations
         .iter()
         .map(|r| match r {
-            RelationSchema::BelongsTo { name, .. }
-            | RelationSchema::HasMany { name, .. }
+            RelationSchema::HasMany { name, .. }
             | RelationSchema::HasOne { name, .. }
             | RelationSchema::ManyToMany { name, .. } => name.as_str(),
             other => panic!("an unknown kind of relation: {other:?}"),

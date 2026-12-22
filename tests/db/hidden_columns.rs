@@ -187,7 +187,7 @@ async fn a_belongs_to_through_a_hidden_foreign_key_is_not_in_the_schema() {
     let repo = ctx.repo::<HiddenTagItems>();
 
     let schema = repo.schema().build().await.unwrap();
-    assert!(schema.relations.is_empty(), "{:?}", schema.relations);
+    assert!(schema.belongs_to.is_empty(), "{:?}", schema.belongs_to);
     assert!(schema.fields.iter().all(|f| f.name != "tag_id"));
 
     let explicit = repo.schema().contain(HiddenTagItems::TAG).build().await;
@@ -234,16 +234,8 @@ async fn a_belongs_to_through_a_foreign_key_hidden_on_some_rows_is_not_used() {
     let repo = ctx.repo::<RowHiddenTagItems>();
 
     let schema = repo.schema().build().await.unwrap();
-    assert!(schema.relations.is_empty(), "{:?}", schema.relations);
-    assert!(
-        schema
-            .fields
-            .iter()
-            .filter(|f| f.name == "tag_id")
-            .all(|f| f.reference.is_none()),
-        "{:?}",
-        schema.fields
-    );
+    assert!(schema.belongs_to.is_empty(), "{:?}", schema.belongs_to);
+    assert!(schema.fields.iter().any(|f| f.name == "tag_id"));
 
     let rows = repo.find().contain_default().all().await.unwrap();
     assert_eq!(rows.len(), 1);

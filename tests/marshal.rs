@@ -139,11 +139,7 @@ fn registry() -> Registry {
     let mut r = common::registry();
     r.add(DefaultDome::<samples::Entity>::new())
         .conventions()
-        .label("サンプル")
-        .field(samples::Column::Name, |f| f.label("名前"))
-        .field(samples::Column::Active, |f| {
-            f.label("有効").default(json!(true))
-        })
+        .field(samples::Column::Active, |f| f.default(json!(true)))
         .field(samples::Column::Points, |f| f.default(json!(0)))
         .hidden(samples::Column::Secret);
     r
@@ -274,7 +270,6 @@ fn fields_of_reads_column_definitions() {
     }
     let name = field(&fs, "name");
     assert!(!name.primary_key && !name.managed && !name.hidden);
-    assert_eq!(name.label, "name", "label defaults to the column name");
     assert_eq!(name.default, None);
 }
 
@@ -296,14 +291,9 @@ fn string_column_without_length_is_rejected() {
 }
 
 #[test]
-fn registry_sets_label_field_label_default_and_hidden() {
+fn registry_sets_default_and_hidden() {
     let r = registry();
-    assert_eq!(r.label_of::<samples::Entity>(), Some("サンプル"));
-
     let fs = r.fields_of::<samples::Entity>().unwrap();
-    assert_eq!(field(fs, "name").label, "名前");
-    assert_eq!(field(fs, "email").label, "email");
-    assert_eq!(field(fs, "active").label, "有効");
     assert_eq!(field(fs, "active").default, Some(json!(true)));
     assert_eq!(field(fs, "points").default, Some(json!(0)));
     assert!(field(fs, "secret").hidden);
@@ -311,13 +301,11 @@ fn registry_sets_label_field_label_default_and_hidden() {
 }
 
 #[test]
-fn registry_label_defaults_to_table_name() {
+fn fields_of_an_unregistered_entity_are_none() {
     let mut r = common::registry();
     r.add(DefaultDome::<samples::Entity>::new()).conventions();
 
-    assert_eq!(r.label_of::<samples::Entity>(), Some("samples"));
     assert_eq!(r.fields_of::<samples::Entity>().unwrap().len(), 13);
-    assert_eq!(r.label_of::<unsized_strings::Entity>(), None);
     assert!(r.fields_of::<unsized_strings::Entity>().is_none());
 }
 
@@ -713,8 +701,7 @@ mod defined_items {
 
         fn initialize(e: DomeConfig<'_, Entity>) -> DomeConfig<'_, Entity> {
             e.conventions()
-                .label("定義した品目")
-                .labels([(Column::Id, "ID"), (Column::Name, "名前")])
+                .default(Column::Name, json!("無名"))
                 .default(Column::Flag, json!(true))
         }
     }
@@ -723,9 +710,12 @@ mod defined_items {
 #[test]
 fn add_returns_the_config_for_app_settings() {
     let mut r = common::registry();
-    r.add(defined_items::DefinedItemsDome).label("上書き");
+    r.add(defined_items::DefinedItemsDome)
+        .default(defined_items::Column::Name, json!("上書き"));
 
-    assert_eq!(r.label_of::<defined_items::Entity>(), Some("上書き"));
+    let fs = r.fields_of::<defined_items::Entity>().unwrap();
+    assert_eq!(field(fs, "name").default, Some(json!("上書き")));
+    assert_eq!(field(fs, "flag").default, Some(json!(true)));
 }
 
 #[test]

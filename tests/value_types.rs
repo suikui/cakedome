@@ -108,7 +108,7 @@ mod all_kinds {
 }
 
 fn registry() -> Registry {
-    Registry::new(&[], &[])
+    Registry::new()
 }
 
 #[test]

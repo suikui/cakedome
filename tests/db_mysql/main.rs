@@ -118,8 +118,8 @@ mod system;
 mod target_ops;
 #[path = "../db/transactions.rs"]
 mod transactions;
-#[path = "../db/unique_and_warnings.rs"]
-mod unique_and_warnings;
+#[path = "../db/uniques.rs"]
+mod uniques;
 #[path = "../db/unordered_links.rs"]
 mod unordered_links;
 #[path = "../db/virtual_fields.rs"]

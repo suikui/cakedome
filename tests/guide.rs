@@ -15,9 +15,9 @@ use std::sync::Arc;
 use cakedome::defaults::CurrentUserId;
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::PatchError;
-use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
+use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
-use cakedome::schema::{FieldSchema, FieldSchemaKind};
+use cakedome::schema::{FieldSchema, Schema};
 use sea_orm::entity::prelude::*;
 use sea_orm::{Condition, IntoActiveModel, Set};
 use serde_json::{Value, json};
@@ -61,8 +61,7 @@ impl Dome for OrdersDome {
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         use orders::Column::{Created, IsActive, Modified};
         tracked(e, IsActive, Created, Modified)
-            .label("Order")
-            .field(orders::Column::Title, |f| f.label("Title"))
+            .display_field(orders::Column::Title)
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -177,17 +176,40 @@ struct RequestInfo {
     locale: String,
 }
 
-fn field_summary(field: &FieldSchema) -> Result<Value, &'static str> {
-    let kind = match &field.kind {
-        FieldSchemaKind::Column(kind) => kind.as_str(),
-        FieldSchemaKind::Virtual(kind) => kind.as_str(),
-        _ => return Err("unsupported field kind"),
+fn label<'a>(entity: &str, field: &'a str) -> &'a str {
+    match (entity, field) {
+        ("orders", "title") => "Title",
+        ("orders", "customer_id") => "Customer",
+        _ => field,
+    }
+}
+
+fn field_json(schema: &Schema, field: &FieldSchema) -> Result<Value, &'static str> {
+    let (kind, max_length) = match &field.column_type {
+        ColumnType::String(StringLen::N(max)) => ("string", Some(*max)),
+        ColumnType::String(_) | ColumnType::Text => ("text", None),
+        ColumnType::Integer | ColumnType::BigInteger => ("integer", None),
+        ColumnType::TimestampWithTimeZone => ("datetime", None),
+        _ => return Err("unsupported column type"),
     };
-    Ok(json!({"name": field.name, "type": kind, "readOnly": field.read_only}))
+    let choices = schema
+        .belongs_to
+        .iter()
+        .find(|b| b.foreign_key == field.name && b.binding_key.is_none())
+        .map(|b| b.target.as_str());
+    Ok(json!({
+        "name": field.name,
+        "label": label(&schema.entity.name, &field.name),
+        "type": kind,
+        "maxLength": max_length,
+        "readOnly": field.read_only,
+        "required": !field.nullable && !field.read_only,
+        "choices": choices,
+    }))
 }
 
 fn build_registry() -> Arc<Registry> {
-    let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
+    let mut registry = Registry::new();
     tracked(
         registry.add(CustomersDome::new()),
         customers::Column::IsActive,
@@ -243,10 +265,9 @@ async fn guide_examples_run() {
     let db = support::db().await;
     let registry = build_registry();
     let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
-    let ctx = Context::new(identity, db.clone(), AuthzMark::default(), registry.clone())
-        .with_extension(RequestInfo {
-            locale: "ja".into(),
-        });
+    let ctx = Context::new(identity, db.clone(), registry.clone()).with_extension(RequestInfo {
+        locale: "ja".into(),
+    });
     let _locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 
     let customer = ctx
@@ -385,29 +406,95 @@ async fn guide_examples_run() {
         .await
         .unwrap();
     orders.purge(draft.id).await.unwrap();
-    assert!(ctx.authz().is_marked());
 }
 
 #[tokio::test]
 async fn guide_schema_example_runs() {
     let db = support::db().await;
     let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
-    let ctx = Context::new(identity, db.clone(), AuthzMark::default(), build_registry());
+    let ctx = Context::new(identity, db.clone(), build_registry());
     let schema = ctx.repo::<OrdersDome>().schema().build().await.unwrap();
-    let summary: Vec<Value> = schema
+    let fields: Vec<Value> = schema
         .fields
         .iter()
-        .map(field_summary)
+        .map(|field| field_json(&schema, field))
         .collect::<Result<_, _>>()
         .unwrap();
+    let read_only = |name: &str, kind: &str| {
+        json!({
+            "name": name, "label": name, "type": kind, "maxLength": null, "readOnly": true,
+            "required": false, "choices": null,
+        })
+    };
     assert_eq!(
-        summary,
+        fields,
         vec![
-            json!({"name": "id", "type": "big_integer", "readOnly": true}),
-            json!({"name": "customer_id", "type": "big_integer", "readOnly": false}),
-            json!({"name": "title", "type": "string", "readOnly": false}),
-            json!({"name": "created", "type": "datetime", "readOnly": true}),
-            json!({"name": "modified", "type": "datetime", "readOnly": true}),
+            read_only("id", "integer"),
+            json!({
+                "name": "customer_id", "label": "Customer", "type": "integer", "maxLength": null,
+                "readOnly": false, "required": true, "choices": "customers",
+            }),
+            json!({
+                "name": "title", "label": "Title", "type": "string", "maxLength": 50,
+                "readOnly": false, "required": true, "choices": null,
+            }),
+            read_only("created", "datetime"),
+            read_only("modified", "datetime"),
         ]
     );
+}
+
+#[derive(Debug)]
+enum Added {
+    Saved(customers::Model),
+    /// Nothing is saved; ask the user, then call again with `confirmed`.
+    NeedsConfirmation(&'static str),
+}
+
+async fn add_customer(
+    ctx: &Context,
+    customer: customers::ActiveModel,
+    confirmed: bool,
+) -> Result<Added, RepoError> {
+    let tx = ctx.begin().await?;
+    let repo = tx.repo::<CustomersDome>();
+    let saved = repo.insert(customer).await?;
+    let same_name = repo
+        .find()
+        .filter(customers::Column::Name.eq(saved.name.as_str()))
+        .filter(customers::Column::Id.ne(saved.id))
+        .count()
+        .await?;
+    if same_name > 0 && !confirmed {
+        tx.rollback().await?;
+        return Ok(Added::NeedsConfirmation("name.duplicate"));
+    }
+    tx.commit().await?;
+    Ok(Added::Saved(saved))
+}
+
+#[tokio::test]
+async fn guide_confirmation_example_runs() {
+    let db = support::db().await;
+    let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
+    let ctx = Context::new(identity, db.clone(), build_registry());
+    let customer = || customers::ActiveModel {
+        name: Set("Acme".into()),
+        ..Default::default()
+    };
+    let count = async || customers::Entity::find().count(&*db).await.unwrap();
+
+    let first = add_customer(&ctx, customer(), false).await.unwrap();
+    assert!(matches!(first, Added::Saved(_)), "{first:?}");
+
+    let asked = add_customer(&ctx, customer(), false).await.unwrap();
+    assert!(
+        matches!(asked, Added::NeedsConfirmation("name.duplicate")),
+        "{asked:?}"
+    );
+    assert_eq!(count().await, 1);
+
+    let confirmed = add_customer(&ctx, customer(), true).await.unwrap();
+    assert!(matches!(confirmed, Added::Saved(_)), "{confirmed:?}");
+    assert_eq!(count().await, 2);
 }

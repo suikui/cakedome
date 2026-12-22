@@ -37,7 +37,6 @@ use serde::Serialize;
 use crate::key::RowKey;
 use crate::marshal::{FieldError, FieldErrors};
 use crate::messages::Messages;
-use crate::validate::Warning;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -68,9 +67,6 @@ pub enum RepoError {
         association: &'static str,
         errors: Vec<IndexedFieldError>,
     },
-    /// There are Warnings the caller has not accepted.
-    #[error("there are warnings to accept")]
-    Warnings(Vec<Warning>),
     /// The row does not meet the condition of `save_if`.
     #[error("conflict with another update")]
     Conflict,

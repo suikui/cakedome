@@ -174,7 +174,7 @@ where
         })
     }
 
-    /// Returns the display field value as the `label`, or the id string if the field is unreadable
+    /// Returns the display field value as the `_label`, or the id string if the field is unreadable
     /// at table level or for the row (so `_label` does not leak what the JSON hides).
     ///
     /// A virtual display field is computed here; its `value` error is returned.

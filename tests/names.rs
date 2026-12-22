@@ -96,13 +96,7 @@ fn identity(patterns: &[&str]) -> BasicIdentity {
 }
 
 fn registry() -> Registry {
-    let mut r = Registry::new(
-        &[
-            ("master_products", "商品"),
-            ("common_master_products", "共通の商品"),
-        ],
-        &[],
-    );
+    let mut r = Registry::new();
     r.add(TenantProducts::new()).conventions();
     r.add(CommonProducts).conventions();
     r.add(Items::new())
@@ -172,13 +166,6 @@ async fn permission_string_uses_the_dome_name() {
 }
 
 #[test]
-fn entity_label_dictionary_is_keyed_by_the_dome_name() {
-    let r = registry();
-    assert_eq!(r.label_of::<tenant_products::Entity>(), Some("商品"));
-    assert_eq!(r.label_of::<common_products::Entity>(), Some("共通の商品"));
-}
-
-#[test]
 fn association_target_uses_the_dome_name() {
     let r = registry();
     let infos: Vec<RelationInfo> = r
@@ -198,7 +185,6 @@ fn association_target_uses_the_dome_name() {
             target_foreign_key: None,
             binding_key: None,
             target_binding_key: None,
-            label: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),

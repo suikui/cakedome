@@ -18,8 +18,7 @@ use crate::key::{Key, RowKey};
 use crate::marshal::{FieldErrors, WriteMode};
 use crate::policy::{Action, ColumnAccess, entity_permission};
 use crate::repo::{FindOptions, FindQuery, RepoEntity, RepoError};
-use crate::schema::SchemaRefs;
-use crate::validate::{ValidationInput, Warning};
+use crate::validate::ValidationInput;
 
 /// Per-Entity configuration, permissions, validation and hooks.
 ///
@@ -44,9 +43,8 @@ use crate::validate::{ValidationInput, Warning};
 ///
 /// The hooks are `before_find`, `before_save`, `after_save`, `before_delete` and `after_delete`.
 /// A save checks `can`, reads the current row on update and checks the caller's columns, then
-/// runs `before_save`, `validate`, `warnings`, the write and `after_save`. A delete checks `can`
-/// and reads the row, then runs `before_delete`, the reference check, the delete and
-/// `after_delete`.
+/// runs `before_save`, `validate`, the write and `after_save`. A delete checks `can` and reads the
+/// row, then runs `before_delete`, the reference check, the delete and `after_delete`.
 ///
 /// The permission methods and hooks are async, so an impl that overrides one needs
 /// `#[async_trait]` (`sea_orm::prelude::async_trait`).
@@ -83,7 +81,7 @@ pub trait Dome: Send + Sync + 'static {
         <Self::Entity as Default>::default().table_name()
     }
 
-    /// Configures labels, defaults and associations. Called once, at `Registry::add`.
+    /// Configures the lifecycle, defaults and associations. Called once, at `Registry::add`.
     fn initialize(t: DomeConfig<'_, Self::Entity>) -> DomeConfig<'_, Self::Entity>
     where
         Self: Sized,
@@ -107,27 +105,6 @@ pub trait Dome: Send + Sync + 'static {
     /// ```
     fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
         Vec::new()
-    }
-
-    /// Returns the belongsTo each schema foreign key refers to (`FieldSchema::reference`), chosen
-    /// per request. Chooses none by default.
-    ///
-    /// A chosen association must be the one registered under its name on the same foreign key;
-    /// otherwise building the schema is a `Db` error. A foreign key that is not chosen refers to its
-    /// belongsTo when exactly one is registered on it, and gets no `reference` when there are none
-    /// or several. An association with a `binding_key`, or one the caller cannot use, gives no
-    /// `reference`, without falling back to another one. Choosing a `reference` contains nothing.
-    ///
-    /// ```text
-    /// fn schema_refs(&self, ctx: &Context) -> SchemaRefs<Self> {
-    ///     SchemaRefs::new().reference(Self::customer_for(ctx))
-    /// }
-    /// ```
-    fn schema_refs(&self, _ctx: &Context) -> SchemaRefs<Self>
-    where
-        Self: Sized,
-    {
-        SchemaRefs::new()
     }
 
     /// Returns whether the action is allowed; the default checks `entity.<name>.<action>`.
@@ -197,9 +174,8 @@ pub trait Dome: Send + Sync + 'static {
     /// operation, RefBy defaults). `options` are the values passed with `Repo::option` or
     /// `Find::option`.
     ///
-    /// Not applied to unique checks, duplicate Warnings, the reads that make sure an association
-    /// operation sees every row of the parent, the reference check before a delete, or
-    /// `read_where`.
+    /// Not applied to unique checks, the reads that make sure an association operation sees every
+    /// row of the parent, the reference check before a delete, or `read_where`.
     /// Reading another Entity through `ctx.repo` is allowed; reading the same one fails with
     /// `BeforeFindReentered`. It runs once per query, so keep it cheap.
     async fn before_find(
@@ -224,20 +200,6 @@ pub trait Dome: Send + Sync + 'static {
     /// it; no association `finder` applies to a save. A rule on which targets a row may point at,
     /// for every way it is saved, belongs here.
     fn validate(&self, _input: &ValidationInput<'_, Self::Entity>, _errors: &mut FieldErrors) {}
-
-    /// Returns Warnings: things that can be saved but a person should confirm. Empty by default.
-    ///
-    /// Called only by layers that save from request data (`save_patch`), after `before_save` and
-    /// the validation, with the values that passed it, and after the duplicate Warnings of
-    /// `warn_duplicate`. An update that writes no column checks none. Rules that must hold belong
-    /// in `validate`.
-    async fn warnings(
-        &self,
-        _ctx: &Context,
-        _input: &ValidationInput<'_, Self::Entity>,
-    ) -> Result<Vec<Warning>, RepoError> {
-        Ok(Vec::new())
-    }
 
     /// Returns the primary key of a new row. Defaults to the type's default: `None` for `i64`
     /// (AUTO_INCREMENT), a v7 UUID for `Uuid`, `None` for `String` (the caller must supply it;
@@ -267,8 +229,8 @@ pub trait Dome: Send + Sync + 'static {
     /// the other values and not set back; whether the row may move is for the app to decide.
     ///
     /// `Err` aborts the save; return `RepoError::Forbidden` to refuse a row the caller may not add
-    /// or edit. A save retried after validation errors or Warnings calls it again, so leave
-    /// notifications outside the DB to the caller. Writes join the surrounding transaction.
+    /// or edit. A save retried after validation errors calls it again, so leave notifications
+    /// outside the DB to the caller. Writes join the surrounding transaction.
     ///
     /// `before` is the row before the save (`None` on insert), without a re-read.
     async fn before_save(

@@ -9,12 +9,11 @@ use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::key::KeyKind;
 use cakedome::layer::{self, ContainTree, SchemaUsage};
-use cakedome::meta::FieldKind;
-use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess};
+use cakedome::policy::{BasicIdentity, ColumnAccess};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
-use sea_orm::DatabaseConnection;
 use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::{ColumnType, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{
@@ -22,8 +21,8 @@ use crate::entities::{
     order_items, orders, prices, setting_order_tags,
 };
 use crate::schema_view::{
-    ALL_PERMISSIONS, Entity, Field, Nested, Relation, column, entity, field, fields, id_field,
-    managed, names, nested, permissions, relation_names, relations, string,
+    ALL_PERMISSIONS, BelongsTo, Entity, Field, Nested, Relation, belongs_to, entity, field, fields,
+    id_field, managed, names, nested, permissions, relation_names, relations, string,
 };
 use crate::support::{db, identity};
 
@@ -32,13 +31,16 @@ type Tags = DefaultDome<master_tags::Entity>;
 type OrderTags = DefaultDome<setting_order_tags::Entity>;
 type Countries = DefaultDome<countries::Entity>;
 
+const LINK_TAG: BelongsToOf<OrderTags, Tags> =
+    BelongsToOf::new("tag", setting_order_tags::Column::TagId);
+
 struct CustomersDome;
 
 impl CustomersDome {
     const ORDERS: HasManyOf<Self, OrdersDome> =
         HasManyOf::new("orders", orders::Column::CustomerId);
     const BILLING: HasOneOf<Self, Billings> =
-        HasOneOf::new("billing", customer_billings::Column::CustomerId).label("請求先");
+        HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
 impl Dome for CustomersDome {
@@ -69,11 +71,6 @@ impl Dome for OrdersDome {
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
-            .label("注文")
-            .labels([
-                (orders::Column::Title, "件名"),
-                (orders::Column::CustomerId, "顧客"),
-            ])
             .display_field(orders::Column::Title)
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
@@ -95,7 +92,7 @@ impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
-        e.conventions().label("明細").association(Self::TAG)
+        e.conventions().association(Self::TAG)
     }
 }
 
@@ -129,7 +126,7 @@ fn full_registry() -> Registry {
     r.add(OrdersDome);
     r.add(ItemsDome);
     r.add(Tags::new()).conventions();
-    r.add(OrderTags::new()).conventions();
+    r.add(OrderTags::new()).conventions().association(LINK_TAG);
     r.add(Countries::new()).conventions();
     r.add(DefaultDome::<prices::Entity>::new()).conventions();
     r.add(DefaultDome::<configs::Entity>::new()).conventions();
@@ -168,12 +165,7 @@ const NO_TAGS: &[&str] = &[
 ];
 
 fn context_on(db: &DatabaseConnection, patterns: &[&str], registry: Arc<Registry>) -> Context {
-    Context::new(
-        identity(patterns),
-        db.clone(),
-        AuthzMark::default(),
-        registry,
-    )
+    Context::new(identity(patterns), db.clone(), registry)
 }
 
 fn context(db: &DatabaseConnection, patterns: &[&str]) -> Context {
@@ -181,7 +173,7 @@ fn context(db: &DatabaseConnection, patterns: &[&str]) -> Context {
 }
 
 fn big_integer(name: &'static str) -> Field<'static> {
-    Field::new(name, column(FieldKind::BigInteger))
+    Field::new(name, ColumnType::BigInteger)
 }
 
 #[tokio::test]
@@ -203,7 +195,6 @@ async fn the_schema_of_existing_rows() {
         entity(&schema),
         Entity {
             name: "orders",
-            label: "注文",
             display_field: "title",
             key: KeyKind::BigInteger,
         }
@@ -212,59 +203,49 @@ async fn the_schema_of_existing_rows() {
         fields(&schema.fields),
         [
             id_field(),
-            big_integer("customer_id")
-                .label("顧客")
-                .required()
-                .refers("customers", "customer"),
-            Field::new("title", string(50)).label("件名").required(),
+            big_integer("customer_id"),
+            Field::new("title", string(50)),
             managed("created"),
             managed("modified"),
         ]
     );
     assert_eq!(
+        belongs_to(&schema.belongs_to),
+        [BelongsTo::new("customer", "customer_id", "customers")]
+    );
+    assert_eq!(
         relations(&schema),
         [
-            Relation::BelongsTo {
-                name: "customer",
-                label: "顧客",
-                foreign_key: "customer_id",
-                target: "customers",
-            },
             Relation::HasMany {
                 name: "items",
-                label: "明細",
                 foreign_key: "order_id",
                 target: "order_items",
-                order_by: "seq",
                 schema: Nested {
                     name: "order_items",
-                    label: "明細",
                     fields: vec![
                         id_field(),
-                        Field::new("name", string(50)).required(),
-                        big_integer("tag_id")
-                            .nullable()
-                            .refers("master_tags", "tag"),
-                        Field::new("seq", column(FieldKind::Integer)).required(),
+                        Field::new("name", string(50)),
+                        big_integer("tag_id").nullable(),
+                        Field::new("seq", ColumnType::Integer),
                         managed("created"),
                         managed("modified"),
                     ],
+                    belongs_to: vec![BelongsTo::new("tag", "tag_id", "master_tags")],
                     permissions: ALL_PERMISSIONS,
                 },
             },
             Relation::ManyToMany {
                 name: "tags",
-                label: "master_tags",
                 target: "master_tags",
                 through: "setting_order_tags",
                 join_schema: Nested {
                     name: "setting_order_tags",
-                    label: "setting_order_tags",
                     fields: vec![
                         id_field(),
-                        Field::new("seq", column(FieldKind::Integer)).required(),
+                        Field::new("seq", ColumnType::Integer),
                         Field::new("note", string(50)).nullable(),
                     ],
+                    belongs_to: Vec::new(),
                     permissions: ALL_PERMISSIONS,
                 },
             },
@@ -300,41 +281,39 @@ async fn a_has_one_and_a_has_many() {
         all[0],
         Relation::HasOne {
             name: "billing",
-            label: "請求先",
             foreign_key: "customer_id",
             target: "customer_billings",
             schema: Nested {
                 name: "customer_billings",
-                label: "customer_billings",
                 fields: vec![
                     id_field(),
-                    Field::new("billing_name", string(50)).required(),
+                    Field::new("billing_name", string(50)),
                     Field::new("address", string(100)).nullable(),
                     managed("created"),
                     managed("modified"),
                 ],
+                belongs_to: Vec::new(),
                 permissions: ALL_PERMISSIONS,
             },
         }
     );
     let Relation::HasMany {
         name,
-        label,
         foreign_key,
         target,
-        order_by,
         schema: orders,
     } = &all[1]
     else {
         panic!("{:?}", all[1]);
     };
     assert_eq!(
-        (*name, *label, *foreign_key, *target, *order_by),
-        ("orders", "注文", "customer_id", "orders", "id")
+        (*name, *foreign_key, *target),
+        ("orders", "customer_id", "orders")
     );
     let child: Vec<&str> = orders.fields.iter().map(|f| f.name).collect();
     assert_eq!(child, ["id", "title", "created", "modified"]);
-    assert_eq!((orders.name, orders.label), ("orders", "注文"));
+    assert_eq!(orders.name, "orders");
+    assert!(orders.belongs_to.is_empty(), "{:?}", orders.belongs_to);
 }
 
 #[tokio::test]
@@ -367,12 +346,12 @@ async fn types_and_sizes_follow_the_column_types() {
         .await
         .unwrap();
 
-    let decimal = |precision, scale| column(FieldKind::Decimal { precision, scale });
+    let decimal = |precision, scale| ColumnType::Decimal(Some((precision, scale)));
     assert_eq!(
         fields(&prices.fields),
         [
             id_field(),
-            Field::new("amount", decimal(10, 2)).required(),
+            Field::new("amount", decimal(10, 2)),
             Field::new("discount", decimal(5, 2)).nullable(),
         ]
     );
@@ -380,23 +359,22 @@ async fn types_and_sizes_follow_the_column_types() {
         fields(&configs.fields),
         [
             id_field(),
-            Field::new("data", column(FieldKind::Json)).required(),
-            Field::new("extra", column(FieldKind::Json)).nullable(),
+            Field::new("data", ColumnType::Json),
+            Field::new("extra", ColumnType::Json).nullable(),
         ]
     );
     assert_eq!(
         fields(&measures.fields),
         [
             id_field(),
-            Field::new("ratio", column(FieldKind::Double)).required(),
-            Field::new("weight", column(FieldKind::Double)).nullable(),
+            Field::new("ratio", ColumnType::Double),
+            Field::new("weight", ColumnType::Double).nullable(),
         ]
     );
     assert_eq!(
         entity(&documents),
         Entity {
             name: "documents",
-            label: "documents",
             display_field: "id",
             key: KeyKind::Uuid,
         }
@@ -404,9 +382,9 @@ async fn types_and_sizes_follow_the_column_types() {
     assert_eq!(
         fields(&documents.fields),
         [
-            Field::new("id", column(FieldKind::Uuid)).read_only(),
-            Field::new("folder_id", column(FieldKind::Uuid)).nullable(),
-            Field::new("title", string(50)).required(),
+            Field::new("id", ColumnType::Uuid).read_only(),
+            Field::new("folder_id", ColumnType::Uuid).nullable(),
+            Field::new("title", string(50)),
         ]
     );
     assert!(documents.relations.is_empty(), "{:?}", documents.relations);
@@ -442,16 +420,52 @@ async fn the_default_contain_stops_at_an_unusable_level() {
     let ctx = context(&db, NO_TAGS);
     let no_tags = ctx.repo::<OrdersDome>().schema().build().await.unwrap();
 
-    assert_eq!(relation_names(&full), ["customer", "items"]);
-    assert_eq!(relation_names(&no_customers), ["items"]);
-    assert_eq!(relation_names(&no_tags), ["customer", "items"]);
+    let ctx = context(&db, &["entity.orders.*", "entity.customers.*"]);
+    let no_items = ctx.repo::<OrdersDome>().schema().build().await.unwrap();
 
+    for schema in [&full, &no_customers, &no_tags] {
+        assert_eq!(relation_names(schema), ["items"]);
+    }
+    assert!(no_items.relations.is_empty(), "{:?}", no_items.relations);
+}
+
+#[tokio::test]
+async fn belongs_to_lists_the_usable_associations_of_the_shown_foreign_keys() {
+    let db = db().await;
+    let customer = || BelongsTo::new("customer", "customer_id", "customers");
+    let tag = || BelongsTo::new("tag", "tag_id", "master_tags");
+
+    let full = context(&db, ALL);
+    let schema = full.repo::<OrdersDome>().schema().build().await.unwrap();
+    let new = full
+        .repo::<OrdersDome>()
+        .new_schema()
+        .contain(OrdersDome::TAGS)
+        .build()
+        .await
+        .unwrap();
+    let link = full.repo::<OrderTags>().schema().build().await.unwrap();
+    assert_eq!(belongs_to(&schema.belongs_to), [customer()]);
+    assert_eq!(belongs_to(&nested(&schema, "items").belongs_to), [tag()]);
+    assert_eq!(belongs_to(&new.belongs_to), [customer()]);
+    assert!(nested(&new, "tags").belongs_to.is_empty());
+    assert_eq!(belongs_to(&link.belongs_to), [tag()]);
+
+    let ctx = context(&db, NO_CUSTOMERS);
+    let no_customers = ctx.repo::<OrdersDome>().schema().build().await.unwrap();
+    assert!(no_customers.belongs_to.is_empty());
     assert_eq!(
         field(&no_customers.fields, "customer_id"),
-        big_integer("customer_id").label("顧客").required()
+        big_integer("customer_id")
     );
+
+    let ctx = context(&db, NO_TAGS);
+    let no_tags = ctx.repo::<OrdersDome>().schema().build().await.unwrap();
+    let items = nested(&no_tags, "items");
+    assert_eq!(belongs_to(&no_tags.belongs_to), [customer()]);
+    assert!(items.belongs_to.is_empty());
     assert_eq!(
-        field(&nested(&no_tags, "items").fields, "tag_id"),
+        field(&items.fields, "tag_id"),
         big_integer("tag_id").nullable()
     );
 }
@@ -466,12 +480,17 @@ async fn an_explicit_contain_keeps_its_order_and_drops_a_repeat() {
         .schema()
         .contain(OrdersDome::TAGS)
         .contain(OrdersDome::CUSTOMER)
+        .contain(OrdersDome::ITEMS)
         .contain(OrdersDome::TAGS)
         .build()
         .await
         .unwrap();
 
-    assert_eq!(relation_names(&schema), ["tags", "customer"]);
+    assert_eq!(relation_names(&schema), ["tags", "items"]);
+    assert_eq!(
+        belongs_to(&schema.belongs_to),
+        [BelongsTo::new("customer", "customer_id", "customers")]
+    );
 }
 
 #[tokio::test]
@@ -534,7 +553,6 @@ async fn schema_needs_view_and_new_schema_needs_add_which_the_system_has() {
     let system = Context::new(
         BasicIdentity::system(),
         db.clone(),
-        AuthzMark::default(),
         Arc::new(full_registry()),
     );
     let system_added = system
@@ -555,7 +573,6 @@ async fn schema_needs_view_and_new_schema_needs_add_which_the_system_has() {
     let anonymous = Context::new(
         BasicIdentity::anonymous(),
         db.clone(),
-        AuthzMark::default(),
         Arc::new(full_registry()),
     );
     let unauthenticated = anonymous.repo::<OrdersDome>().schema().build().await;
@@ -584,7 +601,7 @@ async fn an_activatable_table_cannot_be_deleted() {
     assert_eq!(permissions(&schema.permissions), [true, true, true, false]);
     assert_eq!(
         field(&schema.fields, "is_active"),
-        Field::new("is_active", column(FieldKind::Boolean)).required()
+        Field::new("is_active", ColumnType::Boolean)
     );
 }
 
@@ -656,6 +673,7 @@ async fn the_layer_entry_gives_the_same_schema_as_the_builder() {
     assert_eq!(new, typed_new);
     assert!(empty.relations.is_empty(), "{:?}", empty.relations);
     assert_eq!(empty.fields, read.fields);
+    assert_eq!(empty.belongs_to, read.belongs_to);
 }
 
 #[tokio::test]
@@ -706,5 +724,6 @@ async fn the_layer_entry_drops_unusable_relations_and_rejects_foreign_ones() {
         layer::schema_for_response::<OrdersDome>(&full, SchemaUsage::Read, &foreign).await;
 
     assert_eq!(relation_names(&dropped), ["items"]);
+    assert!(dropped.belongs_to.is_empty());
     assert!(matches!(rejected, Err(RepoError::Db(_))), "{rejected:?}");
 }

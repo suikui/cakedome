@@ -8,7 +8,7 @@ use cakedome::Context;
 use cakedome::association::BelongsToOf;
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::policy::{Action, AuthzMark, BasicIdentity, ColumnAccess, entity_permission};
+use cakedome::policy::{Action, BasicIdentity, ColumnAccess, entity_permission};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
@@ -20,12 +20,7 @@ use crate::entities::{customers, orders};
 use crate::support::{Log, db, insert_customer, raw_customer};
 
 fn system(db: &DatabaseConnection, registry: Registry) -> Context {
-    Context::new(
-        BasicIdentity::system(),
-        db.clone(),
-        AuthzMark::default(),
-        Arc::new(registry),
-    )
+    Context::new(BasicIdentity::system(), db.clone(), Arc::new(registry))
 }
 
 /// Never deletes, leaves out customers named `x_*`, keeps `email` read-only and refuses to save a
@@ -137,7 +132,6 @@ async fn the_system_passes_the_default_permissions() {
     assert_eq!(repo.save(rename(c.id, "b")).await.unwrap().name, "b");
     repo.delete(c.id).await.unwrap();
     assert_eq!(repo.find().count().await.unwrap(), 0);
-    assert!(ctx.authz().is_marked());
 }
 
 #[tokio::test]

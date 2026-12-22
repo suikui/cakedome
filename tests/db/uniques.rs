@@ -1,0 +1,242 @@
+//! Uniqueness checks before a write (`unique`, with column groups) on integer and UUID primary
+//! keys.
+
+use crate::common::Conventions;
+use cakedome::dome::DefaultDome;
+use cakedome::repo::RepoError;
+use sea_orm::ActiveValue::{Set, Unchanged};
+use sea_orm::{ActiveModelTrait, DatabaseConnection};
+
+use crate::common::registry;
+use crate::entities::{countries, documents, master_tags, order_items};
+use crate::support::{context, db, identity, insert_tag, past, system_context};
+
+type Tags = DefaultDome<master_tags::Entity>;
+type Items = DefaultDome<order_items::Entity>;
+type Documents = DefaultDome<documents::Entity>;
+type Countries = DefaultDome<countries::Entity>;
+
+const ALL: &[&str] = &[
+    "entity.master_tags.*",
+    "entity.order_items.*",
+    "entity.documents.*",
+    "entity.countries.*",
+];
+
+fn unique_keys<T: std::fmt::Debug>(res: Result<T, RepoError>) -> Vec<String> {
+    match res {
+        Err(RepoError::Validation(errors)) => errors
+            .0
+            .iter()
+            .flat_map(|(k, v)| v.iter().filter(|e| e.code == "unique").map(|_| k.clone()))
+            .collect(),
+        other => panic!("expected Validation: {other:?}"),
+    }
+}
+
+fn new_tag(code: &str) -> master_tags::ActiveModel {
+    master_tags::ActiveModel {
+        code: Set(code.to_string()),
+        name: Set(format!("{code} name")),
+        ..Default::default()
+    }
+}
+
+async fn insert_item(
+    db: &DatabaseConnection,
+    order_id: i64,
+    name: &str,
+    active: bool,
+) -> order_items::Model {
+    order_items::ActiveModel {
+        order_id: Set(order_id),
+        name: Set(name.to_string()),
+        seq: Set(0),
+        is_active: Set(active),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+fn item_edit(id: i64) -> order_items::ActiveModel {
+    order_items::ActiveModel {
+        id: Unchanged(id),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn add_with_a_duplicate_code_is_a_unique_error() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Tags::new()).conventions();
+    let ctx = context(&db, identity(ALL), r);
+    insert_tag(&db, "un_add", true).await;
+
+    let res = ctx.repo::<Tags>().save(new_tag("un_add")).await;
+
+    assert_eq!(unique_keys(res), ["code"]);
+}
+
+#[tokio::test]
+async fn inactive_rows_count_and_the_system_also_checks() {
+    let db = db().await;
+    let tags = || {
+        let mut r = registry();
+        r.add(Tags::new()).conventions();
+        r
+    };
+    let ctx = context(&db, identity(ALL), tags());
+    insert_tag(&db, "un_inactive", false).await;
+
+    let res = ctx.repo::<Tags>().save(new_tag("un_inactive")).await;
+    assert_eq!(unique_keys(res), ["code"]);
+
+    let res = system_context(&db, tags())
+        .repo::<Tags>()
+        .save(new_tag("un_inactive"))
+        .await;
+    assert_eq!(unique_keys(res), ["code"]);
+}
+
+#[tokio::test]
+async fn edit_checks_only_when_the_code_changes_to_another_rows_value() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Tags::new()).conventions();
+    let ctx = context(&db, identity(ALL), r);
+    let a = insert_tag(&db, "un_edit_a", true).await;
+    insert_tag(&db, "un_edit_b", true).await;
+    let edit = |code: &str, name: &str| master_tags::ActiveModel {
+        id: Unchanged(a.id),
+        code: Set(code.to_string()),
+        name: Set(name.to_string()),
+        ..Default::default()
+    };
+
+    let res = ctx.repo::<Tags>().save(edit("un_edit_b", "x")).await;
+    assert_eq!(unique_keys(res), ["code"]);
+
+    let saved = ctx
+        .repo::<Tags>()
+        .save(edit("un_edit_a", "only the name"))
+        .await
+        .unwrap();
+    assert_eq!(saved.name, "only the name");
+}
+
+#[tokio::test]
+async fn a_column_group_compares_the_unchanged_column_with_the_current_row() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Items::new())
+        .conventions()
+        .unique([order_items::Column::OrderId, order_items::Column::Name]);
+    let ctx = context(&db, identity(ALL), r);
+    let repo = ctx.repo::<Items>();
+    let a = insert_item(&db, 1, "a", true).await;
+    let b = insert_item(&db, 1, "b", true).await;
+    let c = insert_item(&db, 2, "a", true).await;
+    let d = insert_item(&db, 1, "a", true).await;
+
+    // Neither column changes, so a row that already duplicates another can still be edited.
+    repo.save(order_items::ActiveModel {
+        seq: Set(5),
+        ..item_edit(d.id)
+    })
+    .await
+    .unwrap();
+    repo.save(order_items::ActiveModel {
+        name: Set("a".to_string()),
+        ..item_edit(d.id)
+    })
+    .await
+    .unwrap();
+
+    let res = repo
+        .save(order_items::ActiveModel {
+            name: Set("a".to_string()),
+            ..item_edit(b.id)
+        })
+        .await;
+    assert_eq!(unique_keys(res), ["order_id"], "name moves onto (1, a)");
+
+    let res = repo
+        .save(order_items::ActiveModel {
+            order_id: Set(1),
+            ..item_edit(c.id)
+        })
+        .await;
+    assert_eq!(unique_keys(res), ["order_id"], "order_id moves onto (1, a)");
+
+    repo.save(order_items::ActiveModel {
+        name: Set("z".to_string()),
+        ..item_edit(b.id)
+    })
+    .await
+    .unwrap();
+    repo.save(order_items::ActiveModel {
+        order_id: Set(3),
+        ..item_edit(a.id)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Documents::new())
+        .conventions()
+        .unique([documents::Column::Title]);
+    r.add(Countries::new())
+        .conventions()
+        .unique([countries::Column::Name]);
+    let ctx = context(&db, identity(ALL), r);
+    let docs = ctx.repo::<Documents>();
+    let new_doc = |title: &str| documents::ActiveModel {
+        title: Set(title.to_string()),
+        ..Default::default()
+    };
+    docs.save(new_doc("un_t1")).await.unwrap();
+    let d2 = docs.save(new_doc("un_t2")).await.unwrap();
+    let rename = |title: &str| documents::ActiveModel {
+        id: Unchanged(d2.id),
+        title: Set(title.to_string()),
+        ..Default::default()
+    };
+
+    assert_eq!(unique_keys(docs.save(new_doc("un_t1")).await), ["title"]);
+    assert_eq!(unique_keys(docs.save(rename("un_t1")).await), ["title"]);
+    docs.save(rename("un_t2")).await.unwrap();
+    docs.save(rename("un_t3")).await.unwrap();
+
+    let countries = ctx.repo::<Countries>();
+    let country = |id: i64, name: &str| countries::ActiveModel {
+        id: Set(id),
+        region_id: Set(None),
+        name: Set(name.to_string()),
+    };
+    countries.insert(country(81, "un_Japan")).await.unwrap();
+    countries.insert(country(1, "un_USA")).await.unwrap();
+    assert_eq!(
+        unique_keys(countries.insert(country(99, "un_Japan")).await),
+        ["name"]
+    );
+    let rename_us = |name: &str| countries::ActiveModel {
+        id: Unchanged(1),
+        name: Set(name.to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        unique_keys(countries.save(rename_us("un_Japan")).await),
+        ["name"]
+    );
+    countries.save(rename_us("un_USA")).await.unwrap();
+    countries.save(rename_us("un_America")).await.unwrap();
+}

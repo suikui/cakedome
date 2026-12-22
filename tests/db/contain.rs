@@ -197,7 +197,6 @@ impl Association for CustomAssociation {
             target_foreign_key: None,
             binding_key: None,
             target_binding_key: None,
-            label: None,
             filtered: false,
             finder: false,
             sort: Vec::new(),

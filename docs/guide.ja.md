@@ -131,8 +131,7 @@ impl Dome for OrdersDome {
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         use orders::Column::{Created, IsActive, Modified};
         tracked(e, IsActive, Created, Modified)
-            .label("Order")
-            .field(orders::Column::Title, |f| f.label("Title"))
+            .display_field(orders::Column::Title)
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -189,13 +188,13 @@ impl Dome for OrderTagsDome {
 | 宣言 | 外部キーがある表 | 設定 |
 |---|---|---|
 | `BelongsToOf<S, T>` | `S`（この Entity） | `binding_key`・`finder` |
-| `HasManyOf<S, T>` | `T`（子） | `filter`・`sort`・`label`・`binding_key`・`finder` |
-| `HasOneOf<S, T>` | `T`（子） | `filter`・`label`・`binding_key`・`finder` |
-| `ManyToManyOf<S, J, T>` | `J`（中間テーブル） | `filter`・`sort`・`label`・`binding_key`・`target_binding_key`・`finder` |
+| `HasManyOf<S, T>` | `T`（子） | `filter`・`sort`・`binding_key`・`finder` |
+| `HasOneOf<S, T>` | `T`（子） | `filter`・`binding_key`・`finder` |
+| `ManyToManyOf<S, J, T>` | `J`（中間テーブル） | `filter`・`sort`・`binding_key`・`target_binding_key`・`finder` |
 
 宣言は、表のつなぎ方と行の読み方だけを決めます。保存や削除の設定はありません。行を保存しても関連には書き込みません。関連の操作は、アプリが1つずつ呼びます（[7章](#7-書く)）。
 
-`filter` と `finder` は読む行を絞り、hasMany・hasOne・多対多の宣言を読み取り専用にします。その宣言を通した操作は、書き込む前に `Db` エラーになります。書き込むときは、絞り込んだ `bulk_items` とは別に宣言した `items` のように、条件の無い宣言を使います。`sort` と `label` は書き込みを制限しません。`sort` が並び順の列を書くこともありません。
+`filter` と `finder` は読む行を絞り、hasMany・hasOne・多対多の宣言を読み取り専用にします。その宣言を通した操作は、書き込む前に `Db` エラーになります。書き込むときは、絞り込んだ `bulk_items` とは別に宣言した `items` のように、条件の無い宣言を使います。`sort` は書き込みを制限せず、並び順の列を書くこともありません。
 
 belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(相手)` に効きます。保存のときの参照先の確かめには効きません。保存では、相手の Dome を通して利用者が選べる行かだけを、外部キーの列ごとに1回確かめます。すべての保存で守る決まりは `validate` に書きます。関連は、それぞれの Entity の主キーでつなぎます。主キーの列名は問いませんが、1列である必要があります。
 
@@ -203,12 +202,11 @@ belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(
 
 | メソッド | 用途 |
 |---|---|
-| `label`・`labels`・`field(列, \|f\| f.label(..).default(..))` | ラベルと、項目ごとの設定 |
 | `default(列, json)`・`default_from(列, 動的な既定値)` | 追加のときの、固定の既定値とリクエストごとの既定値（`CurrentUserId`・`RefBy`・自分の `DynamicDefault`）。送られなかった列のうち、利用者が書ける列にだけ入る。書けない列は入れないままなので、`before_save` か DB の既定値で補う |
 | `hidden(列)` | 読まない・書かない・見せない |
-| `unique([列])`・`warn_duplicate([列])` | 一意の確かめと、重なりの Warning |
-| `display_field(フィールド)` | 行のラベルに使う列か仮想フィールド |
-| `virtual_field(フィールド, \|f\| f.label(..).value(..))` | JSON に出す、行ごとに計算する値（下記） |
+| `unique([列])` | 一意の確かめ |
+| `display_field(フィールド)` | 行を表す列か仮想フィールド。関連の相手の JSON の `_label` に使う |
+| `virtual_field(フィールド, \|f\| f.value(..))` | JSON に出す、行ごとに計算する値（下記） |
 | `skip_observer(名前)` | この Entity では observer を呼ばない |
 | `extension(値)` | アプリの値を付ける（`Registry::extension` で読む） |
 
@@ -231,7 +229,7 @@ impl Dome for NotesDome {
 
 ### 仮想フィールド
 
-仮想フィールドは、Dome が JSON にする行ごとに計算する値です（2つの列から作る氏名など）。Rust の型で、JSON の形と、Schema での種類（`FieldSchemaKind::Virtual` の `VirtualKind`）が決まります。型は `String`・`i32`・`i64`・`bool`・`NaiveDate`・`DateTime<Utc>`・`Decimal` と、それぞれの `Option` です。`Decimal` には `f.decimal(precision, scale)` が要ります。
+仮想フィールドは、Dome が JSON にする行ごとに計算する値です（2つの列から作る氏名など）。Rust の型で、JSON の形と Schema での `column_type` が決まります。型は `String`・`i32`・`i64`・`bool`・`NaiveDate`・`DateTime<Utc>`・`Decimal` と、それぞれの `Option` です。`Decimal` には `f.decimal(precision, scale)` が要ります。
 
 ```rust
 impl UsersDome {
@@ -243,13 +241,13 @@ fn full_name<'a>(_ctx: &'a Context, row: &'a users::Model) -> VirtualFuture<'a, 
 }
 
 // initialize の中
-e.virtual_field(Self::FULL_NAME, |f| f.label("氏名").value(full_name))
+e.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
     .display_field(Self::FULL_NAME)
 ```
 
-- `to_json` は、読める仮想フィールドを列の後ろに出します。`contain` の相手と `_joinData` にも出し、表示名にしたものは `_label` に使います。行ごとに1回、1つずつ順に計算します。計算の関数の `Err` は、`null` にせず呼び出し元へ返します。
-- `ColumnAccess::hide(Self::FULL_NAME)` で列と同じく隠せます。隠したものは計算せず、表示名を隠すと `_label` は主キーになります。計算に使う列を隠しても、計算した値は隠れません。両方を隠してください。
-- Schema には計算せずに `read_only` で載せます。`patch` は仮想フィールドを受け付けません（`read_only`。隠したものは `unknown`）。DB には書かず、検索条件と並べ替えには列だけを使えます。
+- `to_json` は、読める仮想フィールドを列の後ろに出します。`contain` の相手と `_joinData` にも出し、`display_field` にしたものは `_label` に使います。行ごとに1回、1つずつ順に計算します。計算の関数の `Err` は、`null` にせず呼び出し元へ返します。
+- `ColumnAccess::hide(Self::FULL_NAME)` で列と同じく隠せます。隠したものは計算せず、`display_field` を隠すと `_label` は主キーになります。計算に使う列を隠しても、計算した値は隠れません。両方を隠してください。
+- Schema には計算せずに、`read_only` と `is_virtual` を true にして載せます。`patch` は仮想フィールドを受け付けません（`read_only`。隠したものは `unknown`）。DB には書かず、検索条件と並べ替えには列だけを使えます。
 - 計算の関数は非同期で `Context` を受け取るので、DB を読めます。行ごとの問い合わせはまとまりません。一覧では、行に要るものを一度に読んで `with_extension` で `Context` に入れ、関数の中で読んでください。
 
 ## 4. 権限
@@ -310,7 +308,7 @@ Identity: アプリのユーザーの型に `Identity`（`user_id`・`has_permis
 Registry は、起動のときに1回作ります。
 
 ```rust
-let mut registry = Registry::new(&[("orders", "Order")], &[("title", "Title")]);
+let mut registry = Registry::new();
 tracked(
     registry.add(CustomersDome::new()),
     customers::Column::IsActive,
@@ -338,16 +336,14 @@ registry.verify();
 let registry = Arc::new(registry);
 ```
 
-2つの配列は、Entity の名前と列の名前からラベルへの辞書です。`verify()` は、関連の相手が登録されていない、外部キーの型が合わない、などの誤りで panic します。
+`verify()` は、関連の相手が登録されていない、外部キーの型が合わない、などの誤りで panic します。
 
 リクエストごとに `Context` を作ります。
 
 ```rust
 let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
-let ctx = Context::new(identity, db.clone(), AuthzMark::default(), registry.clone());
+let ctx = Context::new(identity, db.clone(), registry.clone());
 ```
-
-`AuthzMark` は、どれかの操作が認可を通ったことの印です。リクエストの処理の側で `ctx.authz().is_marked()` を見れば、何も確かめなかった処理を断れます。
 
 登録した Dome 名で関連を調べるには `registry.associations("orders")`、名前で一つ選ぶには `registry.association("orders", "items")` を使います。`registry.associations_between("orders", "order_items")` はこの向きの関連を列挙します。`registry.incoming_associations("orders")` は参照元のメタデータと関連の組を返します。これらは登録情報です。外部への公開時には別途権限を確認してください。
 
@@ -389,8 +385,6 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 
 `default_contain` は `Context` を受け取るので、画面ごとに読む関連を選べます。経路の深さに上限はありません。cakedome は経路を使うたびに各段を登録した関連と照合し（空の段や登録の無い名前は `Db`）、利用者が使えない段から先は読みません。
 
-`schema_refs` は、外部キーの `reference` に使う belongsTo を選びます。候補が1つなら自動で選びます。複数ある場合は Dome で1つ選ぶと `reference` が付きます。どちらの場合も、使えない関連や `binding_key` を持つ関連には `reference` が付きません。取得と表示の関連をそろえるため、両方から同じ関数を呼びます。
-
 ```rust
 impl OrdersDome {
     fn customer_for(ctx: &Context) -> BelongsToOf<Self, CustomersDome> {
@@ -405,10 +399,6 @@ impl OrdersDome {
 // `impl Dome for OrdersDome` の中
 fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
     vec![Self::customer_for(ctx).name(), "items.product"]
-}
-
-fn schema_refs(&self, ctx: &Context) -> SchemaRefs<Self> {
-    SchemaRefs::new().reference(Self::customer_for(ctx))
 }
 ```
 
@@ -591,7 +581,6 @@ let saved = orders.save_patch(patch).await?;
 | キー | 意味 |
 |---|---|
 | `data` | 1行の列の値 |
-| `acceptWarnings` | ユーザーが受け入れた Warning のキー |
 
 行が変わっていないときだけ保存するには、`save_patch_if` に条件を渡します。条件は `save_if` と同じく確かめ、偽なら `Conflict` を返します。行は読み直しません。
 
@@ -608,7 +597,7 @@ let saved = orders
 
 `patch` が変換するのは1行だけです。`data` に関連の名前があれば `unknown` の項目エラーに、本文に `associated` があれば `BadRequest` になります。関連は、行の保存の後に [7章](#7-書く)の操作で保存します。一緒に確定するものは同じトランザクションで呼びます。JSON に固有の加工は、`patch` の前にアプリが行います。cakedome は型の変換と入力の検査を行います。
 
-何が起きたかは `PatchError` で分かります。`Invalid(FieldErrors)`・`Conflict`・`Warnings(..)`・`BadRequest(..)`・`Repo(RepoError)` です。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
+何が起きたかは `PatchError` で分かります。`Invalid(FieldErrors)`・`Conflict`・`BadRequest(..)`・`Repo(RepoError)` です。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
 
 書けない列の入力は、フックが上書きする予定でも断ります。読み取り専用の列は `read_only`、隠した列は `unknown` です。更新時の `save_patch` は、権限（`save_patch_if` なら条件も）を確かめてから、今の行と同じ値を入力から外します。同じ値だけを送った場合は、その先を何もしません。`before_save`・検証・UPDATE は行わず、`modified` も変わらず、observer も呼びません。コードから `save` で列を明示的に `Set` した場合は、今と同じ値でも書き込みます。
 
@@ -618,6 +607,42 @@ let saved = orders
 
 最新の値が必要な場合は、保存後にアプリ側で `let current = orders.get(saved.id).await?;` として読み直します。
 通常の閲覧権限と `before_find` の絞り込みが適用されます。次の編集には、読み直した内容とその `modified` を一緒に使います。
+
+### 人に確かめてから保存する
+
+「同じ名前の顧客がいます。保存しますか」のような確認は、アプリの処理として書きます。トランザクションの中で保存してから調べ、確認が要れば取り消します。保存した後の行を見るので、`before_save` が変えた値でも調べられます。
+
+```rust
+enum Added {
+    Saved(customers::Model),
+    /// Nothing is saved; ask the user, then call again with `confirmed`.
+    NeedsConfirmation(&'static str),
+}
+
+async fn add_customer(
+    ctx: &Context,
+    customer: customers::ActiveModel,
+    confirmed: bool,
+) -> Result<Added, RepoError> {
+    let tx = ctx.begin().await?;
+    let repo = tx.repo::<CustomersDome>();
+    let saved = repo.insert(customer).await?;
+    let same_name = repo
+        .find()
+        .filter(customers::Column::Name.eq(saved.name.as_str()))
+        .filter(customers::Column::Id.ne(saved.id))
+        .count()
+        .await?;
+    if same_name > 0 && !confirmed {
+        tx.rollback().await?;
+        return Ok(Added::NeedsConfirmation("name.duplicate"));
+    }
+    tx.commit().await?;
+    Ok(Added::Saved(saved))
+}
+```
+
+`tx.repo` で調べると、論理削除した行と `row_access` の外の行は数えません。利用者に見えない行との重なりも知らせるなら、`tx.conn()` で調べます。取り消す保存でも `after_save` と observer は動きます。必ず守る決まりは、確認ではなく `validate` か `unique` に書きます。
 
 ## 9. フックと observer
 
@@ -629,7 +654,7 @@ let saved = orders
 | `before_delete` | `row_access(Delete)` の中で行を見つけた後、参照を確かめる前。`Err(RepoError::Forbidden)` で断る |
 | `after_delete` | 削除と purge の後（トランザクションの中、observer の前） |
 
-`validate`（すべての保存の業務の決まり）と `warnings`（リクエストの値からの保存で、人が確かめること）はフックではありませんが、同じ順番の中で呼ばれます。保存は次の順に進みます。
+`validate`（すべての保存の業務の決まり）はフックではありませんが、同じ順番の中で呼ばれます。保存は次の順に進みます。
 
 1. `can(Add)` または `can(Edit)`。
 2. 更新なら、`row_access(Edit)`・論理削除・`before_find` の中で今の行を読む（無ければ `NotFound`）。
@@ -637,11 +662,10 @@ let saved = orders
 4. `save_if`・`save_patch_if` の条件（偽なら `Conflict`）。
 5. `before_save`。
 6. `validate`・参照先・一意の確かめ。`before_save` が入れた値も対象。
-7. Warning。検証に通った値で確かめる。
-8. 書き込み。`created`・`modified`・キーは cakedome が入れる。
-9. `after_save` と observer。
+7. 書き込み。`created`・`modified`・キーは cakedome が入れる。
+8. `after_save` と observer。
 
-`before_save` が入れた値には `column_access` を当てません。変更した利用者のような読み取り専用の列も、フックなら入れられます。その値は認証済みの Identity から決め、別の入力の列から写さないでください。更新の主キーか論理削除のフラグを変えると、`ManagedColumn` です。フックが入れた `created`・`modified` は、その値のまま書きます。書く列が無い更新は、5〜9 を何も行いません。検証エラーを直したり Warning を受け入れたりして保存をやり直すと、`before_save` はもう一度呼ばれるので、DB の外への副作用を持たせないでください。
+`before_save` が入れた値には `column_access` を当てません。変更した利用者のような読み取り専用の列も、フックなら入れられます。その値は認証済みの Identity から決め、別の入力の列から写さないでください。更新の主キーか論理削除のフラグを変えると、`ManagedColumn` です。フックが入れた `created`・`modified` は、その値のまま書きます。書く列が無い更新は、5〜8 を何も行いません。検証エラーを直して保存をやり直すと、`before_save` はもう一度呼ばれるので、DB の外への副作用を持たせないでください。
 
 **フックと関連の操作**　行を保存すると、その行のフックだけが呼ばれます。関連の操作は、書いた子や中間テーブルの行のフックと observer を呼び、親のフックは呼びません。
 
@@ -696,7 +720,7 @@ struct RequestInfo {
     locale: String,
 }
 
-let ctx = Context::new(identity, db, AuthzMark::default(), registry)
+let ctx = Context::new(identity, db, registry)
     .with_extension(RequestInfo { locale: "ja".into() });
 let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 ```
@@ -711,20 +735,54 @@ let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 
 `repo.schema().build().await?` と `repo.new_schema().build().await?` で、今の Identity で使える項目・関連・権限を `cakedome::schema::Schema` として取得できます。汎用の層では `layer::schema_for_response` で同じ型を組み立てられます。Schema の型は `Serialize` を実装していません。応答の JSON のキー名・型名・入れ子の形はアプリが決めます。
 
-`FieldSchemaKind`・`VirtualKind`・`RelationSchema` は `#[non_exhaustive]` です。`match` では将来追加される種類を `_` で扱います。`FieldSchemaKind` と `VirtualKind` の既存のバリアントはアプリでも構築でき、そのままパターンに書けます。`RelationSchema` は各バリアントにも `#[non_exhaustive]` が付くため、構築できるのは cakedome の中だけです。パターンには `RelationSchema::HasMany { target, .. }` のように `..` を付けます。
+| 項目 | 内容 |
+|---|---|
+| `entity` | Dome の名前・`display_field`・主キーの種類 |
+| `fields` | 読める列と仮想フィールド。`column_type` は SeaORM の `ColumnType` で、文字列の長さと小数の桁も持つ |
+| `belongs_to` | `fields` にある外部キーの、使える belongsTo。`contain` に関係なくすべて |
+| `relations` | `contain` した hasMany・hasOne・多対多と、子や中間テーブルの Schema |
+| `permissions` | 閲覧・追加・編集・削除ができるか |
 
-次の例では、アプリが `serde_json = "1"` を使って項目の名前・型・読み取り専用かどうかを返します。
+隠した列、読めない列、使えない関連は出ません。項目の表示名は持たないので、アプリが名前から引きます。同じ外部キーに belongsTo が2つ以上あれば `belongs_to` にすべて並ぶので、どれを選択肢に使うかをアプリが決めます。`binding_key` があるものは、相手を主キー以外の列で指します。
+
+Schema の型は `#[non_exhaustive]` です。`ColumnType` と `RelationSchema` の `match` では、将来追加される種類を `_` で扱います。`RelationSchema` のパターンには、`RelationSchema::HasMany { target, .. }` のように `..` を付けます。
+
+次の例では、アプリが `serde_json = "1"` を使って入力欄の情報を作ります。
 
 ```rust
-use cakedome::schema::{FieldSchema, FieldSchemaKind};
+use cakedome::schema::{FieldSchema, Schema};
+use sea_orm::entity::prelude::*;
 use serde_json::{Value, json};
 
-fn field_summary(field: &FieldSchema) -> Result<Value, &'static str> {
-    let kind = match &field.kind {
-        FieldSchemaKind::Column(kind) => kind.as_str(),
-        FieldSchemaKind::Virtual(kind) => kind.as_str(),
-        _ => return Err("unsupported field kind"),
+fn label<'a>(entity: &str, field: &'a str) -> &'a str {
+    match (entity, field) {
+        ("orders", "title") => "Title",
+        ("orders", "customer_id") => "Customer",
+        _ => field,
+    }
+}
+
+fn field_json(schema: &Schema, field: &FieldSchema) -> Result<Value, &'static str> {
+    let (kind, max_length) = match &field.column_type {
+        ColumnType::String(StringLen::N(max)) => ("string", Some(*max)),
+        ColumnType::String(_) | ColumnType::Text => ("text", None),
+        ColumnType::Integer | ColumnType::BigInteger => ("integer", None),
+        ColumnType::TimestampWithTimeZone => ("datetime", None),
+        _ => return Err("unsupported column type"),
     };
-    Ok(json!({"name": field.name, "type": kind, "readOnly": field.read_only}))
+    let choices = schema
+        .belongs_to
+        .iter()
+        .find(|b| b.foreign_key == field.name && b.binding_key.is_none())
+        .map(|b| b.target.as_str());
+    Ok(json!({
+        "name": field.name,
+        "label": label(&schema.entity.name, &field.name),
+        "type": kind,
+        "maxLength": max_length,
+        "readOnly": field.read_only,
+        "required": !field.nullable && !field.read_only,
+        "choices": choices,
+    }))
 }
 ```

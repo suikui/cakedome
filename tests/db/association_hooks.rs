@@ -10,7 +10,7 @@ use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{PatchError, Patching};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
-use cakedome::validate::{ValidationInput, Warning};
+use cakedome::validate::ValidationInput;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -103,23 +103,6 @@ impl Dome for Orders {
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
-    }
-
-    async fn warnings(
-        &self,
-        _ctx: &Context,
-        input: &ValidationInput<'_, orders::Entity>,
-    ) -> Result<Vec<Warning>, RepoError> {
-        if let (Some(before), Set(id)) = (input.before, &input.after.customer_id)
-            && before.customer_id != *id
-        {
-            return Ok(vec![Warning::new(
-                "customer_id",
-                "confirm",
-                "Confirm the new customer",
-            )]);
-        }
-        Ok(Vec::new())
     }
 
     async fn before_save(

@@ -59,7 +59,6 @@ async fn find_requires_view_permission() {
         matches!(subquery, Err(RepoError::Forbidden)),
         "{subquery:?}"
     );
-    assert!(!ctx.authz().is_marked(), "no mark when denied");
 }
 
 #[tokio::test]
@@ -85,7 +84,6 @@ async fn soft_deleted_rows_are_not_read() {
     assert_eq!(repo.find().count().await.unwrap(), 2);
     let res = repo.get(deleted.id).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
-    assert!(ctx.authz().is_marked());
 }
 
 #[tokio::test]

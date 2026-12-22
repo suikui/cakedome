@@ -1,6 +1,6 @@
-//! `Dome::default_contain` and `Dome::schema_refs` choose, per request, the associations a detail
-//! read contains and the belongsTo each schema foreign key refers to. A default path has no depth
-//! limit and is checked against the registered associations when it is resolved.
+//! `Dome::default_contain` chooses, per request, the associations a detail read contains; the
+//! schema lists every usable belongsTo whatever it chooses. A default path has no depth limit and
+//! is checked against the registered associations when it is resolved.
 
 use crate::common::Conventions;
 
@@ -8,13 +8,12 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, FinderFuture, LoadQuery};
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::repo::RepoError;
-use cakedome::schema::SchemaRefs;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags};
-use crate::schema_view::{field, relation_names};
+use crate::schema_view::{BelongsTo, belongs_to};
 use crate::support::{context, create_table, db, identity, insert_customer};
 
 const ALL: &[&str] = &["entity.*"];
@@ -285,8 +284,6 @@ macro_rules! tickets_dome {
 
 tickets_dome!(Tickets);
 tickets_dome!(ReversedTickets);
-tickets_dome!(PlainTickets);
-tickets_dome!(CorporateRefTickets);
 
 impl Tickets {
     fn customer_for(ctx: &Context) -> BelongsToOf<Self, Customers> {
@@ -320,10 +317,6 @@ impl Dome for Tickets {
     fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
         vec![Self::customer_for(ctx).name(), "status"]
     }
-
-    fn schema_refs(&self, ctx: &Context) -> SchemaRefs<Self> {
-        SchemaRefs::new().reference(Self::customer_for(ctx))
-    }
 }
 
 impl Dome for ReversedTickets {
@@ -337,34 +330,6 @@ impl Dome for ReversedTickets {
 
     fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
         vec![Self::customer_for(ctx).name(), "status"]
-    }
-
-    fn schema_refs(&self, ctx: &Context) -> SchemaRefs<Self> {
-        SchemaRefs::new().reference(Self::customer_for(ctx))
-    }
-}
-
-impl Dome for PlainTickets {
-    type Entity = tickets::Entity;
-
-    fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
-        t.association(Self::CUSTOMER)
-            .association(Self::CORPORATE_CUSTOMER)
-            .association(Self::STATUS)
-    }
-}
-
-impl Dome for CorporateRefTickets {
-    type Entity = tickets::Entity;
-
-    fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
-        t.association(Self::CUSTOMER)
-            .association(Self::CORPORATE_CUSTOMER)
-            .association(Self::STATUS)
-    }
-
-    fn schema_refs(&self, _ctx: &Context) -> SchemaRefs<Self> {
-        SchemaRefs::new().reference(Self::CORPORATE_CUSTOMER)
     }
 }
 
@@ -406,30 +371,6 @@ fn tickets_context<D: Dome>(db: &DatabaseConnection, dome: D, corporate: bool) -
     }
 }
 
-type Reference = Option<(String, String)>;
-
-fn refers(target: &str, relation: &str) -> Reference {
-    Some((target.to_string(), relation.to_string()))
-}
-
-/// The relation names of a schema and the reference (target, association) of `customer_id` and
-/// `status_id`.
-async fn schema_of<D: Dome>(ctx: &Context) -> (Vec<String>, [Reference; 2]) {
-    let schema = ctx.repo::<D>().schema().build().await.unwrap();
-    let reference = |name: &str| {
-        field(&schema.fields, name)
-            .reference
-            .map(|(target, relation)| (target.to_string(), relation.to_string()))
-    };
-    (
-        relation_names(&schema)
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        [reference("customer_id"), reference("status_id")],
-    )
-}
-
 #[tokio::test]
 async fn the_default_contain_follows_the_screen_of_the_context() {
     let db = db().await;
@@ -460,127 +401,91 @@ async fn the_default_contain_follows_the_screen_of_the_context() {
 }
 
 #[tokio::test]
-async fn the_schema_relations_and_refs_follow_the_screen_of_the_context() {
+async fn the_schema_lists_every_belongs_to_whatever_the_screen_contains() {
     let db = db().await;
     insert_ticket(&db).await;
+    let customer = || BelongsTo::new("customer", "customer_id", "customers");
+    let corporate_customer = || BelongsTo::new("corporate_customer", "customer_id", "customers");
+    let status = || BelongsTo::new("status", "status_id", "statuses");
 
-    for corporate in [false, true, false] {
-        let expected = if corporate {
-            "corporate_customer"
-        } else {
-            "customer"
-        };
-        let (relations, refs) =
-            schema_of::<Tickets>(&tickets_context(&db, Tickets, corporate)).await;
-        assert_eq!(relations, [expected, "status"], "{corporate}");
+    for corporate in [false, true] {
+        let ctx = tickets_context(&db, Tickets, corporate);
+        let schema = ctx.repo::<Tickets>().schema().build().await.unwrap();
         assert_eq!(
-            refs,
-            [refers("customers", expected), refers("statuses", "status")],
+            belongs_to(&schema.belongs_to),
+            [customer(), corporate_customer(), status()],
             "{corporate}"
         );
+        assert!(schema.relations.is_empty(), "{:?}", schema.relations);
 
-        let (relations, refs) =
-            schema_of::<ReversedTickets>(&tickets_context(&db, ReversedTickets, corporate)).await;
-        assert_eq!(relations, [expected, "status"], "reversed, {corporate}");
+        let ctx = tickets_context(&db, ReversedTickets, corporate);
+        let schema = ctx
+            .repo::<ReversedTickets>()
+            .schema()
+            .build()
+            .await
+            .unwrap();
         assert_eq!(
-            refs,
-            [refers("customers", expected), refers("statuses", "status")],
-            "reversed, {corporate}"
+            belongs_to(&schema.belongs_to),
+            [corporate_customer(), customer(), status()],
+            "in registration order, {corporate}"
         );
     }
 }
 
-#[tokio::test]
-async fn a_foreign_key_with_two_associations_gets_a_ref_only_when_one_is_chosen() {
-    let db = db().await;
-    insert_ticket(&db).await;
-
-    let plain = tickets_context(&db, PlainTickets, false);
-    let (relations, refs) = schema_of::<PlainTickets>(&plain).await;
-    assert!(relations.is_empty(), "{relations:?}");
-    assert_eq!(refs, [None, refers("statuses", "status")]);
-
-    let contained = plain
-        .repo::<PlainTickets>()
-        .schema()
-        .contain(PlainTickets::CUSTOMER)
-        .build()
-        .await
-        .unwrap();
-    assert_eq!(field(&contained.fields, "customer_id").reference, None);
-
-    let chosen = tickets_context(&db, CorporateRefTickets, false);
-    let (_, refs) = schema_of::<CorporateRefTickets>(&chosen).await;
-    assert_eq!(
-        refs,
-        [
-            refers("customers", "corporate_customer"),
-            refers("statuses", "status")
-        ]
-    );
-}
-
 type Tags = DefaultDome<master_tags::Entity>;
 
-/// `customer_id` refers to a customer, or (in old data) to a tag; the Identity of
-/// `mixed_context` cannot view tags.
+/// `customer_id` refers to a customer, or (in old data) to a tag.
 struct MixedTickets;
-/// The same, choosing the tag association for the schema.
-struct LegacyRefTickets;
 
-macro_rules! mixed_tickets_dome {
-    ($dome:ident, $refs:expr) => {
-        impl $dome {
-            const CUSTOMER: BelongsToOf<Self, Customers> =
-                BelongsToOf::new("customer", tickets::Column::CustomerId);
-            const LEGACY_CUSTOMER: BelongsToOf<Self, Tags> =
-                BelongsToOf::new("legacy_customer", tickets::Column::CustomerId);
-        }
-
-        impl Dome for $dome {
-            type Entity = tickets::Entity;
-
-            fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
-                t.association(Self::CUSTOMER)
-                    .association(Self::LEGACY_CUSTOMER)
-            }
-
-            fn schema_refs(&self, _ctx: &Context) -> SchemaRefs<Self> {
-                $refs
-            }
-        }
-    };
+impl MixedTickets {
+    const CUSTOMER: BelongsToOf<Self, Customers> =
+        BelongsToOf::new("customer", tickets::Column::CustomerId);
+    const LEGACY_CUSTOMER: BelongsToOf<Self, Tags> =
+        BelongsToOf::new("legacy_customer", tickets::Column::CustomerId);
 }
 
-mixed_tickets_dome!(MixedTickets, SchemaRefs::new());
-mixed_tickets_dome!(
-    LegacyRefTickets,
-    SchemaRefs::new().reference(Self::LEGACY_CUSTOMER)
-);
+impl Dome for MixedTickets {
+    type Entity = tickets::Entity;
 
-fn mixed_context<D: Dome>(db: &DatabaseConnection, dome: D) -> Context {
+    fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
+        t.association(Self::CUSTOMER)
+            .association(Self::LEGACY_CUSTOMER)
+    }
+}
+
+#[tokio::test]
+async fn only_the_usable_belongs_to_of_a_shared_foreign_key_is_listed() {
+    let db = db().await;
+    insert_ticket(&db).await;
     let mut r = registry();
-    r.add(dome);
+    r.add(MixedTickets);
     r.add(Customers::new()).conventions();
     r.add(Tags::new()).conventions();
     r.verify();
-    context(db, identity(&["entity.tickets.*", "entity.customers.*"]), r)
-}
+    let r = std::sync::Arc::new(r);
+    let names = |patterns: &'static [&'static str]| {
+        let ctx = Context::new(identity(patterns), db.clone(), r.clone());
+        async move {
+            let schema = ctx.repo::<MixedTickets>().schema().build().await.unwrap();
+            let names: Vec<String> = schema.belongs_to.iter().map(|b| b.name.clone()).collect();
+            names
+        }
+    };
 
-#[tokio::test]
-async fn an_unusable_chosen_association_leaves_the_ref_out_without_falling_back() {
-    let db = db().await;
-    insert_ticket(&db).await;
-
-    let (_, refs) = schema_of::<MixedTickets>(&mixed_context(&db, MixedTickets)).await;
-    assert_eq!(refs[0], None);
-
-    let (_, refs) = schema_of::<LegacyRefTickets>(&mixed_context(&db, LegacyRefTickets)).await;
-    assert_eq!(refs[0], None);
+    assert_eq!(names(ALL).await, ["customer", "legacy_customer"]);
+    assert_eq!(
+        names(&["entity.tickets.*", "entity.customers.*"]).await,
+        ["customer"]
+    );
+    assert_eq!(
+        names(&["entity.tickets.*", "entity.master_tags.*"]).await,
+        ["legacy_customer"]
+    );
 }
 
 /// `customer_id` refers to a customer through `customer_by_id`, joined on a `binding_key`, and
-/// through `customer`; the schema chooses `customer_by_id`.
+/// through `customer`.
 struct BoundTickets;
 
 impl BoundTickets {
@@ -589,8 +494,6 @@ impl BoundTickets {
             .binding_key(customers::Column::Id);
     const CUSTOMER: BelongsToOf<Self, Customers> =
         BelongsToOf::new("customer", tickets::Column::CustomerId);
-    const STATUS: BelongsToOf<Self, Statuses> =
-        BelongsToOf::new("status", tickets::Column::StatusId);
 }
 
 impl Dome for BoundTickets {
@@ -599,44 +502,24 @@ impl Dome for BoundTickets {
     fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
         t.association(Self::CUSTOMER_BY_ID)
             .association(Self::CUSTOMER)
-            .association(Self::STATUS)
-    }
-
-    fn schema_refs(&self, _ctx: &Context) -> SchemaRefs<Self> {
-        SchemaRefs::new().reference(Self::CUSTOMER_BY_ID)
-    }
-}
-
-struct OnlyBoundTickets;
-
-impl OnlyBoundTickets {
-    const CUSTOMER_BY_ID: BelongsToOf<Self, Customers> =
-        BelongsToOf::new("customer_by_id", tickets::Column::CustomerId)
-            .binding_key(customers::Column::Id);
-    const STATUS: BelongsToOf<Self, Statuses> =
-        BelongsToOf::new("status", tickets::Column::StatusId);
-}
-
-impl Dome for OnlyBoundTickets {
-    type Entity = tickets::Entity;
-
-    fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
-        t.association(Self::CUSTOMER_BY_ID)
-            .association(Self::STATUS)
     }
 }
 
 #[tokio::test]
-async fn a_binding_key_association_gives_no_ref_and_no_other_is_taken() {
+async fn a_belongs_to_with_a_binding_key_names_the_column_it_is_joined_on() {
     let db = db().await;
     insert_ticket(&db).await;
+    let ctx = tickets_context(&db, BoundTickets, false);
 
-    let (_, chosen) = schema_of::<BoundTickets>(&tickets_context(&db, BoundTickets, false)).await;
-    let (_, only) =
-        schema_of::<OnlyBoundTickets>(&tickets_context(&db, OnlyBoundTickets, false)).await;
+    let schema = ctx.repo::<BoundTickets>().schema().build().await.unwrap();
 
-    assert_eq!(chosen, [None, refers("statuses", "status")]);
-    assert_eq!(only, [None, refers("statuses", "status")]);
+    assert_eq!(
+        belongs_to(&schema.belongs_to),
+        [
+            BelongsTo::new("customer_by_id", "customer_id", "customers").binding_key("id"),
+            BelongsTo::new("customer", "customer_id", "customers"),
+        ]
+    );
 }
 
 /// Returns the default paths it is given.

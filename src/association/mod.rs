@@ -147,7 +147,6 @@ pub struct RelationInfo {
     pub binding_key: Option<&'static str>,
     /// `bindingKey` on the target side of a many-to-many; `None` is the primary key.
     pub target_binding_key: Option<&'static str>,
-    pub label: Option<&'static str>,
     /// Whether a `filter` is set.
     pub filtered: bool,
     /// Whether a `finder` is set.
@@ -191,11 +190,6 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Registered name of the target (its table name).
     fn target(&self) -> &'static str;
 
-    /// Label of the association, if given; otherwise the target entity's label.
-    fn label(&self) -> Option<&'static str> {
-        None
-    }
-
     /// Returns a value snapshot of the association.
     fn info(&self) -> RelationInfo;
 
@@ -232,8 +226,8 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     fn association_type(&self) -> AssociationType;
 
     /// Returns the order the targets are read in, ahead of the target's default order: the
-    /// `finder` order, then `sort`. The schema takes `order_by` of a hasMany from its first entry.
-    /// Runs the `finder` without reading rows.
+    /// `finder` order, then `sort`. Empty when neither sets one, which leaves the default order (of
+    /// the join table for a many-to-many). Runs the `finder` without reading rows.
     ///
     /// The default is `info().sort`; a kind whose loading adds other orders overrides it.
     async fn read_order(&self, _ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {

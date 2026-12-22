@@ -20,7 +20,7 @@
 - **テーブルの扱い方。** 論理削除・有効無効のフラグと作成・更新日時の列を、各 Dome が指定し、cakedome が管理します。列の名前からは推測しません。
 - **JSON の入出力。** リクエストの値を ActiveModel にし、検証のエラーをコードと値（`required`、`max_length {max}` など）で返します。行は、読める列だけの JSON にします。既定の文言は英語で、表を渡せば訳せます。
 - **フックと observer。** `before_find`・`before_save`・`after_save`・`before_delete`・`after_delete` と、すべての変更で呼ぶ observer。`before_save` で入れた値も、書く前に検証します。
-- **仮想フィールド。** 2つの列から作る氏名のような、行ごとに計算する値を、Rust の型付きで宣言します。JSON に出し、表示名にも使えます。列と同じく `column_access` に従い、隠したものは計算しません。DB には書きません。
+- **仮想フィールド。** 2つの列から作る氏名のような、行ごとに計算する値を、Rust の型付きで宣言します。JSON に出し、行を表す `display_field` にも使えます。列と同じく `column_access` に従い、隠したものは計算しません。DB には書きません。
 - **条件付きの保存。** `save_if(am, Column::Version.eq(3))` は行をロックし、条件が成り立つときだけ保存します。楽観ロックにも、「下書きの間だけ」のような業務の条件にも使えます。
 - **SQLite・PostgreSQL・MySQL。** テストは3つすべてで回しています。
 
@@ -37,7 +37,7 @@ cakedome がすること:
 アプリが書くこと:
 
 - SeaORM の Entity と、DB の表（migration）。cakedome は表を作りません。重複してはいけない値には一意索引を付けてください。cakedome の確かめでは、別のトランザクションがこれから書く値は分かりません（[ガイド](docs/guide.ja.md#2-テーブルの設定)）。
-- Entity ごとの Dome（`impl Dome`）。既定でよければ `DefaultDome`。削除の方式・cakedome が入れる列・ラベル・既定値・一意の組・関連・権限・検証・フックを書きます。共通の決まりは、各 Dome から呼ぶ関数にまとめます。
+- Entity ごとの Dome（`impl Dome`）。既定でよければ `DefaultDome`。削除の方式・cakedome が入れる列・既定値・一意の組・関連・権限・検証・フックを書きます。共通の決まりは、各 Dome から呼ぶ関数にまとめます。
 - ユーザーの型（`impl Identity`）。または、権限の文字列で判定する `BasicIdentity`。
 - 起動のとき: `Registry` を作り、必要なら訳した文言（`set_messages`）と observer を足して、`verify()` を呼びます。
 - リクエストごと: Identity、使う DB の接続、権限の判定が読む値（`with_extension`）を持つ `Context` を作ります。
@@ -49,7 +49,7 @@ cakedome がすること:
 ```rust
 use std::sync::Arc;
 
-use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
+use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
@@ -82,7 +82,7 @@ impl Dome for OrdersDome {
 }
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
-    let mut registry = Registry::new(&[], &[]);
+    let mut registry = Registry::new();
     registry
         .add(CustomersDome::new())
         .soft_delete(customers::Column::IsActive)
@@ -94,7 +94,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
     // One Context per request: who is asking, and which connection to use.
     let identity = BasicIdentity::user(1, None, PermissionSet::new(["entity.customers.*"]));
-    let ctx = Context::new(identity, db, AuthzMark::default(), registry);
+    let ctx = Context::new(identity, db, registry);
 
     let customer = ctx
         .repo::<CustomersDome>()
@@ -132,7 +132,6 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 | `Registry` | すべての Dome。起動のときに1回作り、`verify()` で確かめる |
 | `Context` | 1つのリクエストの Identity・接続・アプリの値。`ctx.repo::<D>()` が `Repo` を返す |
 | `Identity` | アプリのユーザーの型。`BasicIdentity` は `entity.orders.edit` のような権限の文字列で判定する |
-| `AuthzMark` | 操作が認可を通ったことの印。リクエストの処理の側で確かめられる |
 | `layer` | ORM の上に層（JSON の API など）を作るための部品 |
 
 ## DB ごとの注意

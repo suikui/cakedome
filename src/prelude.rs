@@ -14,5 +14,4 @@ pub use crate::patch::Patching;
 pub use crate::policy::{Action, ColumnAccess, Identity};
 pub use crate::registry::Registry;
 pub use crate::repo::{Find, Loaded, Repo, RepoError};
-pub use crate::schema::SchemaRefs;
-pub use crate::validate::{ValidationInput, Warning};
+pub use crate::validate::ValidationInput;

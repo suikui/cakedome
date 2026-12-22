@@ -2,7 +2,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
-use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
+use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::registry::Registry;
 use chrono::{DateTime, TimeZone, Utc};
 use sea_orm::{
@@ -174,12 +174,7 @@ pub fn identity(patterns: &[&str]) -> BasicIdentity {
 }
 
 pub fn context(db: &DatabaseConnection, identity: BasicIdentity, registry: Registry) -> Context {
-    Context::new(
-        identity,
-        db.clone(),
-        AuthzMark::default(),
-        Arc::new(registry),
-    )
+    Context::new(identity, db.clone(), Arc::new(registry))
 }
 
 pub fn system_context(db: &DatabaseConnection, registry: Registry) -> Context {

@@ -70,6 +70,39 @@ All notable changes to this project are documented in this file. The format is b
   operations still wait for one another on the same parent. They read the current rows without a
   lock, so on MySQL a transaction that has already read something sees them as of that read, unless
   it is READ COMMITTED.
+- **Breaking**. The schema describes a field with SeaORM's own type: `FieldSchema::column_type` is a
+  `ColumnType` and replaces `kind`, and `is_virtual` tells a virtual field from a column. The type of
+  a virtual field follows from its Rust type, such as `String(StringLen::None)` for `String`.
+  `FieldMeta` has a `column_type` too, and the one of `VirtualFieldMeta` replaces its `kind`.
+- **Breaking**. `Schema::belongs_to` and `NestedSchema::belongs_to` list every usable belongsTo on a
+  foreign key in `fields`, contained or not, with its target and `binding_key`. They replace
+  `RelationSchema::BelongsTo`, `FieldSchema::reference` and the choice made by `Dome::schema_refs`.
+  With several associations on one foreign key, the application picks one.
+- **Breaking**. `Registry::new` takes no arguments, and `Context::new` and `Context::new_shared` take
+  no `AuthzMark`.
+
+### Removed
+
+cakedome answers which rows, columns, associations and actions an identity may use. Names to display,
+questions to ask and checks on an HTTP response are up to the application.
+
+- **Breaking**. Labels: `label` and `labels` of `DomeConfig`, `FieldConfig`, `VirtualFieldConfig`, the
+  associations, `Association`, `RelationInfo`, `EntityMeta`, `FieldMeta`, `VirtualFieldMeta` and the
+  schema types, the two dictionaries of `Registry::new` and `Registry::label_of`. Look a label up by
+  the name of the Dome, field or association. The `_label` of a row in JSON stays: it is the value
+  of the `display_field`.
+- **Breaking**. Warnings before a save: `Dome::warnings`, `DomeConfig::warn_duplicate`,
+  `EntityMeta::warn_duplicates`, `validate::Warning`, `RepoError::Warnings`, `PatchError::Warnings`,
+  the message `warning.duplicate` and `acceptWarnings` in the body of `patch`, which is now ignored.
+  Save in a transaction, look at the result and roll back if a person has to confirm, as shown in the
+  guide.
+- **Breaking**. `policy::AuthzMark` and `Context::authz`. Every operation of a `Repo` still checks the
+  permissions; to find handlers that use no `Context`, set a mark of your own where they obtain it.
+- **Breaking**. From the schema: `FieldSchema::required` (`!nullable && !read_only`),
+  `FieldSchemaKind`, `FieldRef`, `order_by` of `RelationSchema::HasMany` (`Association::read_order`
+  tells the order an association sets), `meta::VirtualKind`, `Dome::schema_refs` and `SchemaRefs`.
+- **Breaking**. `DomeConfig::api` and `EntityMeta::api`, which cakedome only stored. Keep the list of
+  entities a generic API leaves out in the application.
 
 ## [0.3.0] - 2026-12-20
 

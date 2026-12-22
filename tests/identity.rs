@@ -9,7 +9,7 @@ use cakedome::DefaultDome;
 use cakedome::defaults::{CurrentUserId, DynamicDefault};
 use cakedome::dome::Dome;
 use cakedome::key::RowId;
-use cakedome::policy::{Action, AuthzMark, BasicIdentity, Identity, PermissionSet};
+use cakedome::policy::{Action, BasicIdentity, Identity, PermissionSet};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
@@ -82,8 +82,7 @@ fn context(identity: impl Identity) -> Context {
     Context::new(
         identity,
         DatabaseConnection::default(),
-        AuthzMark::default(),
-        Arc::new(Registry::new(&[], &[])),
+        Arc::new(Registry::new()),
     )
 }
 
@@ -147,8 +146,7 @@ fn context_is_built_from_a_shared_identity() {
     let ctx = Context::new_shared(
         shared.clone(),
         DatabaseConnection::default(),
-        AuthzMark::default(),
-        Arc::new(Registry::new(&[], &[])),
+        Arc::new(Registry::new()),
     );
     assert!(std::ptr::addr_eq(ctx.identity(), &*shared), "not cloned");
     assert!(ctx.identity_as::<AppUser>().is_some());
@@ -157,8 +155,7 @@ fn context_is_built_from_a_shared_identity() {
     let ctx = Context::new_shared(
         anonymous,
         DatabaseConnection::default(),
-        AuthzMark::default(),
-        Arc::new(Registry::new(&[], &[])),
+        Arc::new(Registry::new()),
     );
     assert!(ctx.identity_as::<AppUser>().is_none());
     assert!(!ctx.identity().is_authenticated());

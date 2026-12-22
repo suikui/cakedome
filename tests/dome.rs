@@ -10,6 +10,7 @@ use cakedome::dome::{DefaultDome, Dome, DomeConfig, FieldConfig};
 use cakedome::layer;
 use cakedome::policy::{Action, BasicIdentity, entity_permission};
 use cakedome::repo::Repo;
+use serde_json::json;
 
 mod colors {
     use sea_orm::entity::prelude::*;
@@ -66,8 +67,10 @@ impl Dome for ItemsDome {
     }
 
     fn initialize(t: DomeConfig<'_, items::Entity>) -> DomeConfig<'_, items::Entity> {
-        t.field(items::Column::Name, |f: FieldConfig| f.label("品名"))
-            .association(Self::COLOR)
+        t.field(items::Column::Name, |f: FieldConfig| {
+            f.default(json!("無名"))
+        })
+        .association(Self::COLOR)
     }
 }
 
@@ -152,7 +155,7 @@ fn initialize_configures_fields_with_field_config() {
     let meta = r.meta_of::<items::Entity>().unwrap();
     assert_eq!(meta.name, "tenant_items");
     let name = meta.fields.iter().find(|f| f.name == "name").unwrap();
-    assert_eq!(name.label, "品名");
+    assert_eq!(name.default, Some(json!("無名")));
 }
 
 #[test]

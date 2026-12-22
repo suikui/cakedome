@@ -46,8 +46,8 @@ Claude) under the maintainer's direction.
   `after_delete`, and observers for every change. Values set in `before_save` are validated
   before they are written.
 - **Virtual fields.** Values computed per row, typed by their Rust type, such as a full name from
-  two columns. They are output in JSON and used as display names, and follow `column_access` like
-  columns. A hidden one is not computed, and none is ever written.
+  two columns. They are output in JSON, can be the `display_field` that stands for a row, and
+  follow `column_access` like columns. A hidden one is not computed, and none is ever written.
 - **Conditional saves.** `save_if(am, Column::Version.eq(3))` locks the row and saves only while
   the condition holds, for optimistic locking or business rules such as "only drafts".
 - **SQLite, PostgreSQL and MySQL.** The test suite runs on all three.
@@ -74,7 +74,7 @@ You write:
   that must stay single need a unique index: cakedome's own checks cannot see what another
   transaction is about to write (see the [guide](docs/guide.md#2-table-settings)).
 - A Dome per entity (`impl Dome`), or `DefaultDome` when the defaults are enough: lifecycle,
-  managed columns, labels, defaults, unique groups, associations, permissions, validation and
+  managed columns, defaults, unique groups, associations, permissions, validation and
   hooks. Share your conventions with a function each Dome calls.
 - Your user type (`impl Identity`), or `BasicIdentity` with permission strings.
 - Startup: build the `Registry`, optionally add translated messages (`set_messages`) and
@@ -91,7 +91,7 @@ You write:
 ```rust
 use std::sync::Arc;
 
-use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
+use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
@@ -124,7 +124,7 @@ impl Dome for OrdersDome {
 }
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
-    let mut registry = Registry::new(&[], &[]);
+    let mut registry = Registry::new();
     registry
         .add(CustomersDome::new())
         .soft_delete(customers::Column::IsActive)
@@ -136,7 +136,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
     // One Context per request: who is asking, and which connection to use.
     let identity = BasicIdentity::user(1, None, PermissionSet::new(["entity.customers.*"]));
-    let ctx = Context::new(identity, db, AuthzMark::default(), registry);
+    let ctx = Context::new(identity, db, registry);
 
     let customer = ctx
         .repo::<CustomersDome>()
@@ -176,7 +176,6 @@ writing, saving request data, hooks and messages.
 | `Registry` | All Domes, built once at startup and checked with `verify()` |
 | `Context` | The identity, connection and your values of one request; `ctx.repo::<D>()` returns a `Repo` |
 | `Identity` | Your user type; `BasicIdentity` checks permission strings like `entity.orders.edit` |
-| `AuthzMark` | Records that an operation passed authorization, so a request handler can verify it |
 | `layer` | Building blocks for layers on top of the ORM, such as a JSON API |
 
 ## Database notes

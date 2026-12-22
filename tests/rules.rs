@@ -46,7 +46,7 @@ fn titled(t: DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity>
 }
 
 fn registry() -> Registry {
-    Registry::new(&[], &[])
+    Registry::new()
 }
 
 /// The meta of `widgets` registered with `f` applied after `add`.
@@ -72,7 +72,6 @@ fn the_settings_are_kept_in_the_meta() {
     assert_eq!(meta.order_column, Some("position"));
     assert_eq!(field(&meta.fields, "position").default, Some(json!(1)));
     assert!(meta.uniques.is_empty());
-    assert!(meta.warn_duplicates.is_empty());
 }
 
 #[test]
@@ -150,13 +149,13 @@ fn hard_delete_turns_the_flag_into_a_normal_field() {
 fn setting_a_role_again_keeps_explicit_settings() {
     let meta = meta_with(|t| {
         odd(t)
-            .labels([(widgets::Column::Title, "題")])
+            .default(widgets::Column::Title, json!("題"))
             .default(widgets::Column::Position, json!(5))
             .soft_delete(widgets::Column::Alive)
             .order_column(widgets::Column::Position)
     });
 
-    assert_eq!(field(&meta.fields, "title").label, "題");
+    assert_eq!(field(&meta.fields, "title").default, Some(json!("題")));
     assert_eq!(
         field(&meta.fields, "position").default,
         Some(json!(5)),
@@ -226,7 +225,7 @@ fn typed_settings_set_the_managed_columns() {
 fn overriding_one_column_keeps_the_rest_and_explicit_settings() {
     let meta = meta_with(|t| {
         odd(t)
-            .labels([(widgets::Column::Title, "題")])
+            .default(widgets::Column::Title, json!("題"))
             .default(widgets::Column::Position, json!(5))
             .unique([widgets::Column::Title])
             .modified_column(widgets::Column::InsertedAt)
@@ -237,7 +236,7 @@ fn overriding_one_column_keeps_the_rest_and_explicit_settings() {
     assert_eq!(meta.modified_column, Some("inserted_at"));
     assert_eq!(meta.order_column, Some("position"));
     assert_eq!(meta.uniques, vec![vec!["title"]]);
-    assert_eq!(field(&meta.fields, "title").label, "題");
+    assert_eq!(field(&meta.fields, "title").default, Some(json!("題")));
     assert_eq!(field(&meta.fields, "position").default, Some(json!(5)));
 }
 

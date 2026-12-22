@@ -128,7 +128,7 @@ impl ChangeObserver for Observer {
 }
 
 fn product_registry(dome: Products) -> Registry {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.observe(Observer(dome.log.clone()));
     r.add(dome);
     r.verify();
@@ -564,35 +564,4 @@ async fn save_patch_cannot_reach_a_row_outside_the_edit_scope_by_changing_the_pa
     assert_eq!(stored(&db, row.id).await, row);
     assert_eq!(stored(&db, archived.id).await, archived);
     assert!(log.take().is_empty());
-}
-
-#[tokio::test]
-async fn save_patch_if_keeps_the_target_and_the_accepted_warnings() {
-    let db = db().await;
-    create_table(&db, products::Entity).await;
-    let mut r = Registry::new(&[], &[]);
-    r.add(Products::default())
-        .warn_duplicate([products::Column::Name]);
-    r.verify();
-    let ctx = context(&db, identity(ALL), r);
-    let repo = ctx.repo::<Products>();
-    let add =
-        |name: &str| json!({"data": {"name": name, "price": 1, "version": 1, "status": "draft"}});
-    repo.save_patch(patch_of(&ctx, None, add("a")).await)
-        .await
-        .unwrap();
-    let second = repo
-        .save_patch(patch_of(&ctx, None, add("b")).await)
-        .await
-        .unwrap();
-    let rename =
-        |accept: serde_json::Value| json!({"data": {"name": "a"}, "acceptWarnings": accept});
-
-    let p = patch_of(&ctx, Some(second.id), rename(json!([]))).await;
-    let res = repo.save_patch_if(p, Version.eq(1)).await;
-    assert!(matches!(res, Err(PatchError::Warnings(_))), "{res:?}");
-    let p = patch_of(&ctx, Some(second.id), rename(json!(["name.duplicate"]))).await;
-    let saved = repo.save_patch_if(p, Version.eq(1)).await.unwrap();
-    assert_eq!((saved.id, saved.name.as_str()), (second.id, "a"));
-    assert_eq!(stored(&db, second.id).await.name, "a");
 }

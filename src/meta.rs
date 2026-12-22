@@ -42,27 +42,25 @@ pub(crate) fn soft_delete_column<E: EntityTrait>(
     }
 }
 
-/// Resolves the `uniques` or `warn_duplicates` groups (`role` is `unique` or `warn_duplicates`) to
-/// columns of `E`.
+/// Resolves the `uniques` groups to columns of `E`.
 ///
 /// Fails on a name that is not a column of `E` or an empty group, so a misconfigured group stops
 /// saves instead of being skipped.
-pub(crate) fn resolve_groups<E: EntityTrait>(
+pub(crate) fn resolve_uniques<E: EntityTrait>(
     groups: &[Vec<&'static str>],
-    role: &str,
 ) -> Result<Vec<Vec<E::Column>>, DbErr> {
     let table = E::default().table_name();
     groups
         .iter()
         .map(|group| {
             if group.is_empty() {
-                return Err(DbErr::Custom(format!("{table}: empty {role} group")));
+                return Err(DbErr::Custom(format!("{table}: empty unique group")));
             }
             group
                 .iter()
                 .map(|name| {
                     column_named::<E>(name).ok_or_else(|| {
-                        DbErr::Custom(format!("{table}: {role} column {name} does not exist"))
+                        DbErr::Custom(format!("{table}: unique column {name} does not exist"))
                     })
                 })
                 .collect()
@@ -146,13 +144,14 @@ impl FieldKind {
     }
 }
 
-/// Information about one column (field), built by `fields_of`; registration sets `label` etc.
+/// Information about one column (field), built by `fields_of`; registration sets `default` etc.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldMeta {
     /// The column name, also the JSON key.
     pub name: &'static str,
-    /// The display name; defaults to the column name.
-    pub label: String,
+    /// The type in the column definition of the Entity.
+    pub column_type: ColumnType,
+    /// How cakedome converts the values, decided by `column_type`.
     pub kind: FieldKind,
     /// Whether NULL is allowed.
     pub nullable: bool,
@@ -175,50 +174,34 @@ pub struct FieldMeta {
 pub struct VirtualFieldMeta {
     /// The name, also the JSON key.
     pub name: &'static str,
-    /// The display name: the `label` of the registration, else the label dictionary given to
-    /// `Registry::new` (looked up by the name), else the name.
-    pub label: String,
-    pub kind: VirtualKind,
+    /// The type SeaORM gives the Rust value type: a string has no length, and a decimal has the
+    /// digits given to `VirtualFieldConfig::decimal`.
+    pub column_type: ColumnType,
     /// Whether the value type is an `Option`.
     pub nullable: bool,
 }
 
-/// The type of a virtual field, decided by its Rust value type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum VirtualKind {
-    String,
-    /// `i32`.
-    Integer,
-    /// `i64`.
-    BigInteger,
-    Boolean,
-    /// A date (`YYYY-MM-DD`).
-    Date,
-    /// A UTC datetime with microseconds.
-    DateTime,
-    /// A decimal with the digits given to `VirtualFieldConfig::decimal`; JSON is a string padded
-    /// to `scale` digits.
-    Decimal {
-        precision: u32,
-        scale: u32,
-    },
-}
-
-impl VirtualKind {
-    /// Returns a lowercase name of the kind (one of the names of `FieldKind::as_str`), used in
-    /// cakedome's messages. An application may use it in its own JSON.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            VirtualKind::String => "string",
-            VirtualKind::Integer => "integer",
-            VirtualKind::BigInteger => "big_integer",
-            VirtualKind::Boolean => "boolean",
-            VirtualKind::Date => "date",
-            VirtualKind::DateTime => "datetime",
-            VirtualKind::Decimal { .. } => "decimal",
-        }
-    }
+/// Returns the kind of a column type, or `None` for an unsupported type, a string without a length
+/// or a decimal without digits.
+pub(crate) fn kind_of(column_type: &ColumnType) -> Option<FieldKind> {
+    Some(match column_type {
+        ColumnType::String(StringLen::N(n)) => FieldKind::String { max_length: *n },
+        ColumnType::Char(Some(n)) => FieldKind::String { max_length: *n },
+        ColumnType::Uuid => FieldKind::Uuid,
+        ColumnType::Text => FieldKind::Text,
+        ColumnType::Integer => FieldKind::Integer,
+        ColumnType::BigInteger => FieldKind::BigInteger,
+        ColumnType::Boolean => FieldKind::Boolean,
+        ColumnType::Date => FieldKind::Date,
+        ColumnType::TimestampWithTimeZone => FieldKind::DateTime,
+        ColumnType::Double => FieldKind::Double,
+        ColumnType::Json | ColumnType::JsonBinary => FieldKind::Json,
+        ColumnType::Decimal(Some((p, s))) => FieldKind::Decimal {
+            precision: *p,
+            scale: *s,
+        },
+        _ => return None,
+    })
 }
 
 /// Builds the `FieldMeta` of every column of `E` in definition order.
@@ -240,30 +223,16 @@ pub fn fields_of<E: EntityTrait>() -> Vec<FieldMeta> {
         .map(|column| {
             let name = column.as_str();
             let def = column.def();
-            let kind = match def.get_column_type() {
-                ColumnType::String(StringLen::N(n)) => FieldKind::String { max_length: *n },
-                ColumnType::Char(Some(n)) => FieldKind::String { max_length: *n },
-                ColumnType::Uuid => FieldKind::Uuid,
-                ColumnType::Text => FieldKind::Text,
-                ColumnType::Integer => FieldKind::Integer,
-                ColumnType::BigInteger => FieldKind::BigInteger,
-                ColumnType::Boolean => FieldKind::Boolean,
-                ColumnType::Date => FieldKind::Date,
-                ColumnType::TimestampWithTimeZone => FieldKind::DateTime,
-                ColumnType::Double => FieldKind::Double,
-                ColumnType::Json | ColumnType::JsonBinary => FieldKind::Json,
-                ColumnType::Decimal(Some((p, s))) => FieldKind::Decimal {
-                    precision: *p,
-                    scale: *s,
-                },
+            let column_type = def.get_column_type();
+            let kind = kind_of(column_type).unwrap_or_else(|| match column_type {
                 ColumnType::Decimal(None) => panic!(
                     "{table}.{name}: decimal precision and scale are missing; add column_type = \"Decimal(Some((10, 2)))\" to the entity column"
                 ),
                 other => panic!("{table}.{name}: unsupported column type: {other:?}"),
-            };
+            });
             FieldMeta {
                 name,
-                label: name.to_string(),
+                column_type: column_type.clone(),
                 kind,
                 nullable: def.is_null(),
                 primary_key: primary.contains(&name),

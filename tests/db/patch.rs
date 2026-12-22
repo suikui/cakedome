@@ -209,17 +209,14 @@ async fn json_is_saved_and_read_back() {
 }
 
 #[tokio::test]
-async fn messages_on_the_registry_replace_validation_and_warning_texts() {
+async fn messages_on_the_registry_replace_validation_texts() {
     type Customers = DefaultDome<customers::Entity>;
     let db = db().await;
     let mut r = registry();
-    r.add(Customers::new())
-        .conventions()
-        .warn_duplicate([customers::Column::Name]);
+    r.add(Customers::new()).conventions();
     r.set_messages(&[
         ("required", "必須です"),
         ("max_length", "{max}文字までです"),
-        ("warning.duplicate", "{label}が重なっています"),
     ]);
     let ctx = context(&db, identity(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Customers>();
@@ -242,23 +239,6 @@ async fn messages_on_the_registry_replace_validation_and_warning_texts() {
             assert_eq!(errors.0["name"][0].message, "50文字までです");
         }
         other => panic!("expected Invalid: {:?}", other.err()),
-    }
-    insert_customer(&db, "dup", true).await;
-    let p = repo
-        .patch(None, &json!({"data": {"name": "dup"}}))
-        .await
-        .unwrap();
-    match repo.save_patch(p).await {
-        Err(PatchError::Warnings(w)) => {
-            assert_eq!(w[0].message, "nameが重なっています");
-            assert_eq!(w[0].code, "duplicate");
-            assert_eq!(
-                serde_json::to_value(&w[0]).unwrap(),
-                json!({"key": "name.duplicate", "field": "name", "code": "duplicate",
-                       "params": {"label": "name"}, "message": "nameが重なっています"}),
-            );
-        }
-        other => panic!("expected Warnings: {:?}", other.err()),
     }
 }
 

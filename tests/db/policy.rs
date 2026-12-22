@@ -305,7 +305,7 @@ async fn an_unchanged_patch_still_checks_row_access_and_columns() {
 }
 
 #[tokio::test]
-async fn can_answers_without_marking() {
+async fn can_answers_for_each_action() {
     let db = db().await;
     let mut r = registry();
     r.add(Plain).conventions();
@@ -314,11 +314,10 @@ async fn can_answers_without_marking() {
 
     assert!(repo.can(Action::View).await.unwrap());
     assert!(!repo.can(Action::Edit).await.unwrap());
-    assert!(!ctx.authz().is_marked());
 }
 
 #[tokio::test]
-async fn column_access_returns_the_dome_columns_without_marking() {
+async fn column_access_returns_the_dome_columns() {
     let db = db().await;
     let mut r = registry();
     r.add(Columned).conventions();
@@ -330,7 +329,6 @@ async fn column_access_returns_the_dome_columns_without_marking() {
     assert!(access.can_read(customers::Column::Name));
     assert!(!access.can_write(customers::Column::Name));
     assert!(access.can_write(customers::Column::IsActive));
-    assert!(!ctx.authz().is_marked());
 }
 
 #[tokio::test]

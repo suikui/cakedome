@@ -12,7 +12,7 @@ use cakedome::dome::{DefaultDome, Dome, DomeConfig};
 use cakedome::key::{KeyKind, RowId};
 use cakedome::layer::{ContainTree, SchemaUsage, schema_for_response};
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{AuthzMark, BasicIdentity, ColumnAccess};
+use cakedome::policy::{BasicIdentity, ColumnAccess};
 use cakedome::registry::{Registry, VerifyKeysError};
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
@@ -340,12 +340,7 @@ async fn verified_as(
     identity: BasicIdentity,
 ) -> Context {
     let connection = registry.verify_keys(db).await.unwrap();
-    Context::new(
-        identity,
-        connection,
-        AuthzMark::default(),
-        Arc::new(registry),
-    )
+    Context::new(identity, connection, Arc::new(registry))
 }
 
 async fn verified_system(db: &DatabaseConnection) -> Context {
@@ -1102,10 +1097,7 @@ async fn the_key_can_be_entered_only_in_the_schema_of_a_new_row() {
         field(&existing.fields, "id"),
         Field::new("id", string(10)).read_only()
     );
-    assert_eq!(
-        field(&adding.fields, "id"),
-        Field::new("id", string(10)).required()
-    );
+    assert_eq!(field(&adding.fields, "id"), Field::new("id", string(10)));
 
     let shops = ctx.repo::<Shops>();
     let schema = shops
@@ -1116,14 +1108,13 @@ async fn the_key_can_be_entered_only_in_the_schema_of_a_new_row() {
         .unwrap();
     let code = field(&nested(&schema, "seals").fields, "code");
     assert!(code.read_only);
-    assert!(!code.required);
 }
 
 #[tokio::test]
 async fn the_response_schema_makes_a_string_key_read_only_after_saving() {
     let (_db, ctx) = setup().await;
     let tree = ContainTree::default();
-    let enterable = Field::new("id", string(10)).required();
+    let enterable = Field::new("id", string(10));
     let read_only = Field::new("id", string(10)).read_only();
 
     for (usage, expected) in [
@@ -1252,12 +1243,7 @@ async fn a_connection_verified_by_another_registry_is_unverified() {
     let db = string_key_db().await;
     insert_region(&db, "JP").await;
     let connection = string_registry().verify_keys(&db).await.unwrap();
-    let ctx = Context::new(
-        identity(&["*"]),
-        connection,
-        AuthzMark::default(),
-        Arc::new(string_registry()),
-    );
+    let ctx = Context::new(identity(&["*"]), connection, Arc::new(string_registry()));
 
     assert!(matches!(
         ctx.repo::<Regions>().get("JP".to_string()).await,

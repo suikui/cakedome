@@ -74,8 +74,8 @@ pub enum SchemaUsage {
     AfterEdit,
 }
 
-/// Builds the schema of `D` for a layer's response, with the top-level associations of `tree` as
-/// its `relations`.
+/// Builds the schema of `D` for a layer's response, with the top-level hasMany, hasOne and
+/// many-to-many associations of `tree` as its `relations`.
 ///
 /// Checks the action of `usage`. After an add or update `View` is not required, so someone who
 /// may add or edit but not view gets no error after the save. Each top-level association is

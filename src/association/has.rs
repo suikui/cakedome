@@ -147,10 +147,6 @@ where
         <T as Dome>::dome_name()
     }
 
-    fn label(&self) -> Option<&'static str> {
-        self.label
-    }
-
     fn cardinality(&self) -> Cardinality {
         C::CARDINALITY
     }
@@ -173,7 +169,6 @@ where
             target_foreign_key: None,
             binding_key: Association::binding_key(self),
             target_binding_key: None,
-            label: self.label,
             filtered: self.filter.is_some(),
             finder: self.finder.is_some(),
             sort: self.sort_names(),

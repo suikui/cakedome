@@ -6,12 +6,14 @@ use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::DefaultDome;
 use cakedome::association::BelongsToOf;
-use cakedome::dome::{VirtualField, VirtualFuture};
-use cakedome::meta::{VirtualFieldMeta, VirtualKind};
+use cakedome::dome::{VirtualField, VirtualFieldConfig, VirtualFuture, VirtualType};
+use cakedome::meta::VirtualFieldMeta;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use chrono::{DateTime, NaiveDate, Utc};
+use sea_orm::ColumnType;
 use sea_orm::prelude::Decimal;
+use sea_orm::sea_query::StringLen;
 
 mod lines {
     use sea_orm::entity::prelude::*;
@@ -75,92 +77,60 @@ fn meta(r: &Registry) -> &[VirtualFieldMeta] {
     &r.meta_of::<lines::Entity>().unwrap().virtual_fields
 }
 
-#[test]
-fn virtual_fields_are_registered_in_order_with_their_kind_and_label() {
-    const ON: VirtualField<lines::Entity, NaiveDate> = VirtualField::new("on");
-    const AT: VirtualField<lines::Entity, Option<DateTime<Utc>>> = VirtualField::new("at");
-    const BIG: VirtualField<lines::Entity, i64> = VirtualField::new("big");
-    const FLAG: VirtualField<lines::Entity, bool> = VirtualField::new("flag");
-    const PRICE: VirtualField<lines::Entity, Decimal> = VirtualField::new("price");
-    const RATE: VirtualField<lines::Entity, Option<Decimal>> = VirtualField::new("rate");
+/// Registers one virtual field `value` of the type `T` and returns its column type and whether it
+/// is nullable.
+fn type_of<T: VirtualType + 'static>(
+    config: fn(VirtualFieldConfig<lines::Entity, T>) -> VirtualFieldConfig<lines::Entity, T>,
+) -> (ColumnType, bool) {
+    let mut r = common::registry();
+    r.add(Lines::new())
+        .virtual_field(VirtualField::<lines::Entity, T>::new("value"), config);
+    let [value] = meta(&r) else {
+        panic!("{:?}", meta(&r));
+    };
+    assert_eq!(value.name, "value");
+    (value.column_type.clone(), value.nullable)
+}
 
-    let mut r = Registry::new(&[], &[("doubled", "二倍")]);
+macro_rules! assert_type {
+    ($t:ty, $column_type:expr $(, $digits:ident($p:literal, $s:literal))?) => {
+        assert_eq!(
+            type_of::<$t>(|f| f$(.$digits($p, $s))?.value(|_, _| unreachable!())),
+            ($column_type, false)
+        );
+        assert_eq!(
+            type_of::<Option<$t>>(|f| f$(.$digits($p, $s))?.value(|_, _| unreachable!())),
+            ($column_type, true)
+        );
+    };
+}
+
+#[test]
+fn the_column_type_of_a_virtual_field_follows_its_value_type() {
+    assert_type!(String, ColumnType::String(StringLen::None));
+    assert_type!(i32, ColumnType::Integer);
+    assert_type!(i64, ColumnType::BigInteger);
+    assert_type!(bool, ColumnType::Boolean);
+    assert_type!(NaiveDate, ColumnType::Date);
+    assert_type!(DateTime<Utc>, ColumnType::TimestampWithTimeZone);
+    assert_type!(Decimal, ColumnType::Decimal(Some((10, 2))), decimal(10, 2));
+    assert_type!(Decimal, ColumnType::Decimal(Some((5, 5))), decimal(5, 5));
+}
+
+#[test]
+fn virtual_fields_are_registered_in_order_beside_the_columns() {
+    let mut r = common::registry();
     r.add(Lines::new())
         .conventions()
-        .virtual_field(CAPTION, |f| f.label("見出し").value(caption))
+        .virtual_field(CAPTION, |f| f.value(caption))
         .virtual_field(DOUBLED, |f| {
             f.value(|_, row| Box::pin(async move { Ok(row.quantity * 2) }))
         })
-        .virtual_field(NOTE, |f| f.value(|_, _| Box::pin(async move { Ok(None) })))
-        .virtual_field(ON, |f| {
-            f.value(|_, _| {
-                Box::pin(async move { Ok(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()) })
-            })
-        })
-        .virtual_field(AT, |f| f.value(|_, _| Box::pin(async move { Ok(None) })))
-        .virtual_field(BIG, |f| {
-            f.value(|_, row| Box::pin(async move { Ok(row.id) }))
-        })
-        .virtual_field(FLAG, |f| f.value(|_, _| Box::pin(async move { Ok(true) })))
-        .virtual_field(PRICE, |f| {
-            f.decimal(10, 2)
-                .value(|_, _| Box::pin(async move { Ok(Decimal::ONE) }))
-        })
-        .virtual_field(RATE, |f| {
-            f.decimal(5, 5)
-                .value(|_, _| Box::pin(async move { Ok(None) }))
-        });
+        .virtual_field(NOTE, |f| f.value(|_, _| Box::pin(async move { Ok(None) })));
     r.verify();
 
-    let got: Vec<(&str, &str, VirtualKind, bool)> = meta(&r)
-        .iter()
-        .map(|v| (v.name, v.label.as_str(), v.kind.clone(), v.nullable))
-        .collect();
-    assert_eq!(
-        got,
-        [
-            ("caption", "見出し", VirtualKind::String, false),
-            ("doubled", "二倍", VirtualKind::Integer, false),
-            ("note", "note", VirtualKind::String, true),
-            ("on", "on", VirtualKind::Date, false),
-            ("at", "at", VirtualKind::DateTime, true),
-            ("big", "big", VirtualKind::BigInteger, false),
-            ("flag", "flag", VirtualKind::Boolean, false),
-            (
-                "price",
-                "price",
-                VirtualKind::Decimal {
-                    precision: 10,
-                    scale: 2
-                },
-                false
-            ),
-            (
-                "rate",
-                "rate",
-                VirtualKind::Decimal {
-                    precision: 5,
-                    scale: 5
-                },
-                true
-            ),
-        ]
-    );
-    let names: Vec<&str> = meta(&r).iter().map(|v| v.kind.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "string",
-            "integer",
-            "string",
-            "date",
-            "datetime",
-            "big_integer",
-            "boolean",
-            "decimal",
-            "decimal"
-        ]
-    );
+    let names: Vec<&str> = meta(&r).iter().map(|v| v.name).collect();
+    assert_eq!(names, ["caption", "doubled", "note"]);
     let fields = r.fields_of::<lines::Entity>().unwrap();
     assert!(fields.iter().all(|f| f.name != "caption"));
 }
@@ -257,15 +227,14 @@ fn a_virtual_field_registered_twice_panics() {
     let mut r = common::registry();
     r.add(Lines::new())
         .virtual_field(CAPTION, |f| f.value(caption))
-        .virtual_field(CAPTION, |f| f.label("別").value(text));
+        .virtual_field(CAPTION, |f| f.value(text));
 }
 
 #[test]
 #[should_panic(expected = "lines: virtual field caption has no value")]
 fn a_virtual_field_without_a_value_panics() {
     let mut r = common::registry();
-    r.add(Lines::new())
-        .virtual_field(CAPTION, |f| f.label("見出し"));
+    r.add(Lines::new()).virtual_field(CAPTION, |f| f);
 }
 
 #[test]

@@ -64,11 +64,10 @@ pub(crate) struct Entry {
 
 /// The registry: entity type to registration. Built at startup, then read-only (shared by `Arc`
 /// through `Context`).
+#[derive(Default)]
 pub struct Registry {
     entries: HashMap<TypeId, Entry>,
     order: Vec<TypeId>,
-    base_labels: HashMap<String, String>,
-    base_entity_labels: HashMap<String, String>,
     observers: Vec<Arc<dyn ChangeObserver>>,
     messages: Messages,
     /// Built on first use and reset by `add`.
@@ -76,38 +75,19 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Creates a registry from two label dictionaries; pass `&[]` for none.
-    ///
-    /// `entity_labels` maps Dome names to entity labels (precedence: `Dome::initialize`'s `label`,
-    /// this dictionary, the Dome name). `labels` maps column names to field labels (precedence:
-    /// explicit in `Dome::initialize`, this dictionary, the column name), also for foreign key
-    /// columns and virtual fields.
+    /// Creates an empty registry.
     ///
     /// ```text
-    /// let mut registry = Registry::new(ENTITY_LABELS, BASE_LABELS);
+    /// let mut registry = Registry::new();
     /// registry.add(customers::CustomersDome);
     /// registry.verify();
     /// ```
-    pub fn new(entity_labels: &[(&str, &str)], labels: &[(&str, &str)]) -> Self {
-        let to_map = |pairs: &[(&str, &str)]| {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect::<HashMap<String, String>>()
-        };
-        Registry {
-            entries: HashMap::new(),
-            order: Vec::new(),
-            base_labels: to_map(labels),
-            base_entity_labels: to_map(entity_labels),
-            observers: Vec::new(),
-            messages: Messages::default(),
-            string_keys: OnceLock::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Sets the message table for errors and warnings; keys not in it keep the default. A second
-    /// call replaces it.
+    /// Sets the message table for errors; keys not in it keep the default. A second call replaces
+    /// it.
     pub fn set_messages(&mut self, entries: &[(&'static str, &'static str)]) {
         self.messages = Messages::new(entries);
     }
@@ -117,16 +97,11 @@ impl Registry {
         &self.messages
     }
 
-    /// Returns the label of the field `name` in the dictionary given to `new`.
-    pub(crate) fn base_label(&self, name: &str) -> Option<&str> {
-        self.base_labels.get(name).map(String::as_str)
-    }
-
     /// Registers a Dome and returns its `DomeConfig` after applying `D::initialize` once.
     ///
     /// The entity starts with no managed column: hard delete, no time or order columns, no
-    /// defaults and no `unique` or `warn_duplicate` group except the string primary key's.
-    /// `initialize` and the returned config set them.
+    /// defaults and no `unique` group except the string primary key's. `initialize` and the
+    /// returned config set them.
     ///
     /// The returned config can be chained further (for example in tests that need a different
     /// setup). Panics if the entity or the Dome name is registered twice, a column type is
@@ -156,8 +131,7 @@ impl Registry {
                 key.as_str()
             );
         }
-        let mut meta =
-            EntityMeta::new::<D::Entity>(&name, key, &self.base_entity_labels, &self.base_labels);
+        let mut meta = EntityMeta::new::<D::Entity>(&name, key);
         if key == KeyKind::String
             && let Some(primary) = meta.fields.iter().find(|f| f.primary_key)
             && !matches!(primary.kind, FieldKind::String { .. })
@@ -266,11 +240,6 @@ impl Registry {
             .map(|e| &e.meta)
     }
 
-    /// Returns the display name of `E`, or `None` if unregistered.
-    pub fn label_of<E: EntityTrait>(&self) -> Option<&str> {
-        self.meta_of::<E>().map(|m| m.label.as_str())
-    }
-
     /// Returns the fields of `E`, or `None` if unregistered.
     pub fn fields_of<E: EntityTrait>(&self) -> Option<&[FieldMeta]> {
         self.meta_of::<E>().map(|m| m.fields.as_slice())
@@ -371,7 +340,7 @@ impl Registry {
     /// registry.verify();
     /// let db = registry.verify_keys(&db).await?;
     /// // For each request; `registry` is the same one, in an `Arc`.
-    /// let ctx = Context::new(identity, db.clone(), authz, registry.clone());
+    /// let ctx = Context::new(identity, db.clone(), registry.clone());
     /// ```
     ///
     /// The string keys are the `String` primary keys and the string columns that associations join

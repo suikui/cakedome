@@ -163,7 +163,7 @@ const ORDER_LINKED_DOCS: ManyToManyOf<Orders, OrderDocs, Docs> = ManyToManyOf::n
 );
 
 fn registry() -> Registry {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(Countries::new())
         .conventions()
         .unique([countries::Column::Code]);
@@ -541,7 +541,7 @@ fn associations_connect_primary_keys_of_different_types() {
 #[test]
 #[should_panic(expected = "doc_id")]
 fn belongs_to_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(Docs::new()).conventions();
     r.add(BadRefs::new())
         .conventions()
@@ -555,7 +555,7 @@ fn belongs_to_foreign_key_type_mismatch_panics() {
 #[test]
 #[should_panic(expected = "country_id")]
 fn string_foreign_key_to_integer_primary_key_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(Countries::new())
         .conventions()
         .unique([countries::Column::Code]);
@@ -571,7 +571,7 @@ fn string_foreign_key_to_integer_primary_key_panics() {
 #[test]
 #[should_panic(expected = "doc_id")]
 fn has_many_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(BadRefs::new()).conventions();
     r.add(Docs::new())
         .conventions()
@@ -585,7 +585,7 @@ fn has_many_foreign_key_type_mismatch_panics() {
 #[test]
 #[should_panic(expected = "bad_refs.doc_id")]
 fn many_to_many_join_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(Docs::new()).conventions();
     r.add(BadRefs::new()).conventions();
     r.add(Orders::new())
@@ -601,7 +601,7 @@ fn many_to_many_join_foreign_key_type_mismatch_panics() {
 #[test]
 #[should_panic(expected = "auto_increment")]
 fn auto_increment_on_non_integer_key_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(DefaultDome::<auto_uuid::Entity>::new()).conventions();
 }
 
@@ -610,6 +610,6 @@ fn auto_increment_on_non_integer_key_panics() {
     expected = "text_key: the primary key id has type text, but a string key needs a length"
 )]
 fn a_text_primary_key_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(DefaultDome::<text_key::Entity>::new()).conventions();
 }

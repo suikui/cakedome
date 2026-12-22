@@ -36,7 +36,7 @@ pub(crate) fn registered<D: Dome>(ctx: &Context) -> Result<Arc<D>, RepoError> {
 }
 
 // Not registered fails with `NotRegistered`, and an unusable connection with the error of
-// `check_usable`, both without marking.
+// `check_usable`.
 pub(super) async fn authorize<D: Dome>(
     ctx: &Context,
     action: Action,
@@ -50,7 +50,6 @@ pub(super) async fn authorize<D: Dome>(
             RepoError::Unauthenticated
         });
     }
-    ctx.authz().mark();
     Ok(Guard { dome })
 }
 

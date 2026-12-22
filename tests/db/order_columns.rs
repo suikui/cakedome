@@ -8,18 +8,17 @@ use chrono::NaiveDate;
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
 use cakedome::dome::{DefaultDome, Dome, DomeConfig};
-use cakedome::meta::FieldKind;
 use cakedome::policy::ColumnAccess;
 use cakedome::repo::RepoError;
-use cakedome::schema::{FieldSchema, RelationSchema};
+use cakedome::schema::FieldSchema;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, ColumnTrait, ColumnType, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{master_tags, orders, setting_order_tags};
 use crate::relation_edit::insert_order;
-use crate::schema_view::{Field, column, field, fields, id_field, names, nested, string};
+use crate::schema_view::{Field, field, fields, id_field, names, nested, string};
 use crate::support::{context, create_table, db, identity};
 
 const ALL: &[&str] = &["entity.*"];
@@ -202,22 +201,14 @@ async fn the_order_column_is_an_input_field_of_the_has_many_schema() {
         .await
         .unwrap();
 
-    let [
-        RelationSchema::HasMany {
-            order_by, schema, ..
-        },
-    ] = schema.relations.as_slice()
-    else {
-        panic!("{:?}", schema.relations);
-    };
-    assert_eq!(order_by, "delivery_date");
+    let deliveries = nested(&schema, "deliveries");
     assert_eq!(
-        names(&schema.fields),
+        names(&deliveries.fields),
         ["id", "name", "position", "delivery_date"]
     );
     assert_eq!(
-        field(&schema.fields, "delivery_date"),
-        Field::new("delivery_date", column(FieldKind::Date)).required()
+        field(&deliveries.fields, "delivery_date"),
+        Field::new("delivery_date", ColumnType::Date)
     );
 }
 
@@ -297,7 +288,7 @@ async fn the_join_schema_follows_the_column_access_of_the_order_column() {
         fields(&read_only),
         [
             id_field(),
-            Field::new("seq", column(FieldKind::Integer)).read_only(),
+            Field::new("seq", ColumnType::Integer).read_only(),
             Field::new("note", string(50)).nullable(),
         ]
     );
