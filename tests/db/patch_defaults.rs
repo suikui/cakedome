@@ -6,7 +6,7 @@ use crate::common::Conventions;
 use cakedome::Context;
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::ColumnAccess;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -140,7 +140,7 @@ async fn a_read_only_column_with_its_default_value_is_still_refused() {
         .await
         .err();
     match in_json {
-        Some(PatchError::Invalid(errors)) => {
+        Some(RepoError::Validation(errors)) => {
             let codes: Vec<&str> = errors.0["account_no"].iter().map(|e| e.code).collect();
             assert_eq!(codes, ["read_only"]);
         }
@@ -155,7 +155,7 @@ async fn a_read_only_column_with_its_default_value_is_still_refused() {
     let in_code = repo.save_patch(patch).await;
 
     assert!(
-        matches!(in_code, Err(PatchError::Repo(RepoError::Forbidden))),
+        matches!(in_code, Err(RepoError::Forbidden)),
         "{:?}",
         in_code.err()
     );
@@ -247,7 +247,7 @@ async fn an_omitted_required_column_the_caller_can_write_is_refused_before_befor
         .err();
 
     match refused {
-        Some(PatchError::Invalid(errors)) => {
+        Some(RepoError::Validation(errors)) => {
             let codes: Vec<&str> = errors.0["name"].iter().map(|e| e.code).collect();
             assert_eq!(codes, ["required"]);
         }

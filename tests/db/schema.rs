@@ -8,7 +8,7 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::KeyKind;
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -461,7 +461,7 @@ async fn an_unusable_target_is_left_out_but_still_checked() {
     let input = columns(json!({"customer_id": customer.id, "title": "注文"}));
     let patch = repo.patch(None, &input).await.unwrap();
     match repo.save_patch(patch).await {
-        Err(PatchError::Invalid(errors)) => {
+        Err(RepoError::Validation(errors)) => {
             assert_eq!(errors.0["customer_id"][0].code, "invalid_ref");
         }
         other => panic!("expected invalid input: {:?}", other.err()),
@@ -515,7 +515,7 @@ async fn the_input_flags_agree_with_patch() {
     let refused = async |id: Option<i64>, name: &str| {
         let input = columns(json!({name: null}));
         match repo.patch(id, &input).await {
-            Err(PatchError::Invalid(errors)) => {
+            Err(RepoError::Validation(errors)) => {
                 errors.0.get(name).is_some_and(|e| e[0].code == "read_only")
             }
             Err(e) => panic!("{name}: {e:?}"),

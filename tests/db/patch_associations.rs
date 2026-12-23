@@ -10,7 +10,7 @@ use cakedome::association::{
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::marshal::FieldErrors;
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -176,15 +176,15 @@ async fn run<D: Dome>(
     ctx: &Context,
     id: Option<Key<D>>,
     input: &Map<String, Value>,
-) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+) -> Result<<D::Entity as EntityTrait>::Model, RepoError> {
     let repo = ctx.repo::<D>();
     let patch = repo.patch(id, input).await?;
     repo.save_patch(patch).await
 }
 
-fn invalid<T>(res: Result<T, PatchError>) -> Vec<(String, &'static str)> {
+fn invalid<T>(res: Result<T, RepoError>) -> Vec<(String, &'static str)> {
     match res {
-        Err(PatchError::Invalid(errors)) => {
+        Err(RepoError::Validation(errors)) => {
             let mut out: Vec<(String, &'static str)> = errors
                 .0
                 .iter()
@@ -193,7 +193,7 @@ fn invalid<T>(res: Result<T, PatchError>) -> Vec<(String, &'static str)> {
             out.sort();
             out
         }
-        other => panic!("expected Invalid: {:?}", other.err()),
+        other => panic!("expected Validation: {:?}", other.err()),
     }
 }
 
@@ -358,14 +358,11 @@ async fn patch_exposes_the_id_and_needs_a_registered_dome() {
         .await;
 
     assert!(
-        matches!(
-            unregistered,
-            Err(PatchError::Repo(RepoError::NotRegistered(_)))
-        ),
+        matches!(unregistered, Err(RepoError::NotRegistered(_))),
         "{unregistered:?}"
     );
     assert!(
-        matches!(stray, Err(PatchError::Repo(RepoError::NotRegistered(_)))),
+        matches!(stray, Err(RepoError::NotRegistered(_))),
         "{:?}",
         stray.err()
     );
@@ -432,7 +429,7 @@ async fn stale_save(
     probe: Probe,
     name: &str,
     drop_billings: bool,
-) -> Result<customers::Model, PatchError> {
+) -> Result<customers::Model, RepoError> {
     let c = insert_customer(db, name, true).await;
     insert_billing(db, c.id, "請求先").await;
     let mut r: Registry = registry();
@@ -463,7 +460,7 @@ async fn a_conflict_does_not_read_the_row_again() {
     let dropped = stale_save(&*db().await, Probe::Normal, "顧客", true).await;
 
     for res in [normal, hidden, scope, dropped] {
-        assert!(matches!(res, Err(PatchError::Conflict)), "{:?}", res.err());
+        assert!(matches!(res, Err(RepoError::Conflict)), "{:?}", res.err());
     }
 }
 

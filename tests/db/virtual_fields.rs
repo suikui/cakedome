@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig, VirtualField, VirtualFuture};
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::{Loaded, RepoError};
@@ -518,9 +518,9 @@ async fn each_type_of_virtual_field_has_its_json_value_and_schema_type() {
     );
 }
 
-fn codes<T>(res: Result<T, PatchError>) -> Vec<(String, &'static str)> {
+fn codes<T>(res: Result<T, RepoError>) -> Vec<(String, &'static str)> {
     match res {
-        Err(PatchError::Invalid(errors)) => errors
+        Err(RepoError::Validation(errors)) => errors
             .0
             .into_iter()
             .flat_map(|(key, list)| list.into_iter().map(move |e| (key.clone(), e.code)))

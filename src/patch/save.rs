@@ -3,7 +3,7 @@
 use sea_orm::{ActiveModelTrait, Condition};
 use serde_json::{Map, Value as Json};
 
-use super::{Patch, PatchError};
+use super::Patch;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
 use crate::marshal::{FieldErrors, WriteMode, try_from_json};
@@ -20,7 +20,7 @@ where
         &self,
         id: Option<Key<D>>,
         columns: &Map<String, Json>,
-    ) -> Result<Patch<D>, PatchError> {
+    ) -> Result<Patch<D>, RepoError> {
         let (mode, action) = match id {
             Some(_) => (WriteMode::Edit, Action::Edit),
             None => (WriteMode::Add, Action::Add),
@@ -59,10 +59,10 @@ where
         )?;
         let mut am = match parsed {
             Ok(am) if refused.is_empty() => am,
-            Ok(_) => return Err(PatchError::Invalid(refused)),
+            Ok(_) => return Err(RepoError::Validation(refused)),
             Err(mut errors) => {
                 errors.merge(refused);
-                return Err(PatchError::Invalid(errors));
+                return Err(RepoError::Validation(errors));
             }
         };
         if let Some(id) = &id {
@@ -75,25 +75,18 @@ where
         &self,
         patch: Patch<D>,
         condition: Option<Condition>,
-    ) -> Result<E::Model, PatchError> {
+    ) -> Result<E::Model, RepoError> {
         let Patch { am, id } = patch;
-        let conditional = condition.is_some();
-        let written = self
-            .write(async |repo| {
-                if id.is_none() {
-                    return repo.insert_row(am, &KnownRefs::default()).await;
-                }
-                let options = UpdateOptions {
-                    condition,
-                    skip_unchanged: true,
-                };
-                repo.update_row(am, options).await
-            })
-            .await;
-        match written {
-            Ok(model) => Ok(model),
-            Err(RepoError::Conflict) if conditional => Err(PatchError::Conflict),
-            Err(e) => Err(e.into()),
-        }
+        self.write(async |repo| {
+            if id.is_none() {
+                return repo.insert_row(am, &KnownRefs::default()).await;
+            }
+            let options = UpdateOptions {
+                condition,
+                skip_unchanged: true,
+            };
+            repo.update_row(am, options).await
+        })
+        .await
     }
 }

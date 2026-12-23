@@ -6,7 +6,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
 
 use super::built_in::{BuiltIn, ReferenceCheck, WrittenKey};
 use super::load::{first_by_key, read_target};
@@ -186,10 +186,6 @@ where
 
     fn association_type(&self) -> AssociationType {
         AssociationType::ManyToOne
-    }
-
-    async fn read_order(&self, ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
-        Ok(self.association_query(ctx).await?.order_names())
     }
 
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {

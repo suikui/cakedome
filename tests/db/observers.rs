@@ -1,4 +1,4 @@
-//! Observers (`Registry::observe`): the rows passed, call order, errors, `skip_observer` and the
+//! Observers (`Registry::observe`): the rows passed, call order, errors, and the
 //! saves and deletes that come through associations.
 
 use crate::common::Conventions;
@@ -44,6 +44,7 @@ struct Recorder {
     log: Log,
     seen: Arc<Mutex<Vec<Seen>>>,
     fail_on: Option<&'static str>,
+    skipped_table: Option<&'static str>,
 }
 
 impl Recorder {
@@ -53,6 +54,7 @@ impl Recorder {
             log: log.clone(),
             seen: Arc::default(),
             fail_on: None,
+            skipped_table: None,
         }
     }
 }
@@ -64,6 +66,9 @@ impl ChangeObserver for Recorder {
     }
 
     async fn on_change(&self, _ctx: &Context, change: &Change<'_>) -> Result<(), RepoError> {
+        if self.skipped_table == Some(change.table) {
+            return Ok(());
+        }
         self.log.push(format!(
             "{}:{}:{}:{}",
             self.name,
@@ -350,54 +355,43 @@ async fn a_system_save_is_observed() {
 }
 
 #[tokio::test]
-async fn skip_observer_excludes_only_that_observer() {
+async fn an_observer_can_leave_out_a_table_by_its_name() {
     let db = db().await;
     let log = Log::default();
     let mut r = registry();
-    r.add(Customers::new()).conventions().skip_observer("a");
-    r.observe(Recorder::new("a", &log));
+    r.add(Customers::new()).conventions();
+    r.add(Orders::new()).conventions();
+    r.observe(Recorder {
+        skipped_table: Some("customers"),
+        ..Recorder::new("a", &log)
+    });
     r.observe(Recorder::new("b", &log));
     r.verify();
-    let ctx = context(&db, user(CUSTOMERS), r);
+    let ctx = context(&db, user(&["*"]), r);
 
-    let added = ctx
+    let customer = ctx
         .repo::<Customers>()
         .save(new_customer("ob_skip"))
         .await
         .unwrap();
-
-    assert_eq!(log.take(), [format!("b:customers:add:{}", added.id)]);
-}
-
-#[tokio::test]
-async fn skipping_the_same_observer_twice_is_the_same_as_once() {
-    let db = db().await;
-    let log = Log::default();
-    let mut r = registry();
-    r.add(Customers::new())
-        .conventions()
-        .skip_observer("a")
-        .skip_observer("a");
-    r.observe(Recorder::new("a", &log));
-    r.observe(Recorder::new("b", &log));
-    r.verify();
-    let ctx = context(&db, user(CUSTOMERS), r);
-
-    let added = ctx
-        .repo::<Customers>()
-        .save(new_customer("ob_twice"))
+    let order = ctx
+        .repo::<Orders>()
+        .save(orders::ActiveModel {
+            customer_id: Set(customer.id),
+            title: Set("order".to_string()),
+            ..Default::default()
+        })
         .await
         .unwrap();
 
-    assert_eq!(log.take(), [format!("b:customers:add:{}", added.id)]);
-}
-
-#[test]
-#[should_panic(expected = "customers: skip_observer nope is not registered")]
-fn skipping_an_unknown_observer_panics_on_verify() {
-    let mut r = registry();
-    r.add(Customers::new()).conventions().skip_observer("nope");
-    r.verify();
+    assert_eq!(
+        log.take(),
+        [
+            format!("b:customers:add:{}", customer.id),
+            format!("a:orders:add:{}", order.id),
+            format!("b:orders:add:{}", order.id),
+        ]
+    );
 }
 
 #[test]

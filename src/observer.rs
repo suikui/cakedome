@@ -27,6 +27,7 @@ impl ChangeKind {
 
 /// A change to one row. Values are `marshal::to_json` output without hidden or internal columns.
 pub struct Change<'a> {
+    /// The name of the Dome (`Dome::dome_name`), by default the table name.
     pub table: &'a str,
     pub id: RowId,
     pub kind: ChangeKind,
@@ -45,11 +46,13 @@ pub struct Change<'a> {
 /// triggers observers again, so write with SeaORM directly.
 #[async_trait]
 pub trait ChangeObserver: Send + Sync + 'static {
-    /// The observer's unique name, used by `DomeConfig::skip_observer`.
+    /// The observer's name, unique among the registered observers.
     fn name(&self) -> &'static str;
 
-    /// Receives the change of one row. It always runs in a transaction, so ignoring the error of a
-    /// statement does not let the save or delete succeed. To go on after one, run it in a savepoint
-    /// from `Context::begin`.
+    /// Receives the change of one row, of every registered entity. To leave some out, look at
+    /// `change.table` and return `Ok(())`.
+    ///
+    /// It always runs in a transaction, so ignoring the error of a statement does not let the save
+    /// or delete succeed. To go on after one, run it in a savepoint from `Context::begin`.
     async fn on_change(&self, ctx: &Context, change: &Change<'_>) -> Result<(), RepoError>;
 }

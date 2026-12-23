@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic, Order};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic};
 
 use super::built_in::{BuiltIn, WrittenKey};
 use super::declaration::{Marker, sort_names};
@@ -268,10 +268,6 @@ where
 
     fn association_type(&self) -> AssociationType {
         AssociationType::ManyToMany
-    }
-
-    async fn read_order(&self, ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
-        Ok(self.read_query(ctx).await?.order_names())
     }
 
     async fn matching_condition(

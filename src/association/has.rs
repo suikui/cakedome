@@ -6,7 +6,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
 
 use super::built_in::{BuiltIn, WrittenKey};
 use super::declaration::{Marker, sort_names};
@@ -223,10 +223,6 @@ where
 
     fn association_type(&self) -> AssociationType {
         C::TYPE
-    }
-
-    async fn read_order(&self, ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
-        Ok(self.read_query(ctx).await?.order_names())
     }
 
     async fn matching_condition(

@@ -2,7 +2,7 @@
 //! the subqueries.
 
 use sea_orm::sea_query::{IntoCondition, SelectStatement};
-use sea_orm::{Condition, IdenStatic, Order};
+use sea_orm::{Condition, Order};
 
 use super::{Finder, SortOrder};
 use crate::context::Context;
@@ -106,7 +106,7 @@ impl<T: Dome> AssociationQuery<T> {
     }
 
     /// Adds `sort` after the `finder` order: the order targets are read in, ahead of the target's
-    /// default order. Loading and `Association::read_order` both take it from here.
+    /// default order.
     pub(super) fn sorted(mut self, sort: &[(ColumnOf<T>, SortOrder)]) -> Self {
         self.orders
             .extend(sort.iter().map(|(column, order)| (*column, order.order())));
@@ -131,13 +131,6 @@ impl<T: Dome> AssociationQuery<T> {
         }
         query.orders.extend(self.orders);
         query
-    }
-
-    pub(super) fn order_names(self) -> Vec<(&'static str, Order)> {
-        self.orders
-            .into_iter()
-            .map(|(column, order)| (column.as_str(), order))
-            .collect()
     }
 }
 

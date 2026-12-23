@@ -132,7 +132,7 @@ async fn hard_delete_after_soft_delete_leaves_no_flag_behind() {
 fn settings_keep_defaults_and_checks_in_any_order() {
     use master_tags::Column::{Code, IsActive, Name};
     let first = tags_with(|t| {
-        t.field(Name, |f| f.default(json!("無名")))
+        t.default(Name, json!("無名"))
             .unique([Code])
             .soft_delete(IsActive)
     });
@@ -140,7 +140,7 @@ fn settings_keep_defaults_and_checks_in_any_order() {
         t.soft_delete(IsActive)
             .unique([Code])
             .unique([Code])
-            .field(Name, |f| f.default(json!("無名")))
+            .default(Name, json!("無名"))
     });
     for r in [&first, &second] {
         let meta = r.meta_of::<master_tags::Entity>().unwrap();

@@ -139,8 +139,8 @@ fn registry() -> Registry {
     let mut r = common::registry();
     r.add(PlainDome::<samples::Entity>::new())
         .conventions()
-        .field(samples::Column::Active, |f| f.default(json!(true)))
-        .field(samples::Column::Points, |f| f.default(json!(0)))
+        .default(samples::Column::Active, json!(true))
+        .default(samples::Column::Points, json!(0))
         .hidden(samples::Column::Secret);
     r
 }

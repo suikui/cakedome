@@ -52,13 +52,6 @@ pub trait RowKey:
 {
     const KIND: KeyKind;
 
-    /// Converts to JSON (`i64` as a number, others as strings).
-    fn to_json(&self) -> serde_json::Value;
-    /// Reads from JSON; `None` for a string or fraction given for `i64`, or out of range, and for
-    /// a number or an empty string given for `String`.
-    fn from_json(value: &serde_json::Value) -> Option<Self>;
-    /// Reads from a URL string; an empty one is not a key.
-    fn parse(s: &str) -> Option<Self>;
     /// Generates the key of a new row; `None` (the default) leaves it to the DB or the caller.
     fn generate() -> Option<Self> {
         None
@@ -69,22 +62,6 @@ pub trait RowKey:
 
 impl RowKey for uuid::Uuid {
     const KIND: KeyKind = KeyKind::Uuid;
-
-    fn to_json(&self) -> serde_json::Value {
-        self.to_string().into()
-    }
-
-    fn from_json(value: &serde_json::Value) -> Option<Self> {
-        Self::parse(value.as_str()?)
-    }
-
-    /// Reads only 36 characters (with hyphens) or 32 (without), in any case.
-    fn parse(s: &str) -> Option<Self> {
-        if s.len() != 36 && s.len() != 32 {
-            return None;
-        }
-        uuid::Uuid::try_parse(s).ok()
-    }
 
     fn generate() -> Option<Self> {
         Some(uuid::Uuid::now_v7())
@@ -105,18 +82,6 @@ impl RowKey for uuid::Uuid {
 impl RowKey for String {
     const KIND: KeyKind = KeyKind::String;
 
-    fn to_json(&self) -> serde_json::Value {
-        self.clone().into()
-    }
-
-    fn from_json(value: &serde_json::Value) -> Option<Self> {
-        Self::parse(value.as_str()?)
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        (!s.is_empty()).then(|| s.to_string())
-    }
-
     fn into_row_id(self) -> RowId {
         RowId::Str(self)
     }
@@ -131,18 +96,6 @@ impl RowKey for String {
 
 impl RowKey for i64 {
     const KIND: KeyKind = KeyKind::BigInteger;
-
-    fn to_json(&self) -> serde_json::Value {
-        (*self).into()
-    }
-
-    fn from_json(value: &serde_json::Value) -> Option<Self> {
-        value.as_i64()
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        s.parse::<i64>().ok()
-    }
 
     fn into_row_id(self) -> RowId {
         RowId::Int(self)

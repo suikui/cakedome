@@ -329,7 +329,6 @@ Other settings in `initialize`:
 | `hidden(column)` | Never read, written or shown |
 | `unique([columns])` | Unique checks |
 | `virtual_field(field, \|f\| f.value(..))` | A value computed per row for the JSON output (below) |
-| `skip_observer(name)` | Skip an observer for this entity |
 
 ```rust
 struct NotesDome;
@@ -942,8 +941,8 @@ row. If the form sends only unchanged values, nothing more runs: no `before_save
 UPDATE, change to `modified`, or observer notification. In code, `save` honors an explicit `Set`
 even when the value is unchanged.
 
-`PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict` or `Repo(RepoError)`.
-`FieldErrors` serializes as
+`patch`, `save_patch` and `save_patch_if` return a `RepoError`, like `save`: `Validation(FieldErrors)` for
+input that is refused and `Conflict` when the condition does not hold. `FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
@@ -1054,6 +1053,9 @@ impl ChangeObserver for AuditLog {
     }
 }
 ```
+
+To leave out some entities, look at `change.table`, the name of the Dome (its table by default), and
+return early: `if change.table == "sessions" { return Ok(()); }`.
 
 `change.before` and `change.after` hold the row as JSON. Write with SeaORM directly inside an
 observer; writing through a Repo would call the observers again.

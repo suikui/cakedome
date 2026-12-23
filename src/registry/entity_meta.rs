@@ -145,9 +145,4 @@ impl EntityMeta {
             .find(|m| m.name == column)
             .expect("the column is in fields_of")
     }
-
-    /// Puts back a field edited by a `FieldConfig` closure.
-    pub(crate) fn replace_field(&mut self, column: &'static str, field: FieldMeta) {
-        *self.field_mut(column) = field;
-    }
 }

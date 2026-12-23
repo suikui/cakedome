@@ -1,5 +1,5 @@
-//! The order a hasMany's children are read in, and what `Association::read_order` says about it:
-//! the columns the association orders by, empty for the default order of the target.
+//! The order a hasMany's children are read in: the order of the `finder`, then `sort`, then the
+//! default order of the target.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -54,12 +54,10 @@ fn without_blocked(_ctx: &Context, q: LoadQuery<Items>) -> FinderFuture<'_, Item
     Box::pin(async move { Ok(q.filter(order_items::Column::Name.ne("blocked"))) })
 }
 
-/// Stores an order with items Z (seq 1) and A (seq 2), reads them back with `items`, and checks
-/// the first column of `read_order`.
+/// Stores an order with items Z (seq 1) and A (seq 2) and reads them back with `items`.
 async fn check<D: Dome<Entity = orders::Entity>, A: Containable<D> + Association>(
     dome: D,
     items: A,
-    order_by: Option<&str>,
     names_read: [&str; 2],
 ) {
     let db = db().await;
@@ -111,37 +109,34 @@ async fn check<D: Dome<Entity = orders::Entity>, A: Containable<D> + Association
         .map(|i| i["name"].as_str().unwrap())
         .collect();
     assert_eq!(read, names_read);
-
-    let order = items.read_order(&ctx).await.unwrap();
-    assert_eq!(order.first().map(|(column, _)| *column), order_by);
 }
 
 #[tokio::test]
 async fn without_a_sort_children_are_read_by_the_order_column() {
-    check(Unsorted, Unsorted::ITEMS, None, ["Z", "A"]).await;
+    check(Unsorted, Unsorted::ITEMS, ["Z", "A"]).await;
 }
 
 #[tokio::test]
 async fn a_sort_by_the_order_column_ascending_reads_by_it() {
-    check(BySeq, BySeq::ITEMS, Some("seq"), ["Z", "A"]).await;
+    check(BySeq, BySeq::ITEMS, ["Z", "A"]).await;
 }
 
 #[tokio::test]
 async fn a_descending_sort_by_the_order_column_reads_in_reverse() {
-    check(BySeqDesc, BySeqDesc::ITEMS, Some("seq"), ["A", "Z"]).await;
+    check(BySeqDesc, BySeqDesc::ITEMS, ["A", "Z"]).await;
 }
 
 #[tokio::test]
-async fn a_sort_by_another_column_names_that_column() {
-    check(ByName, ByName::ITEMS, Some("name"), ["A", "Z"]).await;
+async fn a_sort_by_another_column_reads_by_it() {
+    check(ByName, ByName::ITEMS, ["A", "Z"]).await;
 }
 
 #[tokio::test]
 async fn an_order_set_by_the_finder_comes_first() {
-    check(ByNameFinder, ByNameFinder::ITEMS, Some("name"), ["A", "Z"]).await;
+    check(ByNameFinder, ByNameFinder::ITEMS, ["A", "Z"]).await;
 }
 
 #[tokio::test]
 async fn a_finder_that_only_filters_keeps_the_saved_order() {
-    check(FilteringFinder, FilteringFinder::ITEMS, None, ["Z", "A"]).await;
+    check(FilteringFinder, FilteringFinder::ITEMS, ["Z", "A"]).await;
 }

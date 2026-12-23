@@ -74,7 +74,6 @@ pub(crate) struct Entry {
     pub(crate) virtual_values: Box<dyn Any + Send + Sync>,
     /// The registered Dome type, compared by `verify` with the types of typed declarations.
     dome_type: DomeType,
-    pub(crate) skipped_observers: Vec<&'static str>,
 }
 
 /// The registry: entity type to registration. Built at startup, then read-only (shared by `Arc`
@@ -167,7 +166,6 @@ impl Registry {
             ops: dome,
             virtual_values: Box::new(Vec::<TypedVirtual<D::Entity>>::new()),
             dome_type: DomeType::of::<D>(),
-            skipped_observers: Vec::new(),
         };
         if self
             .entries
@@ -192,15 +190,9 @@ impl Registry {
         self.observers.push(Arc::new(observer));
     }
 
-    pub(crate) fn observers_of<E: EntityTrait>(&self) -> Vec<Arc<dyn ChangeObserver>> {
-        let Some(entry) = self.entries.get(&TypeId::of::<E>()) else {
-            return Vec::new();
-        };
-        self.observers
-            .iter()
-            .filter(|o| !entry.skipped_observers.contains(&o.name()))
-            .cloned()
-            .collect()
+    /// Returns the observers in registration order.
+    pub(crate) fn observers(&self) -> &[Arc<dyn ChangeObserver>] {
+        &self.observers
     }
 
     /// Returns the static information of `E`, or `None` if unregistered.
@@ -265,7 +257,7 @@ impl Registry {
     /// mistake.
     ///
     /// It checks that the Dome types of the targets and join tables of the built-in associations are
-    /// registered, that hasMany children have the foreign key column, and `skip_observer` names.
+    /// registered, and that hasMany children have the foreign key column.
     ///
     /// Built-in associations that can write the same foreign key must refer to the same column of
     /// the same table, and the belongsTo of one Dome also to the same Dome. A hasMany, hasOne or
@@ -274,15 +266,9 @@ impl Registry {
     ///
     /// It does not use the DB.
     pub fn verify(&self) {
-        for full in self.entries.values() {
-            let entry = &full.meta;
-            for name in &full.skipped_observers {
-                if !self.observers.iter().any(|o| o.name() == *name) {
-                    panic!("{}: skip_observer {name} is not registered", entry.name);
-                }
-            }
-            for relation in &entry.relations {
-                relation.verify(entry, self);
+        for entry in self.entries.values() {
+            for relation in &entry.meta.relations {
+                relation.verify(&entry.meta, self);
             }
         }
         self.check_written_keys();

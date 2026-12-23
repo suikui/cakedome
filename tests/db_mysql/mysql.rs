@@ -5,7 +5,8 @@ use crate::common::PlainDome;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
+use cakedome::repo::RepoError;
 use sea_orm::sqlx::Executor as _;
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Set, Statement,
@@ -137,7 +138,7 @@ async fn edit(
     db: &DatabaseConnection,
     id: i64,
     input: serde_json::Value,
-) -> Result<master_tags::Model, PatchError> {
+) -> Result<master_tags::Model, RepoError> {
     let mut r = registry();
     r.add(Tags::new()).conventions();
     let ctx = context(db, user(&["entity.master_tags.*"]), r);
@@ -156,8 +157,8 @@ async fn unique_does_not_compare_a_row_with_itself_when_only_the_case_changes() 
     assert_eq!(saved.code, "ABC");
 
     match edit(&db, other.id, json!({"code": "abc"})).await {
-        Err(PatchError::Invalid(errors)) => assert_eq!(errors.0["code"][0].code, "unique"),
-        other => panic!("expected Invalid: {other:?}"),
+        Err(RepoError::Validation(errors)) => assert_eq!(errors.0["code"][0].code, "unique"),
+        other => panic!("expected Validation: {other:?}"),
     }
 }
 

@@ -8,7 +8,7 @@ use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
@@ -385,7 +385,7 @@ async fn unchanged_patch_checks_the_condition_before_comparing_values() {
     let result = repo
         .save_patch_if(patch, orders::Column::Modified.eq(stale))
         .await;
-    assert!(matches!(result, Err(PatchError::Conflict)), "{result:?}");
+    assert!(matches!(result, Err(RepoError::Conflict)), "{result:?}");
     assert!(log.take().is_empty());
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use cakedome::Context;
 use cakedome::association::BelongsToOf;
-use cakedome::dome::{Dome, DomeConfig, FieldConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::repo::Repo;
 use serde_json::json;
 
@@ -68,10 +68,8 @@ impl Dome for ItemsDome {
     }
 
     fn initialize(t: DomeConfig<'_, items::Entity>) -> DomeConfig<'_, items::Entity> {
-        t.field(items::Column::Name, |f: FieldConfig| {
-            f.default(json!("無名"))
-        })
-        .association(Self::COLOR)
+        t.default(items::Column::Name, json!("無名"))
+            .association(Self::COLOR)
     }
 }
 

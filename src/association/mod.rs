@@ -123,8 +123,8 @@ pub use query::{LoadQuery, target_subquery};
 use std::any::Any;
 use std::fmt;
 
+use sea_orm::Condition;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{Condition, Order};
 
 use self::built_in::BuiltIn;
 use crate::context::Context;
@@ -166,6 +166,7 @@ pub struct RelationInfo {
     pub filtered: bool,
     /// Whether a `finder` is set.
     pub finder: bool,
+    /// The order set with `sort`; an order the `finder` adds is not in it.
     pub sort: Vec<(&'static str, SortOrder)>,
 }
 
@@ -244,20 +245,6 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
 
     /// Returns how the association connects the tables.
     fn association_type(&self) -> AssociationType;
-
-    /// Returns the order the targets are read in, ahead of the target's default order: the
-    /// `finder` order, then `sort`. Empty when neither sets one, which leaves the default order (of
-    /// the join table for a many-to-many). Runs the `finder` without reading rows.
-    ///
-    /// The default is `info().sort`; a kind whose loading adds other orders overrides it.
-    async fn read_order(&self, _ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
-        Ok(self
-            .info()
-            .sort
-            .into_iter()
-            .map(|(column, order)| (column, order.order()))
-            .collect())
-    }
 
     /// Turns a condition on the target rows into `column IN (subquery)` on the own side.
     ///

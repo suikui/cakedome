@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
@@ -716,7 +716,7 @@ async fn save_patch_reads_the_row_with_the_handle_options() {
     let saved = mine.save_patch(p).await;
 
     assert!(
-        matches!(refused, Err(PatchError::Repo(RepoError::NotFound))),
+        matches!(refused, Err(RepoError::NotFound)),
         "{:?}",
         refused.err()
     );

@@ -199,47 +199,8 @@ fn sample() -> Uuid {
 // ---- RowKey: Uuid ----
 
 #[test]
-fn uuid_kind_and_json() {
+fn uuid_kind_is_uuid() {
     assert_eq!(<Uuid as RowKey>::KIND, KeyKind::Uuid);
-    assert_eq!(sample().to_json(), json!(SAMPLE));
-}
-
-#[test]
-fn uuid_reads_hyphenated_or_32_char_strings() {
-    assert_eq!(Uuid::from_json(&json!(SAMPLE)), Some(sample()));
-    assert_eq!(
-        Uuid::from_json(&json!("0192F5C4-7A1B-7C3D-8E4F-0123456789AB")),
-        Some(sample()),
-        "uppercase is accepted"
-    );
-    assert_eq!(
-        Uuid::from_json(&json!("0192f5c47a1b7c3d8e4f0123456789ab")),
-        Some(sample()),
-        "32 chars without hyphens are accepted"
-    );
-    assert_eq!(Uuid::parse(SAMPLE), Some(sample()));
-    assert_eq!(
-        Uuid::parse("0192f5c47a1b7c3d8e4f0123456789ab"),
-        Some(sample())
-    );
-}
-
-#[test]
-fn uuid_rejects_malformed_values() {
-    for bad in [
-        "",
-        "12",
-        "0192f5c4-7a1b-7c3d-8e4f-0123456789a", // one char short
-        "0192f5c4-7a1b-7c3d-8e4f-0123456789abc", // one char too many
-        "{0192f5c4-7a1b-7c3d-8e4f-0123456789ab}", // braces
-        "urn:uuid:0192f5c4-7a1b-7c3d-8e4f-0123456789ab",
-        "0192f5c4-7a1b-7c3d-8e4f-0123456789ag", // not hex
-    ] {
-        assert_eq!(Uuid::parse(bad), None, "{bad}");
-        assert_eq!(Uuid::from_json(&json!(bad)), None, "{bad}");
-    }
-    assert_eq!(Uuid::from_json(&json!(12)), None, "numbers are rejected");
-    assert_eq!(Uuid::from_json(&json!(null)), None);
 }
 
 #[test]
@@ -264,16 +225,6 @@ fn a_string_code_has_no_key_semantics() {
     let code = field(&r.meta_of::<countries::Entity>().unwrap().fields, "code");
     assert!(!code.primary_key);
     assert_eq!(code.kind.as_str(), "string");
-}
-
-#[test]
-fn arbitrary_codes_are_rejected_by_both_key_types() {
-    for s in ["JP", "", "example"] {
-        assert_eq!(Uuid::parse(s), None);
-        assert_eq!(i64::parse(s), None);
-        assert_eq!(Uuid::from_json(&json!(s)), None);
-        assert_eq!(i64::from_json(&json!(s)), None);
-    }
 }
 
 #[test]
@@ -407,35 +358,37 @@ fn uuid_column_serializes_lowercase_hyphenated() {
 }
 
 #[test]
-fn uuid_foreign_key_is_read_from_json() {
+fn uuid_is_read_from_json_with_or_without_hyphens_only() {
     let r = registry();
     let fields = &r.meta_of::<setting_order_docs::Entity>().unwrap().fields;
-    let am = from_json::<setting_order_docs::Entity>(
-        fields,
-        &obj(json!({"order_id": 1, "doc_id": "0192F5C4-7A1B-7C3D-8E4F-0123456789AB", "seq": 0})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap();
-    assert_eq!(am.doc_id, Set(sample()));
+    let read = |doc_id: serde_json::Value| {
+        from_json::<setting_order_docs::Entity>(
+            fields,
+            &obj(json!({"order_id": 1, "doc_id": doc_id, "seq": 0})),
+            WriteMode::Add,
+            all,
+        )
+    };
 
-    let errors = from_json::<setting_order_docs::Entity>(
-        fields,
-        &obj(json!({"order_id": 1, "doc_id": "abc", "seq": 0})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
-    assert_eq!(errors.0["doc_id"][0].code, "type");
-
-    let errors = from_json::<setting_order_docs::Entity>(
-        fields,
-        &obj(json!({"order_id": 1, "doc_id": 5, "seq": 0})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
-    assert_eq!(errors.0["doc_id"][0].code, "type", "a number is not a UUID");
+    for text in [
+        SAMPLE,
+        "0192F5C4-7A1B-7C3D-8E4F-0123456789AB",
+        "0192f5c47a1b7c3d8e4f0123456789ab",
+    ] {
+        assert_eq!(read(json!(text)).unwrap().doc_id, Set(sample()), "{text}");
+    }
+    for bad in [
+        json!("abc"),
+        json!("0192f5c4-7a1b-7c3d-8e4f-0123456789a"), // one char short
+        json!("0192f5c4-7a1b-7c3d-8e4f-0123456789abc"), // one char too many
+        json!("{0192f5c4-7a1b-7c3d-8e4f-0123456789ab}"),
+        json!("urn:uuid:0192f5c4-7a1b-7c3d-8e4f-0123456789ab"),
+        json!("0192f5c4-7a1b-7c3d-8e4f-0123456789ag"), // not hex
+        json!(5),
+    ] {
+        let errors = read(bad.clone()).unwrap_err();
+        assert_eq!(errors.0["doc_id"][0].code, "type", "{bad}");
+    }
 }
 
 #[test]

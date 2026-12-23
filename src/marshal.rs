@@ -64,7 +64,8 @@ pub(crate) fn takes_input(f: &FieldMeta, mode: WriteMode, writable: bool) -> boo
 /// - Integers must be JSON integers in range. Dates are `YYYY-MM-DD`; datetimes are RFC 3339 with
 ///   an offset, converted to UTC and truncated to microseconds. The year of both, in UTC, is 1 to
 ///   9999. json accepts an object or array only, double any JSON number, decimal
-///   `-?[0-9]+(\.[0-9]+)?` as a string or number.
+///   `-?[0-9]+(\.[0-9]+)?` as a string or number. A UUID is a string of 36 characters with hyphens or
+///   32 without, in any case.
 /// - A NUL character in a string, or anywhere in json, is a `type` error.
 /// - `decimal_places` if the fraction exceeds `scale`, `max_digits` if the integer part exceeds
 ///   `precision - scale` (no rounding; trailing zeros do not count). `max_length` if a string

@@ -6,8 +6,9 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use sea_orm::prelude::Decimal;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{Value, json};
@@ -90,7 +91,7 @@ async fn every_key_is_a_column_name() {
 
     for id in [None, Some(1)] {
         match repo.patch(id, &input).await {
-            Err(PatchError::Invalid(errors)) => {
+            Err(RepoError::Validation(errors)) => {
                 for name in ["data", "associated", "acceptWarnings", "items", "customer"] {
                     assert_eq!(errors.0[name][0].code, "unknown", "{name}");
                 }
@@ -98,7 +99,7 @@ async fn every_key_is_a_column_name() {
                     assert_eq!(errors.0[name][0].code, "read_only", "{name}");
                 }
             }
-            other => panic!("expected Invalid: {:?}", other.err()),
+            other => panic!("expected Validation: {:?}", other.err()),
         }
     }
 }
@@ -132,7 +133,7 @@ async fn save_patch_if_returns_a_conflict_without_reading_the_row_again() {
         .save_patch_if(p, orders::Column::Modified.eq(stale))
         .await;
 
-    assert!(matches!(res, Err(PatchError::Conflict)), "{:?}", res.err());
+    assert!(matches!(res, Err(RepoError::Conflict)), "{:?}", res.err());
     let stored = orders::Entity::find_by_id(o.id)
         .one(&*db)
         .await
@@ -239,23 +240,23 @@ async fn messages_on_the_registry_replace_validation_texts() {
     let repo = ctx.repo::<Customers>();
 
     match repo.patch(None, &columns(json!({"nothing": 1}))).await {
-        Err(PatchError::Invalid(errors)) => {
+        Err(RepoError::Validation(errors)) => {
             assert_eq!(errors.0["name"][0].message, "必須です");
             assert_eq!(
                 errors.0["nothing"][0].message, "This field does not exist",
                 "keys missing from the table use the default message"
             );
         }
-        other => panic!("expected Invalid: {:?}", other.err()),
+        other => panic!("expected Validation: {:?}", other.err()),
     }
     match repo
         .patch(None, &columns(json!({"name": "x".repeat(51)})))
         .await
     {
-        Err(PatchError::Invalid(errors)) => {
+        Err(RepoError::Validation(errors)) => {
             assert_eq!(errors.0["name"][0].message, "50文字までです");
         }
-        other => panic!("expected Invalid: {:?}", other.err()),
+        other => panic!("expected Validation: {:?}", other.err()),
     }
 }
 
@@ -265,7 +266,7 @@ async fn patch_and_save<D: Dome>(
     ctx: &Context,
     id: Key<D>,
     input: Value,
-) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+) -> Result<<D::Entity as EntityTrait>::Model, RepoError> {
     let repo = ctx.repo::<D>();
     let patch = repo.patch(Some(id), &columns(input)).await?;
     repo.save_patch(patch).await

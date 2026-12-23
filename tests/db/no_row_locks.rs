@@ -8,7 +8,7 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -311,15 +311,12 @@ async fn a_row_gone_before_it_is_written_is_not_found_or_a_conflict() {
     let patched_if = repo.save_patch_if(patch().await, named()).await.map(drop);
 
     assert!(matches!(updated, Err(RepoError::NotFound)), "{updated:?}");
-    assert!(
-        matches!(patched, Err(PatchError::Repo(RepoError::NotFound))),
-        "{patched:?}"
-    );
+    assert!(matches!(patched, Err(RepoError::NotFound)), "{patched:?}");
     assert!(matches!(deleted, Err(RepoError::NotFound)), "{deleted:?}");
     assert!(matches!(purged, Err(RepoError::NotFound)), "{purged:?}");
     assert!(matches!(saved_if, Err(RepoError::Conflict)), "{saved_if:?}");
     assert!(
-        matches!(patched_if, Err(PatchError::Conflict)),
+        matches!(patched_if, Err(RepoError::Conflict)),
         "{patched_if:?}"
     );
     assert_eq!(log.take(), ["before"; 6]);

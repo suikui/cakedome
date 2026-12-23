@@ -4,7 +4,7 @@
 mod config;
 mod virtual_field;
 
-pub use config::{DomeConfig, FieldConfig};
+pub use config::DomeConfig;
 pub(crate) use virtual_field::TypedVirtual;
 pub use virtual_field::{VirtualField, VirtualFieldConfig, VirtualFn, VirtualFuture, VirtualType};
 

@@ -11,7 +11,7 @@ use cakedome::Context;
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::patch::{Patch, PatchError, Patching};
+use cakedome::patch::{Patch, Patching};
 use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -473,11 +473,11 @@ async fn the_modified_time_is_no_input() {
     let res = ctx.repo::<Products>().patch(Some(row.id), &input).await;
 
     match res.err() {
-        Some(PatchError::Invalid(errors)) => {
+        Some(RepoError::Validation(errors)) => {
             assert_eq!(errors.0.len(), 1);
             assert_eq!(errors.0["modified"][0].code, "read_only");
         }
-        other => panic!("expected Invalid: {other:?}"),
+        other => panic!("expected Validation: {other:?}"),
     }
 }
 
@@ -493,7 +493,7 @@ async fn save_patch_if_returns_a_conflict_on_a_false_condition() {
 
     let res = repo.save_patch_if(p, Version.eq(2)).await;
 
-    assert!(matches!(res, Err(PatchError::Conflict)), "{res:?}");
+    assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
     assert!(log.take().is_empty());
 }
@@ -543,7 +543,7 @@ async fn save_patch_if_checks_the_condition_on_the_row_the_app_set() {
 
     let res = repo.save_patch_if(p, Version.eq(3)).await;
 
-    assert!(matches!(res, Err(PatchError::Conflict)), "{res:?}");
+    assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
     assert_eq!(stored(&db, other.id).await, other);
     assert!(log.take().is_empty());
@@ -560,10 +560,7 @@ async fn save_patch_cannot_reach_a_row_outside_the_edit_scope_by_changing_the_pa
 
     let res = repo.save_patch(p).await;
 
-    assert!(
-        matches!(res, Err(PatchError::Repo(RepoError::NotFound))),
-        "{res:?}"
-    );
+    assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
     assert_eq!(stored(&db, archived.id).await, archived);
     assert!(log.take().is_empty());

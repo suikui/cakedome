@@ -11,7 +11,7 @@ use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::KeyKind;
 use cakedome::marshal::FieldErrors;
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -460,10 +460,10 @@ fn validation<T: std::fmt::Debug>(result: Result<T, RepoError>) -> Vec<(String, 
     }
 }
 
-fn invalid<T>(result: Result<T, PatchError>) -> Vec<(String, &'static str)> {
+fn invalid<T>(result: Result<T, RepoError>) -> Vec<(String, &'static str)> {
     match result {
-        Err(PatchError::Invalid(errors)) => codes(&errors),
-        other => panic!("expected Invalid: {:?}", other.err()),
+        Err(RepoError::Validation(errors)) => codes(&errors),
+        other => panic!("expected Validation: {:?}", other.err()),
     }
 }
 
@@ -475,7 +475,7 @@ async fn patch_region(
     ctx: &Context,
     id: Option<&str>,
     data: Value,
-) -> Result<regions::Model, PatchError> {
+) -> Result<regions::Model, RepoError> {
     let repo = ctx.repo::<Regions>();
     let patch = repo.patch(id.map(str::to_string), &columns(data)).await?;
     repo.save_patch(patch).await

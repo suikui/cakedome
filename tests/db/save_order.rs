@@ -10,7 +10,7 @@ use cakedome::association::{BelongsToOf, HasManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -190,12 +190,12 @@ async fn a_read_only_column_from_the_caller_is_refused_before_before_save() {
         .patch(Some(c.id), &columns(json!({"account_no": 7})))
         .await;
     let errors = match patch {
-        Err(PatchError::Invalid(errors)) => errors,
+        Err(RepoError::Validation(errors)) => errors,
         Ok(patch) => match repo.save_patch(patch).await {
-            Err(PatchError::Invalid(errors)) => errors,
-            other => panic!("expected Invalid: {other:?}"),
+            Err(RepoError::Validation(errors)) => errors,
+            other => panic!("expected Validation: {other:?}"),
         },
-        Err(other) => panic!("expected Invalid: {other:?}"),
+        Err(other) => panic!("expected Validation: {other:?}"),
     };
     assert_eq!(
         error_codes(&errors),

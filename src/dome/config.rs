@@ -1,4 +1,4 @@
-//! `DomeConfig`, the registration settings of an entity, and `FieldConfig` for one field.
+//! `DomeConfig`, the registration settings of an entity.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use super::DomeEntity;
 use super::virtual_field::{TypedVirtual, VirtualField, VirtualFieldConfig, VirtualType};
 use crate::association::{Association, Declaration};
 use crate::json::JOIN_DATA_KEY;
-use crate::meta::{FieldMeta, Lifecycle, column_named};
+use crate::meta::{Lifecycle, column_named};
 use crate::registry::{EntityMeta, Entry, Registry};
 
 /// Settings of a registered entity, returned by `Registry::add` and received by `Dome::initialize`.
@@ -39,15 +39,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     fn entry(&mut self) -> &mut Entry {
         self.registry.entry_mut::<E>()
-    }
-
-    /// Configures a field: `f` receives a `FieldConfig` and returns it.
-    pub fn field(mut self, column: E::Column, f: impl FnOnce(FieldConfig) -> FieldConfig) -> Self {
-        let name = column.as_str();
-        let meta = self.meta();
-        let config = f(FieldConfig(meta.field_mut(name).clone()));
-        meta.replace_field(name, config.0);
-        self
     }
 
     /// Makes `column` the soft-delete flag managed by the Repo (`Lifecycle::SoftDelete`).
@@ -173,16 +164,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     pub fn unique(mut self, columns: impl IntoIterator<Item = E::Column>) -> Self {
         let group = columns.into_iter().map(|c| c.as_str()).collect();
         self.meta().add_unique(group);
-        self
-    }
-
-    /// Skips the observer `name` for this entity (such as one that records history). `verify`
-    /// panics if the name is not registered.
-    pub fn skip_observer(mut self, name: &'static str) -> Self {
-        let skipped = &mut self.entry().skipped_observers;
-        if !skipped.contains(&name) {
-            skipped.push(name);
-        }
         self
     }
 
@@ -328,17 +309,6 @@ impl<E: DomeEntity> DomeConfig<'_, E> {
             .downcast_mut::<Vec<TypedVirtual<E>>>()
             .expect("set by Registry::add for the entity")
             .push(typed);
-        self
-    }
-}
-
-/// Settings of one field, received by the closure of `DomeConfig::field`.
-pub struct FieldConfig(FieldMeta);
-
-impl FieldConfig {
-    /// Sets the default (JSON) used when the field is omitted on an add.
-    pub fn default(mut self, default: Value) -> Self {
-        self.0.default = Some(default);
         self
     }
 }

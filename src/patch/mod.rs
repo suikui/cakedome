@@ -1,45 +1,15 @@
 //! Conversion of the column values of one row from JSON, and persistence.
 
+use sea_orm::EntityTrait;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{DbErr, EntityTrait};
 use serde_json::{Map, Value as Json};
 
 use crate::dome::Dome;
 use crate::key::Key;
-use crate::marshal::FieldErrors;
 use crate::repo::{Repo, RepoError, registered};
 
 mod save;
-
-/// The error of `patch`, `save_patch` and `save_patch_if`.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum PatchError {
-    /// A Repo error (permission, not found, DB, ..).
-    Repo(RepoError),
-    /// Input validation errors, from both stages.
-    Invalid(FieldErrors),
-    /// The condition of `save_patch_if` is false. The row is not read again: an app that shows
-    /// the latest row reads it with the primary key of the saved `patch.am`.
-    Conflict,
-}
-
-impl From<RepoError> for PatchError {
-    /// `Validation` becomes `Invalid`; everything else is wrapped in `Repo`.
-    fn from(e: RepoError) -> Self {
-        match e {
-            RepoError::Validation(errors) => PatchError::Invalid(errors),
-            other => PatchError::Repo(other),
-        }
-    }
-}
-
-impl From<DbErr> for PatchError {
-    fn from(e: DbErr) -> Self {
-        PatchError::Repo(RepoError::from(e))
-    }
-}
 
 /// Converted column values, not yet saved. Change `am` if needed, then pass it to `save_patch` or
 /// `save_patch_if`.
@@ -85,7 +55,7 @@ pub trait Patching<D: Dome> {
     /// Checks `can(Add)` or `can(Edit)`, then the column permissions, then converts the values as
     /// `marshal::from_json` does. A column left out stays as it is on an update. On an insert it
     /// gets its default; without one it is an error (`required`) unless NULL is allowed. Errors on
-    /// the input are `Invalid`:
+    /// the input are `RepoError::Validation`:
     ///
     /// - `unknown`: no such column or a hidden one, also the name of an association.
     /// - `read_only`: a column the caller cannot enter, also the primary key of an update, and a
@@ -94,7 +64,7 @@ pub trait Patching<D: Dome> {
         &self,
         id: Option<Key<D>>,
         columns: &Map<String, Json>,
-    ) -> Result<Patch<D>, PatchError>;
+    ) -> Result<Patch<D>, RepoError>;
 
     /// Saves converted values in one transaction.
     ///
@@ -107,14 +77,14 @@ pub trait Patching<D: Dome> {
     async fn save_patch(
         &self,
         patch: Patch<D>,
-    ) -> Result<<D::Entity as EntityTrait>::Model, PatchError>;
+    ) -> Result<<D::Entity as EntityTrait>::Model, RepoError>;
 
     /// Saves a converted update like `save_patch`, only if the row meets `condition`, checked as
     /// `Repo::save_if` does. The target row is the primary key of `patch.am` when it is saved.
     ///
     /// Updates only: a patch for a new row is a `Db` error. If the condition does not hold it
-    /// returns `Conflict` without reading the row again; to show the latest row, read it with the
-    /// primary key of the saved `patch.am`.
+    /// returns `RepoError::Conflict` without reading the row again; to show the latest row, read it
+    /// with the primary key of the saved `patch.am`.
     ///
     /// ```text
     /// let p = repo.patch(Some(id), &columns).await?;
@@ -124,7 +94,7 @@ pub trait Patching<D: Dome> {
         &self,
         patch: Patch<D>,
         condition: impl IntoCondition + Send,
-    ) -> Result<<D::Entity as EntityTrait>::Model, PatchError>;
+    ) -> Result<<D::Entity as EntityTrait>::Model, RepoError>;
 }
 
 #[async_trait]
@@ -133,14 +103,14 @@ impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
         &self,
         id: Option<Key<D>>,
         columns: &Map<String, Json>,
-    ) -> Result<Patch<D>, PatchError> {
+    ) -> Result<Patch<D>, RepoError> {
         self.marshal(id, columns).await
     }
 
     async fn save_patch(
         &self,
         patch: Patch<D>,
-    ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+    ) -> Result<<D::Entity as EntityTrait>::Model, RepoError> {
         self.persist(patch, None).await
     }
 
@@ -148,10 +118,10 @@ impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
         &self,
         patch: Patch<D>,
         condition: impl IntoCondition + Send,
-    ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
+    ) -> Result<<D::Entity as EntityTrait>::Model, RepoError> {
         registered::<D>(self.context())?;
         if patch.id.is_none() {
-            return Err(RepoError::custom("save_patch_if only supports updates").into());
+            return Err(RepoError::custom("save_patch_if only supports updates"));
         }
         self.persist(patch, Some(condition.into_condition())).await
     }

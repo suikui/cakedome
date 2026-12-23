@@ -280,7 +280,6 @@ belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(
 | `hidden(列)` | 読まない・書かない・見せない |
 | `unique([列])` | 一意の確かめ |
 | `virtual_field(フィールド, \|f\| f.value(..))` | JSON に出す、行ごとに計算する値（下記） |
-| `skip_observer(名前)` | この Entity では observer を呼ばない |
 
 ```rust
 struct NotesDome;
@@ -757,7 +756,7 @@ let saved = orders
 
 年が（UTC で）1〜9999 の外にある日付・日時と、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust のコードで入れた値には、この確かめは働きません。
 
-何が起きたかは `PatchError` で分かります。`Invalid(FieldErrors)`・`Conflict`・`Repo(RepoError)` です。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
+`patch`・`save_patch`・`save_patch_if` のエラーは、`save` と同じ `RepoError` です。断った入力は `Validation(FieldErrors)`、条件が偽なら `Conflict` になります。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
 
 書けない列の入力は、フックが上書きする予定でも断ります。読み取り専用の列は `read_only`、隠した列は `unknown` です。更新時の `save_patch` は、権限（`save_patch_if` なら条件も）を確かめてから、今の行と同じ値を入力から外します。同じ値だけを送った場合は、その先を何もしません。`before_save`・検証・UPDATE は行わず、`modified` も変わらず、observer も呼びません。コードから `save` で列を明示的に `Set` した場合は、今と同じ値でも書き込みます。
 
@@ -848,6 +847,8 @@ impl ChangeObserver for AuditLog {
     }
 }
 ```
+
+記録しない Entity があれば、`change.table`（Dome の名前。既定では表の名前）を見て、先に返します。例: `if change.table == "sessions" { return Ok(()); }`
 
 `change.before` と `change.after` に、行が JSON で入ります。observer の中では SeaORM で直接書いてください。Repo を通して書くと、その書き込みでもう一度 observer が呼ばれます。
 

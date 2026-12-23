@@ -14,7 +14,6 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::patch::PatchError;
 use cakedome::prelude::*;
 use cakedome::schema::{FieldSchema, Schema};
 use sea_orm::entity::prelude::*;
@@ -458,11 +457,11 @@ async fn guide_examples_run() {
     assert_eq!(saved.title, "Fourth");
     columns.insert("title".into(), json!(""));
     match orders.patch(None, &columns).await {
-        Err(PatchError::Invalid(errors)) => {
+        Err(RepoError::Validation(errors)) => {
             let _ = serde_json::to_value(&errors).unwrap();
         }
         Ok(p) => match orders.save_patch(p).await {
-            Err(PatchError::Invalid(errors)) => {
+            Err(RepoError::Validation(errors)) => {
                 let _ = serde_json::to_value(&errors).unwrap();
             }
             other => panic!("{:?}", other.err()),

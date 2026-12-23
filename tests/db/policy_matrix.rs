@@ -11,7 +11,7 @@ use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
 use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::{Loaded, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
@@ -217,20 +217,8 @@ fn invalid(errors: &cakedome::marshal::FieldErrors) -> Outcome {
     Outcome::Invalid(codes.join(","))
 }
 
-fn patch_failure(e: PatchError) -> Outcome {
-    match e {
-        PatchError::Repo(e) => failure(e),
-        PatchError::Invalid(errors) => invalid(&errors),
-        other => Outcome::Other(format!("{other:?}")),
-    }
-}
-
 fn done<T>(r: Result<T, RepoError>) -> Outcome {
     r.map_or_else(failure, |_| Outcome::Ok)
-}
-
-fn patched<T>(r: Result<T, PatchError>) -> Outcome {
-    r.map_or_else(patch_failure, |_| Outcome::Ok)
 }
 
 fn rows_outcome(n: usize) -> Outcome {
@@ -463,15 +451,15 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
         Op::PatchAdd => {
             let body = columns(json!({"customer_id": 1, "title": "patched"}));
             match repo.patch(None, &body).await {
-                Ok(patch) => patched(repo.save_patch(patch).await),
-                Err(e) => patch_failure(e),
+                Ok(patch) => done(repo.save_patch(patch).await),
+                Err(e) => failure(e),
             }
         }
         Op::PatchEdit => {
             let body = columns(json!({"title": "patched"}));
             match repo.patch(Some(id), &body).await {
-                Ok(patch) => patched(repo.save_patch(patch).await),
-                Err(e) => patch_failure(e),
+                Ok(patch) => done(repo.save_patch(patch).await),
+                Err(e) => failure(e),
             }
         }
     }

@@ -8,7 +8,6 @@ use sea_orm::{ColumnType, Value};
 use serde_json::{Map, Value as Json};
 use uuid::Uuid;
 
-use crate::key::RowKey;
 use crate::messages::{Messages, params};
 
 const TEXT_MAX_BYTES: usize = 65_535;
@@ -185,7 +184,12 @@ pub(crate) fn value_from_json(
             Ok(Value::from(n))
         }
         FieldKind::Uuid => {
-            let u = Uuid::from_json(value).ok_or_else(invalid)?;
+            let s = value.as_str().ok_or_else(invalid)?;
+            // `try_parse` also takes the braced and the `urn:uuid:` form.
+            if s.len() != 36 && s.len() != 32 {
+                return Err(invalid());
+            }
+            let u = Uuid::try_parse(s).map_err(|_| invalid())?;
             Ok(Value::from(u))
         }
         FieldKind::Boolean => {

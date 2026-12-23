@@ -37,36 +37,6 @@ fn dome_key_type_is_the_entity_primary_key_type() {
 }
 
 #[test]
-fn i64_serializes_to_a_json_number() {
-    assert_eq!(12_i64.to_json(), json!(12));
-    assert_eq!((-3_i64).to_json(), json!(-3));
-}
-
-#[test]
-fn i64_reads_only_json_integers() {
-    assert_eq!(i64::from_json(&json!(12)), Some(12));
-    assert_eq!(i64::from_json(&json!(i64::MAX)), Some(i64::MAX));
-    // Strings, floats, bools, null and out-of-range values are rejected.
-    assert_eq!(i64::from_json(&json!("12")), None);
-    assert_eq!(i64::from_json(&json!(1.5)), None);
-    assert_eq!(i64::from_json(&json!(true)), None);
-    assert_eq!(i64::from_json(&json!(null)), None);
-    assert_eq!(i64::from_json(&json!(u64::MAX)), None);
-}
-
-#[test]
-fn i64_parses_url_strings() {
-    assert_eq!(i64::parse("12"), Some(12));
-    assert_eq!(i64::parse("-1"), Some(-1));
-    assert_eq!(i64::parse("+7"), Some(7));
-    assert_eq!(i64::parse(""), None);
-    assert_eq!(i64::parse("abc"), None);
-    assert_eq!(i64::parse("1.5"), None);
-    assert_eq!(i64::parse(" 1"), None);
-    assert_eq!(i64::parse("99999999999999999999"), None);
-}
-
-#[test]
 fn i64_does_not_generate_values() {
     assert_eq!(<i64 as RowKey>::generate(), None);
 }
@@ -82,22 +52,9 @@ fn i64_round_trips_through_row_id() {
 }
 
 #[test]
-fn string_kind_and_json() {
+fn string_kind_is_string() {
     assert_eq!(<String as RowKey>::KIND, KeyKind::String);
     assert_eq!(KeyKind::String.as_str(), "string");
-    assert_eq!("JP".to_string().to_json(), json!("JP"));
-}
-
-#[test]
-fn string_reads_only_non_empty_strings_unchanged() {
-    for s in ["JP", "jp", " JP ", "001", "\u{e9}", "e\u{301}"] {
-        assert_eq!(String::from_json(&json!(s)), Some(s.to_string()));
-        assert_eq!(String::parse(s), Some(s.to_string()));
-    }
-    for value in [json!(""), json!(12), json!(null)] {
-        assert_eq!(String::from_json(&value), None, "{value}");
-    }
-    assert_eq!(String::parse(""), None);
 }
 
 #[test]

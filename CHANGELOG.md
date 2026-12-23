@@ -110,8 +110,10 @@ All notable changes to this project are documented in this file. The format is b
   different columns, also when they are the hasMany of two parents. Before, the first belongsTo was
   the one a save checked. An association with a `filter` or `finder` only reads and is not compared.
 - **Breaking**. `patch` takes the columns and values of the row (`&Map<String, Value>`) instead of a body
-  with `data`. Every key is a column name: anything else is an `unknown` or `read_only` field error,
-  and `PatchError::BadRequest` is gone.
+  with `data`. Every key is a column name: anything else is an `unknown` or `read_only` field error.
+- **Breaking**. `patch`, `save_patch` and `save_patch_if` return `RepoError`, like the other writes, and
+  `PatchError` is gone. Replace `PatchError::Invalid` with `RepoError::Validation`,
+  `PatchError::Conflict` with `RepoError::Conflict` and `PatchError::Repo(e)` with `e`.
 - **Breaking**. `Registry::new` takes no arguments, and `Context::new` takes the connection and the
   registry only. Set your user with `with_extension` and read it with `ctx.extension::<AppUser>()`.
 - **Breaking**. `Dome::can` has no default, so a Dome without it does not compile. **Refuse callers who
@@ -135,7 +137,7 @@ questions to ask and checks on an HTTP response are up to the application.
   `EntityMeta::display_field` and the `_label` of associated rows in JSON. Use the column itself, or a
   virtual field. `_label` is no longer a reserved name.
 - **Breaking**. Warnings before a save: `Dome::warnings`, `DomeConfig::warn_duplicate`,
-  `EntityMeta::warn_duplicates`, `validate::Warning`, `RepoError::Warnings`, `PatchError::Warnings`,
+  `EntityMeta::warn_duplicates`, `validate::Warning`, `RepoError::Warnings`,
   the message `warning.duplicate` and `acceptWarnings` in the body of `patch`.
   Save in a transaction, look at the result and roll back if a person has to confirm, as shown in the
   guide.
@@ -143,7 +145,15 @@ questions to ask and checks on an HTTP response are up to the application.
   permissions; to find handlers that use no `Context`, set a mark of your own where they obtain it.
 - **Breaking**. From the schema: `FieldSchema::required` and `reference`, `FieldSchemaKind`, `FieldRef`,
   `NestedSchema`, `SchemaBuilder`, `meta::VirtualKind`, `Dome::schema_refs` and `SchemaRefs`.
-  `Association::read_order` tells the order an association sets.
+- **Breaking**. `Association::read_order`. `Association::info` has the `sort` of the declaration; the order
+  a `finder` sets is not reported. The targets are read in the same order as before.
+- **Breaking**. `RowKey::parse`, `to_json` and `from_json`. Read a key from a URL with the type itself
+  (`s.parse::<i64>()`, `Uuid::try_parse(s)`), and use `serde_json` for JSON. `Uuid::try_parse` also
+  accepts braces and `urn:uuid:`, which `RowKey::parse` refused; `patch` still refuses them.
+- **Breaking**. `DomeConfig::field` and `FieldConfig`, which could only set a default. Replace
+  `field(column, |f| f.default(value))` with `default(column, value)`.
+- **Breaking**. `DomeConfig::skip_observer`. Return early in the observer for the entities it leaves out:
+  `if change.table == "sessions" { return Ok(()); }`.
 - **Breaking**. The module `layer` and `marshal::defaults_json`. Use the operations of `Repo`,
   `to_json`, `patch` and the schema. `Association::join_ops`, `owner_foreign_key`, `check_exists` and
   `check_parent_delete` are gone too: an association of your own is only read.

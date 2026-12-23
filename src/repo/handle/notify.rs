@@ -20,7 +20,7 @@ where
         before: Option<&E::Model>,
         after: Option<&E::Model>,
     ) -> Result<(), RepoError> {
-        let observers = ctx.registry().observers_of::<E>();
+        let observers = ctx.registry().observers();
         if observers.is_empty() {
             return Ok(());
         }
@@ -37,7 +37,7 @@ where
             before: before.as_ref(),
             after: after.as_ref(),
         };
-        for observer in &observers {
+        for observer in observers {
             observer.on_change(ctx, &change).await?;
         }
         Ok(())

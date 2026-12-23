@@ -51,7 +51,8 @@ pub enum RepoError {
     /// `Dome::before_delete` can return it as well, to refuse a row that is still in use.
     #[error("the row is still referenced")]
     Restricted,
-    /// Second-stage input validation (`Dome::validate`) failed.
+    /// Input validation failed: `patch` refused columns of its input, or the second stage
+    /// (`Dome::validate`) failed.
     #[error("invalid input")]
     Validation(FieldErrors),
     /// Inputs of an association operation that takes several (`attach`, `detach`, `sync`) failed
@@ -61,7 +62,7 @@ pub enum RepoError {
         association: &'static str,
         errors: Vec<IndexedFieldError>,
     },
-    /// The row does not meet the condition of `save_if`.
+    /// The row does not meet the condition of `save_if` or `save_patch_if`.
     #[error("conflict with another update")]
     Conflict,
     /// A unique constraint was violated, e.g. by a concurrent insert.

@@ -6,7 +6,7 @@ use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
-use cakedome::patch::{PatchError, Patching};
+use cakedome::patch::Patching;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
@@ -292,10 +292,7 @@ async fn an_unchanged_patch_still_checks_row_access_and_columns() {
         .unwrap();
     patch.am.name = Set(outside.name.clone());
     let result = repo.save_patch(patch).await;
-    assert!(
-        matches!(result, Err(PatchError::Repo(RepoError::NotFound))),
-        "{result:?}"
-    );
+    assert!(matches!(result, Err(RepoError::NotFound)), "{result:?}");
 
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
@@ -305,10 +302,7 @@ async fn an_unchanged_patch_still_checks_row_access_and_columns() {
     let mut patch = repo.patch(Some(c.id), &columns(json!({}))).await.unwrap();
     patch.am.name = Set(c.name.clone());
     let result = repo.save_patch(patch).await;
-    assert!(
-        matches!(result, Err(PatchError::Repo(RepoError::Forbidden))),
-        "{result:?}"
-    );
+    assert!(matches!(result, Err(RepoError::Forbidden)), "{result:?}");
 }
 
 #[tokio::test]
