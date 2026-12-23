@@ -3,27 +3,10 @@
 
 use sea_orm::{EntityTrait, Iterable};
 
-use super::Association;
 use crate::dome::Dome;
 use crate::key::KeyKind;
 use crate::meta::FieldKind;
-use crate::registry::{EntityMeta, Registry};
-
-pub(super) fn require_target<'r>(
-    a: &(impl Association + ?Sized),
-    owner: &EntityMeta,
-    registry: &'r Registry,
-) -> &'r EntityMeta {
-    let Some(target) = registry.meta(a.target()) else {
-        panic!(
-            "{}: association {}: target {} is not registered",
-            owner.name,
-            a.name(),
-            a.target()
-        );
-    };
-    target
-}
+use crate::registry::EntityMeta;
 
 /// `holder` is the entity with the foreign key column: the target, or the join table.
 pub(super) fn require_foreign_key(

@@ -14,9 +14,7 @@ use super::load::read_target;
 use super::lookup::resolve;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
-use super::verify::{
-    check_foreign_key_type, require_foreign_key, require_single_key, require_target,
-};
+use super::verify::{check_foreign_key_type, require_foreign_key, require_single_key};
 use super::{
     Arity, Association, AssociationType, Declaration, Finder, LoadQuery, Loadable, Many, One,
     RelationInfo, SortOrder,
@@ -210,10 +208,9 @@ where
     }
 
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
-        registry.check_declared_dome::<S>(&owner.name, self.name, "own");
-        registry.check_declared_dome::<T>(&owner.name, self.name, "target");
+        registry.declared_meta::<S>(&owner.name, self.name, "own");
+        let target = registry.declared_meta::<T>(&owner.name, self.name, "target");
         require_single_key::<S>(&owner.name, self.name, "parent");
-        let target = require_target(self, owner, registry);
         let foreign_key = self.foreign_key.as_str();
         require_foreign_key(owner, self.name, target, foreign_key);
         let binding = Association::binding_key(self);

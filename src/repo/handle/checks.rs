@@ -21,14 +21,6 @@ where
     D: Dome<Entity = E>,
     E: DomeEntity,
 {
-    // A key supplied by new_key was not part of the validation.
-    pub(super) async fn check_new_primary_key(&self, am: &E::ActiveModel) -> Result<(), RepoError> {
-        let mut errors = FieldErrors::default();
-        let conditions = Self::unique_conditions(&[vec![primary_column::<D>()]], None, am);
-        self.check_unique(None, conditions, &mut errors).await?;
-        errors.into_result()
-    }
-
     // Only non-null values, and on update only values changed from the current row, are checked.
     async fn check_references(
         &self,

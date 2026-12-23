@@ -222,9 +222,9 @@ where
     /// `ManagedColumn` first if a managed column (`created`, `modified`, or `is_active` of soft
     /// delete) is written.
     ///
-    /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), `before_save` and the
-    ///   validation. Sets the primary key (`new_key`), `created` and `modified` unless
-    ///   `before_save` wrote them, and, for soft delete, `is_active` before the write.
+    /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), `before_save`, the primary
+    ///   key if it is still `NotSet` (`new_key`), and the validation. Then sets `created` and
+    ///   `modified` unless `before_save` wrote them and, for soft delete, `is_active`.
     /// - Update: `can(Edit)`, then reads the current row under `row_access(Edit)`, soft delete and
     ///   `before_find` (`NotFound` if missing), then `can_write` per `Set` column (primary key
     ///   excluded). Without `Set` columns it returns the current row and calls neither the hooks
@@ -304,12 +304,12 @@ where
     /// not hold), even when no column changes. The rest is the update path of `save`:
     /// `before_save`, validation, `modified`, `after_save` and observers.
     ///
-    /// `condition` is also in the `WHERE` of the UPDATE. If another connection changed the row
-    /// after the check so that it no longer holds, or deleted the row, that is a `Conflict` too,
-    /// and nothing is overwritten; only then have `before_save` and the validation already run. A
-    /// `Conflict` changes nothing. On MySQL, a subquery in `condition` that reads the table being
-    /// updated is a `Db` error; check such a rule in `before_save`. SQLx must also report the rows
-    /// matched, as it does unless `found_rows(false)` is set.
+    /// `condition` is also in the `WHERE` of the UPDATE. If it no longer holds by then, because
+    /// another connection or a hook of this save changed the row, or if the row was deleted, that is
+    /// a `Conflict` too, and nothing is overwritten; only then have `before_save` and the validation
+    /// already run. A `Conflict` changes nothing. On MySQL, a subquery in `condition` that reads the
+    /// table being updated is a `Db` error; check such a rule in `before_save`. SQLx must also report
+    /// the rows matched, as it does unless `found_rows(false)` is set.
     ///
     /// Runs in one transaction as `save`; see there for SQLite.
     ///

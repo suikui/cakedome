@@ -862,6 +862,69 @@ fn a_text_binding_key_is_rejected() {
     r.verify();
 }
 
+// ---- unregistered Domes with the name of a registered one ----
+
+mod other_accounts {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "accounts")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod other_post_groups {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "post_groups")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        pub post_id: i64,
+        pub group_id: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+#[test]
+#[should_panic(expected = "other_accounts::Entity> is not registered")]
+fn an_unregistered_target_is_not_replaced_by_a_dome_of_the_same_name() {
+    const AUTHOR: BelongsToOf<Posts, PlainDome<other_accounts::Entity>> =
+        BelongsToOf::new("author", posts::Column::AccountId);
+    let mut r = common::registry();
+    r.add(Accounts::new()).conventions();
+    r.add(Posts::new()).conventions().association(AUTHOR);
+    r.verify();
+}
+
+#[test]
+#[should_panic(expected = "other_post_groups::Entity> is not registered")]
+fn an_unregistered_join_table_is_not_replaced_by_a_dome_of_the_same_name() {
+    const GROUPS: ManyToManyOf<Posts, PlainDome<other_post_groups::Entity>, Groups> =
+        ManyToManyOf::new(
+            "groups",
+            other_post_groups::Column::PostId,
+            other_post_groups::Column::GroupId,
+        );
+    let mut r = common::registry();
+    r.add(Groups::new()).conventions();
+    r.add(PostGroups::new()).conventions();
+    r.add(Posts::new()).conventions().association(GROUPS);
+    r.verify();
+}
+
 // ---- DomeConfig settings ----
 
 #[test]

@@ -15,9 +15,7 @@ use super::load::{first_by_key, read_in_parts, read_target};
 use super::lookup::resolve;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
-use super::verify::{
-    check_foreign_key_type, require_foreign_key, require_single_key, require_target,
-};
+use super::verify::{check_foreign_key_type, require_foreign_key, require_single_key};
 use super::{
     Association, AssociationType, Declaration, Finder, LoadQuery, Loadable, RelationInfo,
     RelationKind, SortOrder,
@@ -248,19 +246,11 @@ where
     }
 
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
-        registry.check_declared_dome::<S>(&owner.name, self.name, "own");
-        registry.check_declared_dome::<T>(&owner.name, self.name, "target");
-        registry.check_declared_dome::<J>(&owner.name, self.name, "join table");
+        registry.declared_meta::<S>(&owner.name, self.name, "own");
+        let target = registry.declared_meta::<T>(&owner.name, self.name, "target");
+        let middle = registry.declared_meta::<J>(&owner.name, self.name, "join table");
         require_single_key::<S>(&owner.name, self.name, "parent");
         require_single_key::<T>(&owner.name, self.name, "target");
-        let target = require_target(self, owner, registry);
-        let through = <J as Dome>::dome_name();
-        let Some(middle) = registry.meta(through) else {
-            panic!(
-                "{}: association {}: join table {} is not registered",
-                owner.name, self.name, through
-            );
-        };
         let foreign_key = self.foreign_key.as_str();
         let target_foreign_key = self.target_foreign_key.as_str();
         for column in [foreign_key, target_foreign_key] {

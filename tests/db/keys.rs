@@ -2,12 +2,17 @@
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
+use cakedome::association::BelongsToOf;
+use cakedome::dome::{Dome, DomeConfig};
+use cakedome::marshal::FieldErrors;
 use cakedome::repo::RepoError;
+use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{NotSet, Set};
+use sea_orm::EntityTrait;
 
 use crate::common::registry;
-use crate::entities::{countries, documents, notes};
-use crate::support::{context, db, user};
+use crate::entities::{countries, customers, documents, notes, orders};
+use crate::support::{context, db, insert_customer, user};
 
 type Documents = PlainDome<documents::Entity>;
 type Countries = PlainDome<countries::Entity>;
@@ -149,4 +154,69 @@ async fn a_missing_assigned_key_is_required_on_its_own_column() {
         }
         other => panic!("expected required: {other:?}"),
     }
+}
+
+/// Orders that take the id of a customer as their own.
+struct KeyedOrders {
+    next: i64,
+}
+
+impl KeyedOrders {
+    const CUSTOMER: BelongsToOf<Self, PlainDome<customers::Entity>> =
+        BelongsToOf::new("customer", orders::Column::Id);
+}
+
+impl Dome for KeyedOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::CUSTOMER)
+    }
+
+    fn new_key(&self) -> Option<i64> {
+        Some(self.next)
+    }
+
+    fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
+        if input.after.id != Set(self.next) {
+            errors.add("id", "other_key", "The key is not the generated one");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_generated_key_is_validated_like_one_the_caller_sets() {
+    let db = db().await;
+    let customer = insert_customer(&db, "customer", true).await;
+    let deleted = insert_customer(&db, "deleted", false).await;
+    let order = || orders::ActiveModel {
+        customer_id: Set(customer.id),
+        title: Set("order".to_string()),
+        ..Default::default()
+    };
+
+    for next in [deleted.id, deleted.id + 100] {
+        let mut r = registry();
+        r.add(PlainDome::<customers::Entity>::new()).conventions();
+        r.add(KeyedOrders { next });
+        r.verify();
+        let ctx = context(&db, user(&["*"]), r);
+        match ctx.repo::<KeyedOrders>().save(order()).await {
+            Err(RepoError::Validation(errors)) => {
+                let codes: Vec<&str> = errors.0["id"].iter().map(|e| e.code).collect();
+                assert_eq!(codes, ["invalid_ref"], "{next}");
+            }
+            other => panic!("expected invalid_ref for {next}: {other:?}"),
+        }
+    }
+    assert!(orders::Entity::find().all(&*db).await.unwrap().is_empty());
+
+    let mut r = registry();
+    r.add(PlainDome::<customers::Entity>::new()).conventions();
+    r.add(KeyedOrders { next: customer.id });
+    let ctx = context(&db, user(&["*"]), r);
+    let saved = ctx.repo::<KeyedOrders>().save(order()).await.unwrap();
+    assert_eq!(saved.id, customer.id);
 }

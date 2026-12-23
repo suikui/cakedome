@@ -564,14 +564,21 @@ async fn select_does_not_change_a_primary_key_that_is_also_the_foreign_key() {
 
     let moved = customer_of.select(orders[1].id).await;
     let same = customer_of.select(orders[0].id).await.unwrap();
-    let read = repo.find().contain(KeyedOrders::CUSTOMER).all().await;
+    let read = repo
+        .find()
+        .order_by_asc(orders::Column::Id)
+        .contain(KeyedOrders::CUSTOMER)
+        .all()
+        .await
+        .unwrap();
 
     assert!(
         matches!(&moved, Err(RepoError::ManagedColumn(column)) if column == "id"),
         "{moved:?}"
     );
     assert_eq!(same, orders[0]);
-    for (row, order) in read.unwrap().iter().zip(&orders) {
+    assert_eq!(read.len(), orders.len());
+    for (row, order) in read.iter().zip(&orders) {
         assert_eq!(**row, *order);
         let customer = row.related(KeyedOrders::CUSTOMER).unwrap();
         assert_eq!(customer.unwrap().id, order.id);

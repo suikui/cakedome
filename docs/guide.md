@@ -668,8 +668,9 @@ tx.commit().await?;
 `save_if(am, condition)` updates a row only while the condition holds on it. After the usual
 permission, `row_access` and column checks it checks the condition, before `before_save`, and then
 again in the `WHERE` of the UPDATE. A false condition is `Conflict` and nothing changes. The first
-check refuses a save that is already out of date before any hook or validation runs; only when another
-connection writes between the two checks has `before_save` run. `save` and `update` check no condition.
+check refuses a save that is already out of date before any hook or validation runs. `before_save` has
+run only if the condition stops holding between the two checks: another connection wrote the row, or
+your own hook did. `save` and `update` check no condition.
 
 What it protects depends on the condition:
 

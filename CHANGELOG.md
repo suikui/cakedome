@@ -43,6 +43,12 @@ All notable changes to this project are documented in this file. The format is b
   nothing. It is now `ManagedColumn`, like any change of a primary key.
 - An update from a model read earlier compared the `unique` columns it did not change with their old
   values. It now takes the values the row has now.
+- `Registry::verify` accepted an association to a Dome that was not registered when another Dome had the
+  same name, such as a second Entity on one table. A save then checked the reference or refused it,
+  depending on the order of the declarations. `verify` now panics.
+- A primary key from `Dome::new_key` was not checked as a foreign key, so a row could refer to a missing or
+  soft-deleted one. The key is now generated before the validation, and `Dome::validate` sees it too. A
+  save that cannot get a key returns `required` before the other errors are looked for.
 - On MySQL, `attach`, `sync` and `insert` of a hasOne on different new parents at the same time ended
   in deadlocks. On PostgreSQL, so did two transactions that each saved a child and then ran an
   association operation on its parent.

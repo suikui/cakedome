@@ -264,9 +264,8 @@ impl Registry {
     /// Checks the whole registration, to be called once after every entity is added; panics on a
     /// mistake.
     ///
-    /// It checks that association targets are registered (with the table name in the message), that
-    /// hasMany children have the foreign key column, `skip_observer` names, and that the Dome types
-    /// of typed declarations match the registered Dome types.
+    /// It checks that the Dome types of the targets and join tables of the built-in associations are
+    /// registered, that hasMany children have the foreign key column, and `skip_observer` names.
     ///
     /// Built-in associations that can write the same foreign key must refer to the same column of
     /// the same table, and the belongsTo of one Dome also to the same Dome. A hasMany, hasOne or
@@ -338,18 +337,29 @@ impl Registry {
         }
     }
 
-    /// Panics if the Dome type `D` declared by an association differs from the one registered for
-    /// its Entity. An unregistered Entity is not checked.
-    pub(crate) fn check_declared_dome<D: Dome>(&self, table: &str, association: &str, role: &str) {
+    /// Returns the static information of the Dome type `D` that an association declares. Panics if
+    /// its Entity is unregistered, even if another Entity has the same Dome name, or registered with
+    /// another Dome type.
+    pub(crate) fn declared_meta<D: Dome>(
+        &self,
+        table: &str,
+        association: &str,
+        role: &str,
+    ) -> &EntityMeta {
         let declared = DomeType::of::<D>();
-        if let Some(registered) = self.entries.get(&declared.entity)
-            && registered.dome_type.dome != declared.dome
-        {
+        let Some(registered) = self.entries.get(&declared.entity) else {
+            panic!(
+                "{table}: association {association}: {role} {} is not registered",
+                declared.name
+            );
+        };
+        if registered.dome_type.dome != declared.dome {
             panic!(
                 "{table}: association {association}: {role} type {} differs from the registered Dome type {}",
                 declared.name, registered.dome_type.name
             );
         }
+        &registered.meta
     }
 
     /// Returns whether `E` is registered.

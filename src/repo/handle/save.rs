@@ -12,7 +12,7 @@ use sea_orm::{
 use super::Repo;
 use crate::clock;
 use crate::dome::{Dome, DomeEntity};
-use crate::key::{Key, KeyKind, RowId, RowKey};
+use crate::key::{Key, RowId};
 use crate::marshal::WriteMode;
 use crate::meta::{Lifecycle, column_named, modified_column, resolve_uniques, soft_delete_column};
 use crate::observer::ChangeKind;
@@ -65,16 +65,11 @@ where
             .before_save(self.ctx, &mut am, WriteMode::Add, None)
             .await?;
         check_hook_changes::<E>(&setup, &am, WriteMode::Add)?;
+        // Before the validation, as the key can be unique or a foreign key.
+        self.fill_key(&guard.dome, &mut am, pk)?;
         self.validate(&guard.dome, &setup.uniques, None, &am, known)
             .await?;
-        let checked_key = (Key::<D>::KIND == KeyKind::String).then(|| am.get(pk).into_value());
         fill_managed::<E>(&setup, &mut am)?;
-        self.fill_key(&guard.dome, &mut am, pk)?;
-        if let Some(checked) = checked_key
-            && checked != am.get(pk).into_value()
-        {
-            self.check_new_primary_key(&am).await?;
-        }
         let model = am.insert(&self.ctx.repo_conn().await?).await?;
         self.finish_save(&guard.dome, &model, None).await?;
         Ok(model)
