@@ -11,6 +11,7 @@ pub mod association;
 pub mod clock;
 pub mod context;
 pub mod dome;
+mod field_kind;
 pub(crate) mod json;
 pub mod key;
 pub mod marshal;
@@ -22,6 +23,7 @@ pub mod policy;
 pub mod prelude;
 pub mod registry;
 pub mod repo;
+pub(crate) mod row;
 pub mod schema;
 pub mod validate;
 

@@ -6,12 +6,13 @@ use std::collections::{HashMap, HashSet};
 use sea_orm::sea_query::SimpleExpr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
-use super::util::{ColumnOf, IN_LIST_MAX, can_view, primary_column, row_id_of, row_key};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::active_filter;
+use crate::policy::{Action, resolve};
 use crate::repo::{Find, RepoError, all_shared};
+use crate::row::{ColumnOf, IN_LIST_MAX, primary_column, row_id_of, row_key};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
@@ -101,8 +102,23 @@ pub(crate) async fn matching_by<D: Dome, K: RowKey>(
     Ok(rows.iter().filter_map(|m| row_id_of(m, column)).collect())
 }
 
+/// Returns the foreign key value that refers to each row of `ids`, in the same order: the id itself
+/// without a `binding_key`, read from no table, else that column of the row (`None` if the row is
+/// missing or the value is NULL).
+pub(crate) async fn foreign_key_values<D: Dome>(
+    ctx: &Context,
+    binding_key: Option<ColumnOf<D>>,
+    ids: &[RowId],
+) -> Result<Vec<Option<RowId>>, RepoError> {
+    let Some(column) = binding_key else {
+        return Ok(ids.iter().cloned().map(Some).collect());
+    };
+    let found = binding_values::<D>(ctx, column, ids).await?;
+    Ok(ids.iter().map(|id| found.get(id).cloned()).collect())
+}
+
 // Read with a shared lock like `selectable`.
-pub(crate) async fn binding_values<D: Dome>(
+async fn binding_values<D: Dome>(
     ctx: &Context,
     column: ColumnOf<D>,
     ids: &[RowId],
@@ -119,4 +135,11 @@ pub(crate) async fn binding_values<D: Dome>(
         );
     }
     Ok(values)
+}
+
+pub(super) async fn can_view<D: Dome>(ctx: &Context) -> Result<bool, RepoError> {
+    match ctx.registry().dome::<D>() {
+        Some(dome) => resolve::can(ctx, &*dome, Action::View).await,
+        None => Ok(false),
+    }
 }

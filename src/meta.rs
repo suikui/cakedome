@@ -2,12 +2,15 @@
 //! definitions (`fields_of`) and the default order. The Dome names the managed columns in
 //! `Dome::initialize`: cakedome guesses nothing from table or column names.
 
-use sea_orm::sea_query::{SimpleExpr, StringLen};
+pub use crate::field_kind::FieldKind;
+
+use sea_orm::sea_query::SimpleExpr;
 use sea_orm::{
     ColumnTrait, ColumnType, DbErr, EntityTrait, IdenStatic, Iterable, Order, PrimaryKeyToColumn,
 };
 use serde_json::Value;
 
+use crate::field_kind::{kind_of, sample_of};
 use crate::registry::EntityMeta;
 
 /// Returns the column of `E` named `name`, or `None`.
@@ -40,6 +43,11 @@ pub(crate) fn soft_delete_column<E: EntityTrait>(
         Lifecycle::SoftDelete(_) => flag_column::<E>(meta),
         Lifecycle::HardDelete | Lifecycle::Activatable(_) => Ok(None),
     }
+}
+
+/// Returns the update time column of `meta` as a column of `E`.
+pub(crate) fn modified_column<E: EntityTrait>(meta: &EntityMeta) -> Option<E::Column> {
+    meta.modified_column.and_then(column_named::<E>)
 }
 
 /// Resolves the `uniques` groups to columns of `E`.
@@ -92,58 +100,6 @@ impl Lifecycle {
     }
 }
 
-/// The type of a field, decided by the DB column type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FieldKind {
-    /// A string with a length limit (VARCHAR(n)).
-    String {
-        max_length: u32,
-    },
-    /// A long string (TEXT), at most 65,535 bytes.
-    Text,
-    /// A 32-bit integer.
-    Integer,
-    /// A 64-bit integer.
-    BigInteger,
-    /// UUID (BINARY(16)); JSON is a lowercase hyphenated string.
-    Uuid,
-    Boolean,
-    /// A date (`YYYY-MM-DD`).
-    Date,
-    /// A UTC datetime with microseconds.
-    DateTime,
-    /// A double (f64); JSON is a number.
-    Double,
-    /// A JSON object or array.
-    Json,
-    /// DECIMAL(precision, scale); JSON is a string padded to `scale` digits.
-    Decimal {
-        precision: u32,
-        scale: u32,
-    },
-}
-
-impl FieldKind {
-    /// Returns a lowercase name of the kind, used in cakedome's messages. An application may use it
-    /// in its own JSON.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            FieldKind::String { .. } => "string",
-            FieldKind::Text => "text",
-            FieldKind::Integer => "integer",
-            FieldKind::BigInteger => "big_integer",
-            FieldKind::Uuid => "uuid",
-            FieldKind::Boolean => "boolean",
-            FieldKind::Date => "date",
-            FieldKind::DateTime => "datetime",
-            FieldKind::Double => "double",
-            FieldKind::Json => "json",
-            FieldKind::Decimal { .. } => "decimal",
-        }
-    }
-}
-
 /// Information about one column (field), built by `fields_of`; registration sets `default` etc.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldMeta {
@@ -179,29 +135,6 @@ pub struct VirtualFieldMeta {
     pub column_type: ColumnType,
     /// Whether the value type is an `Option`.
     pub nullable: bool,
-}
-
-/// Returns the kind of a column type, or `None` for an unsupported type, a string without a length
-/// or a decimal without digits.
-pub(crate) fn kind_of(column_type: &ColumnType) -> Option<FieldKind> {
-    Some(match column_type {
-        ColumnType::String(StringLen::N(n)) => FieldKind::String { max_length: *n },
-        ColumnType::Char(Some(n)) => FieldKind::String { max_length: *n },
-        ColumnType::Uuid => FieldKind::Uuid,
-        ColumnType::Text => FieldKind::Text,
-        ColumnType::Integer => FieldKind::Integer,
-        ColumnType::BigInteger => FieldKind::BigInteger,
-        ColumnType::Boolean => FieldKind::Boolean,
-        ColumnType::Date => FieldKind::Date,
-        ColumnType::TimestampWithTimeZone => FieldKind::DateTime,
-        ColumnType::Double => FieldKind::Double,
-        ColumnType::Json | ColumnType::JsonBinary => FieldKind::Json,
-        ColumnType::Decimal(Some((p, s))) => FieldKind::Decimal {
-            precision: *p,
-            scale: *s,
-        },
-        _ => return None,
-    })
 }
 
 /// Builds the `FieldMeta` of every column of `E` in definition order.
@@ -267,24 +200,6 @@ pub(crate) fn active_filter<E: EntityTrait>(meta: &EntityMeta) -> Option<SimpleE
     match meta.lifecycle {
         Lifecycle::Activatable(flag) => column_named::<E>(flag).map(|c| c.eq(true)),
         Lifecycle::HardDelete | Lifecycle::SoftDelete(_) => None,
-    }
-}
-
-/// A sample non-null value of the Rust type cakedome writes for each kind, and the name of the Rust
-/// type the column must use. SeaORM's `Value` does not change kind on null.
-fn sample_of(kind: FieldKind) -> (sea_orm::Value, &'static str) {
-    use chrono::{DateTime, NaiveDate, Utc};
-    match kind {
-        FieldKind::String { .. } | FieldKind::Text => (String::new().into(), "String"),
-        FieldKind::Integer => (0_i32.into(), "i32"),
-        FieldKind::BigInteger => (0_i64.into(), "i64"),
-        FieldKind::Uuid => (uuid::Uuid::nil().into(), "Uuid"),
-        FieldKind::Boolean => (false.into(), "bool"),
-        FieldKind::Date => (NaiveDate::default().into(), "NaiveDate"),
-        FieldKind::DateTime => (DateTime::<Utc>::default().into(), "DateTime<Utc>"),
-        FieldKind::Double => (0.0_f64.into(), "f64"),
-        FieldKind::Json => (serde_json::Value::Null.into(), "Json"),
-        FieldKind::Decimal { .. } => (sea_orm::prelude::Decimal::ZERO.into(), "Decimal"),
     }
 }
 

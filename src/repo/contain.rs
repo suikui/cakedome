@@ -8,12 +8,11 @@ use sea_orm::EntityTrait;
 use sea_orm::prelude::async_trait::async_trait;
 
 use super::{Loaded, Related, Repo, RepoError};
-use crate::association::{
-    Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, ModelOf, key_value, resolve,
-};
+use crate::association::{Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, resolve};
 use crate::dome::Dome;
 use crate::json::json_join_of;
 use crate::key::RowKey;
+use crate::row::{ColumnOf, ModelOf, key_value};
 
 type Value = Box<dyn Any + Send + Sync>;
 
@@ -73,6 +72,18 @@ fn wrap<M>(models: Vec<M>) -> Vec<Loaded<M>> {
     models.into_iter().map(Loaded::new).collect()
 }
 
+// Returns, for each of `rows`, the targets that `targets` picks for the value of `column`; none for
+// a NULL.
+fn per_row<S: Dome, K: RowKey, R>(
+    rows: &[ModelOf<S>],
+    column: ColumnOf<S>,
+    targets: impl Fn(&K) -> Vec<R>,
+) -> Vec<Vec<R>> {
+    rows.iter()
+        .map(|row| key_value(row, column).map_or_else(Vec::new, |key| targets(&key)))
+        .collect()
+}
+
 fn boxed<V: Send + Sync + 'static>(v: V) -> Value {
     Box::new(v)
 }
@@ -93,17 +104,10 @@ where
         query: LoadQuery<T>,
     ) -> Result<Vec<Vec<ModelOf<T>>>, RepoError> {
         let column = resolve::<S, Self>(handle.context(), self.name())?.foreign_key();
-        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
         let found = self.load(handle, rows, query).await?;
-        Ok(keys
-            .into_iter()
-            .map(|key| {
-                key.and_then(|k| found.get(&k))
-                    .cloned()
-                    .into_iter()
-                    .collect()
-            })
-            .collect())
+        Ok(per_row::<S, K, _>(rows, column, |key| {
+            found.get(key).cloned().into_iter().collect()
+        }))
     }
 
     fn assemble(rows: Vec<Vec<Loaded<ModelOf<T>>>>) -> Vec<Value> {
@@ -125,12 +129,10 @@ where
         query: LoadQuery<T>,
     ) -> Result<Vec<Vec<ModelOf<T>>>, RepoError> {
         let column = resolve::<S, Self>(handle.context(), self.name())?.binding_column();
-        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
         let found = self.load(handle, rows, query).await?;
-        Ok(keys
-            .into_iter()
-            .map(|key| key.map(|k| C::rows_of(&found, &k)).unwrap_or_default())
-            .collect())
+        Ok(per_row::<S, K, _>(rows, column, |key| {
+            C::rows_of(&found, key)
+        }))
     }
 
     fn assemble(rows: Vec<Vec<Loaded<ModelOf<T>>>>) -> Vec<Value> {
@@ -151,12 +153,10 @@ where
         query: LoadQuery<T>,
     ) -> Result<Vec<Vec<ModelOf<T>>>, RepoError> {
         let column = resolve::<S, Self>(handle.context(), self.name())?.binding_column();
-        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
         let found = self.load(handle, rows, query).await?;
-        Ok(keys
-            .into_iter()
-            .map(|key| key.and_then(|k| found.get(&k)).cloned().unwrap_or_default())
-            .collect())
+        Ok(per_row::<S, K, _>(rows, column, |key| {
+            found.get(key).cloned().unwrap_or_default()
+        }))
     }
 
     async fn fetch_loaded(
@@ -166,21 +166,16 @@ where
         query: LoadQuery<T>,
     ) -> Result<Vec<Vec<Loaded<ModelOf<T>>>>, RepoError> {
         let column = resolve::<S, Self>(handle.context(), self.name())?.binding_column();
-        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
         let found = self.load_linked(handle, rows, query).await?;
-        Ok(keys
-            .into_iter()
-            .map(|key| {
-                key.and_then(|k| found.get(&k))
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(target, link)| {
-                        Loaded::new(target).with_join(Box::new(link), json_join_of::<J>)
-                    })
-                    .collect()
-            })
-            .collect())
+        Ok(per_row::<S, K, _>(rows, column, |key| {
+            let pairs = found.get(key).cloned().unwrap_or_default();
+            pairs
+                .into_iter()
+                .map(|(target, link)| {
+                    Loaded::new(target).with_join(Box::new(link), json_join_of::<J>)
+                })
+                .collect()
+        }))
     }
 
     fn assemble(rows: Vec<Vec<Loaded<ModelOf<T>>>>) -> Vec<Value> {

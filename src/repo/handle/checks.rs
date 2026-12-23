@@ -1,4 +1,4 @@
-//! The checks before a save: `validate`, belongsTo references and uniqueness.
+//! The checks before a save: `Dome::validate`, belongsTo references, string keys and uniqueness.
 
 use std::collections::HashSet;
 
@@ -8,21 +8,20 @@ use sea_orm::{
 };
 
 use super::Repo;
-use super::save::is_written;
-use crate::association::{ReferenceCheck, primary_column, reference_check, row_id_of_value};
+use super::save::{KnownRefs, is_written, write_mode};
+use crate::association::reference_check;
 use crate::dome::{Dome, DomeEntity};
-use crate::key::RowId;
-use crate::marshal::{FieldErrors, WriteMode, too_long};
+use crate::field_kind::too_long;
+use crate::marshal::{FieldErrors, WriteMode};
 use crate::meta::column_named;
 use crate::repo::RepoError;
+use crate::row::{primary_column, row_id_of_value};
 use crate::validate::ValidationInput;
 
 pub(super) enum KeyCheck {
     Lookup,
     Write(WriteMode),
 }
-
-type BelongsToRef<'c> = (&'c dyn ReferenceCheck, RowId);
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -41,7 +40,7 @@ where
             let value = am.get(column);
             let needed = match check {
                 KeyCheck::Lookup => name == primary_column::<D>().as_str(),
-                KeyCheck::Write(mode) => is_written(&value, mode == WriteMode::Add),
+                KeyCheck::Write(mode) => is_written(&value, mode),
             };
             if needed && let Some(Value::String(Some(key))) = value.into_value() {
                 if key.is_empty() {
@@ -67,32 +66,21 @@ where
     // A key supplied by new_key was not part of the validation.
     pub(super) async fn check_new_primary_key(&self, am: &E::ActiveModel) -> Result<(), RepoError> {
         let mut errors = FieldErrors::default();
-        let checks = Self::set_checks(&[vec![primary_column::<D>()]], None, am, &errors);
-        self.run_unique(None, checks, &mut errors).await?;
+        let conditions = Self::unique_conditions(&[vec![primary_column::<D>()]], None, am, &errors);
+        self.check_unique(None, conditions, &mut errors).await?;
         errors.into_result()
     }
 
     // Only non-null values, and on update only values changed from the current row, are checked.
-    fn pre_validate(
+    async fn check_references(
         &self,
-        dome: &D,
-        mode: WriteMode,
         before: Option<&E::Model>,
-        after: &E::ActiveModel,
+        am: &E::ActiveModel,
+        known: &KnownRefs,
         invalid_keys: &FieldErrors,
-    ) -> (FieldErrors, Vec<BelongsToRef<'c>>) {
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         let registry = self.ctx.registry();
-        let mut errors = FieldErrors::default();
-        dome.validate(
-            &ValidationInput {
-                ctx: self.ctx,
-                mode,
-                before,
-                after,
-            },
-            &mut errors,
-        );
-        let mut refs = Vec::new();
         // A foreign key column is checked once, through the first belongsTo registered on it.
         let mut seen = HashSet::new();
         for relation in registry.relations_of::<E>().unwrap_or_default() {
@@ -106,53 +94,37 @@ where
             let Some(column) = column_named::<E>(foreign_key) else {
                 continue;
             };
-            let value = after.get(column);
-            if !is_written(&value, before.is_none()) {
+            let value = am.get(column);
+            if !is_written(&value, write_mode(before)) {
                 continue;
             }
             let Some(value) = value.into_value() else {
                 continue;
             };
-            let Some(id) = row_id_of_value(value.clone()) else {
+            if before.is_some_and(|before| before.get(column) == value) {
+                continue;
+            }
+            let Some(id) = row_id_of_value(value) else {
                 continue;
             };
-            if let Some(before) = before
-                && before.get(column) == value
-            {
-                continue;
-            }
-            refs.push((check, id));
-        }
-        (errors, refs)
-    }
-
-    async fn finish_validate(
-        &self,
-        errors: &mut FieldErrors,
-        refs: Vec<BelongsToRef<'c>>,
-    ) -> Result<(), RepoError> {
-        for (check, id) in refs {
             let reference = (check.name(), id);
-            let known = self.known_refs.as_ref();
-            if known.is_some_and(|known| known.contains(&reference)) {
-                continue;
-            }
-            if !check.check_exists(self.ctx, &reference.1).await? {
-                let messages = self.ctx.registry().messages();
-                errors.add_code(messages, check.foreign_key(), "invalid_ref");
+            if !known.contains(&reference) && !check.check_exists(self.ctx, &reference.1).await? {
+                errors.add_code(registry.messages(), foreign_key, "invalid_ref");
             }
         }
         Ok(())
     }
 
-    fn set_checks(
-        sets: &[Vec<E::Column>],
+    // The condition a row that breaks each unique group would meet, with the column that gets the
+    // error. Groups with a NULL, and on update those that do not change, are left out.
+    fn unique_conditions(
+        uniques: &[Vec<E::Column>],
         before: Option<&E::Model>,
         am: &E::ActiveModel,
         invalid_keys: &FieldErrors,
     ) -> Vec<(&'static str, Condition)> {
-        let mut checks = Vec::new();
-        for set in sets {
+        let mut conditions = Vec::new();
+        for set in uniques {
             if set.iter().any(|c| invalid_keys.0.contains_key(c.as_str())) {
                 continue;
             }
@@ -186,21 +158,21 @@ where
             if !known {
                 continue;
             }
-            checks.push((set[0].as_str(), condition));
+            conditions.push((set[0].as_str(), condition));
         }
-        checks
+        conditions
     }
 
     // Reads without the permission methods or soft delete, because DB unique constraints cover
     // every row.
-    async fn run_unique(
+    async fn check_unique(
         &self,
         before: Option<&E::Model>,
-        checks: Vec<(&'static str, Condition)>,
+        conditions: Vec<(&'static str, Condition)>,
         errors: &mut FieldErrors,
     ) -> Result<(), RepoError> {
         let pk = primary_column::<D>();
-        for (key, condition) in checks {
+        for (key, condition) in conditions {
             let mut select = E::find().filter(condition);
             if let Some(before) = before {
                 select = select.filter(pk.ne(before.get(pk)));
@@ -212,20 +184,31 @@ where
         Ok(())
     }
 
-    pub(super) async fn run_rules(
+    pub(super) async fn validate(
         &self,
         dome: &D,
         uniques: &[Vec<E::Column>],
-        mode: WriteMode,
         before: Option<&E::Model>,
         am: &E::ActiveModel,
+        known: &KnownRefs,
     ) -> Result<(), RepoError> {
+        let mode = write_mode(before);
         let invalid_keys = self.string_key_errors(am, KeyCheck::Write(mode));
-        let (mut errors, refs) = self.pre_validate(dome, mode, before, am, &invalid_keys);
-        self.finish_validate(&mut errors, refs).await?;
-        let checks = Self::set_checks(uniques, before, am, &invalid_keys);
+        let mut errors = FieldErrors::default();
+        dome.validate(
+            &ValidationInput {
+                ctx: self.ctx,
+                mode,
+                before,
+                after: am,
+            },
+            &mut errors,
+        );
+        self.check_references(before, am, known, &invalid_keys, &mut errors)
+            .await?;
+        let conditions = Self::unique_conditions(uniques, before, am, &invalid_keys);
         errors.merge(invalid_keys);
-        self.run_unique(before, checks, &mut errors).await?;
+        self.check_unique(before, conditions, &mut errors).await?;
         errors.into_result()
     }
 }

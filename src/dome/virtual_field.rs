@@ -12,7 +12,8 @@ use sea_orm::{ColumnType, EntityTrait};
 
 use super::DomeEntity;
 use crate::context::Context;
-use crate::meta::{FieldKind, VirtualFieldMeta, kind_of};
+use crate::field_kind::kind_of;
+use crate::meta::{FieldKind, VirtualFieldMeta};
 use crate::repo::RepoError;
 
 /// Future returned by the value function of a virtual field (`VirtualFn`).
@@ -350,7 +351,7 @@ mod erased {
     use super::{VirtualFn, VirtualFuture, VirtualType};
     use crate::context::Context;
     use crate::dome::DomeEntity;
-    use crate::marshal::value_to_json;
+    use crate::field_kind::value_to_json;
     use crate::meta::FieldKind;
 
     /// A registered virtual field of `E` with its value type erased. The registry holds them in

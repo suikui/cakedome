@@ -22,26 +22,29 @@
 //! ```
 
 mod belongs_to;
+mod children;
 mod has_many;
 mod has_one;
 mod many_to_many;
+mod parent;
 
 pub use belongs_to::BelongsToHandle;
 pub use has_many::HasManyHandle;
 pub use has_one::HasOneHandle;
 pub use many_to_many::ManyToManyHandle;
 
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Select, Value};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Select, Value};
 
 use super::guard::authorize;
-use super::{Repo, RepoError, update_lock};
-use crate::association::util::ColumnOf;
-use crate::association::{Association, RelationInfo, resolve};
+use super::lock::{RowLock, one_locked};
+use super::{Repo, RepoError};
+use crate::association::{Association, resolve};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId};
 use crate::meta::not_deleted;
 use crate::policy::Action;
+use crate::row::ColumnOf;
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -53,12 +56,9 @@ where
         let ctx = self.context();
         let guard = authorize::<D>(ctx, Action::View).await?;
         let condition = self.row_condition(&guard, Action::View, true).await?;
-        let mut select = E::find_by_id(id).filter(condition);
-        let conn = ctx.repo_conn().await?;
-        if let Some(lock) = update_lock(conn.get_database_backend()) {
-            select = select.lock(lock);
-        }
-        select.one(&conn).await?.ok_or(RepoError::NotFound)
+        one_locked::<D>(ctx, id, condition, RowLock::Update)
+            .await?
+            .ok_or(RepoError::NotFound)
     }
 }
 
@@ -72,7 +72,7 @@ fn not_writable<D: Dome>(name: &str) -> RepoError {
 async fn writable<'c, D: Dome, A: Association>(
     ctx: &'c Context,
     name: &str,
-) -> Result<(&'c A, RelationInfo), RepoError> {
+) -> Result<&'c A, RepoError> {
     let registered = resolve::<D, A>(ctx, name)?;
     let info = Association::info(registered);
     if info.filtered || info.finder {
@@ -81,7 +81,7 @@ async fn writable<'c, D: Dome, A: Association>(
     if !Association::usable(registered, ctx).await? {
         return Err(RepoError::Forbidden);
     }
-    Ok((registered, info))
+    Ok(registered)
 }
 
 fn rows_of_parent<C: Dome>(

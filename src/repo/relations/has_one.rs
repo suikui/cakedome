@@ -2,13 +2,12 @@
 
 use sea_orm::EntityTrait;
 
-use super::has_many::{Children, run_on_children};
-use crate::association::util::{ActiveModelOf, ModelOf};
-use crate::association::{HasOneOf, row_key};
+use super::children::{Children, run_on_children};
+use crate::association::HasOneOf;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
-use crate::marshal::FieldErrors;
 use crate::repo::{Repo, RepoError};
+use crate::row::{ActiveModelOf, ModelOf, row_key};
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -133,7 +132,7 @@ impl<C: Dome> Children<'_, C> {
         let several = || {
             RepoError::custom(format!(
                 "{}: association {} has more than one row for the parent",
-                self.dome, self.name
+                self.parent.dome, self.parent.name
             ))
         };
         let all = self.all(parent).await?;
@@ -151,20 +150,16 @@ impl<C: Dome> Children<'_, C> {
     }
 
     async fn require_current(&self) -> Result<Key<C>, RepoError> {
-        let parent = self.parent.clone().ok_or(RepoError::NotFound)?;
-        let now = self.the_one(&parent).await?.ok_or(RepoError::NotFound)?;
+        let parent = self.parent.value.as_ref().ok_or(RepoError::NotFound)?;
+        let now = self.the_one(parent).await?.ok_or(RepoError::NotFound)?;
         row_key::<C>(&now).ok_or_else(|| RepoError::custom("the current row has no id"))
     }
 
     async fn insert_one(&self, am: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {
         self.check_foreign_key(&am)?;
-        let mut errors = FieldErrors::default();
-        let Some(parent) = self.require_parent(true, &mut errors) else {
-            return Err(RepoError::Validation(errors));
-        };
+        let parent = self.parent.require()?;
         if self.the_one(&parent).await?.is_some() {
-            let messages = self.ctx.registry().messages();
-            return Err(RepoError::invalid(messages, self.name, "duplicate"));
+            return Err(self.parent.error("duplicate"));
         }
         self.add(&parent, am).await
     }

@@ -9,11 +9,11 @@ use sea_orm::sea_query::{Alias, Expr, ExprTrait, JoinType, Query, SelectStatemen
 use sea_orm::{ConnectionTrait, DbErr, EntityName, ModelTrait, Value as DbValue};
 
 use super::{Loaded, RepoError};
-use crate::association::util::IN_LIST_MAX;
-use crate::association::{Arity, HasOf, ModelOf, key_value, primary_column, resolve, row_key};
+use crate::association::{Arity, HasOf, resolve};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, KeyKind, RowKey};
+use crate::row::{IN_LIST_MAX, ModelOf, key_value, primary_column, row_key};
 
 /// Counts the rows of a hasMany or hasOne association per parent row, for `with_count` and
 /// `with_exists`.
@@ -41,7 +41,7 @@ impl<D: Dome, T: Dome, K: RowKey, C: Arity> ErasedAggregate<D> for HasOf<D, T, K
             return Ok(vec![0; rows.len()]);
         }
         let foreign_key = registered.foreign_key();
-        let (condition, _) = registered.association_query(ctx).await?;
+        let condition = registered.association_query(ctx).await?.condition;
         let mut find = ctx.repo::<T>().find().for_association();
         if let Some(condition) = condition {
             find = find.filter(condition);

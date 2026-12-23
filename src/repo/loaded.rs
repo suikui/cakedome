@@ -10,10 +10,11 @@ use std::pin::Pin;
 use serde_json::Value as Json;
 
 use super::RepoError;
-use crate::association::{Arity, BelongsToOf, HasManyOf, HasOf, ManyToManyOf, ModelOf};
+use crate::association::{Arity, BelongsToOf, HasManyOf, HasOf, ManyToManyOf};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::RowKey;
+use crate::row::ModelOf;
 
 type Value = Box<dyn Any + Send + Sync>;
 

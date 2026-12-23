@@ -3,15 +3,15 @@
 
 use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
 
-use crate::association::reference::{binding_values, matching_by, selectable};
-use crate::association::util::{ColumnOf, ModelOf};
-use crate::association::{Association, BelongsToOf, primary_column, resolve};
+use crate::association::reference::{foreign_key_values, matching_by, selectable};
+use crate::association::{Association, BelongsToOf, resolve};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
 use crate::policy::Action;
 use crate::repo::guard::authorize;
-use crate::repo::{Repo, RepoError};
+use crate::repo::{Repo, RepoError, UpdateOptions};
+use crate::row::{ColumnOf, ModelOf, primary_column};
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -103,7 +103,8 @@ where
         let mut changes = <E::ActiveModel as ActiveModelTrait>::default();
         changes.try_set(primary_column::<D>(), self.id.clone().into())?;
         changes.try_set(fk, value)?;
-        repo.save_patch_row(changes, None, false).await
+        repo.update_row(changes, UpdateOptions::skip_unchanged())
+            .await
     }
 }
 
@@ -126,17 +127,15 @@ impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
     // `None` if the target is missing, its `binding_key` value is NULL, it does not match the
     // association's condition, or it is not `selectable`.
     async fn target_value(&self, id: RowId) -> Result<Option<RowId>, RepoError> {
-        let binding = self.association.binding_column();
-        let value = if Association::binding_key(self.association).is_some() {
-            let found = binding_values::<T>(self.ctx, binding, std::slice::from_ref(&id)).await?;
-            match found.get(&id) {
-                Some(value) => value.clone(),
-                None => return Ok(None),
-            }
-        } else {
-            id.clone()
+        let binding_key = self.association.binding_key;
+        let ids = std::slice::from_ref(&id);
+        let mut values = foreign_key_values::<T>(self.ctx, binding_key, ids).await?;
+        let Some(value) = values.pop().flatten() else {
+            return Ok(None);
         };
-        if let Some(condition) = self.association.association_query(self.ctx).await?.0 {
+        let query = self.association.association_query(self.ctx).await?;
+        if let Some(condition) = query.condition {
+            let binding = self.association.binding_column();
             let matched =
                 matching_by::<T, K>(self.ctx, binding, std::slice::from_ref(&value), condition)
                     .await?;

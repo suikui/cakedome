@@ -11,8 +11,7 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 use serde_json::{Map, Value as Json};
 
-use crate::association::util::IN_LIST_MAX;
-use crate::association::{Association, Cardinality, primary_column, row_key};
+use crate::association::{Association, Cardinality};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
@@ -20,6 +19,7 @@ use crate::marshal::to_json;
 use crate::policy::{ColumnAccess, resolve};
 use crate::registry::EntityMeta;
 use crate::repo::{JoinJson, Loaded, RepoError, registered, typed_decl_of};
+use crate::row::{IN_LIST_MAX, primary_column, row_key};
 
 /// The key of the join table row on target rows of a many-to-many.
 pub(crate) const JOIN_DATA_KEY: &str = "_joinData";

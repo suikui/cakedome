@@ -1,5 +1,5 @@
 //! Registered associations: the `Association` trait and its typed implementations (belongsTo,
-//! hasMany, hasOne, many-to-many), with the declarations in `typed` and writes in `repo`.
+//! hasMany, hasOne, many-to-many), with their writes in `repo`.
 //!
 //! The foreign key of a declaration is a column of the owning Entity, so a column of another
 //! Entity is a compile error.
@@ -98,29 +98,29 @@
 //!     BelongsToOf::new("customer", customers::Column::Id);
 //! ```
 
+mod arity;
 mod belongs_to;
 mod built_in;
+mod declaration;
 mod has;
 mod load;
+mod lookup;
 mod many_to_many;
+mod query;
 pub(crate) mod reference;
-mod typed;
-pub(crate) mod util;
+mod verify;
 
+pub use arity::{Arity, Many, One};
+pub use belongs_to::BelongsToOf;
 pub(crate) use built_in::{ReferenceCheck, WrittenKey, reference_check};
-pub use has::{Arity, Many, One};
-pub use load::{LoadQuery, Loadable};
-pub(crate) use load::{registered, resolve};
-pub use typed::{
-    BelongsToOf, Declaration, Finder, FinderFuture, HasManyOf, HasOf, HasOneOf, ManyToManyOf,
-    SortOrder,
-};
-pub use util::target_subquery;
-pub(crate) use util::{ModelOf, key_value, row_id_of_value};
-pub(crate) use util::{primary_column, row_key};
+pub use declaration::{Declaration, Finder, FinderFuture, SortOrder};
+pub use has::{HasManyOf, HasOf, HasOneOf};
+pub use load::Loadable;
+pub(crate) use lookup::{registered, resolve};
+pub use many_to_many::ManyToManyOf;
+pub use query::{LoadQuery, target_subquery};
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::fmt;
 
 use sea_orm::prelude::async_trait::async_trait;
@@ -128,18 +128,8 @@ use sea_orm::{Condition, Order};
 
 use self::built_in::BuiltIn;
 use crate::context::Context;
-use crate::key::{KeyKind, RowKey};
-use crate::meta::FieldKind;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::RepoError;
-
-// In first-seen order.
-pub(crate) fn unique<K: RowKey>(keys: impl IntoIterator<Item = K>) -> Vec<K> {
-    let mut seen = HashSet::new();
-    keys.into_iter()
-        .filter(|key| seen.insert(key.clone()))
-        .collect()
-}
 
 /// Kind of an association.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,104 +279,5 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     #[doc(hidden)]
     fn built_in(&self) -> Option<&dyn BuiltIn> {
         None
-    }
-}
-
-pub(crate) fn require_target<'r>(
-    a: &(impl Association + ?Sized),
-    owner: &EntityMeta,
-    registry: &'r Registry,
-) -> &'r EntityMeta {
-    let Some(target) = registry.meta(a.target()) else {
-        panic!(
-            "{}: association {}: target {} is not registered",
-            owner.name,
-            a.name(),
-            a.target()
-        );
-    };
-    target
-}
-
-/// `holder` is the entity with the foreign key column: the target, or the join table.
-pub(crate) fn require_foreign_key(
-    owner: &EntityMeta,
-    association: &str,
-    holder: &EntityMeta,
-    column: &str,
-) {
-    if holder.field(column).is_none() {
-        panic!(
-            "{}: association {association}: foreign key column {column} does not exist on {}",
-            owner.name, holder.name
-        );
-    }
-}
-
-/// Checks that the foreign key `column` of `holder` has the type of the column it refers to: the
-/// `binding` column of `target`, or its primary key for `None`. `key` is the value type of the
-/// association.
-///
-/// A missing `column` is ignored (checked elsewhere).
-pub(crate) fn check_foreign_key_type(
-    holder: &EntityMeta,
-    column: &str,
-    target: &EntityMeta,
-    binding: Option<&str>,
-    key: KeyKind,
-) {
-    let table = &holder.name;
-    let field = holder.field(column);
-    let Some(binding) = binding else {
-        if let Some(field) = field
-            && key_kind_of(field.kind) != Some(target.key)
-        {
-            panic!(
-                "{table}.{column}: foreign key column type {} does not match the primary key type {} of the target",
-                field.kind.as_str(),
-                target.key.as_str()
-            );
-        }
-        return;
-    };
-    let Some(binding_field) = target.field(binding) else {
-        panic!(
-            "{table}.{column}: bindingKey column {}.{binding} does not exist",
-            target.name
-        );
-    };
-    let Some(binding_kind) = key_kind_of(binding_field.kind) else {
-        panic!(
-            "{table}.{column}: bindingKey column {}.{binding} has type {}, which is not usable as a key (big_integer, uuid, string)",
-            target.name,
-            binding_field.kind.as_str()
-        );
-    };
-    if binding_kind != key {
-        panic!(
-            "{table}.{column}: association value type {} does not match bindingKey column {}.{binding} of type {}",
-            key.as_str(),
-            target.name,
-            binding_kind.as_str()
-        );
-    }
-    if let Some(field) = field
-        && key_kind_of(field.kind) != Some(binding_kind)
-    {
-        panic!(
-            "{table}.{column}: foreign key column type {} does not match bindingKey column {}.{binding} of type {}",
-            field.kind.as_str(),
-            target.name,
-            binding_kind.as_str()
-        );
-    }
-}
-
-fn key_kind_of(kind: FieldKind) -> Option<KeyKind> {
-    match kind {
-        FieldKind::BigInteger => Some(KeyKind::BigInteger),
-        FieldKind::Uuid => Some(KeyKind::Uuid),
-        FieldKind::String { .. } => Some(KeyKind::String),
-        _ => None,
     }
 }

@@ -1,0 +1,298 @@
+//! `FieldKind` and everything that differs by kind: the name, the column types, the Rust value and
+//! its conversion from and to JSON. A new kind is added in this file alone.
+
+use chrono::{DateTime, Datelike, NaiveDate, SubsecRound, Utc};
+use sea_orm::prelude::Decimal;
+use sea_orm::sea_query::{StringLen, ValueType};
+use sea_orm::{ColumnType, Value};
+use serde_json::{Map, Value as Json};
+use uuid::Uuid;
+
+use crate::key::RowKey;
+use crate::messages::{Messages, params};
+
+const TEXT_MAX_BYTES: usize = 65_535;
+const DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6fZ";
+
+/// The type of a field, decided by the DB column type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FieldKind {
+    /// A string with a length limit (VARCHAR(n)).
+    String {
+        max_length: u32,
+    },
+    /// A long string (TEXT), at most 65,535 bytes.
+    Text,
+    /// A 32-bit integer.
+    Integer,
+    /// A 64-bit integer.
+    BigInteger,
+    /// UUID (BINARY(16)); JSON is a lowercase hyphenated string.
+    Uuid,
+    Boolean,
+    /// A date (`YYYY-MM-DD`).
+    Date,
+    /// A UTC datetime with microseconds.
+    DateTime,
+    /// A double (f64); JSON is a number.
+    Double,
+    /// A JSON object or array.
+    Json,
+    /// DECIMAL(precision, scale); JSON is a string padded to `scale` digits.
+    Decimal {
+        precision: u32,
+        scale: u32,
+    },
+}
+
+impl FieldKind {
+    /// Returns a lowercase name of the kind, used in cakedome's messages. An application may use it
+    /// in its own JSON.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FieldKind::String { .. } => "string",
+            FieldKind::Text => "text",
+            FieldKind::Integer => "integer",
+            FieldKind::BigInteger => "big_integer",
+            FieldKind::Uuid => "uuid",
+            FieldKind::Boolean => "boolean",
+            FieldKind::Date => "date",
+            FieldKind::DateTime => "datetime",
+            FieldKind::Double => "double",
+            FieldKind::Json => "json",
+            FieldKind::Decimal { .. } => "decimal",
+        }
+    }
+}
+
+/// Returns the kind of a column type, or `None` for an unsupported type, a string without a length
+/// or a decimal without digits.
+pub(crate) fn kind_of(column_type: &ColumnType) -> Option<FieldKind> {
+    Some(match column_type {
+        ColumnType::String(StringLen::N(n)) => FieldKind::String { max_length: *n },
+        ColumnType::Char(Some(n)) => FieldKind::String { max_length: *n },
+        ColumnType::Uuid => FieldKind::Uuid,
+        ColumnType::Text => FieldKind::Text,
+        ColumnType::Integer => FieldKind::Integer,
+        ColumnType::BigInteger => FieldKind::BigInteger,
+        ColumnType::Boolean => FieldKind::Boolean,
+        ColumnType::Date => FieldKind::Date,
+        ColumnType::TimestampWithTimeZone => FieldKind::DateTime,
+        ColumnType::Double => FieldKind::Double,
+        ColumnType::Json | ColumnType::JsonBinary => FieldKind::Json,
+        ColumnType::Decimal(Some((p, s))) => FieldKind::Decimal {
+            precision: *p,
+            scale: *s,
+        },
+        _ => return None,
+    })
+}
+
+/// A sample non-null value of the Rust type cakedome writes for each kind, and the name of the Rust
+/// type the column must use. SeaORM's `Value` does not change kind on null.
+pub(crate) fn sample_of(kind: FieldKind) -> (Value, &'static str) {
+    match kind {
+        FieldKind::String { .. } | FieldKind::Text => (String::new().into(), "String"),
+        FieldKind::Integer => (0_i32.into(), "i32"),
+        FieldKind::BigInteger => (0_i64.into(), "i64"),
+        FieldKind::Uuid => (Uuid::nil().into(), "Uuid"),
+        FieldKind::Boolean => (false.into(), "bool"),
+        FieldKind::Date => (NaiveDate::default().into(), "NaiveDate"),
+        FieldKind::DateTime => (DateTime::<Utc>::default().into(), "DateTime<Utc>"),
+        FieldKind::Double => (0.0_f64.into(), "f64"),
+        FieldKind::Json => (Json::Null.into(), "Json"),
+        FieldKind::Decimal { .. } => (Decimal::ZERO.into(), "Decimal"),
+    }
+}
+
+pub(crate) fn null_value(kind: FieldKind) -> Value {
+    sample_of(kind).0.as_null()
+}
+
+pub(crate) fn is_text(kind: FieldKind) -> bool {
+    matches!(kind, FieldKind::String { .. } | FieldKind::Text)
+}
+
+pub(crate) fn value_to_json(kind: FieldKind, value: Value) -> Json {
+    fn opt<T>(v: Value) -> Option<T>
+    where
+        Option<T>: ValueType,
+    {
+        <Option<T> as ValueType>::try_from(v).ok().flatten()
+    }
+    match kind {
+        FieldKind::String { .. } | FieldKind::Text => opt::<String>(value).into(),
+        FieldKind::Integer => opt::<i32>(value).into(),
+        FieldKind::BigInteger => opt::<i64>(value).into(),
+        FieldKind::Uuid => opt::<Uuid>(value).map(|u| u.to_string()).into(),
+        FieldKind::Boolean => opt::<bool>(value).into(),
+        FieldKind::Date => opt::<NaiveDate>(value)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .into(),
+        FieldKind::DateTime => opt::<DateTime<Utc>>(value)
+            .map(|t| t.format(DATETIME_FORMAT).to_string())
+            .into(),
+        FieldKind::Double => opt::<f64>(value).into(),
+        FieldKind::Json => opt::<Json>(value).unwrap_or(Json::Null),
+        FieldKind::Decimal { scale, .. } => opt::<Decimal>(value)
+            .map(|mut d| {
+                d.rescale(scale);
+                d.to_string()
+            })
+            .into(),
+    }
+}
+
+/// A failed conversion: error code, message, and the values used in the message.
+pub(crate) type Rejected = (&'static str, String, Map<String, Json>);
+
+/// Converts a value that is not null, under the rules of `marshal::from_json`.
+pub(crate) fn value_from_json(
+    kind: FieldKind,
+    value: &Json,
+    messages: &Messages,
+) -> Result<Value, Rejected> {
+    let invalid = || ("type", messages.text("type", &[]), Map::new());
+
+    match kind {
+        FieldKind::String { max_length } => {
+            let s = value.as_str().ok_or_else(invalid)?;
+            if let Some(too_long) = too_long(s, max_length, messages) {
+                return Err(too_long);
+            }
+            Ok(Value::from(s))
+        }
+        FieldKind::Text => {
+            let s = value.as_str().ok_or_else(invalid)?;
+            if s.len() > TEXT_MAX_BYTES {
+                return Err(rejected(
+                    messages,
+                    "max_length",
+                    "max_length.bytes",
+                    params([("max", TEXT_MAX_BYTES.into()), ("unit", "bytes".into())]),
+                ));
+            }
+            Ok(Value::from(s))
+        }
+        FieldKind::Integer => {
+            let n = value.as_i64().ok_or_else(invalid)?;
+            let n = <i32 as TryFrom<i64>>::try_from(n).map_err(|_| invalid())?;
+            Ok(Value::from(n))
+        }
+        FieldKind::BigInteger => {
+            let n = value.as_i64().ok_or_else(invalid)?;
+            Ok(Value::from(n))
+        }
+        FieldKind::Uuid => {
+            let u = Uuid::from_json(value).ok_or_else(invalid)?;
+            Ok(Value::from(u))
+        }
+        FieldKind::Boolean => {
+            let b = value.as_bool().ok_or_else(invalid)?;
+            Ok(Value::from(b))
+        }
+        FieldKind::Date => {
+            let s = value.as_str().ok_or_else(invalid)?;
+            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| invalid())?;
+            if !storable_year(&d) || d.format("%Y-%m-%d").to_string() != s {
+                return Err(invalid());
+            }
+            Ok(Value::from(d))
+        }
+        FieldKind::DateTime => {
+            let s = value.as_str().ok_or_else(invalid)?;
+            let t = DateTime::parse_from_rfc3339(s).map_err(|_| invalid())?;
+            let t = t.with_timezone(&Utc).trunc_subsecs(6);
+            if !storable_year(&t) {
+                return Err(invalid());
+            }
+            Ok(Value::from(t))
+        }
+        FieldKind::Json => {
+            if !(value.is_object() || value.is_array()) {
+                return Err(invalid());
+            }
+            Ok(Value::from(value.clone()))
+        }
+        FieldKind::Double => {
+            let n = value.as_f64().ok_or_else(invalid)?;
+            Ok(Value::from(n))
+        }
+        FieldKind::Decimal { precision, scale } => {
+            let s = decimal_text(value).ok_or_else(invalid)?;
+            let (int_digits, frac_digits) = decimal_digits(&s);
+            if frac_digits > scale as usize {
+                return Err(rejected(
+                    messages,
+                    "decimal_places",
+                    "decimal_places",
+                    params([("scale", scale.into())]),
+                ));
+            }
+            let max_int = precision.saturating_sub(scale);
+            if int_digits > max_int as usize {
+                return Err(rejected(
+                    messages,
+                    "max_digits",
+                    "max_digits",
+                    params([("digits", max_int.into())]),
+                ));
+            }
+            let d = s.parse::<Decimal>().map_err(|_| invalid())?;
+            Ok(Value::from(d))
+        }
+    }
+}
+
+/// The `max_length` error of a string column, if `s` has more than `max_length` characters.
+pub(crate) fn too_long(s: &str, max_length: u32, messages: &Messages) -> Option<Rejected> {
+    (s.chars().count() > max_length as usize).then(|| {
+        rejected(
+            messages,
+            "max_length",
+            "max_length",
+            params([("max", max_length.into()), ("unit", "chars".into())]),
+        )
+    })
+}
+
+fn rejected(
+    messages: &Messages,
+    code: &'static str,
+    key: &str,
+    params: Map<String, Json>,
+) -> Rejected {
+    (code, messages.text_params(key, &params), params)
+}
+
+fn decimal_text(value: &Json) -> Option<String> {
+    let s = match value {
+        Json::String(s) => s.clone(),
+        Json::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let body = s.strip_prefix('-').unwrap_or(&s);
+    let (int, frac) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    (digits(int) && frac.is_none_or(digits)).then_some(s)
+}
+
+/// Returns the integer digits (without leading zeros) and fraction digits (without trailing zeros).
+fn decimal_digits(s: &str) -> (usize, usize) {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    (
+        int.trim_start_matches('0').len(),
+        frac.trim_end_matches('0').len(),
+    )
+}
+
+// MySQL's DATE and DATETIME end at 9999, and a negative year breaks the connection of sqlx-mysql,
+// which cannot encode it.
+fn storable_year(date: &impl Datelike) -> bool {
+    (1..=9999).contains(&date.year())
+}

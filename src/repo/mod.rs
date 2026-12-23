@@ -14,6 +14,7 @@ mod find_with;
 mod guard;
 mod handle;
 mod loaded;
+mod lock;
 mod relations;
 
 pub use before_find::{FindOptions, FindQuery};
@@ -22,12 +23,13 @@ pub use contain::{Containable, With};
 pub use contain_by_name::typed_contain;
 pub(crate) use contain_by_name::typed_decl_of;
 pub use find::Find;
-pub(crate) use find::{all_shared, update_lock};
 pub use find_with::FindWith;
 pub(crate) use guard::registered;
 pub use handle::Repo;
+pub(crate) use handle::{KnownRefs, Removal, UpdateOptions};
 pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
+pub(crate) use lock::all_shared;
 pub use relations::{BelongsToHandle, HasManyHandle, HasOneHandle, ManyToManyHandle};
 
 use sea_orm::DbErr;

@@ -4,12 +4,12 @@ use sea_orm::{ActiveModelTrait, Condition};
 use serde_json::{Map, Value as Json};
 
 use super::{Patch, PatchError};
-use crate::association::primary_column;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
 use crate::marshal::{FieldErrors, WriteMode, try_from_json};
 use crate::policy::Action;
-use crate::repo::{Repo, RepoError};
+use crate::repo::{KnownRefs, Repo, RepoError, UpdateOptions};
+use crate::row::primary_column;
 
 impl<D, E> Repo<'_, D>
 where
@@ -77,10 +77,18 @@ where
         condition: Option<Condition>,
     ) -> Result<E::Model, PatchError> {
         let Patch { am, id } = patch;
-        let adding = id.is_none();
         let conditional = condition.is_some();
         let written = self
-            .write(async |repo| repo.save_patch_row(am, condition, adding).await)
+            .write(async |repo| {
+                if id.is_none() {
+                    return repo.insert_row(am, &KnownRefs::default()).await;
+                }
+                let options = UpdateOptions {
+                    condition,
+                    skip_unchanged: true,
+                };
+                repo.update_row(am, options).await
+            })
             .await;
         match written {
             Ok(model) => Ok(model),

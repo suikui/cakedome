@@ -3,8 +3,8 @@
 use sea_orm::{ColumnTrait, ModelTrait, Value};
 
 use super::{FindWith, Loaded, RepoError};
-use crate::association::{ModelOf, primary_column};
 use crate::dome::Dome;
+use crate::row::{ModelOf, primary_column};
 
 /// Pages of rows in ascending primary key order (keyset paging), created by
 /// `FindWith::chunk_by_id` or `Find::chunk_by_id`.

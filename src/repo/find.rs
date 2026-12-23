@@ -3,23 +3,22 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use sea_orm::sea_query::{IntoCondition, LockType, SelectStatement};
+use sea_orm::sea_query::{IntoCondition, SelectStatement};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, Order, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Select,
 };
 
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition};
+use super::lock::RowLock;
 use super::{FindOptions, RepoError};
-use crate::association::util::ColumnOf;
-use crate::association::{
-    Arity, Association, HasManyOf, HasOf, Loadable, primary_column, registered,
-};
+use crate::association::{Arity, Association, HasManyOf, HasOf, Loadable, registered};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::RowKey;
 use crate::policy::Action;
+use crate::row::{ColumnOf, primary_column};
 
 /// A query over a Dome's rows, created by `Repo::find`.
 ///
@@ -82,58 +81,6 @@ pub struct Find<'c, D: Dome> {
     /// Set by `Chunks`, whose pages follow the primary key only.
     pub(super) drop_found_orders: bool,
     pub(super) lock: Option<RowLock>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum RowLock {
-    // `SELECT … FOR UPDATE` (SeaORM adds nothing on SQLite).
-    Exclusive,
-    // `shared_lock` of the connection's database.
-    Shared,
-}
-
-impl RowLock {
-    fn on(self, backend: DbBackend) -> Option<LockType> {
-        match self {
-            Self::Exclusive => Some(LockType::Update),
-            Self::Shared => shared_lock(backend),
-        }
-    }
-}
-
-/// The shared row lock for reading a row that another row is about to refer to: as strong as the
-/// database's own foreign key check takes. PostgreSQL's `FOR KEY SHARE` lets updates of the other
-/// columns go on; MySQL has only `FOR SHARE` (sea-query would write `FOR KEY SHARE` there too,
-/// which MySQL does not parse); SQLite has no row lock.
-fn shared_lock(backend: DbBackend) -> Option<LockType> {
-    match backend {
-        DbBackend::Postgres => Some(LockType::KeyShare),
-        DbBackend::MySql => Some(LockType::Share),
-        _ => None,
-    }
-}
-
-/// The row lock for reading a row that is about to be updated: as strong as the UPDATE itself
-/// takes. PostgreSQL's `FOR NO KEY UPDATE` does not wait for the shared lock (`FOR KEY SHARE`) of a
-/// save whose row refers to this one, as `FOR UPDATE` would.
-pub(crate) fn update_lock(backend: DbBackend) -> Option<LockType> {
-    match backend {
-        DbBackend::Postgres => Some(LockType::NoKeyUpdate),
-        DbBackend::MySql => Some(LockType::Update),
-        _ => None,
-    }
-}
-
-// Reads the rows of `select` with the shared lock of the connection's database.
-pub(crate) async fn all_shared<E: EntityTrait>(
-    ctx: &Context,
-    mut select: Select<E>,
-) -> Result<Vec<E::Model>, RepoError> {
-    let conn = ctx.repo_conn().await?;
-    if let Some(lock) = shared_lock(conn.get_database_backend()) {
-        select = select.lock(lock);
-    }
-    Ok(select.all(&conn).await?)
 }
 
 #[derive(Clone)]
@@ -298,8 +245,8 @@ where
         if let Some(offset) = offset {
             select = select.offset(offset);
         }
-        if let Some(lock) = lock.and_then(|lock| lock.on(backend)) {
-            select = select.lock(lock);
+        if let Some(lock) = lock {
+            select = lock.on(select, backend);
         }
         Ok(select.all(&conn).await?)
     }

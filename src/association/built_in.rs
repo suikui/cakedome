@@ -7,11 +7,11 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{EntityName, IdenStatic};
 
 use super::Association;
-use super::util::ColumnOf;
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::RowId;
 use crate::repo::RepoError;
+use crate::row::ColumnOf;
 
 /// A column of a DB table, whichever of the Domes on that table names it.
 #[derive(Debug, PartialEq, Eq)]

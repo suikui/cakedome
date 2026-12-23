@@ -1,7 +1,6 @@
 //! `Repo`, the entry point for reading, saving and deleting rows through a Dome.
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -12,22 +11,22 @@ use serde_json::Value as Json;
 use super::before_find::run_before_find;
 use super::guard::{Guard, authorize, registered, scoped_condition};
 use super::{Find, FindOptions, Loaded, RepoError};
-use crate::association::util::check_key;
-use crate::association::{LoadQuery, Loadable, primary_column};
+use crate::association::{LoadQuery, Loadable};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::json::loaded_to_json;
-use crate::key::{Key, RowId};
+use crate::key::Key;
 use crate::policy::resolve as policy_resolve;
 use crate::policy::{Action, ColumnAccess};
+use crate::row::{check_key, primary_column};
 
 mod checks;
 mod delete;
 mod notify;
 mod save;
 
-/// The name of a belongsTo and a value of its foreign key.
-type Reference = (&'static str, RowId);
+pub(crate) use delete::Removal;
+pub(crate) use save::{KnownRefs, UpdateOptions};
 
 /// Reads and writes the rows of Dome `D`'s Entity through its permissions. Created by
 /// `ctx.repo::<D>()`.
@@ -42,9 +41,6 @@ pub struct Repo<'c, D: Dome> {
     ctx: &'c Context,
     // Ties `D` to the `Repo`. `fn() -> D` keeps `Send`/`Sync` independent of `D`.
     _dome: PhantomData<fn() -> D>,
-    // Set only while one association operation adds its rows: references it has already checked,
-    // which a save does not check again.
-    known_refs: Option<Arc<HashSet<Reference>>>,
     options: FindOptions,
 }
 
@@ -57,7 +53,6 @@ where
         Self {
             ctx,
             _dome: PhantomData,
-            known_refs: None,
             options: FindOptions::default(),
         }
     }
@@ -77,7 +72,6 @@ where
         Repo {
             ctx,
             _dome: PhantomData,
-            known_refs: self.known_refs.clone(),
             options: self.options.clone(),
         }
     }
@@ -107,13 +101,6 @@ where
             .await?
             .condition;
         Ok(Condition::all().add(scope).add(found))
-    }
-
-    pub(crate) fn with_known_refs(self, known: HashSet<Reference>) -> Self {
-        Self {
-            known_refs: Some(Arc::new(known)),
-            ..self
-        }
     }
 
     /// Returns the Context, so `Loadable::load` can read targets in the same Context.
@@ -254,8 +241,14 @@ where
     /// follows the reads, so if another connection writes in between, the save fails at once with
     /// `Db` (`database is locked`). Retry the whole transaction then.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        self.write(async |repo| repo.save_without_transaction(am).await)
-            .await
+        self.write(async |repo| {
+            if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
+                repo.insert_row(am, &KnownRefs::default()).await
+            } else {
+                repo.update_row(am, UpdateOptions::default()).await
+            }
+        })
+        .await
     }
 
     /// Inserts a row even with a caller-supplied primary key, such as a string one. When the key
@@ -265,7 +258,7 @@ where
     /// supplied by `new_key`. A concurrent insert after the check may still cause `Duplicate`.
     /// Like the insert path of `save`, this runs in one transaction; see `save` for its failures.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        self.write(async |repo| repo.save_row(am, None, true).await)
+        self.write(async |repo| repo.insert_row(am, &KnownRefs::default()).await)
             .await
     }
 
@@ -328,8 +321,11 @@ where
         if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
             return Err(RepoError::custom("save_if only supports updates"));
         }
-        let condition = condition.into_condition();
-        self.write(async |repo| repo.save_row(am, Some(condition), false).await)
+        let options = UpdateOptions {
+            condition: Some(condition.into_condition()),
+            ..Default::default()
+        };
+        self.write(async |repo| repo.update_row(am, options).await)
             .await
     }
 
@@ -387,8 +383,7 @@ where
     /// Like `save`, it runs in one transaction, or joins the one it is called in, and locks the
     /// row until that transaction ends; see `save` for its failures.
     pub async fn touch(&self, id: Key<D>) -> Result<E::Model, RepoError> {
-        self.write(async |repo| repo.touch_without_transaction(id).await)
-            .await
+        self.write(async |repo| repo.touch_row(id).await).await
     }
 
     /// Deletes a row, depending on its lifecycle.
@@ -422,7 +417,7 @@ where
     /// Inside a transaction it joins it and fails it on an `Err`, `Restricted` included, like
     /// `save`. On SQLite it waits for another connection, or fails, like `save`.
     pub async fn delete(&self, id: Key<D>) -> Result<(), RepoError> {
-        self.write(async |repo| repo.remove_without_transaction(id, false).await)
+        self.write(async |repo| repo.remove_row(id, Removal::Delete).await)
             .await
     }
 
@@ -435,7 +430,7 @@ where
     /// of the database stops it. Delete hooks and observers run with `ChangeKind::Delete`. Runs in
     /// one transaction as `delete`; see `save` for its failures.
     pub async fn purge(&self, id: Key<D>) -> Result<(), RepoError> {
-        self.write(async |repo| repo.remove_without_transaction(id, true).await)
+        self.write(async |repo| repo.remove_row(id, Removal::Purge).await)
             .await
     }
 }

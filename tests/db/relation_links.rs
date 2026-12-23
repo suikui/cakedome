@@ -688,3 +688,103 @@ async fn a_target_binding_key_stores_the_bound_column_in_the_join_row() {
     peers.detach(vec![a.id]).await.unwrap();
     assert_eq!(pairs_of(&db, order.id).await, [(b.customer_id, 0, None)]);
 }
+
+/// Customers linked by `account_no`, which may be NULL, on either side.
+struct CustomersByNumber;
+
+impl CustomersByNumber {
+    const TAGS: ManyToManyOf<Self, OrderTags, Tags, i64> = ManyToManyOf::new(
+        "tags",
+        setting_order_tags::Column::OrderId,
+        setting_order_tags::Column::TagId,
+    )
+    .binding_key::<i64>(customers::Column::AccountNo);
+    const PEERS: ManyToManyOf<Self, OrderTags, Self, i64, i64> = ManyToManyOf::new(
+        "peers",
+        setting_order_tags::Column::OrderId,
+        setting_order_tags::Column::TagId,
+    )
+    .target_binding_key::<i64>(customers::Column::AccountNo);
+}
+
+impl Dome for CustomersByNumber {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.conventions()
+            .association(Self::TAGS)
+            .association(Self::PEERS)
+    }
+}
+
+fn by_number_context(db: &DatabaseConnection) -> Context {
+    let mut r = registry();
+    r.add(CustomersByNumber);
+    r.add(Tags).conventions();
+    r.add(OrderTags {
+        hooks: Hooks::default(),
+    })
+    .conventions();
+    context(db, user(&["entity.*"]), r)
+}
+
+#[tokio::test]
+async fn a_parent_with_a_null_binding_value_has_no_pairs_and_takes_none() {
+    let db = db().await;
+    let parent = insert_customer(&db, "番号なし", true).await;
+    let tag = insert_tag(&db, "a", true).await;
+    let ctx = by_number_context(&db);
+    let tags = ctx
+        .repo::<CustomersByNumber>()
+        .belongs_to_many(CustomersByNumber::TAGS, parent.id);
+    let refused = || [("tags".to_string(), "invalid")];
+
+    assert_eq!(codes(tags.attach(vec![tag.id]).await), refused());
+    assert_eq!(codes(tags.sync(vec![tag.id]).await), refused());
+    assert_eq!(codes(tags.detach(vec![tag.id]).await), refused());
+    let twice = vec![tag.id, tag.id];
+    assert_eq!(codes(tags.attach(twice.clone()).await), refused());
+    assert_eq!(codes(tags.detach(twice).await), refused());
+
+    tags.attach(vec![]).await.unwrap();
+    tags.sync(vec![]).await.unwrap();
+    tags.detach(vec![]).await.unwrap();
+    tags.detach_all().await.unwrap();
+    let changes = setting_order_tags::ActiveModel {
+        note: Set(Some("メモ".to_string())),
+        ..Default::default()
+    };
+    let updated = tags.update_join(tag.id, changes).await;
+    assert!(matches!(updated, Err(RepoError::NotFound)), "{updated:?}");
+}
+
+#[tokio::test]
+async fn a_target_with_a_null_binding_value_is_not_linked() {
+    let db = db().await;
+    let parent = insert_customer(&db, "親", true).await;
+    let without = insert_customer(&db, "番号なし", true).await;
+    let mut numbered: customers::ActiveModel = insert_customer(&db, "番号", true).await.into();
+    numbered.account_no = Set(Some(42));
+    let numbered = numbered.update(&*db).await.unwrap();
+    let ctx = by_number_context(&db);
+    let peers = ctx
+        .repo::<CustomersByNumber>()
+        .belongs_to_many(CustomersByNumber::PEERS, parent.id);
+    let ids = vec![numbered.id, without.id, numbered.id];
+    let expected = (
+        "peers",
+        vec![(1, None, "invalid_ref"), (2, None, "duplicate")],
+    );
+
+    assert_eq!(indexed(peers.attach(ids.clone()).await), expected);
+    assert_eq!(indexed(peers.sync(ids).await), expected);
+    assert!(pairs_of(&db, parent.id).await.is_empty());
+
+    peers.attach(vec![numbered.id]).await.unwrap();
+    peers.detach(vec![without.id]).await.unwrap();
+    let changed = peers.update_join(without.id, Default::default()).await;
+    assert!(matches!(changed, Err(RepoError::NotFound)), "{changed:?}");
+    assert_eq!(pairs_of(&db, parent.id).await, [(42, 0, None)]);
+}

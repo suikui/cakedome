@@ -1,0 +1,53 @@
+//! The registered declaration that an operation runs with, looked up by the name of the declaration
+//! the caller passes.
+
+use std::sync::Arc;
+
+use super::Association;
+use crate::context::Context;
+use crate::dome::Dome;
+use crate::repo::RepoError;
+
+pub(crate) fn resolve<'c, S: Dome, A: Association>(
+    ctx: &'c Context,
+    name: &str,
+) -> Result<&'c A, RepoError> {
+    declared::<S>(ctx, name)?
+        .as_any()
+        .downcast_ref::<A>()
+        .ok_or_else(|| mismatch::<S>(name, "the kind or type differs"))
+}
+
+/// Same checks as `resolve`, returning the registered association itself.
+pub(crate) fn registered<S: Dome, A: Association>(
+    ctx: &Context,
+    name: &str,
+) -> Result<Arc<dyn Association>, RepoError> {
+    let association = declared::<S>(ctx, name)?;
+    if association.as_any().is::<A>() {
+        Ok(Arc::clone(association))
+    } else {
+        Err(mismatch::<S>(name, "the kind or type differs"))
+    }
+}
+
+fn mismatch<S: Dome>(name: &str, reason: &str) -> RepoError {
+    RepoError::custom(format!(
+        "{}: the declaration of association {name} does not match the registration ({reason})",
+        <S as Dome>::dome_name()
+    ))
+}
+
+fn declared<'c, S: Dome>(
+    ctx: &'c Context,
+    name: &str,
+) -> Result<&'c Arc<dyn Association>, RepoError> {
+    let relations = ctx
+        .registry()
+        .relations_of::<S::Entity>()
+        .ok_or_else(|| RepoError::NotRegistered(<S as Dome>::dome_name().to_string()))?;
+    relations
+        .iter()
+        .find(|a| a.name() == name)
+        .ok_or_else(|| mismatch::<S>(name, "no association with that name is registered"))
+}
