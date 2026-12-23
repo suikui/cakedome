@@ -484,10 +484,10 @@ async fn deleting_the_children_first_deletes_the_parent_and_keeps_the_tags() {
     let b = insert_item(&db, order.id, "b", true).await;
     let gone = insert_item(&db, order.id, "gone", false).await;
     let t1 = insert_tag(&db, "t1", true).await;
-    let off = insert_tag(&db, "off", false).await;
+    let t2 = insert_tag(&db, "t2", true).await;
     insert_pair(&db, order.id, t1.id, "n1").await;
-    insert_pair(&db, order.id, off.id, "off").await;
-    insert_pair(&db, order.id, off.id + 1000, "missing").await;
+    insert_pair(&db, order.id, t2.id, "n2").await;
+    insert_pair(&db, order.id, t2.id + 1000, "missing").await;
     let other = insert_order(&db, "別の注文").await;
     let kept = insert_item(&db, other.id, "kept", true).await;
     insert_pair(&db, other.id, t1.id, "kept").await;

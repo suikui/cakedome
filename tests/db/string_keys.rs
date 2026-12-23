@@ -617,100 +617,40 @@ async fn a_missing_key_is_required_unless_the_dome_assigns_one() {
 }
 
 #[tokio::test]
-async fn an_empty_string_is_not_a_key_even_on_a_typed_write() {
+async fn a_typed_write_takes_an_empty_string_key_like_any_other() {
     let (db, ctx) = setup().await;
-    let repo = ctx.repo::<Regions>();
-    assert_eq!(
-        validation(repo.insert(region("")).await),
-        one("id", "required")
-    );
-    assert_eq!(
-        validation(repo.save(region("")).await),
-        one("id", "required")
-    );
-    let language = languages::ActiveModel {
-        code: Set(String::new()),
-        ..Default::default()
-    };
-    assert_eq!(
-        validation(ctx.repo::<Languages>().save(language).await),
-        one("code", "required")
-    );
-
     let shops = ctx.repo::<Shops>();
     let shop = shops::ActiveModel {
         region_id: Set(Some(String::new())),
-        name: Set(String::new()),
-        ..Default::default()
-    };
-    assert_eq!(
-        validation(shops.save(shop.clone()).await),
-        one("region_id", "required")
-    );
-    let system = system_context(&db, string_registry());
-    assert_eq!(
-        validation(system.repo::<Shops>().save(shop.clone()).await),
-        one("region_id", "required")
-    );
-    assert!(all_shops(&db).await.is_empty());
-    assert!(region_ids(&db).await.is_empty());
-
-    // An absent reference and an empty non-key string are both valid.
-    let saved = shops
-        .save(shops::ActiveModel {
-            region_id: Set(None),
-            ..shop
-        })
-        .await
-        .unwrap();
-    assert_eq!(saved.region_id, None);
-    assert_eq!(saved.name, "");
-}
-
-#[tokio::test]
-async fn a_key_longer_than_its_column_is_refused_before_writing() {
-    let (db, ctx) = setup().await;
-    insert_region(&db, "JP").await;
-    let widest = "日本日本日本日本日本";
-    ctx.repo::<Regions>().insert(region(widest)).await.unwrap();
-
-    // Databases cut spaces that do not fit without an error, which would store the key "JP".
-    let padded = format!("JP{}", " ".repeat(9));
-    assert_eq!(
-        validation(ctx.repo::<Regions>().insert(region(&padded)).await),
-        one("id", "max_length")
-    );
-    assert_eq!(
-        validation(ctx.repo::<Regions>().save(region(&padded)).await),
-        one("id", "max_length")
-    );
-    let new_shop = shops::ActiveModel {
-        language_code: Set(Some(padded.clone())),
         name: Set("shop".to_string()),
         ..Default::default()
     };
+
     assert_eq!(
-        validation(ctx.repo::<Shops>().save(new_shop).await),
-        one("language_code", "max_length")
-    );
-    let shop = insert_shop(&db, "JP", "shop").await;
-    let moved = shops::ActiveModel {
-        id: Unchanged(shop.id),
-        region_id: Set(Some(padded)),
-        ..Default::default()
-    };
-    assert_eq!(
-        validation(ctx.repo::<Shops>().save(moved.clone()).await),
-        one("region_id", "max_length")
-    );
-    let system = system_context(&db, string_registry());
-    assert_eq!(
-        validation(system.repo::<Shops>().save(moved).await),
-        one("region_id", "max_length")
+        validation(shops.save(shop.clone()).await),
+        one("region_id", "invalid_ref"),
+        "no region has this key yet"
     );
 
-    assert_eq!(region_ids(&db).await, sorted(&["JP", widest]));
+    let regions = ctx.repo::<Regions>();
+    let saved = regions.insert(region("")).await.unwrap();
+    assert_eq!(regions.get(String::new()).await.unwrap(), saved);
+    assert_eq!(
+        validation(regions.insert(region("")).await),
+        one("id", "unique")
+    );
+    let shop = shops.save(shop).await.unwrap();
+    assert_eq!(shop.region_id.as_deref(), Some(""));
     assert_eq!(all_shops(&db).await, [shop]);
+}
+
+#[tokio::test]
+async fn a_typed_write_leaves_a_key_longer_than_its_column_to_the_database() {
+    let (_db, ctx) = setup().await;
+
+    let saved = ctx.repo::<Regions>().insert(region("longer than 10")).await;
+
+    assert!(matches!(saved, Ok(_) | Err(RepoError::Db(_))), "{saved:?}");
 }
 
 /// Refuses every region, on top of the checks of a save.
@@ -745,29 +685,16 @@ async fn the_errors_of_one_column_follow_the_order_of_the_checks() {
     r.add(PlainDome::<regions::Entity>::new()).conventions();
     r.add(ClosedShops);
     let ctx = context(&db, user(&["*"]), r);
-    let insert = async |region_id: &str| {
-        let shop = shops::ActiveModel {
-            region_id: Set(Some(region_id.to_string())),
-            name: Set("shop".to_string()),
-            ..Default::default()
-        };
-        validation(ctx.repo::<ClosedShops>().insert(shop).await)
-    };
-    let errors = |codes: &[&'static str]| -> Vec<(String, &'static str)> {
-        codes
-            .iter()
-            .map(|c| ("region_id".to_string(), *c))
-            .collect()
+    let shop = shops::ActiveModel {
+        region_id: Set(Some("ZZ".to_string())),
+        name: Set("shop".to_string()),
+        ..Default::default()
     };
 
-    assert_eq!(
-        insert("ZZ").await,
-        errors(&["closed", "invalid_ref", "unique"])
-    );
-    assert_eq!(
-        insert("longer than ten").await,
-        errors(&["closed", "max_length"])
-    );
+    let errors = validation(ctx.repo::<ClosedShops>().insert(shop).await);
+
+    let expected = ["closed", "invalid_ref", "unique"].map(|c| ("region_id".to_string(), c));
+    assert_eq!(errors, expected);
 }
 
 // ---- associations ----
@@ -1058,26 +985,6 @@ async fn the_key_is_read_from_the_body_only_when_adding() {
         one("id", "read_only")
     );
     assert_eq!(region_ids(&db).await, ["001"]);
-}
-
-#[tokio::test]
-async fn generated_string_keys_are_checked_before_the_insert() {
-    let db = string_key_db().await;
-    for (key, code) in [("", "required"), ("1234567890 ", "max_length")] {
-        let mut r = registry();
-        r.add(NumberedRegions(key)).conventions();
-        r.verify();
-        let ctx = context(&db, user(&["*"]), r);
-        let row = regions::ActiveModel {
-            id: NotSet,
-            name: Set("region".to_string()),
-        };
-        assert_eq!(
-            validation(ctx.repo::<NumberedRegions>().save(row).await),
-            one("id", code)
-        );
-    }
-    assert!(region_ids(&db).await.is_empty());
 }
 
 #[tokio::test]

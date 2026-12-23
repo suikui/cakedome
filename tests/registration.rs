@@ -241,20 +241,6 @@ fn association_lookup_preserves_names_direction_and_registration_order() {
     );
     assert!(r.association("accounts", "author").is_none());
     assert!(r.association("missing", "author").is_none());
-    assert_eq!(
-        r.associations_between("posts", "accounts")
-            .map(|a| a.name())
-            .collect::<Vec<_>>(),
-        ["author", "reviewer"]
-    );
-    assert_eq!(
-        r.incoming_associations("posts")
-            .map(|(source, a)| (source.name.as_str(), a.name()))
-            .collect::<Vec<_>>(),
-        [("posts", "parent"), ("accounts", "posts")]
-    );
-    assert_eq!(r.associations_between("accounts", "products").count(), 0);
-    assert_eq!(r.incoming_associations("missing").count(), 0);
 }
 
 // ---- several declarations on the same rows ----
@@ -877,28 +863,6 @@ fn a_text_binding_key_is_rejected() {
 }
 
 // ---- DomeConfig settings ----
-
-#[derive(Debug, PartialEq)]
-struct Tag(&'static str);
-
-#[derive(Debug, PartialEq)]
-struct Other(i32);
-
-#[test]
-fn extension_is_read_by_table_name_and_by_meta() {
-    let mut r = common::registry();
-    r.add(Products::new())
-        .conventions()
-        .extension(Tag("first"))
-        .extension(Other(1))
-        .extension(Tag("second"));
-
-    assert_eq!(r.extension::<Tag>("products"), Some(&Tag("second")));
-    assert_eq!(r.extension::<Other>("products"), Some(&Other(1)));
-    let meta = r.meta_of::<products::Entity>().unwrap();
-    assert_eq!(meta.extension::<Tag>(), Some(&Tag("second")));
-    assert_eq!(r.extension::<Tag>("lines"), None);
-}
 
 #[test]
 fn unique_ignores_empty_and_repeated_groups_and_survives_other_settings() {

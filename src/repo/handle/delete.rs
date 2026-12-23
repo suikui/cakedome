@@ -8,7 +8,7 @@ use super::Repo;
 use crate::clock;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId};
-use crate::meta::{Lifecycle, modified_column, soft_delete_column};
+use crate::meta::{modified_column, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::RepoError;
@@ -60,9 +60,6 @@ where
         let ctx = self.ctx;
         let meta = ctx.registry().registered_meta::<D>()?;
         let purge = removal == Removal::Purge;
-        if !purge && matches!(meta.lifecycle, Lifecycle::Activatable(_)) {
-            return Err(RepoError::NotDeletable);
-        }
         let guard = authorize::<D>(ctx, Action::Delete).await?;
         let condition = self.row_condition(&guard, Action::Delete, !purge).await?;
         let model = self

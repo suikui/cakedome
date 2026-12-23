@@ -167,10 +167,10 @@ where
     ///
     /// belongsTo returns target id to model (rows with a null foreign key are skipped); hasMany and
     /// many-to-many return parent id to `Vec` in the target's default order. Targets are read
-    /// through their own Dome, so its `can(View)`, `row_access` and soft delete apply (inactive
-    /// `Activatable` rows are read). Returns `Db` if the declaration does not match the registry.
-    /// Returns an empty map without a query if `rows` is empty. For belongsTo, the foreign key
-    /// column must be readable (`Forbidden` otherwise).
+    /// through their own Dome, so its `can(View)`, `row_access` and soft delete apply. Returns `Db`
+    /// if the declaration does not match the registry. Returns an empty map without a query if
+    /// `rows` is empty. For belongsTo, the foreign key column must be readable (`Forbidden`
+    /// otherwise).
     ///
     /// ```text
     /// let orders = ctx.repo::<OrdersDome>().find().filter(..).all().await?;
@@ -220,7 +220,7 @@ where
     ///
     /// Columns written are `Set` and `Unchanged` on insert, and `Set` only on update. Returns
     /// `ManagedColumn` first if a managed column (`created`, `modified`, or `is_active` of soft
-    /// delete) is written. A `NotSet` `is_active` of an `Activatable` Entity is set to TRUE.
+    /// delete) is written.
     ///
     /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), `before_save` and the
     ///   validation. Sets the primary key (`new_key`), `created` and `modified` unless
@@ -232,9 +232,9 @@ where
     ///   `modified` unless `before_save` set it. `created` changes only if `before_save` sets it.
     ///
     /// The validation sees the values after `before_save`: `Dome::validate`, belongsTo targets
-    /// (`invalid_ref`, without any association `finder`), unique groups and string keys. Errors are returned together as
-    /// `Validation` and nothing is written. For a caller-chosen primary key on insert, use
-    /// `insert`.
+    /// (`invalid_ref`, without any association `finder`) and unique groups. Errors are returned
+    /// together as `Validation` and nothing is written. For a caller-chosen primary key on insert,
+    /// use `insert`.
     ///
     /// After the write, `after_save` and the observers run. It all runs in one transaction, so an
     /// `Err` from `after_save` or an observer leaves no change. Inside a transaction the save joins
@@ -263,7 +263,6 @@ where
 
     /// Inserts a row even with a caller-supplied primary key, such as a string one. When the key
     /// is `NotSet`, `new_key` or AUTO_INCREMENT supplies it; without either it is `required`.
-    /// String keys must be nonempty (`required`) and fit their declared length (`max_length`).
     /// A string primary key already in use is a `unique` validation error, including a key
     /// supplied by `new_key`. A concurrent insert after the check may still cause `Duplicate`.
     /// Like the insert path of `save`, this runs in one transaction; see `save` for its failures.
@@ -399,8 +398,6 @@ where
 
     /// Deletes a row, depending on its lifecycle.
     ///
-    /// - `Activatable`: never deletes; returns `NotDeletable` before any check or read. Set
-    ///   `is_active` to false with `save` instead.
     /// - `SoftDelete`: `can(Delete)`, reads under `row_access(Delete)` and `before_find`
     ///   (`NotFound` if missing), `before_delete` (which may refuse the row), then sets
     ///   `is_active = FALSE` and `modified`.
@@ -434,11 +431,10 @@ where
             .await
     }
 
-    /// Physically deletes the row whatever the table lifecycle, including soft-deleted rows and
-    /// `Activatable` rows that `delete` refuses.
+    /// Physically deletes the row whatever the table lifecycle, including soft-deleted rows.
     ///
     /// Checks run as in `delete` (`can(Delete)`, `row_access(Delete)` and `before_find`, then
-    /// `before_delete`), but without the active-flag filter. Like a hard `delete`, it neither looks
+    /// `before_delete`), but without the soft-delete filter. Like a hard `delete`, it neither looks
     /// for nor changes children and join rows, and returns `Restricted` if a foreign key constraint
     /// of the database stops it. Delete hooks and observers run with `ChangeKind::Delete`. Runs in
     /// one transaction as `delete`; see `save` for its failures.

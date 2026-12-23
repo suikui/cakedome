@@ -19,8 +19,8 @@ pub fn registry() -> Registry {
 
 /// The settings the tests' tables share, chosen by the table name and columns:
 ///
-/// - `is_active`: the flag of an activatable table (default true) for `master_*` and `users`, else
-///   the soft-delete flag.
+/// - `is_active`: an ordinary column (default true) for `master_*` and `users`, else the
+///   soft-delete flag.
 /// - `created`, `modified` and `seq`: the creation time, update time and order columns.
 /// - `master_*`: `code` is unique. `setting_*`: `seq` defaults to 0.
 ///
@@ -33,7 +33,7 @@ pub fn conventions<E: EntityTrait>(t: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
     let mut t = t;
     if let Some(flag) = column("is_active") {
         t = if master || table == "users" {
-            t.activatable(flag).default(flag, json!(true))
+            t.default(flag, json!(true))
         } else {
             t.soft_delete(flag)
         };

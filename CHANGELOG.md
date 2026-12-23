@@ -43,8 +43,6 @@ All notable changes to this project are documented in this file. The format is b
   nothing. It is now `ManagedColumn`, like any change of a primary key.
 - An update from a model read earlier compared the `unique` columns it did not change with their old
   values. It now takes the values the row has now.
-- An association of the application's own made a save refuse an empty or too long value in the string
-  columns it joins on. Such an association only reads, and no longer takes part in a save.
 - On MySQL, `attach`, `sync` and `insert` of a hasOne on different new parents at the same time ended
   in deadlocks. On PostgreSQL, so did two transactions that each saved a child and then ran an
   association operation on its parent.
@@ -148,8 +146,21 @@ questions to ask and checks on an HTTP response are up to the application.
 - **Breaking**. The check of the string key columns: `Registry::verify_keys`, `KeyColumnProblem`,
   `VerifyKeysError`, `RepoError::UnverifiedKeys`, `context::Connection` and the `sqlite` feature.
   Pass the `DatabaseConnection` itself to `Context::new`. The columns still have to compare strings
-  exactly, and the guide lists the settings. An empty string key and one longer than its column are
-  refused before the write, as before.
+  exactly, and the guide lists the settings.
+- **Breaking**. The check of string keys on a typed save: `insert`, `save` and `update` no longer refuse
+  an empty key (`required`) or one longer than its column (`max_length`), and treat it like any other
+  string. `patch` still checks every string column. **Pass user input through `patch`**: for a key set in
+  Rust, MySQL and PostgreSQL cut spaces that do not fit without an error.
+- **Breaking**. `DomeConfig::activatable`, `Lifecycle::Activatable` and `RepoError::NotDeletable`. The flag
+  is now an ordinary column: a save may refer to an inactive row, `delete` removes the row and an add does
+  not fill the flag. **Return `Ok(false)` from `can` for `Action::Delete` where rows must stay**, which
+  refuses `purge` too; refuse inactive rows in `before_save`; and give the flag a `default`. The guide
+  shows each.
+- **Breaking**. Values attached to a Dome: `DomeConfig::extension`, `Registry::set_extension`,
+  `Registry::extension` and `EntityMeta::extension`. Use a method of your Dome type, or a map of your own
+  by Dome name. The values of a `Context` (`with_extension`) stay.
+- **Breaking**. `Registry::associations_between`, `incoming_associations`, `metas_for_table` and `name_of`.
+  Filter `associations` or `metas_in_order`, and take the `name` of `meta_of`.
 - **Breaking**. Defaults computed per request: `DomeConfig::default_from` and the `defaults` module
   (`DynamicDefault`, `RefBy`, `CurrentUserId`). For a value the caller may change, add the column to
   the data given to `patch` when it was not sent. For one the caller must not choose, such as the

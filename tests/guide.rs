@@ -174,6 +174,22 @@ impl Dome for OrdersDome {
     }
 }
 
+async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
+    let inactive = ctx
+        .repo::<TagsDome>()
+        .find()
+        .filter(master_tags::Column::Id.eq(id))
+        .filter(master_tags::Column::IsActive.eq(false))
+        .count()
+        .await?;
+    if inactive == 0 {
+        return Ok(());
+    }
+    let mut errors = FieldErrors::default();
+    errors.add("tag_id", "inactive", "This tag is no longer in use");
+    Err(RepoError::Validation(errors))
+}
+
 pub struct OrderTagsDome;
 
 #[async_trait]
@@ -187,13 +203,16 @@ impl Dome for OrderTagsDome {
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
         mode: WriteMode,
         _before: Option<&setting_order_tags::Model>,
     ) -> Result<(), RepoError> {
         if mode == WriteMode::Add && am.seq.is_not_set() {
             am.seq = Set(i32::MAX);
+        }
+        if let Set(tag_id) = am.tag_id {
+            refuse_inactive_tag(ctx, tag_id).await?;
         }
         Ok(())
     }
@@ -289,7 +308,7 @@ fn build_registry() -> Arc<Registry> {
         .order_column(setting_order_tags::Column::Seq);
     registry
         .add(TagsDome::new())
-        .activatable(master_tags::Column::IsActive);
+        .default(master_tags::Column::IsActive, json!(true));
     registry.add(OrdersDome);
     registry.add(NotesDome);
     registry.observe(AuditLog);
@@ -372,6 +391,12 @@ async fn guide_examples_run() {
     let tags = orders.belongs_to_many(OrdersDome::TAGS, order.id);
     tags.detach(vec![tag.id]).await.unwrap();
     tags.attach(vec![tag.id]).await.unwrap();
+    let retired = support::insert_tag(&db, "retired", false).await;
+    let refused = tags.attach(vec![retired.id]).await;
+    assert!(
+        matches!(refused, Err(RepoError::IndexedValidation { .. })),
+        "{refused:?}"
+    );
 
     let tx = ctx.begin().await.unwrap();
     let current = tx.repo::<OrdersDome>().get(order.id).await.unwrap();

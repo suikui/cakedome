@@ -9,15 +9,13 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
-use crate::meta::active_filter;
 use crate::policy::{Action, resolve};
 use crate::repo::{Find, RepoError};
 use crate::row::{ColumnOf, IN_LIST_MAX, ModelOf, primary_column, row_id_of, row_key};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
-/// False without `can(View)` on `D`; otherwise the row must be within `row_access` and soft delete,
-/// and active if `D` is Activatable.
+/// False without `can(View)` on `D`; otherwise the row must be within `row_access` and soft delete.
 pub(crate) async fn selectable<D: Dome>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
     selectable_by::<D, Key<D>>(ctx, primary_column::<D>(), id).await
 }
@@ -85,10 +83,7 @@ async fn find_selectable<D: Dome>(
     if !can_view::<D>(ctx).await? {
         return Ok(None);
     }
-    let mut find = ctx.repo::<D>().find().for_association().filter(condition);
-    if let Some(active) = active_filter::<D::Entity>(ctx.registry().registered_meta::<D>()?) {
-        find = find.filter(active);
-    }
+    let find = ctx.repo::<D>().find().for_association().filter(condition);
     Ok(Some(find))
 }
 

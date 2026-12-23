@@ -15,13 +15,10 @@ use sea_orm::{
 };
 
 use crate::common::registry;
-use crate::entities::{customers, master_tags, order_items, orders};
-use crate::support::{
-    Log, context, db, insert_customer, insert_tag, past, raw_customer, system_context, user,
-};
+use crate::entities::{customers, order_items, orders};
+use crate::support::{Log, context, db, insert_customer, past, raw_customer, system_context, user};
 
 type Customers = PlainDome<customers::Entity>;
-type Tags = PlainDome<master_tags::Entity>;
 type Items = PlainDome<order_items::Entity>;
 
 struct OrdersDome;
@@ -142,29 +139,6 @@ async fn purge_removes_soft_deleted_and_active_rows() {
 
     assert_eq!(raw_customer(&db, a.id).await, None);
     assert_eq!(raw_customer(&db, b.id).await, None);
-}
-
-#[tokio::test]
-async fn purge_removes_a_master_row_that_delete_refuses() {
-    let db = db().await;
-    let tag = insert_tag(&db, "t", true).await;
-    let mut r = registry();
-    r.add(Tags::new()).conventions();
-    let ctx = context(&db, user(&["entity.master_tags.*"]), r);
-    let repo = ctx.repo::<Tags>();
-
-    let deleted = repo.delete(tag.id).await;
-    repo.purge(tag.id).await.unwrap();
-
-    assert!(
-        matches!(deleted, Err(RepoError::NotDeletable)),
-        "{deleted:?}"
-    );
-    let left = master_tags::Entity::find_by_id(tag.id)
-        .one(&*db)
-        .await
-        .unwrap();
-    assert_eq!(left, None);
 }
 
 #[tokio::test]

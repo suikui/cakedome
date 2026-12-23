@@ -743,16 +743,12 @@ async fn attach_checks_new_targets_and_repeated_ids() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
-    let off = insert_tag(&db, "off", false).await;
     let (ctx, _) = edit_context(&db, ALL);
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
     assert_eq!(
-        indexed(tags.attach(vec![t1.id, off.id, off.id + 100]).await),
-        (
-            "tags",
-            vec![(1, None, "invalid_ref"), (2, None, "invalid_ref")]
-        )
+        indexed(tags.attach(vec![t1.id, t1.id + 100]).await),
+        ("tags", vec![(1, None, "invalid_ref")])
     );
     assert_eq!(
         indexed(tags.attach(vec![t1.id, t1.id]).await),

@@ -484,20 +484,6 @@ async fn an_unusable_target_is_left_out_but_still_checked() {
 }
 
 #[tokio::test]
-async fn an_activatable_table_cannot_be_deleted() {
-    let db = db().await;
-    let ctx = context(&db, ALL);
-
-    let schema = ctx.repo::<Tags>().schema().await.unwrap();
-
-    assert_eq!(permissions(&schema.permissions), [true, true, true, false]);
-    assert_eq!(
-        field(&schema.fields, "is_active"),
-        Field::new("is_active", ColumnType::Boolean)
-    );
-}
-
-#[tokio::test]
 async fn fields_follow_the_column_access() {
     let db = db().await;
     let mut r = registry();

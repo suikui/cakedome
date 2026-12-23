@@ -47,8 +47,6 @@ pub enum RepoError {
     NotRegistered(String),
     #[error("column is managed by the repo and cannot be set: {0}")]
     ManagedColumn(String),
-    #[error("entity cannot be deleted (deactivate it instead)")]
-    NotDeletable,
     /// A foreign key constraint of the database stopped a physical delete (`delete`, `purge`).
     /// `Dome::before_delete` can return it as well, to refuse a row that is still in use.
     #[error("the row is still referenced")]

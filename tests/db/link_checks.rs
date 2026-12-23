@@ -188,28 +188,18 @@ async fn each_target_that_cannot_be_linked_is_reported_at_its_position() {
     let linked = insert_tag(&db, "linked", true).await;
     let free = insert_tag(&db, "free", true).await;
     let hidden = insert_tag(&db, "hidden", true).await;
-    let inactive = insert_tag(&db, "inactive", false).await;
     insert_pair(&db, order.id, linked.id, "memo").await;
     let ctx = links_context(&db, false);
     let links = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
-    let ids = vec![
-        hidden.id,
-        free.id,
-        linked.id,
-        inactive.id,
-        free.id,
-        hidden.id,
-        9_999,
-    ];
+    let ids = vec![hidden.id, free.id, linked.id, free.id, hidden.id, 9_999];
     let expected = (
         "tags",
         vec![
             (0, None, "invalid_ref"),
-            (3, None, "invalid_ref"),
+            (3, None, "duplicate"),
             (4, None, "duplicate"),
-            (5, None, "duplicate"),
-            (6, None, "invalid_ref"),
+            (5, None, "invalid_ref"),
         ],
     );
 

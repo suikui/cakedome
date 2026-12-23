@@ -102,10 +102,6 @@ fn the_last_lifecycle_wins() {
         lifecycle(|t| t.hard_delete().soft_delete(IsActive)),
         Lifecycle::SoftDelete("is_active")
     );
-    assert_eq!(
-        lifecycle(|t| t.soft_delete(IsActive).activatable(IsActive)),
-        Lifecycle::Activatable("is_active")
-    );
 }
 
 #[tokio::test]

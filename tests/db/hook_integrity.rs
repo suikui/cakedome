@@ -562,52 +562,6 @@ async fn a_hook_cannot_write_the_soft_delete_flag() {
 }
 
 #[tokio::test]
-async fn a_hook_can_deactivate_an_activatable_row() {
-    struct Deactivating;
-
-    #[async_trait]
-    impl Dome for Deactivating {
-        type Entity = master_tags::Entity;
-
-        crate::common::can_by_user!();
-
-        fn initialize(
-            t: DomeConfig<'_, master_tags::Entity>,
-        ) -> DomeConfig<'_, master_tags::Entity> {
-            t.conventions()
-        }
-
-        async fn before_save(
-            &self,
-            _ctx: &Context,
-            am: &mut master_tags::ActiveModel,
-            _mode: WriteMode,
-            _before: Option<&master_tags::Model>,
-        ) -> Result<(), RepoError> {
-            am.is_active = Set(false);
-            Ok(())
-        }
-    }
-
-    let db = db().await;
-    let mut r = registry();
-    r.add(Deactivating);
-    let ctx = context(&db, user(ALL), r);
-
-    let saved = ctx
-        .repo::<Deactivating>()
-        .insert(master_tags::ActiveModel {
-            code: Set("a".to_string()),
-            name: Set("タグ".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-    assert!(!saved.is_active);
-}
-
-#[tokio::test]
 async fn a_creation_time_set_by_a_hook_is_saved_on_insert() {
     let db = db().await;
     let (ctx, log) = stamping_context(

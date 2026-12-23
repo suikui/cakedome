@@ -10,12 +10,11 @@ use sea_orm::{
 };
 
 use super::Repo;
-use super::checks::KeyCheck;
 use crate::clock;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, KeyKind, RowId, RowKey};
 use crate::marshal::WriteMode;
-use crate::meta::{Lifecycle, column_named, flag_column, modified_column, resolve_uniques};
+use crate::meta::{Lifecycle, column_named, modified_column, resolve_uniques, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
@@ -71,7 +70,6 @@ where
         let checked_key = (Key::<D>::KIND == KeyKind::String).then(|| am.get(pk).into_value());
         fill_managed::<E>(&setup, &mut am)?;
         self.fill_key(&guard.dome, &mut am, pk)?;
-        self.check_string_keys(&am, KeyCheck::Write(WriteMode::Add))?;
         if let Some(checked) = checked_key
             && checked != am.get(pk).into_value()
         {
@@ -96,9 +94,6 @@ where
         let setup = self.save_setup(&am, WriteMode::Edit)?;
         let pk = setup.pk;
         let guard = authorize::<D>(self.ctx, Action::Edit).await?;
-        if Key::<D>::KIND == KeyKind::String {
-            self.check_string_keys(&am, KeyCheck::Lookup)?;
-        }
         let id = primary_key_value::<D>(&am, pk)?;
         let before = self.row_to_edit(&guard, id.clone()).await?;
         let access = guard.column_access(self.ctx).await?;
@@ -181,7 +176,7 @@ where
     // Runs before any authorization, Hook or DB access.
     fn save_setup(&self, am: &E::ActiveModel, mode: WriteMode) -> Result<SaveSetup<E>, RepoError> {
         let meta = self.ctx.registry().registered_meta::<D>()?;
-        let flag = flag_column::<E>(meta)?;
+        let soft_delete_column = soft_delete_column::<E>(meta)?;
         let uniques = resolve_uniques::<E>(&meta.uniques)?;
         let managed: Vec<E::Column> = managed_columns(meta)
             .into_iter()
@@ -190,8 +185,7 @@ where
         check_managed::<E>(&managed, am, mode)?;
         Ok(SaveSetup {
             pk: primary_column::<D>(),
-            lifecycle: meta.lifecycle,
-            flag,
+            soft_delete_column,
             uniques,
             created_column: meta.created_column.and_then(column_named::<E>),
             modified_column: modified_column::<E>(meta),
@@ -241,19 +235,10 @@ where
 /// What a save resolves first: the registered settings and the columns they name.
 struct SaveSetup<E: EntityTrait> {
     pk: E::Column,
-    lifecycle: Lifecycle,
-    /// The flag column of `lifecycle`.
-    flag: Option<E::Column>,
+    soft_delete_column: Option<E::Column>,
     uniques: Vec<Vec<E::Column>>,
     created_column: Option<E::Column>,
     modified_column: Option<E::Column>,
-}
-
-impl<E: EntityTrait> SaveSetup<E> {
-    fn soft_delete_column(&self) -> Option<E::Column> {
-        self.flag
-            .filter(|_| matches!(self.lifecycle, Lifecycle::SoftDelete(_)))
-    }
 }
 
 fn managed_columns(meta: &EntityMeta) -> Vec<&'static str> {
@@ -285,14 +270,14 @@ fn check_hook_changes<E: EntityTrait>(
     am: &E::ActiveModel,
     mode: WriteMode,
 ) -> Result<(), RepoError> {
-    match setup.soft_delete_column() {
+    match setup.soft_delete_column {
         Some(column) => check_managed::<E>(&[column], am, mode),
         None => Ok(()),
     }
 }
 
 // The columns the Repo fills on an insert: `created` and `modified` unless the hook wrote them,
-// and the flag unless the table is `Activatable` and it is already set.
+// and the soft delete flag.
 fn fill_managed<E: EntityTrait>(
     setup: &SaveSetup<E>,
     am: &mut E::ActiveModel,
@@ -306,11 +291,8 @@ fn fill_managed<E: EntityTrait>(
             am.try_set(column, now.clone())?;
         }
     }
-    if let Some(column) = setup.flag {
-        let unset = matches!(am.get(column), ActiveValue::NotSet);
-        if setup.soft_delete_column().is_some() || unset {
-            am.try_set(column, Value::from(true))?;
-        }
+    if let Some(column) = setup.soft_delete_column {
+        am.try_set(column, Value::from(true))?;
     }
     Ok(())
 }

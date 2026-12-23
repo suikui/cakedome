@@ -193,24 +193,6 @@ async fn delete_of_hard_delete_table_removes_the_row() {
 }
 
 #[tokio::test]
-async fn rows_of_activatable_table_cannot_be_deleted() {
-    let db = db().await;
-    let tag = insert_tag(&db, "t1", true).await;
-    let ctx = context(&db, user(ALL), full_registry());
-
-    let res = ctx.repo::<Tags>().delete(tag.id).await;
-
-    assert!(matches!(res, Err(RepoError::NotDeletable)), "{res:?}");
-    assert_eq!(
-        master_tags::Entity::find_by_id(tag.id)
-            .one(&*db)
-            .await
-            .unwrap(),
-        Some(tag)
-    );
-}
-
-#[tokio::test]
 async fn unique_columns_are_checked_before_writing() {
     let db = db().await;
     insert_tag(&db, "dup", true).await;

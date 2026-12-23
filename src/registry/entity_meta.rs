@@ -3,9 +3,6 @@
 //! Only `EntityMeta::new` builds it and only the `set_*` methods change it, which keeps the
 //! `managed` and `internal` marks of the fields in line with the managed columns.
 
-use std::any::{Any, TypeId};
-use std::collections::HashMap;
-use std::fmt;
 use std::sync::Arc;
 
 use sea_orm::EntityTrait;
@@ -17,29 +14,16 @@ use crate::meta::{
     FieldKind, FieldMeta, Lifecycle, VirtualFieldMeta, check_value_types, fields_of,
 };
 
-#[derive(Clone, Default)]
-struct Extensions(HashMap<TypeId, Arc<dyn Any + Send + Sync>>);
-
-impl fmt::Debug for Extensions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Extensions({})", self.0.len())
-    }
-}
-
 /// Static information of an entity, built at registration and the same for every caller.
 ///
 /// `DomeConfig` sets it during registration (`Dome::initialize`); it is read-only afterwards.
-/// Applications attach per-entity data by type (`DomeConfig::extension`,
-/// `Registry::set_extension`) and can read it by name (`Registry::extension::<T>("orders")`,
-/// `EntityMeta::extension`).
 #[derive(Debug, Clone)]
 pub struct EntityMeta {
     /// The table name (such as `"customers"`), used to find an entity by name.
     pub name: String,
     /// The kind of the primary key.
     pub key: KeyKind,
-    /// How rows are deleted (`DomeConfig::hard_delete`, `soft_delete`, `activatable`); defaults to
-    /// `HardDelete`.
+    /// How rows are deleted (`DomeConfig::hard_delete`, `soft_delete`); defaults to `HardDelete`.
     pub lifecycle: Lifecycle,
     /// The creation time column, filled by the Repo (`DomeConfig::created_column`).
     pub created_column: Option<&'static str>,
@@ -57,8 +41,6 @@ pub struct EntityMeta {
     /// The virtual fields (`DomeConfig::virtual_field`), in registration order. They are not in
     /// `fields`.
     pub virtual_fields: Vec<VirtualFieldMeta>,
-    /// Writable during registration only.
-    extensions: Extensions,
 }
 
 impl EntityMeta {
@@ -80,7 +62,6 @@ impl EntityMeta {
             fields,
             relations: Vec::new(),
             virtual_fields: Vec::new(),
-            extensions: Extensions::default(),
         }
     }
 
@@ -90,18 +71,6 @@ impl EntityMeta {
 
     pub(crate) fn primary_field(&self) -> Option<&FieldMeta> {
         self.fields.iter().find(|f| f.primary_key)
-    }
-
-    /// Returns the extension of type `T`, if set.
-    pub fn extension<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.extensions
-            .0
-            .get(&TypeId::of::<T>())
-            .and_then(|v| v.downcast_ref::<T>())
-    }
-
-    pub(crate) fn set_extension<T: Any + Send + Sync>(&mut self, value: T) {
-        self.extensions.0.insert(TypeId::of::<T>(), Arc::new(value));
     }
 
     /// Sets the lifecycle; panics if its flag column is not Boolean.
@@ -157,13 +126,10 @@ impl EntityMeta {
 
     // Rebuilt from the current settings so that a replaced flag or time column keeps no mark.
     fn mark_managed(&mut self) {
-        let soft = match self.lifecycle {
-            Lifecycle::SoftDelete(column) => Some(column),
-            Lifecycle::HardDelete | Lifecycle::Activatable(_) => None,
-        };
+        let flag = self.lifecycle.flag_column();
         for field in &mut self.fields {
             let name = Some(field.name);
-            field.internal = soft == name;
+            field.internal = flag == name;
             field.managed =
                 field.internal || self.created_column == name || self.modified_column == name;
         }

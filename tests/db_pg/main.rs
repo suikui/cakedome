@@ -10,6 +10,8 @@ mod entities;
 #[path = "../db/support.rs"]
 mod support;
 
+#[path = "../db/app_flag.rs"]
+mod app_flag;
 #[path = "../db/app_user.rs"]
 mod app_user;
 #[path = "../db/association_conditions.rs"]

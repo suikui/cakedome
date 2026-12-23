@@ -99,11 +99,11 @@ fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
 fn lifecycle_depends_on_table_name_and_is_active() {
     assert_eq!(
         common::meta::<master_colors::Entity>().lifecycle,
-        Lifecycle::Activatable("is_active")
+        Lifecycle::HardDelete
     );
     assert_eq!(
         common::meta::<users::Entity>().lifecycle,
-        Lifecycle::Activatable("is_active")
+        Lifecycle::HardDelete
     );
     assert_eq!(
         common::meta::<notes::Entity>().lifecycle,
@@ -127,7 +127,7 @@ fn is_active_is_managed_only_for_soft_delete() {
         common::fields::<users::Entity>(),
     ] {
         let f = field(&fs, "is_active");
-        assert!(!f.managed, "the usable flag is a writable column");
+        assert!(!f.managed, "an ordinary column");
         assert_eq!(f.default, Some(json!(true)), "active when not sent on add");
     }
 

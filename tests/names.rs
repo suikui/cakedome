@@ -148,28 +148,11 @@ fn association_target_uses_the_dome_name() {
 }
 
 #[test]
-fn a_table_name_finds_every_dome_on_that_table() {
-    let r = registry();
-    let names = |table| {
-        r.metas_for_table(table)
-            .map(|m| m.name.as_str())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        names("master_products"),
-        ["master_products", "common_master_products"]
-    );
-    assert_eq!(names("items"), ["items"]);
-    assert!(names("common_master_products").is_empty());
-    assert!(names("missing").is_empty());
-}
-
-#[test]
 fn shared_settings_still_see_the_table_name() {
     // The test conventions depend on the table name (master_*), not the Dome name.
     let r = registry();
     let meta = r.meta_of::<common_products::Entity>().unwrap();
-    assert_eq!(meta.lifecycle, Lifecycle::Activatable("is_active"));
+    assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
     assert_eq!(meta.uniques, vec![vec!["code"]]);
 }
 

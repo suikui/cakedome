@@ -9,7 +9,7 @@ This guide walks through using cakedome in an application. The examples use five
 | `customers` | `id`, `name`, `email`, `is_active`, `created`, `modified` | soft delete |
 | `orders` | `id`, `customer_id`, `title`, `is_active`, `created`, `modified` | soft delete |
 | `order_items` | `id`, `order_id`, `name`, `seq`, `is_active`, `created`, `modified` | soft delete, ordered |
-| `master_tags` | `id`, `code`, `name`, `is_active` | master (deactivated, never deleted) |
+| `master_tags` | `id`, `code`, `name`, `is_active` | master (`is_active` is an ordinary column) |
 | `setting_order_tags` | `id`, `order_id`, `tag_id`, `seq` | join table of orders and tags |
 
 Each entity is an ordinary SeaORM entity (`DeriveEntityModel`, with an empty `Relation`).
@@ -69,7 +69,8 @@ let db = Database::connect(options).await?;
 
 String keys (a `String` primary key, and the string columns associations join on) match exactly:
 `JP`, `jp` and `JP ` are three keys. Give their columns a definition that compares and stores
-strings the same way. cakedome does not check it.
+strings the same way. cakedome does not check it. `patch` checks the length of every string; for a
+key set in Rust, a database may cut spaces that do not fit without an error.
 
 | Database | Column of a string key |
 |---|---|
@@ -91,12 +92,11 @@ has no managed column, and `delete` removes its rows.
 | Setting | Meaning |
 |---|---|
 | `soft_delete(column)` | `delete` sets the Boolean flag to false; reads see only rows where it is true |
-| `activatable(column)` | Rows are deactivated with the flag, never deleted; inactive rows are still read |
 | `hard_delete()` | `delete` removes the row (the default) |
 | `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update |
 | `order_column(column)` | A column of any sortable type (a number, a name, a date) that orders children and join rows when they are read, then the primary key; the application writes it |
 
-The last of `soft_delete`, `activatable` and `hard_delete` wins, and so does the last setting of
+The last of `soft_delete` and `hard_delete` wins, and so does the last setting of
 each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
 a column does not fit its role: the flag must be Boolean, the time columns DateTime and the order
 column `Integer`.
@@ -119,6 +119,16 @@ fn tracked<E: EntityTrait>(
 
 The order column can have any name (`seq` is only this example's convention). A join table without
 one keeps no order, and its links are read in key order.
+
+**A flag that means "in use"**, such as `master_tags.is_active`, is an ordinary column. cakedome reads
+the inactive rows, lets a save refer to them and deletes them like any other. Decide in the Dome what
+the flag means:
+
+| To | Do this |
+|---|---|
+| Refuse a new reference to an inactive row | Check it in `before_save` of the row that refers to it, or of the join row, as `OrderTagsDome` does ([section 3](#3-domes)) |
+| Never delete the rows | Return `Ok(false)` from `can` for `Action::Delete` |
+| Make new rows active | Set `default(column, json!(true))` for `patch`, or fill the column in `before_save` |
 
 **Unique indexes.** cakedome does not create them, and only the database can keep a value single
 when two transactions write at the same time. Add one for
@@ -247,7 +257,7 @@ impl Dome for OrderTagsDome {
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
         mode: WriteMode,
         _before: Option<&setting_order_tags::Model>,
@@ -255,8 +265,27 @@ impl Dome for OrderTagsDome {
         if mode == WriteMode::Add && am.seq.is_not_set() {
             am.seq = Set(i32::MAX);
         }
+        if let Set(tag_id) = am.tag_id {
+            refuse_inactive_tag(ctx, tag_id).await?;
+        }
         Ok(())
     }
+}
+
+async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
+    let inactive = ctx
+        .repo::<TagsDome>()
+        .find()
+        .filter(master_tags::Column::Id.eq(id))
+        .filter(master_tags::Column::IsActive.eq(false))
+        .count()
+        .await?;
+    if inactive == 0 {
+        return Ok(());
+    }
+    let mut errors = FieldErrors::default();
+    errors.add("tag_id", "inactive", "This tag is no longer in use");
+    Err(RepoError::Validation(errors))
 }
 ```
 
@@ -301,7 +330,6 @@ Other settings in `initialize`:
 | `unique([columns])` | Unique checks |
 | `virtual_field(field, \|f\| f.value(..))` | A value computed per row for the JSON output (below) |
 | `skip_observer(name)` | Skip an observer for this entity |
-| `extension(value)` | Attach your own value, read with `Registry::extension` |
 
 ```rust
 struct NotesDome;
@@ -451,7 +479,7 @@ registry
     .order_column(setting_order_tags::Column::Seq);
 registry
     .add(TagsDome::new())
-    .activatable(master_tags::Column::IsActive);
+    .default(master_tags::Column::IsActive, json!(true));
 registry.add(OrdersDome);
 registry.add(NotesDome);
 registry.observe(AuditLog);
@@ -471,10 +499,8 @@ let ctx = Context::new(db.clone(), registry.clone())
 ```
 
 Look up associations by registered Dome name with `registry.associations("orders")`, or
-one by name with `registry.association("orders", "items")`. Use
-`registry.associations_between("orders", "order_items")` to iterate over all declarations
-in that direction. `registry.incoming_associations("orders")` yields pairs of source metadata
-and association. These are registration details. Check permissions before exposing them.
+one by name with `registry.association("orders", "items")`. `registry.metas_in_order()` lists every
+Dome. These are registration details. Check permissions before exposing them.
 
 ## 6. Reading
 
@@ -551,7 +577,7 @@ let order = orders
 
 `save` inserts or updates, checks the permissions, runs `before_save`, then `validate`, unique
 and reference checks on the values it will write, and `after_save`, and sets `created`,
-`modified` and the active flag. Errors are `RepoError`: `Validation(errors)`,
+`modified` and the soft-delete flag. Errors are `RepoError`: `Validation(errors)`,
 `Forbidden`, `NotFound`, `Duplicate` and so on.
 
 Use `insert(am)` for a new row, including one with a caller-supplied key. Use
@@ -819,10 +845,10 @@ lock, write through its own `Context`, also in hooks: a write on another connect
 
 Deleting:
 
-| Method | `SoftDelete` | `Activatable` | `HardDelete` |
-|---|---|---|---|
-| `delete(id)` | sets the active flag to false | `NotDeletable` | deletes the row |
-| `purge(id)` | deletes the row (also when already deactivated) | deletes the row | deletes the row |
+| Method | `SoftDelete` | `HardDelete` |
+|---|---|---|
+| `delete(id)` | sets the flag to false | deletes the row |
+| `purge(id)` | deletes the row (also when already soft-deleted) | deletes the row |
 
 Both check `can(Delete)`, `row_access(Delete)` and `before_find`, run `before_delete`, delete and
 run `after_delete`. They never change children or join rows, and **they

@@ -34,8 +34,8 @@ Claude) under the maintainer's direction.
   never writes its associations: the application calls each operation explicitly
   (`has_many(..).insert`, `belongs_to_many(..).sync`), in a transaction for several at once.
   An operation on children needs only the parent's View and never writes the parent.
-- **Table lifecycles.** Each Dome names its soft-delete or activatable flag and its timestamp
-  columns, which cakedome then manages; nothing is guessed from column names.
+- **Table lifecycles.** Each Dome names its soft-delete flag and its timestamp columns,
+  which cakedome then manages; nothing is guessed from column names.
 - **JSON in and out.** Request data becomes an ActiveModel with validation errors as codes and
   parameters (`required`, `max_length {max}`, …); rows become JSON with only the columns the user may read.
   Default messages are English; pass your own table to translate them.

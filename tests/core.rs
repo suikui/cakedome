@@ -128,8 +128,6 @@ fn registry_knows_registered_entities_by_table_name() {
 
     assert!(r.contains::<widgets::Entity>());
     assert!(!r.contains::<links::Entity>());
-    assert_eq!(r.name_of::<widgets::Entity>(), Some("widgets"));
-    assert_eq!(r.name_of::<links::Entity>(), None);
 }
 
 #[test]

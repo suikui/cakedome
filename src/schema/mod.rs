@@ -20,7 +20,6 @@ use self::relation::{foreign_key_schemas, relation_schemas};
 use crate::association::{AssociationType, RelationKind};
 use crate::dome::Dome;
 use crate::key::KeyKind;
-use crate::meta::Lifecycle;
 use crate::policy::Action;
 use crate::repo::{Repo, RepoError};
 
@@ -131,7 +130,6 @@ pub struct Permissions {
     pub view: bool,
     pub add: bool,
     pub edit: bool,
-    /// Always false for an `Activatable` table, which is deactivated instead.
     pub delete: bool,
 }
 
@@ -148,7 +146,7 @@ impl<D: Dome> Repo<'_, D> {
         let ctx = self.context();
         let meta = ctx.registry().registered_meta::<D>()?;
         ctx.check_usable()?;
-        let permissions = self.permissions(meta.lifecycle).await?;
+        let permissions = self.permissions().await?;
         let access = self.column_access().await?;
         let fields = field_schemas(meta, &access, permissions);
         let primary_key = meta
@@ -171,15 +169,14 @@ impl<D: Dome> Repo<'_, D> {
         })
     }
 
-    async fn permissions(&self, lifecycle: Lifecycle) -> Result<Permissions, RepoError> {
+    async fn permissions(&self) -> Result<Permissions, RepoError> {
         let view = self.can(Action::View).await?;
         let add = self.can(Action::Add).await?;
         let edit = self.can(Action::Edit).await?;
         if !(view || add || edit) {
             return Err(RepoError::Forbidden);
         }
-        let delete =
-            !matches!(lifecycle, Lifecycle::Activatable(_)) && self.can(Action::Delete).await?;
+        let delete = self.can(Action::Delete).await?;
         Ok(Permissions {
             view,
             add,

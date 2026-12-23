@@ -38,6 +38,7 @@ fn new_tag(code: &str) -> master_tags::ActiveModel {
     master_tags::ActiveModel {
         code: Set(code.to_string()),
         name: Set(format!("{code} name")),
+        is_active: Set(true),
         ..Default::default()
     }
 }

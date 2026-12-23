@@ -1,72 +1,30 @@
-//! The checks before a save: `Dome::validate`, belongsTo references, string keys and uniqueness.
+//! The checks before a save: `Dome::validate`, belongsTo references and uniqueness.
 
 use std::collections::HashSet;
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, Condition, IdenStatic, ModelTrait, QueryFilter,
-    Value,
 };
 
 use super::Repo;
 use super::save::{KnownRefs, is_written, write_mode};
 use crate::association::reference_check;
 use crate::dome::{Dome, DomeEntity};
-use crate::field_kind::too_long;
-use crate::marshal::{FieldErrors, WriteMode};
+use crate::marshal::FieldErrors;
 use crate::meta::column_named;
 use crate::repo::RepoError;
 use crate::row::{primary_column, row_id_of_value};
 use crate::validate::ValidationInput;
-
-pub(super) enum KeyCheck {
-    Lookup,
-    Write(WriteMode),
-}
 
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
     E: DomeEntity,
 {
-    // Check the lookup key before reading an update target. On writes, check only the
-    // values SeaORM will send. Some databases silently truncate excess trailing spaces.
-    fn string_key_errors(&self, am: &E::ActiveModel, check: KeyCheck) -> FieldErrors {
-        let registry = self.ctx.registry();
-        let mut errors = FieldErrors::default();
-        for (name, max_length) in registry.string_keys().columns_of::<E>() {
-            let Some(column) = column_named::<E>(name) else {
-                continue;
-            };
-            let value = am.get(column);
-            let needed = match check {
-                KeyCheck::Lookup => name == primary_column::<D>().as_str(),
-                KeyCheck::Write(mode) => is_written(&value, mode),
-            };
-            if needed && let Some(Value::String(Some(key))) = value.into_value() {
-                if key.is_empty() {
-                    errors.add_code(registry.messages(), name, "required");
-                } else if let Some((code, message, params)) =
-                    too_long(&key, max_length, registry.messages())
-                {
-                    errors.add_with_params(name, code, &message, params);
-                }
-            }
-        }
-        errors
-    }
-
-    pub(super) fn check_string_keys(
-        &self,
-        am: &E::ActiveModel,
-        check: KeyCheck,
-    ) -> Result<(), RepoError> {
-        self.string_key_errors(am, check).into_result()
-    }
-
     // A key supplied by new_key was not part of the validation.
     pub(super) async fn check_new_primary_key(&self, am: &E::ActiveModel) -> Result<(), RepoError> {
         let mut errors = FieldErrors::default();
-        let conditions = Self::unique_conditions(&[vec![primary_column::<D>()]], None, am, &errors);
+        let conditions = Self::unique_conditions(&[vec![primary_column::<D>()]], None, am);
         self.check_unique(None, conditions, &mut errors).await?;
         errors.into_result()
     }
@@ -77,7 +35,6 @@ where
         before: Option<&E::Model>,
         am: &E::ActiveModel,
         known: &KnownRefs,
-        invalid_keys: &FieldErrors,
         errors: &mut FieldErrors,
     ) -> Result<(), RepoError> {
         let registry = self.ctx.registry();
@@ -88,7 +45,7 @@ where
                 continue;
             };
             let foreign_key = check.foreign_key();
-            if !seen.insert(foreign_key) || invalid_keys.0.contains_key(foreign_key) {
+            if !seen.insert(foreign_key) {
                 continue;
             }
             let Some(column) = column_named::<E>(foreign_key) else {
@@ -121,13 +78,9 @@ where
         uniques: &[Vec<E::Column>],
         before: Option<&E::Model>,
         am: &E::ActiveModel,
-        invalid_keys: &FieldErrors,
     ) -> Vec<(&'static str, Condition)> {
         let mut conditions = Vec::new();
         for set in uniques {
-            if set.iter().any(|c| invalid_keys.0.contains_key(c.as_str())) {
-                continue;
-            }
             let mut values = Vec::new();
             let mut changed = before.is_none();
             for &column in set {
@@ -193,22 +146,19 @@ where
         am: &E::ActiveModel,
         known: &KnownRefs,
     ) -> Result<(), RepoError> {
-        let mode = write_mode(before);
-        let invalid_keys = self.string_key_errors(am, KeyCheck::Write(mode));
         let mut errors = FieldErrors::default();
         dome.validate(
             &ValidationInput {
                 ctx: self.ctx,
-                mode,
+                mode: write_mode(before),
                 before,
                 after: am,
             },
             &mut errors,
         );
-        self.check_references(before, am, known, &invalid_keys, &mut errors)
+        self.check_references(before, am, known, &mut errors)
             .await?;
-        let conditions = Self::unique_conditions(uniques, before, am, &invalid_keys);
-        errors.merge(invalid_keys);
+        let conditions = Self::unique_conditions(uniques, before, am);
         self.check_unique(before, conditions, &mut errors).await?;
         errors.into_result()
     }

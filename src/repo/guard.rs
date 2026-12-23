@@ -49,7 +49,6 @@ pub(super) async fn authorize<D: Dome>(
     Ok(Guard { dome })
 }
 
-// `Activatable` rows are not filtered by their flag: inactive rows are still targets.
 pub(super) async fn base_condition<D: Dome>(
     ctx: &Context,
     guard: &Guard<D>,

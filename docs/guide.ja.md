@@ -9,7 +9,7 @@
 | `customers` | `id`・`name`・`email`・`is_active`・`created`・`modified` | 論理削除 |
 | `orders` | `id`・`customer_id`・`title`・`is_active`・`created`・`modified` | 論理削除 |
 | `order_items` | `id`・`order_id`・`name`・`seq`・`is_active`・`created`・`modified` | 論理削除、並び順あり |
-| `master_tags` | `id`・`code`・`name`・`is_active` | マスタ（無効にするだけで、消さない） |
+| `master_tags` | `id`・`code`・`name`・`is_active` | マスタ（`is_active` はふつうの列） |
 | `setting_order_tags` | `id`・`order_id`・`tag_id`・`seq` | 注文とタグの中間テーブル |
 
 Entity は、ふつうの SeaORM の Entity（`DeriveEntityModel`。`Relation` は空）です。関連は、Entity ではなく Dome に宣言します。
@@ -62,7 +62,7 @@ options.map_sqlx_mysql_pool_opts(|pool| {
 let db = Database::connect(options).await?;
 ```
 
-文字列のキー（`String` の主キーと、関連で結ぶ文字列の列）は完全一致で比べます。`JP`・`jp`・`JP `（末尾に空白）は、3つの別のキーです。DB の列も、同じように比べて保存する設定にしてください。cakedome は設定を確かめません。
+文字列のキー（`String` の主キーと、関連で結ぶ文字列の列）は完全一致で比べます。`JP`・`jp`・`JP `（末尾に空白）は、3つの別のキーです。DB の列も、同じように比べて保存する設定にしてください。cakedome は設定を確かめません。`patch` は、どの文字列の列も長さを確かめます。Rust のコードで入れたキーは確かめないので、はみ出した空白を、DB がエラーにせずに切り詰めることがあります。
 
 | DB | 文字列キーの列 |
 |---|---|
@@ -79,12 +79,11 @@ cakedome は、表や列の名前から何も推測しません。各 Dome が�
 | 設定 | 意味 |
 |---|---|
 | `soft_delete(列)` | `delete` は Boolean のフラグを false にする。読むのはフラグが true の行だけ |
-| `activatable(列)` | 行はフラグで無効にし、削除しない。無効な行も読む |
 | `hard_delete()` | `delete` は行を消す（既定） |
 | `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が入れる DateTime の列 |
 | `order_column(列)` | 子と中間テーブルの行を読むときの並び順に使う列。数値・名前・日付など、DB が並べられる型ならよい。同じ値の行は主キーの順。書くのはアプリ |
 
-`soft_delete`・`activatable`・`hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime、並び順の列は `Integer` です。
+`soft_delete` と `hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime、並び順の列は `Integer` です。
 
 共通の決まりは関数にして、各 Dome の最初で呼びます。Dome 自身の設定がその後に来るようにするためです。
 
@@ -102,6 +101,14 @@ fn tracked<E: EntityTrait>(
 ```
 
 並び順の列の名前は自由です（`seq` はこの例の決まりです）。並び順の列の無い中間テーブルは並び順を持たず、組は主キーの順に読みます。
+
+**「使用中か」を表すフラグ**（`master_tags.is_active` など）は、ふつうの列です。cakedome は、無効な行も読み、保存で選ばせ、ほかの行と同じように削除します。フラグの意味は、Dome で決めてください。
+
+| したいこと | 書き方 |
+|---|---|
+| 無効な行を、新しく選べないようにする | 選ぶ側の行か、中間テーブルの行の `before_save` で確かめる（[3章](#3-dome) の `OrderTagsDome`） |
+| 行を消させない | `can` で、`Action::Delete` に `Ok(false)` を返す |
+| 新しい行を有効にする | `patch` には `default(列, json!(true))`。Rust のコードからの追加は `before_save` で入れる |
 
 **一意索引。** cakedome は索引を作りません。2つのトランザクションが同時に書いても値を1つに保てるのは、DB だけです。次に付けてください。
 
@@ -216,7 +223,7 @@ impl Dome for OrderTagsDome {
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
         mode: WriteMode,
         _before: Option<&setting_order_tags::Model>,
@@ -224,8 +231,27 @@ impl Dome for OrderTagsDome {
         if mode == WriteMode::Add && am.seq.is_not_set() {
             am.seq = Set(i32::MAX);
         }
+        if let Set(tag_id) = am.tag_id {
+            refuse_inactive_tag(ctx, tag_id).await?;
+        }
         Ok(())
     }
+}
+
+async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
+    let inactive = ctx
+        .repo::<TagsDome>()
+        .find()
+        .filter(master_tags::Column::Id.eq(id))
+        .filter(master_tags::Column::IsActive.eq(false))
+        .count()
+        .await?;
+    if inactive == 0 {
+        return Ok(());
+    }
+    let mut errors = FieldErrors::default();
+    errors.add("tag_id", "inactive", "This tag is no longer in use");
+    Err(RepoError::Validation(errors))
 }
 ```
 
@@ -255,7 +281,6 @@ belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(
 | `unique([列])` | 一意の確かめ |
 | `virtual_field(フィールド, \|f\| f.value(..))` | JSON に出す、行ごとに計算する値（下記） |
 | `skip_observer(名前)` | この Entity では observer を呼ばない |
-| `extension(値)` | アプリの値を付ける（`Registry::extension` で読む） |
 
 ```rust
 struct NotesDome;
@@ -380,7 +405,7 @@ registry
     .order_column(setting_order_tags::Column::Seq);
 registry
     .add(TagsDome::new())
-    .activatable(master_tags::Column::IsActive);
+    .default(master_tags::Column::IsActive, json!(true));
 registry.add(OrdersDome);
 registry.add(NotesDome);
 registry.observe(AuditLog);
@@ -398,7 +423,7 @@ let ctx = Context::new(db.clone(), registry.clone())
     .with_extension(AppUser { id: 1, admin: true });
 ```
 
-登録した Dome 名で関連を調べるには `registry.associations("orders")`、名前で一つ選ぶには `registry.association("orders", "items")` を使います。`registry.associations_between("orders", "order_items")` はこの向きの関連を列挙します。`registry.incoming_associations("orders")` は参照元のメタデータと関連の組を返します。これらは登録情報です。外部への公開時には別途権限を確認してください。
+登録した Dome 名で関連を調べるには `registry.associations("orders")`、名前で一つ選ぶには `registry.association("orders", "items")` を使います。`registry.metas_in_order()` は、登録した Dome をすべて列挙します。これらは登録情報です。外部への公開時には別途権限を確認してください。
 
 ## 6. 読む
 
@@ -661,10 +686,10 @@ PostgreSQL と MySQL では `begin` と同じです。保存やこのトラン�
 
 削除:
 
-| メソッド | `SoftDelete` | `Activatable` | `HardDelete` |
-|---|---|---|---|
-| `delete(id)` | 有効フラグを false にする | `NotDeletable` | 行を消す |
-| `purge(id)` | 行を消す（無効にした行も） | 行を消す | 行を消す |
+| メソッド | `SoftDelete` | `HardDelete` |
+|---|---|---|
+| `delete(id)` | フラグを false にする | 行を消す |
+| `purge(id)` | 行を消す（論理削除した行も） | 行を消す |
 
 どちらも `can(Delete)`・`row_access(Delete)`・`before_find` を確かめ、`before_delete` を呼び、削除して `after_delete` を呼びます。子や中間テーブルの行は変えません。**残っているかも調べません。**
 

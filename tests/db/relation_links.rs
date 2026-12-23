@@ -358,7 +358,7 @@ async fn sync_checks_new_targets_and_repeated_ids() {
     let order = insert_order(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
-    let off = insert_tag(&db, "off", false).await;
+    let hidden = insert_tag(&db, "hidden", true).await;
     let t3 = insert_tag(&db, "t3", true).await;
     insert_pair(&db, order.id, t2.id, "memo").await;
     let (ctx, logs) = links_context(&db, ALL);
@@ -366,7 +366,7 @@ async fn sync_checks_new_targets_and_repeated_ids() {
     let res = ctx
         .repo::<Orders>()
         .belongs_to_many(Orders::TAGS, order.id)
-        .sync(vec![t1.id, off.id, t3.id, t3.id + 100, t1.id])
+        .sync(vec![t1.id, hidden.id, t3.id, t3.id + 100, t1.id])
         .await;
 
     assert_eq!(
@@ -644,7 +644,7 @@ async fn a_hook_that_moves_a_pair_away_fails_detach_and_sync() {
 async fn the_system_cannot_attach_a_tag_the_caller_could_not_choose() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
-    let off = insert_tag(&db, "off", false).await;
+    let hidden = insert_tag(&db, "hidden", true).await;
     let (ctx, _) = links_context(&db, ALL);
     let (system, _) = links_context_as(&db, User::system());
 
@@ -652,7 +652,7 @@ async fn the_system_cannot_attach_a_tag_the_caller_could_not_choose() {
         let res = ctx
             .repo::<Orders>()
             .belongs_to_many(Orders::TAGS, order.id)
-            .attach(vec![off.id])
+            .attach(vec![hidden.id])
             .await;
         assert_eq!(indexed(res), ("tags", vec![(0, None, "invalid_ref")]));
     }

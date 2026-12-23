@@ -18,11 +18,13 @@ pub fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
     E::Column::iter().find(|c| c.as_str() == name)
 }
 
-/// Returns the flag column of `meta` as a column of `E`, or `None` for `HardDelete`.
+/// Returns the soft-delete flag column of `meta` as a column of `E`, or `None` for `HardDelete`.
 ///
 /// Fails when the flag names no column of `E`, so a table whose settings do not fit `E` is neither
 /// read without the flag nor deleted physically.
-pub(crate) fn flag_column<E: EntityTrait>(meta: &EntityMeta) -> Result<Option<E::Column>, DbErr> {
+pub(crate) fn soft_delete_column<E: EntityTrait>(
+    meta: &EntityMeta,
+) -> Result<Option<E::Column>, DbErr> {
     let Some(name) = meta.lifecycle.flag_column() else {
         return Ok(None);
     };
@@ -32,17 +34,6 @@ pub(crate) fn flag_column<E: EntityTrait>(meta: &EntityMeta) -> Result<Option<E:
             meta.name
         ))
     })
-}
-
-/// Returns the soft-delete flag column of `meta` as a column of `E`, or `None` unless the table is
-/// `SoftDelete`.
-pub(crate) fn soft_delete_column<E: EntityTrait>(
-    meta: &EntityMeta,
-) -> Result<Option<E::Column>, DbErr> {
-    match meta.lifecycle {
-        Lifecycle::SoftDelete(_) => flag_column::<E>(meta),
-        Lifecycle::HardDelete | Lifecycle::Activatable(_) => Ok(None),
-    }
 }
 
 /// Returns the update time column of `meta` as a column of `E`.
@@ -76,7 +67,7 @@ pub(crate) fn resolve_uniques<E: EntityTrait>(
         .collect()
 }
 
-/// How a table deletes rows, set by `DomeConfig::hard_delete`, `soft_delete` and `activatable`.
+/// How a table deletes rows, set by `DomeConfig::hard_delete` and `soft_delete`.
 ///
 /// The flag column is the one the Dome names; nothing is guessed from column names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,16 +77,13 @@ pub enum Lifecycle {
     /// The flag column is a soft-delete flag managed by the Repo: set to true on an add and to
     /// false on a delete. Reads and lists target active rows only.
     SoftDelete(&'static str),
-    /// The flag column means "usable": inactive rows are still found, got and saved, and it is a
-    /// normal writable column, set to true on an add that leaves it unset. Nothing is deleted.
-    Activatable(&'static str),
 }
 
 impl Lifecycle {
     pub(crate) fn flag_column(self) -> Option<&'static str> {
         match self {
             Lifecycle::HardDelete => None,
-            Lifecycle::SoftDelete(column) | Lifecycle::Activatable(column) => Some(column),
+            Lifecycle::SoftDelete(column) => Some(column),
         }
     }
 }
@@ -194,13 +182,6 @@ pub fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column, Order
 // The condition that leaves out the soft-deleted rows, if the table is `SoftDelete`.
 pub(crate) fn not_deleted<E: EntityTrait>(meta: &EntityMeta) -> Result<Option<SimpleExpr>, DbErr> {
     Ok(soft_delete_column::<E>(meta)?.map(|flag| flag.eq(true)))
-}
-
-pub(crate) fn active_filter<E: EntityTrait>(meta: &EntityMeta) -> Option<SimpleExpr> {
-    match meta.lifecycle {
-        Lifecycle::Activatable(flag) => column_named::<E>(flag).map(|c| c.eq(true)),
-        Lifecycle::HardDelete | Lifecycle::SoftDelete(_) => None,
-    }
 }
 
 /// Run at registration because SeaORM's `ActiveModel::set` panics on a type mismatch at runtime.

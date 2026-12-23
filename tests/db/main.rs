@@ -8,6 +8,7 @@ mod common;
 mod entities;
 mod support;
 
+mod app_flag;
 mod app_user;
 mod association_conditions;
 mod association_hooks;

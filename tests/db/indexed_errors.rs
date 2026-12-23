@@ -103,13 +103,12 @@ async fn attach_reports_an_input_by_its_position_counting_the_linked_ones() {
     let order = insert_order(&db, "注文").await;
     let linked = insert_tag(&db, "linked", true).await;
     let free = insert_tag(&db, "free", true).await;
-    let off = insert_tag(&db, "off", false).await;
     insert_pair(&db, order.id, linked.id, "memo").await;
     let ctx = links_context(&db, 0);
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
     let res = tags
-        .attach(vec![linked.id, off.id, free.id, free.id, off.id + 100])
+        .attach(vec![linked.id, 9_998, free.id, free.id, 9_999])
         .await;
 
     assert_eq!(
@@ -161,13 +160,12 @@ async fn sync_and_detach_report_inputs_by_their_position() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let linked = insert_tag(&db, "linked", true).await;
-    let off = insert_tag(&db, "off", false).await;
     insert_pair(&db, order.id, linked.id, "memo").await;
     let ctx = links_context(&db, 0);
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
     assert_eq!(
-        indexed(tags.sync(vec![linked.id, off.id, linked.id]).await),
+        indexed(tags.sync(vec![linked.id, 9_999, linked.id]).await),
         (
             "tags",
             errors(&[(1, None, "invalid_ref"), (2, None, "duplicate")])

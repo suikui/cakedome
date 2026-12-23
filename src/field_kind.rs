@@ -246,7 +246,7 @@ pub(crate) fn value_from_json(
 }
 
 /// The `max_length` error of a string column, if `s` has more than `max_length` characters.
-pub(crate) fn too_long(s: &str, max_length: u32, messages: &Messages) -> Option<Rejected> {
+fn too_long(s: &str, max_length: u32, messages: &Messages) -> Option<Rejected> {
     (s.chars().count() > max_length as usize).then(|| {
         rejected(
             messages,

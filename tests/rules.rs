@@ -164,18 +164,18 @@ fn setting_a_role_again_keeps_explicit_settings() {
 fn typed_settings_set_the_managed_columns() {
     let meta = meta_with(|t| {
         t.hard_delete()
-            .activatable(widgets::Column::Alive)
+            .soft_delete(widgets::Column::Alive)
             .created_column(widgets::Column::UpdatedAt)
             .modified_column(widgets::Column::InsertedAt)
             .order_column(widgets::Column::Position)
     });
 
-    assert_eq!(meta.lifecycle, Lifecycle::Activatable("alive"));
+    assert_eq!(meta.lifecycle, Lifecycle::SoftDelete("alive"));
     assert_eq!(meta.created_column, Some("updated_at"));
     assert_eq!(meta.modified_column, Some("inserted_at"));
     assert_eq!(meta.order_column, Some("position"));
     let alive = field(&meta.fields, "alive");
-    assert!(!alive.managed && !alive.internal);
+    assert!(alive.managed && alive.internal);
     for name in ["inserted_at", "updated_at"] {
         assert!(field(&meta.fields, name).managed, "{name}");
     }
@@ -223,5 +223,5 @@ fn the_later_setting_of_a_column_wins() {
 #[test]
 #[should_panic(expected = "widgets: the flag column title must be Boolean")]
 fn a_flag_column_of_another_type_panics() {
-    meta_with(|t| t.activatable(widgets::Column::Title));
+    meta_with(|t| t.soft_delete(widgets::Column::Title));
 }

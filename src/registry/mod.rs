@@ -3,14 +3,12 @@
 //! during `Dome::initialize` with typed columns and associations, so mistakes fail to compile.
 
 mod entity_meta;
-mod string_keys;
 
 pub use entity_meta::EntityMeta;
-pub(crate) use string_keys::StringKeys;
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{EntityName, EntityTrait, PrimaryKeyTrait};
@@ -77,8 +75,6 @@ pub(crate) struct Entry {
     /// The registered Dome type, compared by `verify` with the types of typed declarations.
     dome_type: DomeType,
     pub(crate) skipped_observers: Vec<&'static str>,
-    /// The DB table of the entity; the Dome name may differ.
-    table_name: &'static str,
 }
 
 /// The registry: entity type to registration. Built at startup, then read-only (shared by `Arc`
@@ -89,8 +85,6 @@ pub struct Registry {
     order: Vec<TypeId>,
     observers: Vec<Arc<dyn ChangeObserver>>,
     messages: Messages,
-    /// Built on first use and reset by `add`.
-    string_keys: OnceLock<StringKeys>,
 }
 
 impl Registry {
@@ -132,7 +126,6 @@ impl Registry {
     /// registry.add(AppDome::<master_colors::Entity>::new()); // a Dome shared by several entities
     /// ```
     pub fn add<D: Dome>(&mut self, dome: D) -> DomeConfig<'_, D::Entity> {
-        self.string_keys = OnceLock::new();
         let name = <D as Dome>::dome_name().to_string();
         if self.entries.values().any(|e| e.meta.name == name)
             && !self.entries.contains_key(&TypeId::of::<D::Entity>())
@@ -175,7 +168,6 @@ impl Registry {
             virtual_values: Box::new(Vec::<TypedVirtual<D::Entity>>::new()),
             dome_type: DomeType::of::<D>(),
             skipped_observers: Vec::new(),
-            table_name: <D::Entity as Default>::default().table_name(),
         };
         if self
             .entries
@@ -245,17 +237,6 @@ impl Registry {
             .filter_map(|id| self.entries.get(id).map(|e| &e.meta))
     }
 
-    /// Returns the static information of every entity on this physical table (the schema name is
-    /// not compared), in registration order. One table can be served by several Domes; use `meta`
-    /// to look one up by its Dome name.
-    pub fn metas_for_table(&self, table: &str) -> impl Iterator<Item = &EntityMeta> {
-        self.order
-            .iter()
-            .filter_map(|id| self.entries.get(id))
-            .filter(move |e| e.table_name == table)
-            .map(|e| &e.meta)
-    }
-
     /// Returns the fields of `E`, or `None` if unregistered.
     pub fn fields_of<E: EntityTrait>(&self) -> Option<&[FieldMeta]> {
         self.meta_of::<E>().map(|m| m.fields.as_slice())
@@ -278,30 +259,6 @@ impl Registry {
             .iter()
             .find(|a| a.name() == name)
             .map(Arc::as_ref)
-    }
-
-    /// Iterates over all direct declarations from one Dome name to another, in registration order.
-    pub fn associations_between(
-        &self,
-        source: &str,
-        target: &str,
-    ) -> impl Iterator<Item = &dyn Association> {
-        self.associations(source)
-            .unwrap_or_default()
-            .iter()
-            .filter(move |a| a.target() == target)
-            .map(Arc::as_ref)
-    }
-
-    /// Iterates over the sources and declarations targeting this Dome name, in Dome and
-    /// association registration order. Includes self-references and never infers inverse links.
-    pub fn incoming_associations(
-        &self,
-        target: &str,
-    ) -> impl Iterator<Item = (&EntityMeta, &dyn Association)> {
-        self.metas_in_order()
-            .flat_map(|source| source.relations.iter().map(move |a| (source, a.as_ref())))
-            .filter(move |(_, a)| a.target() == target)
     }
 
     /// Checks the whole registration, to be called once after every entity is added; panics on a
@@ -381,10 +338,6 @@ impl Registry {
         }
     }
 
-    pub(crate) fn string_keys(&self) -> &StringKeys {
-        self.string_keys.get_or_init(|| StringKeys::of(self))
-    }
-
     /// Panics if the Dome type `D` declared by an association differs from the one registered for
     /// its Entity. An unregistered Entity is not checked.
     pub(crate) fn check_declared_dome<D: Dome>(&self, table: &str, association: &str, role: &str) {
@@ -399,33 +352,9 @@ impl Registry {
         }
     }
 
-    /// Sets an extension of entity `E` after registration, replacing one of the same type. Panics
-    /// if `E` is unregistered.
-    ///
-    /// Lets the app attach data that `extension` reads where only the name is known.
-    pub fn set_extension<E: EntityTrait, T: Any + Send + Sync>(&mut self, value: T) {
-        let entry = self.entries.get_mut(&TypeId::of::<E>()).unwrap_or_else(|| {
-            panic!(
-                "{} is not registered",
-                <E as Default>::default().table_name()
-            )
-        });
-        entry.meta.set_extension(value);
-    }
-
-    /// Returns the extension of type `T` of the entity with this table name, or `None`.
-    pub fn extension<T: Any + Send + Sync>(&self, name: &str) -> Option<&T> {
-        self.meta(name)?.extension::<T>()
-    }
-
     /// Returns whether `E` is registered.
     pub fn contains<E: EntityTrait>(&self) -> bool {
         self.entries.contains_key(&TypeId::of::<E>())
-    }
-
-    /// Returns the registered name (Dome name) of `E`, or `None`.
-    pub fn name_of<E: EntityTrait>(&self) -> Option<&str> {
-        self.meta_of::<E>().map(|m| m.name.as_str())
     }
 
     /// Returns the registered Dome `D` as the type it was added with (so its startup settings can

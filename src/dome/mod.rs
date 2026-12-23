@@ -231,10 +231,10 @@ pub trait Dome: Send + Sync + 'static {
     /// Second-stage input validation (business rules). Does nothing by default.
     ///
     /// Called by every save that writes, after `before_save`, so `input.after` holds the values
-    /// the hook set. belongsTo references, unique groups and string keys are checked at the same
-    /// time. Add field errors with `errors.add(field, code, message)`; any error makes the save
-    /// fail with `RepoError::Validation`, together with the errors of those checks, and nothing is
-    /// written. Not called by an update that writes no column.
+    /// the hook set. belongsTo references and unique groups are checked at the same time. Add field
+    /// errors with `errors.add(field, code, message)`; any error makes the save fail with
+    /// `RepoError::Validation`, together with the errors of those checks, and nothing is written.
+    /// Not called by an update that writes no column.
     ///
     /// The belongsTo check only makes sure that the target exists and that the caller may view
     /// it; no association `finder` applies to a save. A rule on which targets a row may point at,
@@ -258,11 +258,11 @@ pub trait Dome: Send + Sync + 'static {
     /// column.
     ///
     /// It may change `am`, for example to fill in columns from the user. The values it sets are
-    /// validated with the caller's (`validate`, belongsTo references, unique groups, string keys),
-    /// but `column_access` is not applied to them, so it can write read-only columns. It cannot
-    /// change the primary key of an update or write the soft delete flag: each fails with
-    /// `ManagedColumn` before anything is written. A `created` or `modified` it sets is saved
-    /// instead of the current time.
+    /// validated with the caller's (`validate`, belongsTo references, unique groups), but
+    /// `column_access` is not applied to them, so it can write read-only columns. It cannot change
+    /// the primary key of an update or write the soft delete flag: each fails with `ManagedColumn`
+    /// before anything is written. A `created` or `modified` it sets is saved instead of the
+    /// current time.
     ///
     /// It may change the keys an association operation set on a child or join row (the foreign
     /// key to the parent, or the target's key), or leave them `NotSet`. They are validated like

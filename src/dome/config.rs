@@ -1,6 +1,5 @@
 //! `DomeConfig`, the registration settings of an entity, and `FieldConfig` for one field.
 
-use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -42,14 +41,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self.registry.entry_mut::<E>()
     }
 
-    /// Sets a per-entity extension value, replacing one of the same type.
-    ///
-    /// Read it with `Registry::extension::<T>(name)` or `EntityMeta::extension`.
-    pub fn extension<T: Any + Send + Sync>(mut self, value: T) -> Self {
-        self.meta().set_extension(value);
-        self
-    }
-
     /// Configures a field: `f` receives a `FieldConfig` and returns it.
     pub fn field(mut self, column: E::Column, f: impl FnOnce(FieldConfig) -> FieldConfig) -> Self {
         let name = column.as_str();
@@ -59,11 +50,11 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Makes `column` the active flag of an activatable table (`Lifecycle::Activatable`).
+    /// Makes `column` the soft-delete flag managed by the Repo (`Lifecycle::SoftDelete`).
     ///
-    /// This, `soft_delete` and `hard_delete` set the lifecycle, and the last call wins; the flag of
-    /// an earlier call is no longer managed. Panics if the column is not Boolean. A column of
-    /// another entity fails to compile.
+    /// This and `hard_delete` set the lifecycle, and the last call wins; the flag of an earlier
+    /// call is no longer managed. Panics if the column is not Boolean. A column of another entity
+    /// fails to compile.
     ///
     /// ```rust
     /// # mod customers {
@@ -91,10 +82,10 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// let mut registry = Registry::new();
     /// registry
     ///     .add(CustomersDome)
-    ///     .activatable(customers::Column::IsActive);
+    ///     .soft_delete(customers::Column::IsActive);
     /// assert_eq!(
     ///     registry.meta_of::<customers::Entity>().unwrap().lifecycle,
-    ///     Lifecycle::Activatable("is_active")
+    ///     Lifecycle::SoftDelete("is_active")
     /// );
     /// ```
     ///
@@ -137,17 +128,8 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// let mut registry = Registry::new();
     /// registry
     ///     .add(CustomersDome)
-    ///     .activatable(orders::Column::IsActive);
+    ///     .soft_delete(orders::Column::IsActive);
     /// ```
-    pub fn activatable(mut self, column: E::Column) -> Self {
-        self.meta()
-            .set_lifecycle(Lifecycle::Activatable(column.as_str()));
-        self
-    }
-
-    /// Makes `column` the soft-delete flag managed by the Repo (`Lifecycle::SoftDelete`).
-    ///
-    /// Sets the lifecycle like `activatable`.
     pub fn soft_delete(mut self, column: E::Column) -> Self {
         self.meta()
             .set_lifecycle(Lifecycle::SoftDelete(column.as_str()));
@@ -156,7 +138,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     /// Makes deletes physical (`Lifecycle::HardDelete`, the default), so no flag is managed.
     ///
-    /// Sets the lifecycle like `activatable`.
+    /// Sets the lifecycle like `soft_delete`.
     pub fn hard_delete(mut self) -> Self {
         self.meta().set_lifecycle(Lifecycle::HardDelete);
         self
@@ -225,8 +207,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// and join tables are registered and that foreign key columns exist.
     ///
     /// An association of the app's own only reads: `Registry::verify` does not compare it with the
-    /// other associations on its foreign key, and a save checks neither the row it points at nor
-    /// the values of its columns.
+    /// other associations on its foreign key, and a save does not check the row it points at.
     ///
     /// ```text
     /// .association(Self::CUSTOMER)

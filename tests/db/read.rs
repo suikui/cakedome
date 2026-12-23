@@ -10,11 +10,10 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
 use crate::common::registry;
-use crate::entities::{customers, master_tags};
-use crate::support::{context, db, insert_customer, insert_tag, user};
+use crate::entities::customers;
+use crate::support::{context, db, insert_customer, user};
 
 type Customers = PlainDome<customers::Entity>;
-type Tags = PlainDome<master_tags::Entity>;
 
 fn customers_registry() -> cakedome::registry::Registry {
     let mut r = registry();
@@ -154,20 +153,6 @@ async fn all_count_and_subquery_select_the_same_rows() {
     assert_eq!(all, [apple.id]);
     assert_eq!(count, 1);
     assert_eq!(by_subquery, [apple.id]);
-}
-
-#[tokio::test]
-async fn inactive_rows_of_activatable_table_are_read() {
-    let db = db().await;
-    insert_tag(&db, "on", true).await;
-    let off = insert_tag(&db, "off", false).await;
-    let mut r = registry();
-    r.add(Tags::new()).conventions();
-    let ctx = context(&db, user(&["entity.master_tags.view"]), r);
-    let repo = ctx.repo::<Tags>();
-
-    assert_eq!(repo.find().count().await.unwrap(), 2);
-    assert_eq!(repo.get(off.id).await.unwrap(), off);
 }
 
 #[tokio::test]
