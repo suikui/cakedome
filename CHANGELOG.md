@@ -37,6 +37,14 @@ All notable changes to this project are documented in this file. The format is b
   written stayed granted for the rest of the `Context`. Such answers now go away with the rollback of
   the transaction or savepoint.
 - `offset` without `limit` was a syntax error on MySQL and SQLite.
+- `belongs_to(..).select` with a `finder` and a `binding_key` value that several targets share accepted
+  a target that did not match the `finder` when another one with that value did.
+- `belongs_to(..).select` on a foreign key that is also the primary key returned another row and wrote
+  nothing. It is now `ManagedColumn`, like any change of a primary key.
+- An update from a model read earlier compared the `unique` columns it did not change with their old
+  values. It now takes the values the row has now.
+- An association of the application's own made a save refuse an empty or too long value in the string
+  columns it joins on. Such an association only reads, and no longer takes part in a save.
 - On MySQL, `attach`, `sync` and `insert` of a hasOne on different new parents at the same time ended
   in deadlocks. On PostgreSQL, so did two transactions that each saved a child and then ran an
   association operation on its parent.
@@ -65,8 +73,15 @@ All notable changes to this project are documented in this file. The format is b
   `Find::lock_exclusive`, in the transaction or in a hook, as shown in the guide. On PostgreSQL the
   database role no longer needs `UPDATE` on the tables a save only refers to.
 - `save_if` and `save_patch_if` check the condition a second time in the `WHERE` of the UPDATE instead
-  of locking the row, so racing saves still end in `Conflict`. `before_save` and the validation may
-  have run by then, and on MySQL the condition cannot read the same table in a subquery.
+  of locking the row, so of two racing saves with the same version one still ends in `Conflict`.
+  `before_save` and the validation may have run by then, and on MySQL the condition cannot read the
+  same table in a subquery.
+- **Breaking**. `to_json` leaves out the primary key and the `modified` column when `column_access`
+  hides them, and applies their `read_where`. Before, it always put them in the output. Without such
+  a rule they are still there.
+- **Breaking**. An association of the application's own is registered with `DomeConfig::association`,
+  like the built-in ones. Add `impl Declaration<orders::Entity> for MyAssociation {}` to name the
+  entity it belongs to. `association::Declaration` now requires `Association` and has no `register`.
 - The association operations no longer keep a hasOne or a pair single when two of them run at the same
   time. **Add a unique index** on the foreign key of a hasOne and on the two keys of a join table; the
   later row is then `Duplicate`. On MySQL a transaction that has already read something sees the parent
@@ -144,6 +159,7 @@ questions to ask and checks on an HTTP response are up to the application.
   `is_valid_pattern`, `entity_permission`, `Context::identity`, `identity_as` and `new_shared`,
   `DefaultDome` and `RepoError::Unauthenticated`. To keep the strings `entity.<name>.<action>`, match
   them in your own `can`. Tables with the same rule can share one generic Dome, as shown in the guide.
+- **Breaking**. `DomeConfig::add_association`; see `DomeConfig::association` under Changed.
 - **Breaking**. `association::RelationCondition`, of which an application could only make an empty
   one, and `association::Arity::CARDINALITY`.
 

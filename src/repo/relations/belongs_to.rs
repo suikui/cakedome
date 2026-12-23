@@ -3,7 +3,7 @@
 
 use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
 
-use crate::association::reference::{foreign_key_values, matching_by, selectable};
+use crate::association::reference::selectable_row;
 use crate::association::{Association, BelongsToOf, resolve};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
@@ -11,7 +11,7 @@ use crate::key::{Key, RowId, RowKey};
 use crate::policy::Action;
 use crate::repo::guard::authorize;
 use crate::repo::{Repo, RepoError, UpdateOptions};
-use crate::row::{ColumnOf, ModelOf, primary_column};
+use crate::row::{ColumnOf, ModelOf, check_key, primary_column, row_id_of};
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -61,7 +61,8 @@ where
     ///
     /// A target that is missing, does not match the association's `finder`, or is not
     /// `selectable` is `invalid_ref` under `name`. Only this association's `finder` applies, not
-    /// that of another association on the same foreign key.
+    /// that of another association on the same foreign key. A foreign key that is also the primary
+    /// key cannot be changed: a target with another value is `ManagedColumn`.
     pub async fn select(&self, target: Key<T>) -> Result<ModelOf<D>, RepoError> {
         self.handle
             .write(async |repo| {
@@ -101,8 +102,11 @@ where
         value: Value,
     ) -> Result<ModelOf<D>, RepoError> {
         let mut changes = <E::ActiveModel as ActiveModelTrait>::default();
-        changes.try_set(primary_column::<D>(), self.id.clone().into())?;
         changes.try_set(fk, value)?;
+        // The foreign key may itself be the primary key.
+        let key: Value = self.id.clone().into();
+        check_key::<D>(&changes, &key)?;
+        changes.try_set(primary_column::<D>(), key)?;
         repo.update_row(changes, UpdateOptions::skip_unchanged())
             .await
     }
@@ -123,30 +127,14 @@ impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
         Ok(Self { ctx, association })
     }
 
-    // The foreign key value for the target `id`, checked like a new target of a many-to-many:
-    // `None` if the target is missing, its `binding_key` value is NULL, it does not match the
-    // association's condition, or it is not `selectable`.
+    // The foreign key value for the target `id`: `None` if the target is missing, does not match
+    // the association's condition or is not `selectable`, or if its `binding_key` value is NULL.
+    //
+    // All of it is read from the row `id`, as other rows can have the same `binding_key` value.
     async fn target_value(&self, id: RowId) -> Result<Option<RowId>, RepoError> {
-        let binding_key = self.association.binding_key;
-        let ids = std::slice::from_ref(&id);
-        let mut values = foreign_key_values::<T>(self.ctx, binding_key, ids).await?;
-        let Some(value) = values.pop().flatten() else {
-            return Ok(None);
-        };
         let query = self.association.association_query(self.ctx).await?;
-        if let Some(condition) = query.condition {
-            let binding = self.association.binding_column();
-            let matched =
-                matching_by::<T, K>(self.ctx, binding, std::slice::from_ref(&value), condition)
-                    .await?;
-            if !matched.contains(&value) {
-                return Ok(None);
-            }
-        }
-        if !selectable::<T>(self.ctx, &id).await? {
-            return Ok(None);
-        }
-        Ok(Some(value))
+        let row = selectable_row::<T>(self.ctx, &id, query.condition).await?;
+        Ok(row.and_then(|row| row_id_of(&row, self.association.binding_column())))
     }
 
     fn error(&self, code: &'static str) -> RepoError {

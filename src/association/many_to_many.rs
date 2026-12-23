@@ -23,7 +23,7 @@ use super::{
     RelationKind, SortOrder,
 };
 use crate::context::Context;
-use crate::dome::{Dome, DomeConfig};
+use crate::dome::Dome;
 use crate::key::{Key, RowKey};
 use crate::meta::default_order;
 use crate::registry::{EntityMeta, Registry};
@@ -209,12 +209,6 @@ impl<E: EntityTrait, S: Dome<Entity = E>, J: Dome, T: Dome, K: RowKey, TK: RowKe
 where
     <J::Entity as EntityTrait>::Column: Send + Sync,
 {
-    fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
-        let table = <S as Dome>::dome_name();
-        require_single_key::<S>(table, self.name, "parent");
-        require_single_key::<T>(table, self.name, "target");
-        config.add_association(self)
-    }
 }
 
 /// many-to-many: points at several target rows through a join table, which holds both foreign

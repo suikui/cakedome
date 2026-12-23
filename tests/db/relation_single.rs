@@ -13,8 +13,8 @@ use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
-    QueryOrder,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
+    IntoActiveModel, QueryFilter, QueryOrder,
 };
 
 use crate::common::registry;
@@ -526,6 +526,123 @@ async fn select_takes_only_a_row_the_association_can_point_at() {
         .await;
     assert!(is_forbidden(&res), "{res:?}");
     assert_eq!(raw_order(&db, order.id).await, order);
+}
+
+/// Orders that share their primary key with a customer.
+struct KeyedOrders;
+
+impl KeyedOrders {
+    const CUSTOMER: BelongsToOf<Self, People> = BelongsToOf::new("customer", orders::Column::Id);
+}
+
+impl Dome for KeyedOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::CUSTOMER)
+    }
+}
+
+#[tokio::test]
+async fn select_does_not_change_a_primary_key_that_is_also_the_foreign_key() {
+    let db = db().await;
+    let mut orders = Vec::new();
+    for name in ["1", "2"] {
+        let order = insert_order(&db, name).await;
+        assert_eq!(order.customer_id, order.id);
+        orders.push(order);
+    }
+    let mut r = registry();
+    r.add(People).conventions();
+    r.add(KeyedOrders);
+    r.verify();
+    let ctx = context(&db, user(ALL), r);
+    let repo = ctx.repo::<KeyedOrders>();
+    let customer_of = repo.belongs_to(KeyedOrders::CUSTOMER, orders[0].id);
+
+    let moved = customer_of.select(orders[1].id).await;
+    let same = customer_of.select(orders[0].id).await.unwrap();
+    let read = repo.find().contain(KeyedOrders::CUSTOMER).all().await;
+
+    assert!(
+        matches!(&moved, Err(RepoError::ManagedColumn(column)) if column == "id"),
+        "{moved:?}"
+    );
+    assert_eq!(same, orders[0]);
+    for (row, order) in read.unwrap().iter().zip(&orders) {
+        assert_eq!(**row, *order);
+        let customer = row.related(KeyedOrders::CUSTOMER).unwrap();
+        assert_eq!(customer.unwrap().id, order.id);
+    }
+}
+
+/// Notes that refer to a customer by its account number, which several customers can share.
+struct NumberedNotes;
+
+fn trading(_ctx: &Context, q: LoadQuery<Numbered>) -> FinderFuture<'_, Numbered> {
+    Box::pin(async move { Ok(q.filter(customers::Column::Name.eq("trading"))) })
+}
+
+type Numbered = PlainDome<customers::Entity>;
+
+impl NumberedNotes {
+    const TRADING: BelongsToOf<Self, Numbered> =
+        BelongsToOf::new("trading", customer_notes::Column::CustomerId)
+            .binding_key(customers::Column::AccountNo)
+            .finder(trading);
+}
+
+impl Dome for NumberedNotes {
+    type Entity = customer_notes::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(
+        e: DomeConfig<'_, customer_notes::Entity>,
+    ) -> DomeConfig<'_, customer_notes::Entity> {
+        e.conventions().association(Self::TRADING)
+    }
+}
+
+#[tokio::test]
+async fn select_checks_the_chosen_row_and_not_another_with_the_same_binding_value() {
+    let db = db().await;
+    let numbered = async |name: &str, active: bool| {
+        let mut row = insert_customer(&db, name, active).await.into_active_model();
+        row.account_no = Set(Some(42));
+        row.update(&*db).await.unwrap().id
+    };
+    let stopped = numbered("stopped", true).await;
+    let deleted = numbered("trading", false).await;
+    let note = customer_notes::ActiveModel {
+        body: Set("note".to_string()),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    };
+    let note = note.insert(&*db).await.unwrap();
+    let mut r = registry();
+    r.add(Numbered::new()).conventions();
+    r.add(NumberedNotes);
+    r.verify();
+    let ctx = context(&db, user(ALL), r);
+    let customer_of = ctx
+        .repo::<NumberedNotes>()
+        .belongs_to(NumberedNotes::TRADING, note.id);
+
+    for id in [stopped, deleted] {
+        let refused = customer_of.select(id).await;
+        assert_eq!(
+            codes(refused),
+            [("trading".to_string(), "invalid_ref")],
+            "{id}"
+        );
+    }
+    let open = numbered("trading", true).await;
+    let saved = customer_of.select(open).await.unwrap();
+    assert_eq!(saved.customer_id, Some(42));
 }
 
 #[tokio::test]

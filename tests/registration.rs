@@ -408,12 +408,6 @@ fn two_belongs_to_of_one_column_with_different_targets_are_refused() {
             },
             |_| {},
         ),
-        managed(
-            |c| {
-                c.add_association(REVIEWER).add_association(PARENT);
-            },
-            |_| {},
-        ),
     ] {
         assert_conflict(
             r,
@@ -494,7 +488,7 @@ fn parents_that_write_one_foreign_key_with_different_targets_are_refused() {
     );
     let r = managed(
         |c| {
-            c.add_association(ODD_ONE);
+            c.association(ODD_ONE);
         },
         |c| {
             c.association(WRITTEN);
@@ -936,7 +930,7 @@ fn an_empty_unique_adds_nothing() {
     assert!(r.meta_of::<products::Entity>().unwrap().uniques.is_empty());
 }
 
-// ---- declarations added with add_association ----
+// ---- the Dome types of a declaration ----
 
 mod coded_targets {
     use sea_orm::entity::prelude::*;
@@ -987,7 +981,7 @@ other_dome!(OtherAccounts, accounts::Entity);
 other_dome!(OtherAccountGroups, account_groups::Entity);
 
 #[test]
-fn a_matching_declaration_added_with_add_association_passes_verify() {
+fn a_declaration_that_matches_the_registered_domes_passes_verify() {
     const AUTHOR_OK: BelongsToOf<Posts, Accounts> =
         BelongsToOf::new("author_ok", posts::Column::AccountId);
     const GROUPS_OK: ManyToManyOf<Accounts, AccountGroups, Groups, uuid::Uuid, uuid::Uuid> =
@@ -999,56 +993,54 @@ fn a_matching_declaration_added_with_add_association_passes_verify() {
         .binding_key(accounts::Column::PublicId)
         .target_binding_key(groups::Column::Code);
     let mut r = bound_registry(|_| {});
-    r.add(Accounts::new())
-        .conventions()
-        .add_association(GROUPS_OK);
-    r.add(Posts::new()).conventions().add_association(AUTHOR_OK);
+    r.add(Accounts::new()).conventions().association(GROUPS_OK);
+    r.add(Posts::new()).conventions().association(AUTHOR_OK);
     r.verify();
 }
 
 #[test]
 #[should_panic(expected = "own type")]
-fn belongs_to_with_another_own_type_added_with_add_association_panics() {
+fn belongs_to_with_another_own_type_panics() {
     const BAD: BelongsToOf<OtherPosts, Accounts> =
         BelongsToOf::new("bad", posts::Column::AccountId);
     let mut r = bound_registry(|_| {});
     r.add(Accounts::new()).conventions();
-    r.add(Posts::new()).conventions().add_association(BAD);
+    r.add(Posts::new()).conventions().association(BAD);
     r.verify();
 }
 
 #[test]
 #[should_panic(expected = "target type")]
-fn belongs_to_with_another_target_type_added_with_add_association_panics() {
+fn belongs_to_with_another_target_type_panics() {
     const BAD: BelongsToOf<Posts, OtherAccounts> =
         BelongsToOf::new("bad", posts::Column::AccountId);
     let mut r = bound_registry(|_| {});
     r.add(Accounts::new()).conventions();
-    r.add(Posts::new()).conventions().add_association(BAD);
+    r.add(Posts::new()).conventions().association(BAD);
     r.verify();
 }
 
 #[test]
 #[should_panic(expected = "join table type")]
-fn many_to_many_with_another_join_table_type_added_with_add_association_panics() {
+fn many_to_many_with_another_join_table_type_panics() {
     const BAD: ManyToManyOf<Accounts, OtherAccountGroups, Groups> = ManyToManyOf::new(
         "bad",
         account_groups::Column::PublicId,
         account_groups::Column::GroupCode,
     );
     let mut r = bound_registry(|_| {});
-    r.add(Accounts::new()).conventions().add_association(BAD);
+    r.add(Accounts::new()).conventions().association(BAD);
     r.verify();
 }
 
 #[test]
-fn a_target_whose_primary_key_is_not_id_added_with_add_association_registers() {
+fn a_target_whose_primary_key_is_not_id_registers() {
     const BAD: BelongsToOf<PlainDome<coded_refs::Entity>, PlainDome<coded_targets::Entity>> =
         BelongsToOf::new("bad", coded_refs::Column::TargetKey);
     let mut r = common::registry();
     r.add(PlainDome::<coded_refs::Entity>::new())
         .conventions()
-        .add_association(BAD);
+        .association(BAD);
     r.add(PlainDome::<coded_targets::Entity>::new())
         .conventions();
     r.verify();

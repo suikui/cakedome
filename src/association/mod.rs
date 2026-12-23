@@ -195,13 +195,13 @@ pub enum Cardinality {
 ///
 /// The Registry holds it as `Arc<dyn Association>`. An application can add its own kind by
 /// implementing this trait with `Declaration`, `Related`, `Loadable` and `Containable`, and
-/// registering through `DomeConfig::add_association`; `target_subquery`, `repo::typed_contain` and
+/// registering through `DomeConfig::association`; `target_subquery`, `repo::typed_contain` and
 /// `LoadQuery::into_parts` help with the pieces.
 ///
 /// An association of the application only reads. `Registry::verify` calls its `verify` but does not
-/// compare it with the other associations on the same foreign key, and a save does not check the row
-/// it points at. Check that in `Dome::before_save` or `Dome::validate`, and write its rows through
-/// their own Dome.
+/// compare it with the other associations on the same foreign key, and a save checks neither the
+/// row it points at nor the values of its columns. Check them in `Dome::before_save` or
+/// `Dome::validate`, and write its rows through their own Dome.
 #[async_trait]
 pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Name used in `contain` and as the JSON key.

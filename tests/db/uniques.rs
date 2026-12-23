@@ -5,7 +5,7 @@ use crate::common::Conventions;
 use crate::common::PlainDome;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
-use sea_orm::{ActiveModelTrait, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, IntoActiveModel};
 
 use crate::common::registry;
 use crate::entities::{countries, documents, master_tags, order_items};
@@ -239,4 +239,31 @@ async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others
     );
     countries.save(rename_us("un_USA")).await.unwrap();
     countries.save(rename_us("un_America")).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_update_from_an_old_model_checks_the_row_as_it_is_now() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Items::new())
+        .conventions()
+        .unique([order_items::Column::OrderId, order_items::Column::Name]);
+    let ctx = context(&db, user(ALL), r);
+    let repo = ctx.repo::<Items>();
+    insert_item(&db, 1, "a", true).await;
+    insert_item(&db, 2, "b", true).await;
+    let old = insert_item(&db, 1, "c", true).await;
+    let mut moved = old.clone().into_active_model();
+    moved.order_id = Set(2);
+    moved.update(&*db).await.unwrap();
+    let renamed = |name: &str| order_items::ActiveModel {
+        name: Set(name.to_string()),
+        ..old.clone().into_active_model()
+    };
+
+    let taken = repo.save(renamed("b")).await;
+    let free = repo.save(renamed("a")).await.unwrap();
+
+    assert_eq!(unique_keys(taken), ["order_id"], "(2, b) exists");
+    assert_eq!((free.order_id, free.name.as_str()), (2, "a"));
 }

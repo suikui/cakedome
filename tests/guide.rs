@@ -475,13 +475,14 @@ async fn guide_examples_run() {
     };
     let tx = ctx.begin().await.unwrap();
     let in_tx = tx.repo::<OrdersDome>();
-    in_tx
+    let locked = in_tx
         .find()
         .filter(orders::Column::Id.eq(draft.id))
         .lock_exclusive()
         .all()
         .await
         .unwrap();
+    assert!(!locked.is_empty());
     in_tx.update(draft.id, changes.clone()).await.unwrap();
     tx.commit().await.unwrap();
     let refused = orders.update(draft.id, changes).await;

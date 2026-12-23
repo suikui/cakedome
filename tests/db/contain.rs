@@ -6,8 +6,8 @@ use cakedome::Context;
 use std::any::Any;
 
 use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, ManyToManyOf,
-    RelationInfo, RelationKind,
+    Association, AssociationType, BelongsToOf, Cardinality, Declaration, HasManyOf, HasOneOf,
+    ManyToManyOf, RelationInfo, RelationKind,
 };
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::ColumnAccess;
@@ -236,6 +236,8 @@ impl Association for CustomAssociation {
     }
 }
 
+impl Declaration<customers::Entity> for CustomAssociation {}
+
 struct OrdersDome;
 
 impl OrdersDome {
@@ -284,7 +286,7 @@ fn build_registry(s: Setup) -> Registry {
         c
     };
     if s.custom_default {
-        c.add_association(CustomAssociation);
+        c.association(CustomAssociation);
     }
     r.add(OrdersDome);
     r.verify();

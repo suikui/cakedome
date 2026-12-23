@@ -139,7 +139,8 @@ where
                         }
                         Some(v)
                     }
-                    ActiveValue::Unchanged(v) => Some(v),
+                    // An update does not write it, so the row keeps its current value.
+                    ActiveValue::Unchanged(v) => current.or(Some(v)),
                     ActiveValue::NotSet => current,
                 };
                 values.push((column, value));

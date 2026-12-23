@@ -527,7 +527,14 @@ tx.repo::<OrdersDome>()
 tx.commit().await?;
 ```
 
-`save_if(am, 条件)` は、行が条件を満たすときだけ更新します。ふだんの権限・`row_access`・列の権限を確かめた後、`before_save` の前に条件を確かめ、書くときにも `UPDATE` の `WHERE` でもう一度確かめます。そのため、同時に行われた保存を上書きしません。条件が偽なら `Conflict` で、何も変えません。1回目の確かめは、もう古くなっている保存を、フックや検証の前に断るためのものです。`before_save` が呼ばれた後に `Conflict` になるのは、2回の確かめの間に別の接続が書いたときだけです。条件には、バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）、DB から読んだ `modified`、`Column::Status.eq("draft")` のような業務の条件、またそれらを `Condition::all()` でまとめたものを使えます。`save` と `update` は条件を確かめません。
+`save_if(am, 条件)` は、行が条件を満たすときだけ更新します。ふだんの権限・`row_access`・列の権限を確かめた後、`before_save` の前に条件を確かめ、書くときにも `UPDATE` の `WHERE` でもう一度確かめます。条件が偽なら `Conflict` で、何も変えません。1回目の確かめは、もう古くなっている保存を、フックや検証の前に断るためのものです。`before_save` が呼ばれた後に `Conflict` になるのは、2回の確かめの間に別の接続が書いたときだけです。`save` と `update` は条件を確かめません。
+
+何を防げるかは、条件によって違います。
+
+- **ほかの人の保存を上書きしない**: 保存のたびに変わる値を条件にします。バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）か、DB から読んだ `modified` です。同じ値を読んだ2つの保存は、片方が `Conflict` になります。
+- **業務の条件**（`Column::Status.eq("draft")` など）: 条件に合わなくなった行を変えないだけです。どちらも下書きのままにする2つの保存は、両方とも成功し、後の方が上書きします。
+
+いくつかの条件は `Condition::all()` でまとめます。
 
 MySQL では、更新する表そのものを副問い合わせで読む条件は、`Db` エラー（1093）になります。例えば「この顧客に、ほかに未払いの注文が無い」です。このような決まりは `before_save` で確かめてください。また、SQLx が「条件に合った行の数」を返す既定の設定のまま使ってください（`found_rows(false)` にしない）。
 
@@ -536,12 +543,15 @@ MySQL では、更新する表そのものを副問い合わせで読む条件�
 ```rust
 let tx = ctx.begin().await?;
 let in_tx = tx.repo::<OrdersDome>();
-in_tx
+let locked = in_tx
     .find()
     .filter(orders::Column::Id.eq(order.id))
     .lock_exclusive()
     .all()
     .await?;
+if locked.is_empty() {
+    return Err(RepoError::NotFound); // 何もロックしていない
+}
 in_tx.update(order.id, changes).await?;
 tx.commit().await?;
 ```
@@ -575,7 +585,7 @@ async fn before_save(
 ```
 
 - ここで読んだ行で判断してください。フックに渡される `before` は、ロックする前に読んだ行です。
-- `find` には `can(View)` と `row_access(View)` がかかります。利用者に見えない行をロックするときは、`ctx.conn()` で読みます。
+- `find` には `can(View)` と `row_access(View)` がかかります。利用者に見えない行は返らず、**ロックもされません**。それでも `row_access(Edit)` の中なら更新はできるので、行が返ったことを必ず確かめてください。利用者に見えない行をロックするときは、`ctx.conn()` で読みます。
 - PostgreSQL は、DB のロールがその表の少なくとも1列に `UPDATE` 権限を持たないと、ロックを拒否します。
 - SQLite には行のロックが無く、`lock_exclusive` は何もロックしません。読んでから書くトランザクションは `begin_immediate`（下記）で始めてください。
 

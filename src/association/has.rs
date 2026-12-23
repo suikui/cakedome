@@ -22,7 +22,7 @@ use super::{
     RelationInfo, SortOrder,
 };
 use crate::context::Context;
-use crate::dome::{Dome, DomeConfig};
+use crate::dome::Dome;
 use crate::key::{Key, RowKey};
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::{Repo, RepoError, typed_contain};
@@ -170,11 +170,6 @@ impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: RowKey, C: Arity> Declarat
 where
     <T::Entity as EntityTrait>::Column: Send + Sync,
 {
-    fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
-        let table = <S as Dome>::dome_name();
-        require_single_key::<S>(table, self.name, "parent");
-        config.add_association(self)
-    }
 }
 
 #[async_trait]

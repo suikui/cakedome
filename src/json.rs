@@ -1,7 +1,7 @@
 //! Turns rows into JSON that follows column permissions, for `Repo::to_json`. Output columns are
-//! those `ColumnAccess::can_read` allows, and columns with `read_where` only for matching rows (`id`
-//! and `modified` are always shown). The readable virtual fields follow the columns, computed per
-//! row; hidden ones are not computed. The associations read by `contain` are nested.
+//! those `ColumnAccess::can_read` allows, and columns with `read_where` only for matching rows. The
+//! readable virtual fields follow the columns, computed per row; hidden ones are not computed. The
+//! associations read by `contain` are nested.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -142,8 +142,7 @@ where
     }
 
     /// Returns the `data` of a row: columns readable at table level, and those with `read_where`
-    /// only for matching rows (`readability`). `id` and `modified` are always included. Virtual
-    /// fields are not included.
+    /// only for matching rows (`readability`). Virtual fields are not included.
     fn data_json(
         &self,
         meta: &EntityMeta,
@@ -152,9 +151,6 @@ where
     ) -> Map<String, Json> {
         let id = row_key::<D>(model);
         to_json::<E>(&meta.fields, model, |f| {
-            if f.primary_key || meta.modified_column == Some(f.name) {
-                return true;
-            }
             readability.column_readable(f.name)
                 && id
                     .as_ref()

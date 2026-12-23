@@ -194,9 +194,8 @@ pub trait Dome: Send + Sync + 'static {
     /// allows everything (`ColumnAccess::all()`).
     ///
     /// `read_where` conditions apply to JSON output, not to the filters and orders of a `Find`.
-    /// Output reads the ids matching the condition once and omits the column in other rows; `id`
-    /// and `modified` are always shown. Typed Models cannot hide columns, so `get` and `find`
-    /// return them all.
+    /// Output reads the ids matching the condition once and omits the column in other rows. Typed
+    /// Models cannot hide columns, so `get` and `find` return them all.
     ///
     /// An association is usable when the target's `can(View)` (and the join table's, for
     /// many-to-many) is true and, for belongsTo, the foreign key column is readable here.

@@ -1,18 +1,21 @@
 //! Hidden and unreadable columns stay out of the schema and of what associations reveal: a primary
-//! key nobody may read, and a belongsTo whose foreign key is hidden.
+//! key nobody may read, and a belongsTo whose foreign key is hidden. The JSON leaves out the primary
+//! key and `modified` like any other column.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
 use cakedome::Context;
-use cakedome::association::BelongsToOf;
+use cakedome::association::{BelongsToOf, HasManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::KeyKind;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
-use sea_orm::ActiveValue::Set;
+use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IntoActiveModel,
+};
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders};
@@ -230,4 +233,87 @@ async fn a_belongs_to_through_a_foreign_key_hidden_on_some_rows_is_not_used() {
         matches!(explicit, Err(RepoError::Forbidden)),
         "{explicit:?}"
     );
+}
+
+/// Orders whose primary key and `modified` are unreadable, or readable on "public" rows only.
+struct KeylessOrders {
+    by_row: bool,
+}
+
+impl KeylessOrders {
+    const ITEMS: HasManyOf<Self, KeylessItems> =
+        HasManyOf::new("items", order_items::Column::OrderId);
+}
+
+#[async_trait]
+impl Dome for KeylessOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::ITEMS)
+    }
+
+    async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+        let mut access = ColumnAccess::all();
+        for column in [orders::Column::Id, orders::Column::Modified] {
+            access = if self.by_row {
+                let public = Condition::all().add(orders::Column::Title.eq("public"));
+                access.read_where(column, public)
+            } else {
+                access.hide(column)
+            };
+        }
+        Ok(access)
+    }
+}
+
+/// Items whose primary key and `modified` are unreadable.
+struct KeylessItems;
+
+#[async_trait]
+impl Dome for KeylessItems {
+    type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
+
+    async fn column_access(
+        &self,
+        _: &Context,
+    ) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
+        Ok(ColumnAccess::all()
+            .hide(order_items::Column::Id)
+            .hide(order_items::Column::Modified))
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_primary_key_and_modified_are_not_in_the_json() {
+    let db = db().await;
+    let item = item_with_tag(&db).await;
+    let order = orders::Entity::find_by_id(item.order_id).one(&*db).await;
+    let mut public = order.unwrap().unwrap().into_active_model();
+    public.id = NotSet;
+    public.title = Set("public".to_string());
+    public.insert(&*db).await.unwrap();
+    let keys = async |by_row: bool| {
+        let ctx = context_with(&db, |r| {
+            r.add(KeylessOrders { by_row });
+            r.add(KeylessItems).conventions();
+        });
+        let repo = ctx.repo::<KeylessOrders>();
+        let find = repo.find().order_by_asc(orders::Column::Id);
+        let rows = find.contain(KeylessOrders::ITEMS).all().await.unwrap();
+        let json = repo.to_json(&rows).await.unwrap();
+        let item = json[0]["items"][0].as_object().unwrap();
+        assert!(item.contains_key("name"), "{json:?}");
+        assert!(!item.contains_key("id"), "{json:?}");
+        assert!(!item.contains_key("modified"), "{json:?}");
+        let shown = |row: &serde_json::Value| ["id", "modified"].map(|k| row.get(k).is_some());
+        json.iter().map(shown).collect::<Vec<_>>()
+    };
+
+    assert_eq!(keys(false).await, [[false, false], [false, false]]);
+    assert_eq!(keys(true).await, [[false, false], [true, true]]);
 }

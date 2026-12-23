@@ -5,8 +5,8 @@ use crate::common::User;
 use std::any::Any;
 
 use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
-    Loadable, ManyToManyOf, RelationInfo,
+    Association, AssociationType, BelongsToOf, Cardinality, Declaration, HasManyOf, HasOneOf,
+    LoadQuery, Loadable, ManyToManyOf, RelationInfo,
 };
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::Action;
@@ -203,7 +203,7 @@ impl Dome for OrdersDome {
             .association(Self::FIRST_ITEM)
             .association(Self::CUSTOMER)
             .association(Self::TAGS)
-            .add_association(CustomItems(Self::ITEMS))
+            .association(CustomItems(Self::ITEMS))
     }
 }
 
@@ -255,6 +255,8 @@ impl Association for CustomItems {
         self
     }
 }
+
+impl Declaration<orders::Entity> for CustomItems {}
 
 #[async_trait]
 impl Loadable<OrdersDome> for CustomItems {

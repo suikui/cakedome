@@ -19,7 +19,7 @@ use super::{
     RelationKind,
 };
 use crate::context::Context;
-use crate::dome::{Dome, DomeConfig};
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::policy::resolve::column_access;
 use crate::registry::{EntityMeta, Registry};
@@ -129,11 +129,6 @@ impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: RowKey> Declaration<E>
 where
     <S::Entity as EntityTrait>::Column: Send + Sync,
 {
-    fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
-        let table = <S as Dome>::dome_name();
-        require_single_key::<T>(table, self.name, "target");
-        config.add_association(self)
-    }
 }
 
 #[async_trait]

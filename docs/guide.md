@@ -641,13 +641,19 @@ tx.commit().await?;
 
 `save_if(am, condition)` updates a row only while the condition holds on it. After the usual
 permission, `row_access` and column checks it checks the condition, before `before_save`, and then
-again in the `WHERE` of the UPDATE, so that a save made at the same time is not overwritten. A false
-condition is `Conflict` and nothing changes. The first check refuses a save that is already out of
-date before any hook or validation runs; only when another connection writes between the two checks
-has `before_save` run. The condition can be a version column (`Column::Version.eq(read)`, with the
-next version set in `am`), the `modified` value read from the database, a business rule such as
-`Column::Status.eq("draft")`, or several of them with `Condition::all()`. `save` and `update` check
-no condition.
+again in the `WHERE` of the UPDATE. A false condition is `Conflict` and nothing changes. The first
+check refuses a save that is already out of date before any hook or validation runs; only when another
+connection writes between the two checks has `before_save` run. `save` and `update` check no condition.
+
+What it protects depends on the condition:
+
+- **To not overwrite the save of someone else**, use a value that every save changes: a version column
+  (`Column::Version.eq(read)`, with the next version set in `am`) or the `modified` value read from the
+  database. Of two saves that read the same value, one is a `Conflict`.
+- **A business rule** such as `Column::Status.eq("draft")` only keeps the row from changing once the
+  rule no longer holds. Two saves that both leave it a draft both succeed, and the later one overwrites.
+
+Join several with `Condition::all()`.
 
 On MySQL, a condition with a subquery on the table being updated is a `Db` error (1093), such as "no
 other order of this customer is unpaid": check such a rule in `before_save`. SQLx must also report
@@ -661,12 +667,15 @@ UPDATE`) first in the transaction. Others then wait with their changes until it 
 ```rust
 let tx = ctx.begin().await?;
 let in_tx = tx.repo::<OrdersDome>();
-in_tx
+let locked = in_tx
     .find()
     .filter(orders::Column::Id.eq(order.id))
     .lock_exclusive()
     .all()
     .await?;
+if locked.is_empty() {
+    return Err(RepoError::NotFound); // nothing was locked
+}
 in_tx.update(order.id, changes).await?;
 tx.commit().await?;
 ```
@@ -701,8 +710,9 @@ async fn before_save(
 ```
 
 - Decide on the row read here. The `before` of the hook was read earlier, without the lock.
-- `find` applies `can(View)` and `row_access(View)`. To lock rows the user cannot see, query through
-  `ctx.conn()`.
+- `find` applies `can(View)` and `row_access(View)`. A row the user cannot see is not returned, and
+  **not locked**, although `row_access(Edit)` may still let the user update it: always check that the
+  row came back. To lock rows the user cannot see, query through `ctx.conn()`.
 - PostgreSQL refuses the lock unless the database role has the `UPDATE` privilege on at least one
   column of the table.
 - SQLite has no row lock, and `lock_exclusive` locks nothing there. Begin a transaction that reads

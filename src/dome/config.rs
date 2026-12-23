@@ -216,43 +216,71 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Registers an association from a typed declaration (`BelongsToOf` / `HasManyOf` /
-    /// `HasOneOf` / `ManyToManyOf`).
+    /// Registers an association: a typed declaration (`BelongsToOf` / `HasManyOf` / `HasOneOf` /
+    /// `ManyToManyOf`), or a kind of the app's own that implements `Declaration`.
     ///
     /// A declaration of another entity than `E` fails to compile. Panics, naming the association,
-    /// if the target primary key is not a single `id`, or the name equals a column, registered
-    /// virtual field or registered association.
-    /// `Registry::verify` checks that targets and join tables are registered and that foreign key
-    /// columns exist.
+    /// if the name equals a column, registered virtual field or registered association.
+    /// `Registry::verify` checks that the referenced primary key is a single column, that targets
+    /// and join tables are registered and that foreign key columns exist.
+    ///
+    /// An association of the app's own only reads: `Registry::verify` does not compare it with the
+    /// other associations on its foreign key, and a save checks neither the row it points at nor
+    /// the values of its columns.
     ///
     /// ```text
     /// .association(Self::CUSTOMER)
     /// ```
-    pub fn association<A: Declaration<E>>(self, declaration: A) -> Self {
-        declaration.register(self)
-    }
-
-    fn check_association_name(&mut self, name: &str) {
-        let table = self.meta().name.clone();
-        if column_named::<E>(name).is_some() {
-            panic!("{table}: association name {name} is the same as a column name");
-        }
-        if self.meta().virtual_fields.iter().any(|v| v.name == name) {
-            panic!("{table}: association name {name} is the same as a virtual field name");
-        }
-    }
-
-    /// Adds an association, for an app's own association kinds.
     ///
-    /// Built-in declarations are added with `association`. When a built-in declaration is added
-    /// here instead, `Registry::verify` still checks it like one added there.
-    ///
-    /// An association of the app's own only reads: `Registry::verify` does not compare it with the
-    /// other associations on its foreign key, and a save does not check the row it points at.
-    ///
-    /// Panics if the name equals a column name or a registered virtual field, or duplicates a
-    /// registered association.
-    pub fn add_association(mut self, association: impl Association) -> Self {
+    /// ```compile_fail,E0271
+    /// # mod customers {
+    /// #     use sea_orm::entity::prelude::*;
+    /// #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    /// #     #[sea_orm(table_name = "customers")]
+    /// #     pub struct Model {
+    /// #         #[sea_orm(primary_key)]
+    /// #         pub id: i64,
+    /// #     }
+    /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    /// #     pub enum Relation {}
+    /// #     impl ActiveModelBehavior for ActiveModel {}
+    /// # }
+    /// # mod orders {
+    /// #     use sea_orm::entity::prelude::*;
+    /// #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    /// #     #[sea_orm(table_name = "orders")]
+    /// #     pub struct Model {
+    /// #         #[sea_orm(primary_key)]
+    /// #         pub id: i64,
+    /// #         pub customer_id: i64,
+    /// #     }
+    /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    /// #     pub enum Relation {}
+    /// #     impl ActiveModelBehavior for ActiveModel {}
+    /// # }
+    /// # use cakedome::prelude::*;
+    /// # struct CustomersDome;
+    /// # #[async_trait]
+    /// # impl Dome for CustomersDome {
+    /// #     type Entity = customers::Entity;
+    /// #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+    /// #         Ok(true)
+    /// #     }
+    /// # }
+    /// # struct OrdersDome;
+    /// # #[async_trait]
+    /// # impl Dome for OrdersDome {
+    /// #     type Entity = orders::Entity;
+    /// #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+    /// #         Ok(true)
+    /// #     }
+    /// # }
+    /// const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
+    ///     BelongsToOf::new("customer", orders::Column::CustomerId);
+    /// let mut registry = Registry::new();
+    /// registry.add(CustomersDome).association(CUSTOMER);
+    /// ```
+    pub fn association<A: Declaration<E>>(mut self, association: A) -> Self {
         let name = association.name();
         self.check_association_name(name);
         let association: Arc<dyn Association> = Arc::new(association);
@@ -263,6 +291,16 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         }
         meta.relations.push(association);
         self
+    }
+
+    fn check_association_name(&mut self, name: &str) {
+        let table = self.meta().name.clone();
+        if column_named::<E>(name).is_some() {
+            panic!("{table}: association name {name} is the same as a column name");
+        }
+        if self.meta().virtual_fields.iter().any(|v| v.name == name) {
+            panic!("{table}: association name {name} is the same as a virtual field name");
+        }
     }
 }
 

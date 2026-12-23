@@ -8,21 +8,21 @@ use std::pin::Pin;
 
 use sea_orm::{ColumnTrait, EntityTrait, Order};
 
-use super::LoadQuery;
+use super::{Association, LoadQuery};
 use crate::context::Context;
-use crate::dome::DomeConfig;
 use crate::repo::RepoError;
 
 pub(super) type Marker<X> = PhantomData<fn() -> X>;
 
-/// A declaration that `DomeConfig::association` accepts for the Entity `E`.
+/// An association of the Entity `E`, which `DomeConfig::association` accepts.
 ///
-/// Implemented for the declaration types with `S: Dome<Entity = E>`, so a declaration of
-/// another Entity does not compile.
-pub trait Declaration<E: EntityTrait> {
-    /// Registers the association in `config`.
-    fn register(self, config: DomeConfig<'_, E>) -> DomeConfig<'_, E>;
-}
+/// The built-in kinds implement it for the Entity of their `S`, so a declaration of another Entity
+/// does not compile. For a kind of your own, name the Entity in an empty `impl`:
+///
+/// ```text
+/// impl Declaration<orders::Entity> for LegacyCustomer {}
+/// ```
+pub trait Declaration<E: EntityTrait>: Association {}
 
 /// Sort direction of an association; a `Copy` enum so it can live in a const array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

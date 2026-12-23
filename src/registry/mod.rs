@@ -309,8 +309,7 @@ impl Registry {
     ///
     /// It checks that association targets are registered (with the table name in the message), that
     /// hasMany children have the foreign key column, `skip_observer` names, and that the Dome types
-    /// of typed declarations (including those added with `DomeConfig::add_association`) match the
-    /// registered Dome types.
+    /// of typed declarations match the registered Dome types.
     ///
     /// Built-in associations that can write the same foreign key must refer to the same column of
     /// the same table, and the belongsTo of one Dome also to the same Dome. A hasMany, hasOne or

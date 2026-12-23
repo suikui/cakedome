@@ -21,7 +21,7 @@
 - **JSON の入出力。** リクエストの値を ActiveModel にし、検証のエラーをコードと値（`required`、`max_length {max}` など）で返します。行は、読める列だけの JSON にします。既定の文言は英語で、表を渡せば訳せます。
 - **フックと observer。** `before_find`・`before_save`・`after_save`・`before_delete`・`after_delete` と、すべての変更で呼ぶ observer。`before_save` で入れた値も、書く前に検証します。
 - **仮想フィールド。** 2つの列から作る氏名のような、行ごとに計算する値を、Rust の型付きで宣言します。JSON に出します。列と同じく `column_access` に従い、隠したものは計算しません。DB には書きません。
-- **条件付きの保存。** `save_if(am, Column::Version.eq(3))` は、条件が成り立つときだけ保存します。同時の保存でも上書きしません。楽観ロックにも、「下書きの間だけ」のような業務の条件にも使えます。
+- **条件付きの保存。** `save_if(am, Column::Version.eq(3))` は、条件が成り立つときだけ保存します。書く瞬間にも条件を確かめます。楽観ロックにも、「下書きの間だけ」のような業務の条件にも使えます。
 - **SQLite・PostgreSQL・MySQL。** テストは3つすべてで回しています。
 
 ## cakedome がすること・アプリが書くこと

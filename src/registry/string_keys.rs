@@ -16,7 +16,7 @@ struct KeyColumn {
     max_length: u32,
 }
 
-/// The string primary keys of a registry and the string columns its associations join on.
+/// The string primary keys of a registry and the string columns its built-in associations join on.
 #[derive(Default)]
 pub(crate) struct StringKeys {
     columns: Vec<KeyColumn>,
@@ -37,6 +37,9 @@ impl StringKeys {
                 keys.add(own, None);
             }
             for relation in &own.meta.relations {
+                if relation.built_in().is_none() {
+                    continue;
+                }
                 let info = relation.info();
                 let Some(target) = named(info.target) else {
                     continue;

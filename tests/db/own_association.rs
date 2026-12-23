@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cakedome::Context;
 use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, LoadQuery, Loadable, RelationInfo,
-    RelationKind, target_subquery,
+    Association, AssociationType, BelongsToOf, Cardinality, Declaration, LoadQuery, Loadable,
+    RelationInfo, RelationKind, target_subquery,
 };
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::Action;
@@ -86,6 +86,8 @@ impl Association for LegacyCustomer {
     }
 }
 
+impl Declaration<orders::Entity> for LegacyCustomer {}
+
 const CUSTOMER: BelongsToOf<Orders, Customers> =
     BelongsToOf::new("customer", orders::Column::CustomerId);
 
@@ -122,7 +124,7 @@ async fn it_may_read_another_table_through_the_key_of_a_built_in_association() {
     let customer = insert_customer(&db, "顧客", true).await;
     let verified = Arc::default();
     let ctx = orders_context(&db, |c| {
-        c.add_association(legacy(&verified)).association(CUSTOMER);
+        c.association(legacy(&verified)).association(CUSTOMER);
     });
     assert_eq!(verified.load(Ordering::SeqCst), 1);
     let repo = ctx.repo::<Orders>();
@@ -155,7 +157,7 @@ async fn it_may_read_another_table_through_the_key_of_a_built_in_association() {
 async fn it_alone_adds_no_check_to_a_save() {
     let db = db().await;
     let ctx = orders_context(&db, |c| {
-        c.add_association(legacy(&Arc::default()));
+        c.association(legacy(&Arc::default()));
     });
 
     let order = ctx.repo::<Orders>().insert(order_of(999)).await.unwrap();
@@ -167,8 +169,7 @@ async fn it_alone_adds_no_check_to_a_save() {
 async fn the_schema_lists_it_without_its_join_and_without_a_foreign_key() {
     let db = db().await;
     let ctx = orders_context(&db, |c| {
-        c.add_association(legacy(&Arc::default()))
-            .association(CUSTOMER);
+        c.association(legacy(&Arc::default())).association(CUSTOMER);
     });
 
     let schema = ctx.repo::<Orders>().schema().await.unwrap();
@@ -247,6 +248,8 @@ impl Association for TitleTag {
     }
 }
 
+impl Declaration<orders::Entity> for TitleTag {}
+
 impl Related<orders::Model> for TitleTag {
     type Value = Option<Loaded<master_tags::Model>>;
     type Ref<'a> = Option<&'a Loaded<master_tags::Model>>;
@@ -313,7 +316,7 @@ impl Dome for TitledOrders {
     crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        t.conventions().add_association(TitleTag)
+        t.conventions().association(TitleTag)
     }
 
     fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
@@ -353,4 +356,24 @@ async fn a_kind_written_with_the_public_parts_is_read_like_a_built_in_one() {
     let repo = limited.repo::<TitledOrders>();
     let detail = repo.get_detail(tagged.id).await.unwrap();
     assert!(detail.related(TitleTag).is_err());
+}
+
+#[tokio::test]
+async fn its_string_column_is_saved_like_any_other() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Tags::new()).conventions();
+    r.add(TitledOrders);
+    r.verify();
+    let ctx = context(&db, user(&["entity.*"]), r);
+    let repo = ctx.repo::<TitledOrders>();
+    let untitled = orders::ActiveModel {
+        title: Set(String::new()),
+        ..Default::default()
+    };
+
+    let order = repo.insert(order_of(1)).await.unwrap();
+    let saved = repo.update(order.id, untitled).await.unwrap();
+
+    assert_eq!(saved.title, "");
 }

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sea_orm::sea_query::SimpleExpr;
+use sea_orm::sea_query::IntoCondition;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
 use crate::context::Context;
@@ -12,7 +12,7 @@ use crate::key::{Key, RowId, RowKey};
 use crate::meta::active_filter;
 use crate::policy::{Action, resolve};
 use crate::repo::{Find, RepoError};
-use crate::row::{ColumnOf, IN_LIST_MAX, primary_column, row_id_of, row_key};
+use crate::row::{ColumnOf, IN_LIST_MAX, ModelOf, primary_column, row_id_of, row_key};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
@@ -35,6 +35,24 @@ pub(crate) async fn selectable_by<D: Dome, K: RowKey>(
         return Ok(false);
     };
     Ok(!find.limit(1).all().await?.is_empty())
+}
+
+/// Returns the row `id` if it is `selectable` and meets `condition`.
+pub(crate) async fn selectable_row<D: Dome>(
+    ctx: &Context,
+    id: &RowId,
+    condition: Option<Condition>,
+) -> Result<Option<ModelOf<D>>, RepoError> {
+    let Some(id) = Key::<D>::from_row_id(id) else {
+        return Ok(None);
+    };
+    let chosen = Condition::all()
+        .add(primary_column::<D>().eq(id))
+        .add_option(condition);
+    let Some(find) = find_selectable::<D>(ctx, chosen).await? else {
+        return Ok(None);
+    };
+    Ok(find.limit(1).all().await?.pop())
 }
 
 /// Returns those of `ids` that are `selectable`.
@@ -62,7 +80,7 @@ pub(crate) async fn selectable_among<D: Dome>(
 // The rows matching `condition` that `selectable` accepts; `None` without `can(View)`.
 async fn find_selectable<D: Dome>(
     ctx: &Context,
-    condition: SimpleExpr,
+    condition: impl IntoCondition,
 ) -> Result<Option<Find<'_, D>>, RepoError> {
     if !can_view::<D>(ctx).await? {
         return Ok(None);
@@ -72,26 +90,6 @@ async fn find_selectable<D: Dome>(
         find = find.filter(active);
     }
     Ok(Some(find))
-}
-
-/// Returns the `column` values among `ids` whose rows match the association condition.
-///
-/// Permissions and soft delete are deliberately skipped: the condition alone defines which rows are
-/// related, so the targets an association operation accepts do not depend on the viewer.
-pub(crate) async fn matching_by<D: Dome, K: RowKey>(
-    ctx: &Context,
-    column: ColumnOf<D>,
-    ids: &[RowId],
-    filter: Condition,
-) -> Result<HashSet<RowId>, RepoError> {
-    ctx.check_usable()?;
-    let ids: Vec<K> = ids.iter().filter_map(K::from_row_id).collect();
-    if ids.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let select = D::Entity::find().filter(column.is_in(ids)).filter(filter);
-    let rows = select.all(&ctx.repo_conn().await?).await?;
-    Ok(rows.iter().filter_map(|m| row_id_of(m, column)).collect())
 }
 
 /// Returns the foreign key value that refers to each row of `ids`, in the same order: the id itself
