@@ -6,15 +6,17 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{ActiveModelTrait, ActiveValue, Condition, DbErr, QueryFilter, Value};
+use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, Condition, QueryFilter, Value};
+use serde_json::Value as Json;
 
 use super::before_find::run_before_find;
 use super::guard::{Guard, authorize, registered, scoped_condition};
 use super::{Find, FindOptions, Loaded, RepoError};
 use crate::association::util::check_key;
-use crate::association::{LoadQuery, Loadable};
+use crate::association::{LoadQuery, Loadable, primary_column};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
+use crate::json::loaded_to_json;
 use crate::key::{Key, RowId};
 use crate::policy::resolve as policy_resolve;
 use crate::policy::{Action, ColumnAccess};
@@ -71,14 +73,6 @@ where
         self
     }
 
-    pub(crate) fn find_options(&self) -> &FindOptions {
-        &self.options
-    }
-
-    pub(crate) fn with_find_options(self, options: FindOptions) -> Self {
-        Self { options, ..self }
-    }
-
     pub(crate) fn with_context<'t>(&self, ctx: &'t Context) -> Repo<'t, D> {
         Repo {
             ctx,
@@ -86,6 +80,18 @@ where
             known_refs: self.known_refs.clone(),
             options: self.options.clone(),
         }
+    }
+
+    // Runs `op` on this Repo in the transaction of one write, which `Err` undoes. An unregistered
+    // Dome fails before the transaction begins.
+    pub(crate) async fn write<R>(
+        &self,
+        op: impl AsyncFnOnce(Repo<'_, D>) -> Result<R, RepoError>,
+    ) -> Result<R, RepoError> {
+        registered::<D>(self.ctx)?;
+        let tx = self.ctx.begin_write().await?;
+        let result = op(self.with_context(&tx)).await;
+        tx.finish(result).await
     }
 
     // The conditions a row must meet to be read for `action`: `row_access`, soft delete unless
@@ -150,10 +156,9 @@ where
     }
 
     /// Reads one row like `get` and contains the associations of `Dome::default_contain`.
-    pub async fn get_detail(&self, id: Key<D>) -> Result<super::Loaded<E::Model>, RepoError> {
-        let column = crate::association::primary_column::<D>();
+    pub async fn get_detail(&self, id: Key<D>) -> Result<Loaded<E::Model>, RepoError> {
         self.find()
-            .filter(sea_orm::ColumnTrait::eq(&column, id))
+            .filter(primary_column::<D>().eq(id))
             .contain_default()
             .all()
             .await?
@@ -249,10 +254,8 @@ where
     /// follows the reads, so if another connection writes in between, the save fails at once with
     /// `Db` (`database is locked`). Retry the whole transaction then.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        registered::<D>(self.ctx)?;
-        let tx = self.ctx.begin_write().await?;
-        let result = self.with_context(&tx).save_without_transaction(am).await;
-        tx.finish(result).await
+        self.write(async |repo| repo.save_without_transaction(am).await)
+            .await
     }
 
     /// Inserts a row even with a caller-supplied primary key, such as a string one. When the key
@@ -262,10 +265,8 @@ where
     /// supplied by `new_key`. A concurrent insert after the check may still cause `Duplicate`.
     /// Like the insert path of `save`, this runs in one transaction; see `save` for its failures.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        registered::<D>(self.ctx)?;
-        let tx = self.ctx.begin_write().await?;
-        let result = self.with_context(&tx).save_row(am, None, true).await;
-        tx.finish(result).await
+        self.write(async |repo| repo.save_row(am, None, true).await)
+            .await
     }
 
     /// Updates the existing row with this primary key, using the edit checks and hooks of
@@ -279,7 +280,7 @@ where
         id: Key<D>,
         mut changes: E::ActiveModel,
     ) -> Result<E::Model, RepoError> {
-        let pk = crate::association::primary_column::<D>();
+        let pk = primary_column::<D>();
         let key: Value = id.into();
         check_key::<D>(&changes, &key)?;
         if matches!(changes.get(pk), ActiveValue::NotSet) {
@@ -324,19 +325,12 @@ where
         condition: impl IntoCondition,
     ) -> Result<E::Model, RepoError> {
         registered::<D>(self.ctx)?;
-        if matches!(
-            am.get(crate::association::primary_column::<D>()),
-            ActiveValue::NotSet
-        ) {
-            return Err(DbErr::Custom("save_if only supports updates".to_string()).into());
+        if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
+            return Err(RepoError::custom("save_if only supports updates"));
         }
         let condition = condition.into_condition();
-        let tx = self.ctx.begin_write().await?;
-        let result = self
-            .with_context(&tx)
-            .save_row(am, Some(condition), false)
-            .await;
-        tx.finish(result).await
+        self.write(async |repo| repo.save_row(am, Some(condition), false).await)
+            .await
     }
 
     /// Checks only registration and `can(action)`.
@@ -373,22 +367,15 @@ where
     /// The readable virtual fields of each row, also of contained rows and `_joinData`, are
     /// computed one after another and follow the columns; hidden ones are not computed. A `value`
     /// error is returned.
-    pub async fn to_json(
-        &self,
-        rows: &[Loaded<E::Model>],
-    ) -> Result<Vec<serde_json::Value>, RepoError> {
-        crate::json::loaded_to_json::<D>(self.ctx, rows).await
+    pub async fn to_json(&self, rows: &[Loaded<E::Model>]) -> Result<Vec<Json>, RepoError> {
+        loaded_to_json::<D>(self.ctx, rows).await
     }
 
     /// Converts one row like `to_json`.
-    pub async fn to_json_one(
-        &self,
-        row: &Loaded<E::Model>,
-    ) -> Result<serde_json::Value, RepoError> {
-        let mut rows =
-            crate::json::loaded_to_json::<D>(self.ctx, std::slice::from_ref(row)).await?;
+    pub async fn to_json_one(&self, row: &Loaded<E::Model>) -> Result<Json, RepoError> {
+        let mut rows = loaded_to_json::<D>(self.ctx, std::slice::from_ref(row)).await?;
         rows.pop()
-            .ok_or_else(|| DbErr::Custom("to_json_one: no result".to_string()).into())
+            .ok_or_else(|| RepoError::custom("to_json_one: no result"))
     }
 
     /// Sets `modified` to now and returns the updated row, so that the parent shows a change after
@@ -400,10 +387,8 @@ where
     /// Like `save`, it runs in one transaction, or joins the one it is called in, and locks the
     /// row until that transaction ends; see `save` for its failures.
     pub async fn touch(&self, id: Key<D>) -> Result<E::Model, RepoError> {
-        registered::<D>(self.ctx)?;
-        let tx = self.ctx.begin_write().await?;
-        let result = self.with_context(&tx).touch_without_transaction(id).await;
-        tx.finish(result).await
+        self.write(async |repo| repo.touch_without_transaction(id).await)
+            .await
     }
 
     /// Deletes a row, depending on its lifecycle.
@@ -437,13 +422,8 @@ where
     /// Inside a transaction it joins it and fails it on an `Err`, `Restricted` included, like
     /// `save`. On SQLite it waits for another connection, or fails, like `save`.
     pub async fn delete(&self, id: Key<D>) -> Result<(), RepoError> {
-        registered::<D>(self.ctx)?;
-        let tx = self.ctx.begin_write().await?;
-        let result = self
-            .with_context(&tx)
-            .remove_without_transaction(id, false)
-            .await;
-        tx.finish(result).await
+        self.write(async |repo| repo.remove_without_transaction(id, false).await)
+            .await
     }
 
     /// Physically deletes the row whatever the table lifecycle, including soft-deleted rows and
@@ -455,12 +435,7 @@ where
     /// of the database stops it. Delete hooks and observers run with `ChangeKind::Delete`. Runs in
     /// one transaction as `delete`; see `save` for its failures.
     pub async fn purge(&self, id: Key<D>) -> Result<(), RepoError> {
-        registered::<D>(self.ctx)?;
-        let tx = self.ctx.begin_write().await?;
-        let result = self
-            .with_context(&tx)
-            .remove_without_transaction(id, true)
-            .await;
-        tx.finish(result).await
+        self.write(async |repo| repo.remove_without_transaction(id, true).await)
+            .await
     }
 }

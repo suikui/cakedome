@@ -1,6 +1,5 @@
 //! Per-row counts of a hasMany or hasOne association, read for `with_count` and `with_exists`.
 
-use crate::dome::Dome;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,6 +12,7 @@ use super::{Loaded, RepoError};
 use crate::association::util::IN_LIST_MAX;
 use crate::association::{Arity, HasOf, ModelOf, key_value, primary_column, resolve, row_key};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, KeyKind, RowKey};
 
 /// Counts the rows of a hasMany or hasOne association per parent row, for `with_count` and

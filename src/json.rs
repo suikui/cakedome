@@ -1,16 +1,14 @@
 //! Turns rows into JSON that follows column permissions, for `Repo::to_json`. Output columns are
 //! those `ColumnAccess::can_read` allows, and columns with `read_where` only for matching rows (`id`
 //! and `modified` are always shown). The readable virtual fields follow the columns, computed per
-//! row; hidden ones are not computed.
-
-mod contain;
+//! row; hidden ones are not computed. The associations read by `contain` are nested.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, Condition, DbErr, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 use serde_json::{Map, Value as Json};
 
 use crate::association::util::IN_LIST_MAX;
@@ -19,15 +17,12 @@ use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
 use crate::marshal::to_json;
-use crate::meta::column_named;
 use crate::policy::{ColumnAccess, resolve};
 use crate::registry::EntityMeta;
 use crate::repo::{JoinJson, Loaded, RepoError, registered, typed_decl_of};
 
 /// The key of the join table row on target rows of a many-to-many.
 pub(crate) const JOIN_DATA_KEY: &str = "_joinData";
-
-pub(crate) use contain::{ContainNode, ContainTree, default_contain_tree, loaded_to_json};
 
 #[async_trait]
 pub(crate) trait JsonTarget: Send + Sync {
@@ -39,16 +34,8 @@ pub(crate) trait JsonTarget: Send + Sync {
         &self,
         ctx: &Context,
         relation: &dyn Association,
-        children: &ContainTree,
         values: &[&(dyn Any + Send + Sync)],
     ) -> Result<Vec<Json>, RepoError>;
-
-    fn loaded_tree(
-        &self,
-        ctx: &Context,
-        relation: &dyn Association,
-        values: &[&(dyn Any + Send + Sync)],
-    ) -> Result<ContainTree, RepoError>;
 }
 
 /// For columns with `read_where`, the ids of the rows where the column is readable (column name to
@@ -168,8 +155,7 @@ where
             if f.primary_key || meta.modified_column == Some(f.name) {
                 return true;
             }
-            column_named::<E>(f.name).is_some()
-                && readability.column_readable(f.name)
+            readability.column_readable(f.name)
                 && id
                     .as_ref()
                     .is_some_and(|id| readability.row_readable(f.name, id))
@@ -182,11 +168,11 @@ where
         values: &[&'v (dyn Any + Send + Sync)],
     ) -> Result<Flattened<'v, E::Model>, RepoError> {
         let mismatch = || {
-            RepoError::from(DbErr::Custom(format!(
+            RepoError::custom(format!(
                 "{}: the loaded value of association {} has an unexpected type",
                 <D as Dome>::dome_name(),
                 relation.name()
-            )))
+            ))
         };
         let belongs = relation.cardinality() == Cardinality::One;
         let mut flat: Vec<&Loaded<E::Model>> = Vec::new();
@@ -209,35 +195,74 @@ where
         Ok((flat, sizes))
     }
 
-    /// Returns the JSON of target rows (`Loaded`): `data_json` and the readable virtual fields,
-    /// without `drop_column`, with lower levels of `tree` nested. Row-level column readability is
-    /// resolved once for all rows; each virtual field is computed once per row, and its `value`
-    /// error is returned.
-    async fn loaded_rows(
+    /// `row_json` of each row. Row-level column readability is resolved once for all rows; each
+    /// virtual field is computed once per row, and its `value` error is returned.
+    async fn rows_json(
         &self,
         ctx: &Context,
         meta: &EntityMeta,
-        rows: &[&Loaded<E::Model>],
-        drop_column: Option<&str>,
-        tree: &ContainTree,
+        models: &[&E::Model],
     ) -> Result<Vec<Map<String, Json>>, RepoError> {
-        let ids: Vec<Key<D>> = rows
-            .iter()
-            .filter_map(|r| row_key::<D>(r.model()))
-            .collect();
+        let ids: Vec<Key<D>> = models.iter().filter_map(|m| row_key::<D>(m)).collect();
         let readability = self.row_readability(ctx, meta, ids).await?;
-        let mut datas: Vec<Map<String, Json>> = Vec::with_capacity(rows.len());
-        for r in rows {
-            let mut data = self.row_json(ctx, meta, r.model(), &readability).await?;
-            if let Some(column) = drop_column {
-                data.remove(column);
-            }
-            datas.push(data);
-        }
-        if !tree.nodes.is_empty() {
-            Self::attach_loaded(ctx, rows, &mut datas, tree).await?;
+        let mut datas = Vec::with_capacity(models.len());
+        for model in models {
+            datas.push(self.row_json(ctx, meta, model, &readability).await?);
         }
         Ok(datas)
+    }
+
+    /// `rows_json` without `drop_column`, with the associations read by `contain` nested.
+    async fn loaded_rows(
+        &self,
+        ctx: &Context,
+        rows: &[&Loaded<E::Model>],
+        drop_column: Option<&str>,
+    ) -> Result<Vec<Map<String, Json>>, RepoError> {
+        let meta = self.meta(ctx)?;
+        let models: Vec<&E::Model> = rows.iter().map(|r| r.model()).collect();
+        let mut datas = self.rows_json(ctx, meta, &models).await?;
+        if let Some(column) = drop_column {
+            for data in &mut datas {
+                data.remove(column);
+            }
+        }
+        Self::attach_loaded(ctx, meta, rows, &mut datas).await?;
+        Ok(datas)
+    }
+
+    /// Attaches each association `rows` were loaded with, in registration order. One that no row
+    /// was loaded with is left out, also when there are no rows.
+    async fn attach_loaded(
+        ctx: &Context,
+        meta: &EntityMeta,
+        rows: &[&Loaded<E::Model>],
+        datas: &mut [Map<String, Json>],
+    ) -> Result<(), RepoError> {
+        for relation in &meta.relations {
+            let name = relation.name();
+            let values: Vec<_> = rows.iter().filter_map(|r| r.related_raw(name)).collect();
+            if values.is_empty() {
+                continue;
+            }
+            if values.len() < rows.len() {
+                return Err(RepoError::custom(format!(
+                    "association {name} was loaded for only some of the rows"
+                )));
+            }
+            let target = typed_decl_of::<D>(relation.as_ref())
+                .ok_or_else(|| {
+                    RepoError::custom(format!(
+                        "cannot look up the typed declaration of association {name}"
+                    ))
+                })?
+                .target_json(ctx)?;
+            let jsons = target.related_json(ctx, relation.as_ref(), &values).await?;
+            for (data, json) in datas.iter_mut().zip(jsons) {
+                data.insert(name.to_string(), json);
+            }
+        }
+        Ok(())
     }
 
     /// Attaches the join table row of each many-to-many target as `_joinData`: the join Dome's
@@ -264,58 +289,22 @@ where
         Ok(())
     }
 
-    /// Builds the tree of associations to include from the loaded rows, in registration order.
-    /// A level with no rows has empty children.
-    pub(crate) fn tree_of(
+    async fn models_json(
         &self,
         ctx: &Context,
-        meta: &EntityMeta,
-        rows: &[&Loaded<E::Model>],
-    ) -> Result<ContainTree, RepoError> {
-        let mut tree = ContainTree::default();
-        for relation in &meta.relations {
-            let values: Vec<_> = rows
-                .iter()
-                .filter_map(|r| r.related_raw(relation.name()))
-                .collect();
-            if values.is_empty() {
-                continue;
-            }
-            let children = match typed_decl_of::<D>(relation.as_ref())
-                .and_then(|decl| decl.target_json(ctx).ok())
-            {
-                Some(target) => target.loaded_tree(ctx, relation.as_ref(), &values)?,
-                None => ContainTree::default(),
-            };
-            tree.nodes.push(ContainNode {
-                relation: relation.clone(),
-                children,
-            });
-        }
-        Ok(tree)
-    }
-
-    /// Converts `rows` to JSON in the shape of a get's `data`, with the readable virtual fields.
-    pub(crate) async fn loaded_data(
-        &self,
-        ctx: &Context,
-        rows: &[Loaded<E::Model>],
+        models: &[&(dyn Any + Send + Sync)],
     ) -> Result<Vec<Json>, RepoError> {
-        let meta = self.meta(ctx)?;
-        let refs: Vec<&Loaded<E::Model>> = rows.iter().collect();
-        let ids: Vec<Key<D>> = rows
+        let rows: Vec<&E::Model> = models
             .iter()
-            .filter_map(|r| row_key::<D>(r.model()))
-            .collect();
-        let readability = self.row_readability(ctx, meta, ids).await?;
-        let mut datas: Vec<Map<String, Json>> = Vec::with_capacity(rows.len());
-        for r in rows {
-            datas.push(self.row_json(ctx, meta, r.model(), &readability).await?);
-        }
-        let tree = self.tree_of(ctx, meta, &refs)?;
-        if !tree.nodes.is_empty() {
-            Self::attach_loaded(ctx, &refs, &mut datas, &tree).await?;
-        }
+            .map(|m| m.downcast_ref::<E::Model>())
+            .collect::<Option<_>>()
+            .ok_or_else(|| {
+                RepoError::custom(format!(
+                    "{}: the row has an unexpected type",
+                    <D as Dome>::dome_name()
+                ))
+            })?;
+        let datas = self.rows_json(ctx, self.meta(ctx)?, &rows).await?;
         Ok(datas.into_iter().map(Json::Object).collect())
     }
 }
@@ -332,16 +321,12 @@ where
         &self,
         ctx: &Context,
         relation: &dyn Association,
-        children: &ContainTree,
         values: &[&(dyn Any + Send + Sync)],
     ) -> Result<Vec<Json>, RepoError> {
         let belongs = relation.cardinality() == Cardinality::One;
         let drop_column = relation.child_foreign_key();
         let (flat, sizes) = self.flatten(relation, values)?;
-        let meta = self.meta(ctx)?;
-        let mut datas = self
-            .loaded_rows(ctx, meta, &flat, drop_column, children)
-            .await?;
+        let mut datas = self.loaded_rows(ctx, &flat, drop_column).await?;
         Self::attach_join_data(ctx, &flat, &mut datas).await?;
         let mut datas = datas.into_iter();
         Ok(sizes
@@ -361,49 +346,15 @@ where
             })
             .collect())
     }
-
-    fn loaded_tree(
-        &self,
-        ctx: &Context,
-        relation: &dyn Association,
-        values: &[&(dyn Any + Send + Sync)],
-    ) -> Result<ContainTree, RepoError> {
-        let (flat, _) = self.flatten(relation, values)?;
-        self.tree_of(ctx, self.meta(ctx)?, &flat)
-    }
 }
 
-impl<D, E> JsonFor<D>
-where
-    D: Dome<Entity = E>,
-    E: DomeEntity,
-{
-    pub(crate) async fn models_json(
-        &self,
-        ctx: &Context,
-        models: &[&(dyn Any + Send + Sync)],
-    ) -> Result<Vec<Json>, RepoError> {
-        let rows: Vec<&E::Model> = models
-            .iter()
-            .map(|m| m.downcast_ref::<E::Model>())
-            .collect::<Option<_>>()
-            .ok_or_else(|| {
-                RepoError::from(DbErr::Custom(format!(
-                    "{}: the row has an unexpected type",
-                    <D as Dome>::dome_name()
-                )))
-            })?;
-        let meta = self.meta(ctx)?;
-        let ids: Vec<Key<D>> = rows.iter().filter_map(|m| row_key::<D>(m)).collect();
-        let readability = self.row_readability(ctx, meta, ids).await?;
-        let mut jsons = Vec::with_capacity(rows.len());
-        for m in rows {
-            jsons.push(Json::Object(
-                self.row_json(ctx, meta, m, &readability).await?,
-            ));
-        }
-        Ok(jsons)
-    }
+pub(crate) async fn loaded_to_json<D: Dome>(
+    ctx: &Context,
+    rows: &[Loaded<<D::Entity as EntityTrait>::Model>],
+) -> Result<Vec<Json>, RepoError> {
+    let rows: Vec<_> = rows.iter().collect();
+    let datas = JsonFor::<D>::of(ctx)?.loaded_rows(ctx, &rows, None).await?;
+    Ok(datas.into_iter().map(Json::Object).collect())
 }
 
 pub(crate) fn json_join_of<'a, J: Dome>(

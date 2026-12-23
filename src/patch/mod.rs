@@ -1,18 +1,14 @@
 //! Conversion of the column values of one row from JSON, and persistence.
 
-use std::sync::Arc;
-
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::IntoCondition;
 use sea_orm::{DbErr, EntityTrait};
 use serde_json::{Map, Value as Json};
 
-use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::Key;
 use crate::marshal::FieldErrors;
-use crate::registry::EntityMeta;
-use crate::repo::{Repo, RepoError};
+use crate::repo::{Repo, RepoError, registered};
 
 mod save;
 
@@ -43,22 +39,6 @@ impl From<DbErr> for PatchError {
     fn from(e: DbErr) -> Self {
         PatchError::Repo(RepoError::from(e))
     }
-}
-
-pub(crate) struct Marshaller<D: Dome> {
-    dome: Arc<D>,
-}
-
-impl<D: Dome> Marshaller<D> {
-    pub(crate) fn meta<'a>(&self, ctx: &'a Context) -> Result<&'a EntityMeta, PatchError> {
-        Ok(ctx.registry().registered_meta::<D>()?)
-    }
-}
-
-pub(crate) fn marshaller_of<T: Dome>(ctx: &Context) -> Option<Marshaller<T>> {
-    Some(Marshaller {
-        dome: ctx.registry().dome::<T>()?,
-    })
 }
 
 /// Converted column values, not yet saved. Change `am` if needed, then pass it to `save_patch` or
@@ -154,25 +134,14 @@ impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
         id: Option<Key<D>>,
         columns: &Map<String, Json>,
     ) -> Result<Patch<D>, PatchError> {
-        let ctx = self.context();
-        let marshaller = marshaller_of::<D>(ctx)
-            .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
-        let meta = marshaller.meta(ctx)?;
-        ctx.check_usable()?;
-        marshaller.marshal(ctx, meta, id, columns).await
+        self.marshal(id, columns).await
     }
 
     async fn save_patch(
         &self,
         patch: Patch<D>,
     ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
-        let ctx = self.context();
-        let marshaller = marshaller_of::<D>(ctx)
-            .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
-        ctx.check_usable()?;
-        marshaller
-            .persist(ctx, self.find_options(), patch, None)
-            .await
+        self.persist(patch, None).await
     }
 
     async fn save_patch_if(
@@ -180,20 +149,10 @@ impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
         patch: Patch<D>,
         condition: impl IntoCondition + Send,
     ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
-        let ctx = self.context();
-        let marshaller = marshaller_of::<D>(ctx)
-            .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
+        registered::<D>(self.context())?;
         if patch.id.is_none() {
-            return Err(DbErr::Custom("save_patch_if only supports updates".to_string()).into());
+            return Err(RepoError::custom("save_patch_if only supports updates").into());
         }
-        ctx.check_usable()?;
-        marshaller
-            .persist(
-                ctx,
-                self.find_options(),
-                patch,
-                Some(condition.into_condition()),
-            )
-            .await
+        self.persist(patch, Some(condition.into_condition())).await
     }
 }

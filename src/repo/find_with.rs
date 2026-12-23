@@ -1,7 +1,6 @@
 //! `FindWith`, a `Find` with associations contained and aggregates added: `all` reads the rows, then
 //! loads and attaches the rest.
 
-use crate::dome::{Dome, DomeEntity};
 use std::any::TypeId;
 use std::sync::Arc;
 
@@ -9,10 +8,11 @@ use sea_orm::sea_query::IntoCondition;
 
 use super::aggregate::Aggregate;
 use super::contain::{Containable, ErasedContain, Slot, load_all, validate_all};
-use super::contain_by_name::default_contains;
+use super::default_contain::default_contains;
 use super::{Find, Loaded, RepoError};
 use crate::association::Association;
 use crate::association::{Arity, HasManyOf, HasOf, Loadable, registered};
+use crate::dome::{Dome, DomeEntity};
 use crate::key::RowKey;
 
 /// A `Find` with associations contained; `all` reads the rows and the associations.

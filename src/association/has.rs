@@ -3,19 +3,22 @@
 use std::any::Any;
 use std::collections::HashMap;
 
+use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
+
 use super::built_in::{BuiltIn, WrittenKey};
 use super::load::narrowed;
 use super::typed::{order_names, require_single_key};
-use super::util::{can_view, first_by_key, target_subquery};
-use super::{Association, AssociationType, Cardinality, HasOf, RelationInfo, RelationKind};
-use super::{check_binding_key_type, check_key_type, require_target};
+use super::util::{can_view, column_subquery, first_by_key};
+use super::{
+    Association, AssociationType, HasOf, RelationInfo, RelationKind, check_foreign_key_type,
+    require_foreign_key, require_target,
+};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::RowKey;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::{RepoError, typed_contain};
-use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
 
 mod sealed {
     pub trait Sealed {}
@@ -35,7 +38,6 @@ impl sealed::Sealed for One {}
 /// Number of targets of a `HasOf` declaration. Sealed: cannot be implemented outside cakedome.
 pub trait Arity: sealed::Sealed + Copy + Send + Sync + 'static {
     const KIND: RelationKind;
-    const CARDINALITY: Cardinality;
     const TYPE: AssociationType;
     const NAME: &'static str;
 
@@ -64,7 +66,6 @@ pub trait Arity: sealed::Sealed + Copy + Send + Sync + 'static {
 
 impl Arity for Many {
     const KIND: RelationKind = RelationKind::HasMany;
-    const CARDINALITY: Cardinality = Cardinality::Many;
     const TYPE: AssociationType = AssociationType::OneToMany;
     const NAME: &'static str = "HasManyOf";
 
@@ -105,7 +106,6 @@ impl Arity for Many {
 
 impl Arity for One {
     const KIND: RelationKind = RelationKind::HasOne;
-    const CARDINALITY: Cardinality = Cardinality::One;
     const TYPE: AssociationType = AssociationType::OneToOne;
     const NAME: &'static str = "HasOneOf";
 
@@ -148,10 +148,6 @@ where
         <T as Dome>::dome_name()
     }
 
-    fn cardinality(&self) -> Cardinality {
-        C::CARDINALITY
-    }
-
     fn child_foreign_key(&self) -> Option<&'static str> {
         Some(self.foreign_key.as_str())
     }
@@ -182,26 +178,9 @@ where
         require_single_key::<S>(&owner.name, self.name, "parent");
         let target = require_target(self, owner, registry);
         let foreign_key = self.foreign_key.as_str();
-        if !target.fields.iter().any(|f| f.name == foreign_key) {
-            panic!(
-                "{}: association {}: foreign key column {} does not exist on {}",
-                owner.name,
-                self.name,
-                foreign_key,
-                self.target()
-            );
-        }
-        match self.binding_key {
-            Some(binding) => check_binding_key_type(
-                &target.name,
-                foreign_key,
-                target,
-                binding.as_str(),
-                owner,
-                K::KIND,
-            ),
-            None => check_key_type(&target.name, foreign_key, target, owner.key),
-        }
+        require_foreign_key(owner, self.name, target, foreign_key);
+        let binding = Association::binding_key(self);
+        check_foreign_key_type(target, foreign_key, owner, binding, K::KIND);
     }
 
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
@@ -258,7 +237,6 @@ async fn matching<S: Dome, T: Dome, K: RowKey, C: Arity>(
     target: Condition,
 ) -> Result<Condition, RepoError> {
     let condition = narrowed::<T>(target, association.association_query(ctx).await?);
-    let column = association.foreign_key.as_str();
-    let sub = target_subquery::<T>(ctx, column, condition).await?;
+    let sub = column_subquery::<T>(ctx, association.foreign_key, condition).await?;
     Ok(Condition::all().add(association.binding_column().in_subquery(sub)))
 }

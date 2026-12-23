@@ -8,6 +8,7 @@ mod before_find;
 mod chunks;
 mod contain;
 mod contain_by_name;
+mod default_contain;
 mod find;
 mod find_with;
 mod guard;
@@ -87,6 +88,10 @@ impl FieldErrors {
 }
 
 impl RepoError {
+    pub(crate) fn custom(message: impl Into<String>) -> Self {
+        RepoError::Db(DbErr::Custom(message.into()))
+    }
+
     // A `Validation` of the one error `code` on `field`, with the default message of the code.
     pub(crate) fn invalid(messages: &Messages, field: &str, code: &'static str) -> Self {
         let mut errors = FieldErrors::default();

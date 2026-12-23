@@ -219,10 +219,6 @@ impl Association for TitleTag {
         }
     }
 
-    fn cardinality(&self) -> Cardinality {
-        Cardinality::One
-    }
-
     fn verify(&self, _owner: &EntityMeta, _registry: &Registry) {}
 
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {

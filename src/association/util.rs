@@ -1,20 +1,20 @@
 //! Helpers shared by typed loading and by the hasMany and many-to-many writers.
 
-use crate::messages::{Messages, params};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use sea_orm::Value;
 use sea_orm::sea_query::{SelectStatement, ValueType};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic,
-    Iterable, ModelTrait, Order, PrimaryKeyToColumn,
+    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, EntityTrait, IdenStatic, Iterable,
+    ModelTrait, Order, PrimaryKeyToColumn,
 };
 
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
+use crate::messages::{Messages, params};
 use crate::meta::column_named;
 use crate::policy::{Action, resolve};
 use crate::repo::RepoError;
@@ -64,9 +64,9 @@ pub(crate) fn row_key<D: Dome>(model: &ModelOf<D>) -> Option<Key<D>> {
 
 // Found just before a row is written: a hook of an earlier row moved it out of the association.
 pub(crate) fn left_the_association(dome: &str, name: &str) -> RepoError {
-    RepoError::Db(DbErr::Custom(format!(
+    RepoError::custom(format!(
         "{dome}: association {name}: a row left the association before it was written"
-    )))
+    ))
 }
 
 /// The most values put in one `IN`. A statement takes 32,766 values on SQLite and 65,535 on
@@ -167,22 +167,27 @@ pub async fn target_subquery<T: Dome>(
     column: &str,
     condition: Condition,
 ) -> Result<SelectStatement, RepoError> {
-    let column = own_column::<T>(column)?;
+    let column = column_named::<T::Entity>(column).ok_or_else(|| {
+        RepoError::custom(format!(
+            "{}: column {column} does not exist",
+            <T as Dome>::dome_name()
+        ))
+    })?;
+    column_subquery::<T>(ctx, column, condition).await
+}
+
+// `target_subquery` of a typed column.
+pub(crate) async fn column_subquery<T: Dome>(
+    ctx: &Context,
+    column: ColumnOf<T>,
+    condition: Condition,
+) -> Result<SelectStatement, RepoError> {
     ctx.repo::<T>()
         .find()
         .for_association()
         .filter(condition)
         .subquery(column)
         .await
-}
-
-pub(crate) fn own_column<D: Dome>(name: &str) -> Result<ColumnOf<D>, DbErr> {
-    column_named::<D::Entity>(name).ok_or_else(|| {
-        DbErr::Custom(format!(
-            "{}: column {name} does not exist",
-            <D as Dome>::dome_name()
-        ))
-    })
 }
 
 pub(crate) async fn can_view<D: Dome>(ctx: &Context) -> Result<bool, RepoError> {

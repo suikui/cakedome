@@ -127,13 +127,13 @@ async fn shown_column(
     let (Some(meta), Some(ops)) = (registry.meta(dome), registry.ops(dome)) else {
         return Ok(None);
     };
-    let field = meta.fields.iter().find(|f| match column {
-        Some(name) => f.name == name,
-        None => f.primary_key,
-    });
+    let field = match column {
+        Some(name) => meta.field(name),
+        None => meta.primary_field(),
+    };
     let Some(field) = field else {
         return Ok(None);
     };
-    let shown = !field.hidden && ops.table_readable(ctx, field).await?;
+    let shown = !field.hidden && ops.column_readable(ctx, field.name).await?;
     Ok(shown.then(|| field.name.to_string()))
 }

@@ -1,8 +1,8 @@
 //! hasOne operations: `insert`, `update`, `delete` and `nullify` of the one current row.
 
-use sea_orm::{DbErr, EntityTrait};
+use sea_orm::EntityTrait;
 
-use super::has_many::Children;
+use super::has_many::{Children, run_on_children};
 use crate::association::util::{ActiveModelOf, ModelOf};
 use crate::association::{HasOneOf, row_key};
 use crate::dome::{Dome, DomeEntity};
@@ -117,15 +117,11 @@ where
         .await
     }
 
-    // Runs `op` on the registered declaration in the transaction that locks the parent.
     async fn run<R>(
         &self,
         op: impl AsyncFnOnce(Children<'_, C>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result =
-            async { op(Children::open(&tx, self.association, &parent).await?).await }.await;
-        tx.finish(result).await
+        run_on_children(&self.handle, self.association, &self.parent_id, op).await
     }
 }
 
@@ -135,10 +131,10 @@ impl<C: Dome> Children<'_, C> {
     // between the two reads is only among the current ones, and is not a hidden one.
     async fn the_one(&self, parent: &RowId) -> Result<Option<ModelOf<C>>, RepoError> {
         let several = || {
-            RepoError::Db(DbErr::Custom(format!(
+            RepoError::custom(format!(
                 "{}: association {} has more than one row for the parent",
                 self.dome, self.name
-            )))
+            ))
         };
         let all = self.all(parent).await?;
         if all.len() > 1 {
@@ -157,9 +153,7 @@ impl<C: Dome> Children<'_, C> {
     async fn require_current(&self) -> Result<Key<C>, RepoError> {
         let parent = self.parent.clone().ok_or(RepoError::NotFound)?;
         let now = self.the_one(&parent).await?.ok_or(RepoError::NotFound)?;
-        let id = row_key::<C>(&now)
-            .ok_or_else(|| DbErr::Custom("the current row has no id".to_string()))?;
-        Ok(id)
+        row_key::<C>(&now).ok_or_else(|| RepoError::custom("the current row has no id"))
     }
 
     async fn insert_one(&self, am: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {

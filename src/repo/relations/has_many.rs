@@ -146,16 +146,28 @@ where
         self.run(async |children| children.release(id).await).await
     }
 
-    // Runs `op` on the registered declaration in the transaction that locks the parent.
     async fn run<R>(
         &self,
         op: impl AsyncFnOnce(Children<'_, C>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result =
-            async { op(Children::open(&tx, self.association, &parent).await?).await }.await;
-        tx.finish(result).await
+        run_on_children(&self.handle, self.association, &self.parent_id, op).await
     }
+}
+
+// Runs `op` on the registered declaration of a hasMany or hasOne in the transaction that locks the
+// parent.
+pub(super) async fn run_on_children<D: Dome, C: Dome, K: RowKey, A: Arity, R>(
+    handle: &Repo<'_, D>,
+    association: HasOf<D, C, K, A>,
+    parent_id: &Key<D>,
+    op: impl AsyncFnOnce(Children<'_, C>) -> Result<R, RepoError>,
+) -> Result<R, RepoError> {
+    handle
+        .write(async |repo| {
+            let parent = repo.read_parent(parent_id.clone()).await?;
+            op(Children::open(repo.context(), association, &parent).await?).await
+        })
+        .await
 }
 
 // The registered declaration of a hasMany or hasOne, with the parent's value of its binding

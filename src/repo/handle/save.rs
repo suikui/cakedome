@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sea_orm::sea_query::ValueType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, Condition, ConnectionTrait, DbErr, EntityTrait, IdenStatic,
+    ActiveModelTrait, ActiveValue, Condition, ConnectionTrait, EntityTrait, IdenStatic,
     IntoActiveModel, Iterable, ModelTrait, PrimaryKeyTrait, QueryFilter, QuerySelect, Value,
 };
 
@@ -298,7 +298,7 @@ where
             dome.after_save(self.ctx, &model, mode, before.as_ref())
                 .await?;
             let id = crate::association::row_key::<D>(&model)
-                .ok_or_else(|| DbErr::Custom("the saved row has no id".to_string()))?;
+                .ok_or_else(|| RepoError::custom("the saved row has no id"))?;
             let kind = match mode {
                 WriteMode::Add => ChangeKind::Add,
                 WriteMode::Edit => ChangeKind::Edit,
@@ -377,8 +377,8 @@ fn primary_key_value<D: Dome>(am: &ActiveModelOf<D>, pk: ColumnOf<D>) -> Result<
     let value = am
         .get(pk)
         .into_value()
-        .ok_or_else(|| DbErr::Custom("the primary key is not set".to_string()))?;
-    Ok(<Key<D> as ValueType>::try_from(value).map_err(|e| DbErr::Custom(e.to_string()))?)
+        .ok_or_else(|| RepoError::custom("the primary key is not set"))?;
+    <Key<D> as ValueType>::try_from(value).map_err(|e| RepoError::custom(e.to_string()))
 }
 
 // SeaORM writes `Set` and `Unchanged` on insert, but only `Set` on update.

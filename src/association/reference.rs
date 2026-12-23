@@ -1,7 +1,6 @@
 //! Checks that a row may be chosen as the target of a foreign key, and bulk helpers that work
 //! without the target's permissions.
 
-use crate::dome::Dome;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::sea_query::SimpleExpr;
@@ -9,6 +8,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
 use super::util::{ColumnOf, IN_LIST_MAX, can_view, primary_column, row_id_of, row_key};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::active_filter;
 use crate::repo::{Find, RepoError, all_shared};
@@ -20,7 +20,7 @@ use crate::repo::{Find, RepoError, all_shared};
 /// own foreign key check takes (`FOR KEY SHARE` on PostgreSQL, `FOR SHARE` on MySQL, none on
 /// SQLite), so that MySQL sees a row committed after the first read of the transaction.
 pub(crate) async fn selectable<D: Dome>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
-    selectable_by::<D, Key<D>>(ctx, primary_column::<D>(), id, None).await
+    selectable_by::<D, Key<D>>(ctx, primary_column::<D>(), id).await
 }
 
 /// A `value` that is not a `K` counts as not found.
@@ -28,17 +28,13 @@ pub(crate) async fn selectable_by<D: Dome, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<D>,
     value: &RowId,
-    extra: Option<Condition>,
 ) -> Result<bool, RepoError> {
     let Some(id) = K::from_row_id(value) else {
         return Ok(false);
     };
-    let Some(mut find) = find_selectable::<D>(ctx, column.eq(id)).await? else {
+    let Some(find) = find_selectable::<D>(ctx, column.eq(id)).await? else {
         return Ok(false);
     };
-    if let Some(extra) = extra {
-        find = find.filter(extra);
-    }
     Ok(!find.limit(1).all().await?.is_empty())
 }
 

@@ -4,7 +4,7 @@ use sea_orm::EntityTrait;
 
 use super::{FieldSchema, Permissions};
 use crate::marshal::{WriteMode, takes_input};
-use crate::policy::{ColumnAccess, table_readable, table_writable};
+use crate::policy::ColumnAccess;
 use crate::registry::EntityMeta;
 
 pub(super) fn field_schemas<E: EntityTrait>(
@@ -15,9 +15,9 @@ pub(super) fn field_schemas<E: EntityTrait>(
     let columns = meta
         .fields
         .iter()
-        .filter(|f| !f.hidden && !f.internal && table_readable(access, f))
+        .filter(|f| !f.hidden && !f.internal && access.can_read_named(f.name))
         .map(|f| {
-            let taken = |mode| takes_input(f, mode, table_writable(access, f));
+            let taken = |mode| takes_input(f, mode, access.can_write_named(f.name));
             FieldSchema {
                 name: f.name.to_string(),
                 column_type: f.column_type.clone(),

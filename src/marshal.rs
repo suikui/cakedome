@@ -331,7 +331,7 @@ fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Val
             if let Some(too_long) = too_long(s, max_length, messages) {
                 return Err(too_long);
             }
-            Ok(text_value(f, s))
+            Ok(Value::from(s))
         }
         FieldKind::Text => {
             let s = value.as_str().ok_or_else(invalid)?;
@@ -343,40 +343,24 @@ fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Val
                     params([("max", TEXT_MAX_BYTES.into()), ("unit", "bytes".into())]),
                 ));
             }
-            Ok(text_value(f, s))
+            Ok(Value::from(s))
         }
         FieldKind::Integer => {
             let n = value.as_i64().ok_or_else(invalid)?;
             let n = <i32 as TryFrom<i64>>::try_from(n).map_err(|_| invalid())?;
-            Ok(if f.nullable {
-                Value::from(Some(n))
-            } else {
-                Value::from(n)
-            })
+            Ok(Value::from(n))
         }
         FieldKind::BigInteger => {
             let n = value.as_i64().ok_or_else(invalid)?;
-            Ok(if f.nullable {
-                Value::from(Some(n))
-            } else {
-                Value::from(n)
-            })
+            Ok(Value::from(n))
         }
         FieldKind::Uuid => {
             let u = Uuid::from_json(value).ok_or_else(invalid)?;
-            Ok(if f.nullable {
-                Value::from(Some(u))
-            } else {
-                Value::from(u)
-            })
+            Ok(Value::from(u))
         }
         FieldKind::Boolean => {
             let b = value.as_bool().ok_or_else(invalid)?;
-            Ok(if f.nullable {
-                Value::from(Some(b))
-            } else {
-                Value::from(b)
-            })
+            Ok(Value::from(b))
         }
         FieldKind::Date => {
             let s = value.as_str().ok_or_else(invalid)?;
@@ -384,11 +368,7 @@ fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Val
             if !storable_year(&d) || d.format("%Y-%m-%d").to_string() != s {
                 return Err(invalid());
             }
-            Ok(if f.nullable {
-                Value::from(Some(d))
-            } else {
-                Value::from(d)
-            })
+            Ok(Value::from(d))
         }
         FieldKind::DateTime => {
             let s = value.as_str().ok_or_else(invalid)?;
@@ -397,29 +377,17 @@ fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Val
             if !storable_year(&t) {
                 return Err(invalid());
             }
-            Ok(if f.nullable {
-                Value::from(Some(t))
-            } else {
-                Value::from(t)
-            })
+            Ok(Value::from(t))
         }
         FieldKind::Json => {
             if !(value.is_object() || value.is_array()) {
                 return Err(invalid());
             }
-            Ok(if f.nullable {
-                Value::from(Some(value.clone()))
-            } else {
-                Value::from(value.clone())
-            })
+            Ok(Value::from(value.clone()))
         }
         FieldKind::Double => {
             let n = value.as_f64().ok_or_else(invalid)?;
-            Ok(if f.nullable {
-                Value::from(Some(n))
-            } else {
-                Value::from(n)
-            })
+            Ok(Value::from(n))
         }
         FieldKind::Decimal { precision, scale } => {
             let s = decimal_text(value).ok_or_else(invalid)?;
@@ -442,11 +410,7 @@ fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Val
                 ));
             }
             let d = s.parse::<Decimal>().map_err(|_| invalid())?;
-            Ok(if f.nullable {
-                Value::from(Some(d))
-            } else {
-                Value::from(d)
-            })
+            Ok(Value::from(d))
         }
     }
 }
@@ -470,14 +434,6 @@ fn rejected(
     params: Map<String, Json>,
 ) -> Rejected {
     (code, messages.text_params(key, &params), params)
-}
-
-fn text_value(f: &FieldMeta, s: &str) -> Value {
-    if f.nullable {
-        Value::from(Some(s.to_string()))
-    } else {
-        Value::from(s.to_string())
-    }
 }
 
 fn null_value(kind: FieldKind) -> Value {

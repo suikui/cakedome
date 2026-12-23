@@ -24,7 +24,7 @@ use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::{FieldError, FieldErrors};
-use crate::meta::soft_delete_column;
+use crate::meta::not_deleted;
 use crate::repo::{IndexedFieldError, Repo, RepoError, all_shared};
 
 impl<'c, D, E> Repo<'c, D>
@@ -171,9 +171,12 @@ where
         &self,
         op: impl AsyncFnOnce(Links<'_, J, T, TK>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
-        let (tx, parent) = self.handle.lock_parent(self.parent_id.clone()).await?;
-        let result = async { op(Links::open(&tx, self.association, &parent).await?).await }.await;
-        tx.finish(result).await
+        self.handle
+            .write(async |repo| {
+                let parent = repo.read_parent(self.parent_id.clone()).await?;
+                op(Links::open(repo.context(), self.association, &parent).await?).await
+            })
+            .await
     }
 }
 
@@ -574,13 +577,13 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         let mut keys: Vec<TK> = values.iter().filter_map(TK::from_row_id).collect();
         keys.sort();
         keys.dedup();
-        let soft = soft_delete_column::<T::Entity>(self.ctx.registry().registered_meta::<T>()?)?;
+        let kept = not_deleted::<T::Entity>(self.ctx.registry().registered_meta::<T>()?)?;
         let mut alive = HashSet::new();
         for keys in keys.chunks(IN_LIST_MAX) {
             let mut select = <T::Entity as EntityTrait>::find()
                 .filter(self.target_binding.is_in(keys.iter().cloned()));
-            if let Some(flag) = soft {
-                select = select.filter(flag.eq(true));
+            if let Some(kept) = &kept {
+                select = select.filter(kept.clone());
             }
             let rows = all_shared(self.ctx, select).await?;
             alive.extend(

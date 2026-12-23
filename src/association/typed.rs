@@ -11,7 +11,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Iterable, Order};
 
 use super::load::{LoadQuery, QueryParts, query_of, read_query_of};
 use super::util::{ColumnOf, primary_column};
-use super::{Arity, Many, One, RelationCondition, SortOrder};
+use super::{Arity, Many, One};
 use crate::context::Context;
 use crate::dome::{Dome, DomeConfig};
 use crate::key::{Key, RowKey};
@@ -130,10 +130,6 @@ impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
         ctx: &Context,
     ) -> Result<QueryParts<T>, RepoError> {
         query_of::<T>(ctx, None, self.finder).await
-    }
-
-    pub(crate) fn relation_condition(&self) -> RelationCondition {
-        RelationCondition::of::<T>(None, self.finder)
     }
 
     pub const fn name(&self) -> &'static str {
@@ -488,6 +484,22 @@ where
         require_single_key::<S>(table, self.name, "parent");
         require_single_key::<T>(table, self.name, "target");
         config.add_association(self)
+    }
+}
+
+/// Sort direction of an association; a `Copy` enum so it can live in a const array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortOrder {
+    Asc,
+    Desc,
+}
+
+impl SortOrder {
+    pub(crate) fn order(self) -> Order {
+        match self {
+            SortOrder::Asc => Order::Asc,
+            SortOrder::Desc => Order::Desc,
+        }
     }
 }
 

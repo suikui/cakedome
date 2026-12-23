@@ -10,10 +10,12 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::KeyKind;
+use cakedome::marshal::FieldErrors;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
+use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
@@ -709,6 +711,63 @@ async fn a_key_longer_than_its_column_is_refused_before_writing() {
 
     assert_eq!(region_ids(&db).await, sorted(&["JP", widest]));
     assert_eq!(all_shops(&db).await, [shop]);
+}
+
+/// Refuses every region, on top of the checks of a save.
+struct ClosedShops;
+
+impl ClosedShops {
+    const REGION: BelongsToOf<Self, PlainDome<regions::Entity>> =
+        BelongsToOf::new("region", shops::Column::RegionId);
+}
+
+impl Dome for ClosedShops {
+    type Entity = shops::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, shops::Entity>) -> DomeConfig<'_, shops::Entity> {
+        e.conventions()
+            .association(Self::REGION)
+            .unique([shops::Column::RegionId])
+    }
+
+    fn validate(&self, _input: &ValidationInput<'_, shops::Entity>, errors: &mut FieldErrors) {
+        errors.add("region_id", "closed", "closed");
+    }
+}
+
+#[tokio::test]
+async fn the_errors_of_one_column_follow_the_order_of_the_checks() {
+    let db = string_key_db().await;
+    insert_shop(&db, "ZZ", "taken").await;
+    let mut r = registry();
+    r.add(PlainDome::<regions::Entity>::new()).conventions();
+    r.add(ClosedShops);
+    let ctx = context(&db, user(&["*"]), r);
+    let insert = async |region_id: &str| {
+        let shop = shops::ActiveModel {
+            region_id: Set(Some(region_id.to_string())),
+            name: Set("shop".to_string()),
+            ..Default::default()
+        };
+        validation(ctx.repo::<ClosedShops>().insert(shop).await)
+    };
+    let errors = |codes: &[&'static str]| -> Vec<(String, &'static str)> {
+        codes
+            .iter()
+            .map(|c| ("region_id".to_string(), *c))
+            .collect()
+    };
+
+    assert_eq!(
+        insert("ZZ").await,
+        errors(&["closed", "invalid_ref", "unique"])
+    );
+    assert_eq!(
+        insert("longer than ten").await,
+        errors(&["closed", "max_length"])
+    );
 }
 
 // ---- associations ----

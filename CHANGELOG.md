@@ -97,6 +97,7 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking**. `ValidationInput` has the `Context` as `ctx` instead of `identity`.
 - **Breaking**. `repo::RepoEntity` is now `dome::DomeEntity`, also in `prelude`, for a Dome that is
   generic over its entity: `impl<E: DomeEntity> Dome for AppDome<E>`.
+- `Association::cardinality` has a default, which follows from `association_type`.
 
 ### Removed
 
@@ -139,6 +140,8 @@ questions to ask and checks on an HTTP response are up to the application.
   `is_valid_pattern`, `entity_permission`, `Context::identity`, `identity_as` and `new_shared`,
   `DefaultDome` and `RepoError::Unauthenticated`. To keep the strings `entity.<name>.<action>`, match
   them in your own `can`. Tables with the same rule can share one generic Dome, as shown in the guide.
+- **Breaking**. `association::RelationCondition`, of which an application could only make an empty
+  one, and `association::Arity::CARDINALITY`.
 
 ## [0.3.0] - 2026-12-20
 

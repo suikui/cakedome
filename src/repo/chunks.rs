@@ -1,6 +1,6 @@
 //! `Chunks`: reading rows page by page in primary key order, created by `chunk_by_id`.
 
-use sea_orm::{ColumnTrait, DbErr, ModelTrait, Value};
+use sea_orm::{ColumnTrait, ModelTrait, Value};
 
 use super::{FindWith, Loaded, RepoError};
 use crate::association::{ModelOf, primary_column};
@@ -29,12 +29,14 @@ pub struct Chunks<'c, D: Dome> {
 impl<'c, D: Dome> Chunks<'c, D> {
     pub(super) fn new(mut query: FindWith<'c, D>, size: u64) -> Result<Self, RepoError> {
         if size == 0 {
-            return Err(invalid("the page size must be greater than 0"));
+            return Err(RepoError::custom(
+                "chunk_by_id: the page size must be greater than 0",
+            ));
         }
         let find = &mut query.find;
         if !find.orders.is_empty() || find.limit.is_some() || find.offset.is_some() {
-            return Err(invalid(
-                "pages follow the primary key, so order_by, limit and offset cannot be set",
+            return Err(RepoError::custom(
+                "chunk_by_id: pages follow the primary key, so order_by, limit and offset cannot be set",
             ));
         }
         if let Some(error) = find.relation_error.take() {
@@ -73,8 +75,4 @@ impl<'c, D: Dome> Chunks<'c, D> {
             }
         }
     }
-}
-
-fn invalid(reason: &str) -> RepoError {
-    RepoError::Db(DbErr::Custom(format!("chunk_by_id: {reason}")))
 }

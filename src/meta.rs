@@ -258,6 +258,11 @@ pub fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column, Order
     }
 }
 
+// The condition that leaves out the soft-deleted rows, if the table is `SoftDelete`.
+pub(crate) fn not_deleted<E: EntityTrait>(meta: &EntityMeta) -> Result<Option<SimpleExpr>, DbErr> {
+    Ok(soft_delete_column::<E>(meta)?.map(|flag| flag.eq(true)))
+}
+
 pub(crate) fn active_filter<E: EntityTrait>(meta: &EntityMeta) -> Option<SimpleExpr> {
     match meta.lifecycle {
         Lifecycle::Activatable(flag) => column_named::<E>(flag).map(|c| c.eq(true)),

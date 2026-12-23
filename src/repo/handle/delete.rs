@@ -79,7 +79,7 @@ where
         };
         let modified = meta.modified_column.and_then(column_named::<E>);
         let id = crate::association::row_key::<D>(&model)
-            .ok_or_else(|| DbErr::Custom("the parent row has no id".into()))?;
+            .ok_or_else(|| RepoError::custom("the parent row has no id"))?;
         match soft {
             Some(flag) => {
                 let mut am = model.clone().into_active_model();

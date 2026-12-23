@@ -10,7 +10,7 @@ use std::any::Any;
 use cakedome::Context;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
-    ManyToManyOf, RelationCondition, RelationInfo, RelationKind,
+    ManyToManyOf, RelationInfo, RelationKind,
 };
 use cakedome::marshal::{WriteMode, from_json};
 use cakedome::policy::ColumnAccess;
@@ -83,10 +83,6 @@ fn debug_output_names_each_declaration() {
         through.starts_with("ManyToManyOf") && through.contains("through"),
         "{through}"
     );
-    assert_eq!(
-        format!("{:?}", RelationCondition::default()),
-        "RelationCondition(..)"
-    );
 }
 
 #[test]
@@ -112,7 +108,7 @@ fn default_constructors_are_empty() {
 
 /// Implements only the required methods of `Association`.
 #[derive(Debug)]
-struct Plain;
+struct Plain(AssociationType);
 
 #[async_trait]
 impl Association for Plain {
@@ -140,10 +136,6 @@ impl Association for Plain {
         }
     }
 
-    fn cardinality(&self) -> Cardinality {
-        Cardinality::One
-    }
-
     fn verify(&self, _owner: &EntityMeta, _registry: &Registry) {}
 
     async fn usable(&self, _ctx: &Context) -> Result<bool, RepoError> {
@@ -151,7 +143,7 @@ impl Association for Plain {
     }
 
     fn association_type(&self) -> AssociationType {
-        AssociationType::ManyToOne
+        self.0
     }
 
     async fn matching_condition(
@@ -173,10 +165,18 @@ impl Association for Plain {
 
 #[test]
 fn an_association_with_only_the_required_methods_gets_the_defaults() {
-    let plain = Plain;
+    let plain = Plain(AssociationType::ManyToOne);
 
     assert_eq!(plain.child_foreign_key(), None);
     assert_eq!(plain.binding_key(), None);
+    for (association_type, cardinality) in [
+        (AssociationType::ManyToOne, Cardinality::One),
+        (AssociationType::OneToOne, Cardinality::One),
+        (AssociationType::OneToMany, Cardinality::Many),
+        (AssociationType::ManyToMany, Cardinality::Many),
+    ] {
+        assert_eq!(Plain(association_type).cardinality(), cardinality);
+    }
 }
 
 #[test]

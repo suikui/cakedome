@@ -1,28 +1,23 @@
 //! The save stages: convert the input, persist.
 
-use crate::dome::{Dome, DomeEntity};
 use sea_orm::{ActiveModelTrait, Condition};
 use serde_json::{Map, Value as Json};
 
-use super::{Marshaller, Patch, PatchError};
+use super::{Patch, PatchError};
 use crate::association::primary_column;
-use crate::context::Context;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
 use crate::marshal::{FieldErrors, WriteMode, try_from_json};
-use crate::policy::{self, Action, resolve};
-use crate::registry::EntityMeta;
-use crate::repo::FindOptions;
-use crate::repo::RepoError;
+use crate::policy::Action;
+use crate::repo::{Repo, RepoError};
 
-impl<D, E> Marshaller<D>
+impl<D, E> Repo<'_, D>
 where
     D: Dome<Entity = E>,
     E: DomeEntity,
 {
     pub(super) async fn marshal(
         &self,
-        ctx: &Context,
-        meta: &EntityMeta,
         id: Option<Key<D>>,
         columns: &Map<String, Json>,
     ) -> Result<Patch<D>, PatchError> {
@@ -30,9 +25,11 @@ where
             Some(_) => (WriteMode::Edit, Action::Edit),
             None => (WriteMode::Add, Action::Add),
         };
-        ctx.repo::<D>().check(action).await?;
-        let access = resolve::column_access(ctx, &*self.dome).await?;
-        let messages = ctx.registry().messages();
+        self.check(action).await?;
+        let registry = self.context().registry();
+        let meta = registry.registered_meta::<D>()?;
+        let access = self.column_access().await?;
+        let messages = registry.messages();
         // Virtual fields are taken out so that `try_from_json` does not report them as unknown
         // columns.
         let mut columns = columns.clone();
@@ -49,7 +46,7 @@ where
         }
         let mut input_fields = meta.fields.clone();
         for f in &mut input_fields {
-            if !policy::table_readable::<E>(&access, f) {
+            if !access.can_read_named(f.name) {
                 f.hidden = true;
             }
         }
@@ -57,7 +54,7 @@ where
             &input_fields,
             &columns,
             mode,
-            |f| policy::table_writable::<E>(&access, f),
+            |f| access.can_write_named(f.name),
             messages,
         )?;
         let mut am = match parsed {
@@ -76,23 +73,19 @@ where
 
     pub(super) async fn persist(
         &self,
-        ctx: &Context,
-        options: &FindOptions,
         patch: Patch<D>,
         condition: Option<Condition>,
     ) -> Result<E::Model, PatchError> {
         let Patch { am, id } = patch;
+        let adding = id.is_none();
         let conditional = condition.is_some();
-        let tx = ctx.begin_write().await?;
-        let written = tx
-            .repo::<D>()
-            .with_find_options(options.clone())
-            .save_patch_row(am, condition, id.is_none())
+        let written = self
+            .write(async |repo| repo.save_patch_row(am, condition, adding).await)
             .await;
-        match (tx.finish(written).await, id) {
-            (Ok(model), _) => Ok(model),
-            (Err(RepoError::Conflict), Some(_)) if conditional => Err(PatchError::Conflict),
-            (Err(e), _) => Err(e.into()),
+        match written {
+            Ok(model) => Ok(model),
+            Err(RepoError::Conflict) if conditional => Err(PatchError::Conflict),
+            Err(e) => Err(e.into()),
         }
     }
 }

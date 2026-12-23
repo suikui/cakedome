@@ -5,7 +5,6 @@
 mod entity_meta;
 mod string_keys;
 
-use crate::messages::Messages;
 pub use entity_meta::EntityMeta;
 pub(crate) use string_keys::StringKeys;
 
@@ -20,9 +19,10 @@ use crate::association::{Association, WrittenKey};
 use crate::context::Context;
 use crate::dome::{Dome, DomeConfig, TypedVirtual};
 use crate::key::{Key, KeyKind, RowKey};
+use crate::messages::Messages;
 use crate::meta::{FieldKind, FieldMeta};
 use crate::observer::ChangeObserver;
-use crate::policy::{self, resolve};
+use crate::policy::resolve;
 use crate::repo::RepoError;
 
 /// The Dome type used by a typed declaration, compared by `verify` with the registered Dome type.
@@ -46,8 +46,8 @@ impl DomeType {
 /// What is asked of a registered Dome by its name (`Registry::ops`).
 #[async_trait]
 pub(crate) trait DomeOps: Send + Sync {
-    /// Whether the field is readable at table level.
-    async fn table_readable(&self, ctx: &Context, field: &FieldMeta) -> Result<bool, RepoError>;
+    /// Whether the column `name` is readable at table level.
+    async fn column_readable(&self, ctx: &Context, name: &str) -> Result<bool, RepoError>;
 
     /// The paths of `Dome::default_contain`, unchecked.
     fn default_contain(&self, ctx: &Context) -> Vec<&'static str>;
@@ -55,9 +55,9 @@ pub(crate) trait DomeOps: Send + Sync {
 
 #[async_trait]
 impl<D: Dome> DomeOps for D {
-    async fn table_readable(&self, ctx: &Context, field: &FieldMeta) -> Result<bool, RepoError> {
+    async fn column_readable(&self, ctx: &Context, name: &str) -> Result<bool, RepoError> {
         let access = resolve::column_access(ctx, self).await?;
-        Ok(policy::table_readable(&access, field))
+        Ok(access.can_read_named(name))
     }
 
     fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
@@ -152,7 +152,7 @@ impl Registry {
         }
         let mut meta = EntityMeta::new::<D::Entity>(&name, key);
         if key == KeyKind::String
-            && let Some(primary) = meta.fields.iter().find(|f| f.primary_key)
+            && let Some(primary) = meta.primary_field()
             && !matches!(primary.kind, FieldKind::String { .. })
         {
             panic!(
@@ -164,7 +164,7 @@ impl Registry {
         // A string key is sent by the client, so a duplicate key becomes a 422 `unique` on the key
         // column before the DB's primary key conflict (409).
         if key == KeyKind::String
-            && let Some(primary) = meta.fields.iter().find(|f| f.primary_key).map(|f| f.name)
+            && let Some(primary) = meta.primary_field().map(|f| f.name)
         {
             meta.add_unique(vec![primary]);
         }

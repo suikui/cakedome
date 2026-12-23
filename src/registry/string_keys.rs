@@ -69,10 +69,10 @@ impl StringKeys {
 
     /// Adds the column `name` (`None` is the primary key) once, if it is a string.
     fn add(&mut self, entry: &Entry, name: Option<&str>) {
-        let field = entry.meta.fields.iter().find(|f| match name {
-            Some(name) => f.name == name,
-            None => f.primary_key,
-        });
+        let field = match name {
+            Some(name) => entry.meta.field(name),
+            None => entry.meta.primary_field(),
+        };
         let Some(field) = field else {
             return;
         };

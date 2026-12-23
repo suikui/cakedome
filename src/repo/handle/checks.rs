@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 
-use sea_orm::sea_query::sea_value_to_json_value;
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, Condition, IdenStatic, ModelTrait, QueryFilter,
     Value,
@@ -15,7 +14,7 @@ use crate::dome::{Dome, DomeEntity};
 use crate::key::RowId;
 use crate::marshal::{FieldErrors, WriteMode, too_long};
 use crate::meta::column_named;
-use crate::repo::{RepoError, typed_decl_of};
+use crate::repo::RepoError;
 use crate::validate::ValidationInput;
 
 pub(super) enum KeyCheck {
@@ -114,19 +113,7 @@ where
             let Some(value) = value.into_value() else {
                 continue;
             };
-            let id = if relation.binding_key().is_some() {
-                // Read by the foreign key column's type, which need not match the target's primary
-                // key.
-                row_id_of_value(value.clone())
-            } else {
-                let Some(decl) = typed_decl_of::<D>(relation.as_ref()) else {
-                    // Cannot be checked, so report `invalid_ref` as `finish_validate` does.
-                    errors.add_code(registry.messages(), foreign_key, "invalid_ref");
-                    continue;
-                };
-                decl.target_id_from_json(&sea_value_to_json_value(&value))
-            };
-            let Some(id) = id else {
+            let Some(id) = row_id_of_value(value.clone()) else {
                 continue;
             };
             if let Some(before) = before

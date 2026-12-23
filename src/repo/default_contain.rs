@@ -1,28 +1,26 @@
-//! The tree of associations to include (`ContainTree`) and JSON conversion of typed `Loaded` rows.
+//! The contains of `Dome::default_contain`, which names its associations.
 
-use crate::dome::{Dome, DomeEntity};
 use std::sync::Arc;
 
-use sea_orm::DbErr;
-use serde_json::{Map, Value as Json};
-
-use super::JsonFor;
+use super::RepoError;
+use super::contain::ErasedContain;
+use super::contain_by_name::typed_decl_of;
 use crate::association::Association;
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::registry::EntityMeta;
-use crate::repo::{Loaded, RepoError, typed_decl_of};
 
 /// A tree of associations to include; one node per name on each level, in first-seen order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContainTree {
-    pub(crate) nodes: Vec<ContainNode>,
+    pub(super) nodes: Vec<ContainNode>,
 }
 
 /// One association in the tree and the associations to include from its target rows.
 #[derive(Clone, Debug)]
-pub(crate) struct ContainNode {
-    pub(crate) relation: Arc<dyn Association>,
-    pub(crate) children: ContainTree,
+pub(super) struct ContainNode {
+    relation: Arc<dyn Association>,
+    children: ContainTree,
 }
 
 impl ContainTree {
@@ -53,51 +51,28 @@ impl ContainTree {
     }
 }
 
-impl<D, E> JsonFor<D>
-where
-    D: Dome<Entity = E>,
-    E: DomeEntity,
-{
-    pub(crate) async fn attach_loaded(
-        ctx: &Context,
-        rows: &[&Loaded<E::Model>],
-        datas: &mut [Map<String, Json>],
-        tree: &ContainTree,
-    ) -> Result<(), RepoError> {
-        for node in &tree.nodes {
-            let name = node.relation.name();
-            let missing = || {
-                RepoError::from(DbErr::Custom(format!(
-                    "association {name} was not loaded (the typed contain does not match the tree)"
-                )))
-            };
-            let target = typed_decl_of::<D>(node.relation.as_ref())
-                .ok_or_else(|| {
-                    RepoError::from(DbErr::Custom(format!(
-                        "cannot look up the typed declaration of association {name}"
-                    )))
-                })?
-                .target_json(ctx)?;
-            let values = rows
-                .iter()
-                .map(|r| r.related_raw(name).ok_or_else(missing))
-                .collect::<Result<Vec<_>, _>>()?;
-            let jsons = target
-                .related_json(ctx, node.relation.as_ref(), &node.children, &values)
-                .await?;
-            for (data, json) in datas.iter_mut().zip(jsons) {
-                data.insert(name.to_string(), json);
-            }
-        }
-        Ok(())
-    }
+pub(super) async fn default_contains<D: Dome>(
+    ctx: &Context,
+) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
+    let meta = ctx.registry().registered_meta::<D>()?;
+    build_contains::<D>(&default_contain_tree(ctx, meta).await?)
 }
 
-pub(crate) async fn loaded_to_json<D: Dome>(
-    ctx: &Context,
-    rows: &[Loaded<<D::Entity as sea_orm::EntityTrait>::Model>],
-) -> Result<Vec<Json>, RepoError> {
-    JsonFor::<D>::of(ctx)?.loaded_data(ctx, rows).await
+pub(super) fn build_contains<D: Dome>(
+    tree: &ContainTree,
+) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
+    tree.nodes
+        .iter()
+        .map(|node| {
+            let decl = typed_decl_of::<D>(node.relation.as_ref()).ok_or_else(|| {
+                RepoError::custom(format!(
+                    "cannot look up the typed declaration of association {} (the registered Dome type differs from the declaration)",
+                    node.relation.name()
+                ))
+            })?;
+            decl.build(&node.children)
+        })
+        .collect()
 }
 
 /// Follows a path level by level and returns the associations found, up to the first level that is
@@ -132,10 +107,7 @@ async fn trace(
 /// Every level is first checked against the registered associations, whatever the permissions:
 /// an empty or unregistered name is `RepoError::Db`. A level whose owner is not registered is not
 /// checked.
-pub(crate) async fn default_contain_tree(
-    ctx: &Context,
-    meta: &EntityMeta,
-) -> Result<ContainTree, RepoError> {
+async fn default_contain_tree(ctx: &Context, meta: &EntityMeta) -> Result<ContainTree, RepoError> {
     let ops = ctx
         .registry()
         .ops(&meta.name)
@@ -150,7 +122,7 @@ pub(crate) async fn default_contain_tree(
 
 fn check_default_path(ctx: &Context, meta: &EntityMeta, path: &str) -> Result<(), RepoError> {
     if path.split('.').any(str::is_empty) {
-        return Err(misconfigured(format!(
+        return Err(RepoError::custom(format!(
             "{}: default_contain {path} has an empty name",
             meta.name
         )));
@@ -161,7 +133,7 @@ fn check_default_path(ctx: &Context, meta: &EntityMeta, path: &str) -> Result<()
             break;
         };
         let Some(relation) = current.relations.iter().find(|r| r.name() == segment) else {
-            return Err(misconfigured(format!(
+            return Err(RepoError::custom(format!(
                 "{}: default_contain {path}: {segment} is not registered on {}",
                 meta.name, current.name
             )));
@@ -169,8 +141,4 @@ fn check_default_path(ctx: &Context, meta: &EntityMeta, path: &str) -> Result<()
         owner = ctx.registry().meta(relation.target());
     }
     Ok(())
-}
-
-fn misconfigured(message: String) -> RepoError {
-    RepoError::Db(DbErr::Custom(message))
 }

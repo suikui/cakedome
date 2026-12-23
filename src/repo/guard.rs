@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use sea_orm::{ColumnTrait, Condition};
+use sea_orm::Condition;
 
 use super::RepoError;
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::meta::soft_delete_column;
+use crate::meta::not_deleted;
 use crate::policy::{Action, ColumnAccess, resolve};
 
 pub(super) struct Guard<D: Dome> {
@@ -66,14 +66,14 @@ pub(super) async fn scoped_condition<D: Dome>(
     only_active: bool,
 ) -> Result<Condition, RepoError> {
     let meta = ctx.registry().registered_meta::<D>()?;
-    let soft = if only_active {
-        soft_delete_column::<D::Entity>(meta)?
+    let kept = if only_active {
+        not_deleted::<D::Entity>(meta)?
     } else {
         None
     };
     let mut cond = Condition::all().add(guard.row_access(ctx, action).await?);
-    if let Some(flag) = soft {
-        cond = cond.add(flag.eq(true));
+    if let Some(kept) = kept {
+        cond = cond.add(kept);
     }
     Ok(cond)
 }

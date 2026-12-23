@@ -1,6 +1,5 @@
 //! `Loaded`, a row with its contained associations, and `Related` for typed access to them.
 
-use crate::dome::Dome;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
@@ -8,12 +7,12 @@ use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
 
-use sea_orm::DbErr;
 use serde_json::Value as Json;
 
 use super::RepoError;
 use crate::association::{Arity, BelongsToOf, HasManyOf, HasOf, ManyToManyOf, ModelOf};
 use crate::context::Context;
+use crate::dome::Dome;
 use crate::key::RowKey;
 
 type Value = Box<dyn Any + Send + Sync>;
@@ -201,7 +200,7 @@ impl std::error::Error for NotLoaded {}
 
 impl From<NotLoaded> for RepoError {
     fn from(e: NotLoaded) -> Self {
-        RepoError::Db(DbErr::Custom(e.to_string()))
+        RepoError::custom(e.to_string())
     }
 }
 

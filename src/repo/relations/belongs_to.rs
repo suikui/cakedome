@@ -1,18 +1,16 @@
 //! belongsTo operations: `select` and `clear` of the row the foreign key points at, written as an
 //! update of the row that holds the foreign key.
 
-use std::marker::PhantomData;
-
 use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
 
 use crate::association::reference::{binding_values, matching_by, selectable};
 use crate::association::util::{ColumnOf, ModelOf};
-use crate::association::{Association, BelongsToOf, RelationCondition, primary_column, resolve};
+use crate::association::{Association, BelongsToOf, primary_column, resolve};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
 use crate::policy::Action;
-use crate::repo::guard::{authorize, registered};
+use crate::repo::guard::authorize;
 use crate::repo::{Repo, RepoError};
 
 impl<'c, D, E> Repo<'c, D>
@@ -65,93 +63,72 @@ where
     /// `selectable` is `invalid_ref` under `name`. Only this association's `finder` applies, not
     /// that of another association on the same foreign key.
     pub async fn select(&self, target: Key<T>) -> Result<ModelOf<D>, RepoError> {
-        let ctx = self.handle.context();
-        registered::<D>(ctx)?;
-        let tx = ctx.begin_write().await?;
-        let result = async {
-            authorize::<D>(&tx, Action::Edit).await?;
-            let reference = Reference::open(&tx, self.association).await?;
-            let Some(value) = reference.target_value(target.into_row_id()).await? else {
-                return Err(reference.error("invalid_ref"));
-            };
-            self.set_key(&tx, reference.fk, Value::from(&value)).await
-        }
-        .await;
-        tx.finish(result).await
+        self.handle
+            .write(async |repo| {
+                authorize::<D>(repo.context(), Action::Edit).await?;
+                let reference = Reference::open(repo.context(), self.association).await?;
+                let Some(value) = reference.target_value(target.into_row_id()).await? else {
+                    return Err(reference.error("invalid_ref"));
+                };
+                let fk = reference.association.foreign_key();
+                self.set_key(&repo, fk, Value::from(&value)).await
+            })
+            .await
     }
 
     /// Sets the row's foreign key to NULL and returns the row. Writes nothing if it is already
     /// NULL. A foreign key that is not nullable is `required` under `name`.
     pub async fn clear(&self) -> Result<ModelOf<D>, RepoError> {
-        let ctx = self.handle.context();
-        registered::<D>(ctx)?;
-        let tx = ctx.begin_write().await?;
-        let result = async {
-            authorize::<D>(&tx, Action::Edit).await?;
-            let reference = Reference::open(&tx, self.association).await?;
-            if !reference.fk.def().is_null() {
-                return Err(reference.error("required"));
-            }
-            self.set_key(&tx, reference.fk, K::null()).await
-        }
-        .await;
-        tx.finish(result).await
+        self.handle
+            .write(async |repo| {
+                authorize::<D>(repo.context(), Action::Edit).await?;
+                let reference = Reference::open(repo.context(), self.association).await?;
+                let fk = reference.association.foreign_key();
+                if !fk.def().is_null() {
+                    return Err(reference.error("required"));
+                }
+                self.set_key(&repo, fk, K::null()).await
+            })
+            .await
     }
 
     // Updates the foreign key like `Repo::update`, but writes nothing if it already has
     // `value`.
     async fn set_key(
         &self,
-        ctx: &Context,
+        repo: &Repo<'_, D>,
         fk: ColumnOf<D>,
         value: Value,
     ) -> Result<ModelOf<D>, RepoError> {
         let mut changes = <E::ActiveModel as ActiveModelTrait>::default();
         changes.try_set(primary_column::<D>(), self.id.clone().into())?;
         changes.try_set(fk, value)?;
-        self.handle
-            .with_context(ctx)
-            .save_patch_row(changes, None, false)
-            .await
+        repo.save_patch_row(changes, None, false).await
     }
 }
 
 // The registered declaration of a belongsTo.
 struct Reference<'a, D: Dome, T: Dome, K: RowKey> {
     ctx: &'a Context,
-    name: &'static str,
-    fk: ColumnOf<D>,
-    binding: ColumnOf<T>,
-    binds: bool,
-    condition: RelationCondition,
-    _key: PhantomData<fn() -> K>,
+    association: &'a BelongsToOf<D, T, K>,
 }
 
 impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
     async fn open(ctx: &'a Context, association: BelongsToOf<D, T, K>) -> Result<Self, RepoError> {
-        let name = association.name();
-        let registered = resolve::<D, BelongsToOf<D, T, K>>(ctx, name)?;
-        if !Association::usable(registered, ctx).await? {
+        let association = resolve::<D, BelongsToOf<D, T, K>>(ctx, association.name())?;
+        if !Association::usable(association, ctx).await? {
             return Err(RepoError::Forbidden);
         }
-        Ok(Self {
-            ctx,
-            name,
-            fk: registered.foreign_key(),
-            binding: registered.binding_column(),
-            binds: Association::binding_key(registered).is_some(),
-            condition: registered.relation_condition(),
-            _key: PhantomData,
-        })
+        Ok(Self { ctx, association })
     }
 
     // The foreign key value for the target `id`, checked like a new target of a many-to-many:
     // `None` if the target is missing, its `binding_key` value is NULL, it does not match the
     // association's condition, or it is not `selectable`.
     async fn target_value(&self, id: RowId) -> Result<Option<RowId>, RepoError> {
-        let value = if self.binds {
-            let found =
-                binding_values::<T>(self.ctx, self.binding, std::slice::from_ref(&id)).await?;
+        let binding = self.association.binding_column();
+        let value = if Association::binding_key(self.association).is_some() {
+            let found = binding_values::<T>(self.ctx, binding, std::slice::from_ref(&id)).await?;
             match found.get(&id) {
                 Some(value) => value.clone(),
                 None => return Ok(None),
@@ -159,14 +136,10 @@ impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
         } else {
             id.clone()
         };
-        if let Some(condition) = self.condition.condition(self.ctx).await? {
-            let matched = matching_by::<T, K>(
-                self.ctx,
-                self.binding,
-                std::slice::from_ref(&value),
-                condition,
-            )
-            .await?;
+        if let Some(condition) = self.association.association_query(self.ctx).await?.0 {
+            let matched =
+                matching_by::<T, K>(self.ctx, binding, std::slice::from_ref(&value), condition)
+                    .await?;
             if !matched.contains(&value) {
                 return Ok(None);
             }
@@ -178,6 +151,10 @@ impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
     }
 
     fn error(&self, code: &'static str) -> RepoError {
-        RepoError::invalid(self.ctx.registry().messages(), self.name, code)
+        RepoError::invalid(
+            self.ctx.registry().messages(),
+            self.association.name(),
+            code,
+        )
     }
 }

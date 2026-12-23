@@ -152,9 +152,8 @@ impl<D: Dome> Repo<'_, D> {
         let access = self.column_access().await?;
         let fields = field_schemas(meta, &access, permissions);
         let primary_key = meta
-            .fields
-            .iter()
-            .find(|f| f.primary_key && fields.iter().any(|shown| shown.name == f.name));
+            .primary_field()
+            .filter(|f| fields.iter().any(|shown| shown.name == f.name));
         Ok(Schema {
             entity: EntityInfo {
                 name: meta.name.clone(),

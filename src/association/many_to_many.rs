@@ -1,21 +1,22 @@
 use std::any::Any;
 
+use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic, Order};
+
 use super::built_in::{BuiltIn, WrittenKey};
 use super::load::narrowed;
 use super::typed::{order_names, require_single_key};
-use super::util::{can_view, target_subquery};
+use super::util::{can_view, column_subquery};
 use super::{
-    Association, AssociationType, Cardinality, ManyToManyOf, RelationInfo, RelationKind,
-    check_binding_key_type, check_key_type, require_target,
+    Association, AssociationType, ManyToManyOf, RelationInfo, RelationKind, check_foreign_key_type,
+    require_foreign_key, require_target,
 };
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::RowKey;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::{RepoError, typed_contain};
-use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::sea_query::{Alias, Expr};
-use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic, Order};
 
 /// many-to-many: points at several target rows through a join table, which holds both foreign
 /// keys (`foreign_key` to this entity, `target_foreign_key` to the target). Viewing the
@@ -31,10 +32,6 @@ where
 
     fn target(&self) -> &'static str {
         <T as Dome>::dome_name()
-    }
-
-    fn cardinality(&self) -> Cardinality {
-        Cardinality::Many
     }
 
     fn binding_key(&self) -> Option<&'static str> {
@@ -74,35 +71,12 @@ where
         let foreign_key = self.foreign_key.as_str();
         let target_foreign_key = self.target_foreign_key.as_str();
         for column in [foreign_key, target_foreign_key] {
-            if !middle.fields.iter().any(|f| f.name == column) {
-                panic!(
-                    "{}: association {}: foreign key column {} does not exist on {}",
-                    owner.name, self.name, column, through
-                );
-            }
+            require_foreign_key(owner, self.name, middle, column);
         }
-        match self.binding_key {
-            Some(binding) => check_binding_key_type(
-                &middle.name,
-                foreign_key,
-                middle,
-                binding.as_str(),
-                owner,
-                K::KIND,
-            ),
-            None => check_key_type(&middle.name, foreign_key, middle, owner.key),
-        }
-        match self.target_binding_key {
-            Some(binding) => check_binding_key_type(
-                &middle.name,
-                target_foreign_key,
-                middle,
-                binding.as_str(),
-                target,
-                TK::KIND,
-            ),
-            None => check_key_type(&middle.name, target_foreign_key, middle, target.key),
-        }
+        let binding = Association::binding_key(self);
+        check_foreign_key_type(middle, foreign_key, owner, binding, K::KIND);
+        let target_binding = self.target_binding_name();
+        check_foreign_key_type(middle, target_foreign_key, target, target_binding, TK::KIND);
     }
 
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
@@ -159,11 +133,10 @@ async fn matching<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey>(
     target: Condition,
 ) -> Result<Condition, RepoError> {
     let condition = narrowed::<T>(target, association.association_query(ctx).await?);
-    let binding = association.target_binding_column().as_str();
-    let target = target_subquery::<T>(ctx, binding, condition).await?;
-    let to_target = Condition::all()
-        .add(Expr::col(Alias::new(association.target_foreign_key.as_str())).in_subquery(target));
-    let column = association.foreign_key.as_str();
-    let links = target_subquery::<J>(ctx, column, to_target).await?;
+    let binding = association.target_binding_column();
+    let target = column_subquery::<T>(ctx, binding, condition).await?;
+    let to_target =
+        Condition::all().add(Expr::col(association.target_foreign_key).in_subquery(target));
+    let links = column_subquery::<J>(ctx, association.foreign_key, to_target).await?;
     Ok(Condition::all().add(association.binding_column().in_subquery(links)))
 }

@@ -9,7 +9,6 @@ use std::marker::PhantomData;
 use sea_orm::{Condition, EntityTrait, IdenStatic};
 
 use crate::dome::{VirtualField, VirtualType};
-use crate::meta::{FieldMeta, column_named};
 
 mod sealed {
     pub trait Sealed<E, K> {}
@@ -171,14 +170,4 @@ impl<E: EntityTrait> ColumnAccess<E> {
     pub fn read_scope_named(&self, name: &str) -> Option<Condition> {
         self.rules.get(name).and_then(|r| r.read_where.clone())
     }
-}
-
-/// Returns whether the field is readable at table level, reading a resolved `ColumnAccess`.
-pub(crate) fn table_readable<E: EntityTrait>(access: &ColumnAccess<E>, f: &FieldMeta) -> bool {
-    column_named::<E>(f.name).is_some() && access.can_read_named(f.name)
-}
-
-/// Returns whether the field is writable at table level, reading a resolved `ColumnAccess`.
-pub(crate) fn table_writable<E: EntityTrait>(access: &ColumnAccess<E>, f: &FieldMeta) -> bool {
-    column_named::<E>(f.name).is_some() && access.can_write_named(f.name)
 }

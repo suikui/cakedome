@@ -31,18 +31,16 @@ pub use has_many::HasManyHandle;
 pub use has_one::HasOneHandle;
 pub use many_to_many::ManyToManyHandle;
 
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, Select, Value,
-};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Select, Value};
 
-use super::guard::{authorize, registered};
+use super::guard::authorize;
 use super::{Repo, RepoError, update_lock};
 use crate::association::util::ColumnOf;
 use crate::association::{Association, RelationInfo, resolve};
-use crate::context::{Context, Transaction};
+use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId};
-use crate::meta::soft_delete_column;
+use crate::meta::not_deleted;
 use crate::policy::Action;
 
 impl<'c, D, E> Repo<'c, D>
@@ -50,18 +48,7 @@ where
     D: Dome<Entity = E>,
     E: DomeEntity,
 {
-    // Opens or joins the transaction of one association operation and locks the parent `id` in it.
-    // A failed check rolls it back.
-    async fn lock_parent(&self, id: Key<D>) -> Result<(Transaction, E::Model), RepoError> {
-        registered::<D>(self.context())?;
-        let tx = self.context().begin_write().await?;
-        let parent = self.with_context(&tx).read_parent(id).await;
-        match parent {
-            Ok(parent) => Ok((tx, parent)),
-            Err(e) => tx.finish(Err(e)).await,
-        }
-    }
-
+    // Checks and locks the parent row of one association operation.
     async fn read_parent(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         let ctx = self.context();
         let guard = authorize::<D>(ctx, Action::View).await?;
@@ -76,10 +63,10 @@ where
 }
 
 fn not_writable<D: Dome>(name: &str) -> RepoError {
-    RepoError::Db(DbErr::Custom(format!(
+    RepoError::custom(format!(
         "{}: association {name} has a filter or a finder and cannot be written",
         <D as Dome>::dome_name()
-    )))
+    ))
 }
 
 async fn writable<'c, D: Dome, A: Association>(
@@ -102,10 +89,10 @@ fn rows_of_parent<C: Dome>(
     fk: ColumnOf<C>,
     parent: &RowId,
 ) -> Result<Select<C::Entity>, RepoError> {
-    let soft = soft_delete_column::<C::Entity>(ctx.registry().registered_meta::<C>()?)?;
+    let kept = not_deleted::<C::Entity>(ctx.registry().registered_meta::<C>()?)?;
     let mut select = C::Entity::find().filter(fk.eq(Value::from(parent)));
-    if let Some(flag) = soft {
-        select = select.filter(flag.eq(true));
+    if let Some(kept) = kept {
+        select = select.filter(kept);
     }
     Ok(select)
 }

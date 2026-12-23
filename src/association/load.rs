@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{Condition, DbErr, EntityTrait, IdenStatic, Order};
+use sea_orm::{Condition, EntityTrait, IdenStatic, Order};
 
 use super::belongs_to::foreign_key_readable;
 use super::typed::{BelongsToOf, Finder, HasOf, ManyToManyOf};
@@ -15,7 +15,7 @@ use super::{Arity, Association, SortOrder, unique};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::RowKey;
-use crate::meta::{column_named, default_order};
+use crate::meta::default_order;
 use crate::repo::{Repo, RepoError};
 
 /// Builds the conditions and order for the target `T` of a `load_where` closure.
@@ -117,20 +117,19 @@ where
     ) -> Result<Self::Output, RepoError> {
         let ctx = handle.context();
         let registered = resolve::<S, BelongsToOf<S, T, K>>(ctx, self.name)?;
-        let foreign_key = registered.foreign_key().as_str();
+        let foreign_key = registered.foreign_key();
         let target_column = registered.binding_column();
         if rows.is_empty() {
             return Ok(HashMap::new());
         }
-        if !foreign_key_readable::<S>(ctx, foreign_key).await? {
+        if !foreign_key_readable::<S>(ctx, foreign_key.as_str()).await? {
             return Err(RepoError::Forbidden);
         }
 
-        let column = fk_column::<S>(self.name, foreign_key)?;
         let (condition, orders) = registered.association_query(ctx).await?;
         let query = with_association::<T>(condition, orders, query);
-        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, column)).collect();
-        let found = read_target::<T, _>(ctx, target_column, &unique(&keys), query, true).await?;
+        let keys: Vec<K> = unique(rows.iter().filter_map(|r| key_value(r, foreign_key)));
+        let found = read_target::<T, _>(ctx, target_column, &keys, query, true).await?;
         // With several targets for one value, the first in read order is used.
         Ok(first_by_key(found, |m| key_value::<K, _>(m, target_column)))
     }
@@ -152,24 +151,22 @@ where
     ) -> Result<Self::Output, RepoError> {
         let ctx = handle.context();
         let registered = resolve::<S, HasOf<S, T, K, C>>(ctx, self.name)?;
-        let (foreign_key, parent_column) = (
-            registered.foreign_key().as_str(),
-            registered.binding_column(),
-        );
+        let foreign_key = registered.foreign_key();
+        let parent_column = registered.binding_column();
         if rows.is_empty() {
             return Ok(C::group(&[], Vec::new(), |_: &ModelOf<T>| None));
         }
 
-        let column = fk_column::<T>(self.name, foreign_key)?;
         let (condition, orders) = registered.read_query(ctx).await?;
         let query = with_association::<T>(condition, orders, query);
         let parents: Vec<K> = rows
             .iter()
             .filter_map(|r| key_value::<K, _>(r, parent_column))
             .collect();
-        let children = read_target::<T, _>(ctx, column, &unique_ids(&parents), query, true).await?;
+        let ids = unique(parents.iter().cloned());
+        let children = read_target::<T, _>(ctx, foreign_key, &ids, query, true).await?;
         Ok(C::group(&parents, children, |m| {
-            key_value::<K, _>(m, column)
+            key_value::<K, _>(m, foreign_key)
         }))
     }
 }
@@ -213,10 +210,8 @@ where
     ) -> Result<HashMap<K, Vec<Linked<T, J>>>, RepoError> {
         let ctx = handle.context();
         let registered = resolve::<S, ManyToManyOf<S, J, T, K, TK>>(ctx, self.name)?;
-        let (foreign_key, target_foreign_key) = (
-            registered.foreign_key().as_str(),
-            registered.target_foreign_key().as_str(),
-        );
+        let (parent_column, target_column) =
+            (registered.foreign_key(), registered.target_foreign_key());
         let (own_column, pk) = (
             registered.binding_column(),
             registered.target_binding_column(),
@@ -225,8 +220,6 @@ where
             return Ok(HashMap::new());
         }
 
-        let parent_column = fk_column::<J>(self.name, foreign_key)?;
-        let target_column = fk_column::<J>(self.name, target_foreign_key)?;
         let (condition, orders) = registered.read_query(ctx).await?;
         let query = with_association::<T>(condition, orders, query);
         let parents: Vec<K> = rows
@@ -236,7 +229,7 @@ where
         let links = read_in_parts::<J, _>(
             ctx,
             parent_column,
-            &unique_ids(&parents),
+            &unique(parents.iter().cloned()),
             None,
             default_order::<J::Entity>(ctx.registry().registered_meta::<J>()?),
         )
@@ -250,12 +243,7 @@ where
                 ))
             })
             .collect();
-        let target_ids = unique(
-            &pairs
-                .iter()
-                .map(|(_, t)| Some(t.clone()))
-                .collect::<Vec<_>>(),
-        );
+        let target_ids = unique(pairs.iter().map(|(_, t)| t.clone()));
         let mut links_by_parent: HashMap<K, Vec<TK>> = HashMap::new();
         for (parent, target) in pairs {
             links_by_parent.entry(parent).or_default().push(target);
@@ -386,10 +374,10 @@ pub(crate) fn registered<S: Dome, A: Association>(
 }
 
 fn mismatch<S: Dome>(name: &str, reason: &str) -> RepoError {
-    RepoError::Db(DbErr::Custom(format!(
+    RepoError::custom(format!(
         "{}: the declaration of association {name} does not match the registration ({reason})",
         <S as Dome>::dome_name()
-    )))
+    ))
 }
 
 fn declared<'c, S: Dome>(
@@ -404,19 +392,6 @@ fn declared<'c, S: Dome>(
         .iter()
         .find(|a| a.name() == name)
         .ok_or_else(|| mismatch::<S>(name, "no association with that name is registered"))
-}
-
-pub(crate) fn fk_column<D: Dome>(name: &str, column: &str) -> Result<ColumnOf<D>, RepoError> {
-    column_named::<D::Entity>(column).ok_or_else(|| {
-        RepoError::Db(DbErr::Custom(format!(
-            "{}: association {name}: column {column} does not exist",
-            <D as Dome>::dome_name()
-        )))
-    })
-}
-
-fn unique_ids<K: RowKey>(ids: &[K]) -> Vec<K> {
-    unique(&ids.iter().map(|id| Some(id.clone())).collect::<Vec<_>>())
 }
 
 // `in_parts` allows several queries, which keep the order only among the rows of one id.

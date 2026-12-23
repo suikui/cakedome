@@ -84,6 +84,14 @@ impl EntityMeta {
         }
     }
 
+    pub(crate) fn field(&self, name: &str) -> Option<&FieldMeta> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    pub(crate) fn primary_field(&self) -> Option<&FieldMeta> {
+        self.fields.iter().find(|f| f.primary_key)
+    }
+
     /// Returns the extension of type `T`, if set.
     pub fn extension<T: Any + Send + Sync>(&self) -> Option<&T> {
         self.extensions
@@ -121,10 +129,7 @@ impl EntityMeta {
 
     /// Sets the order column, of any type.
     pub(crate) fn set_order_column(&mut self, column: &'static str) {
-        assert!(
-            self.fields.iter().any(|f| f.name == column),
-            "the column is in fields_of"
-        );
+        assert!(self.field(column).is_some(), "the column is in fields_of");
         self.order_column = Some(column);
     }
 
@@ -141,11 +146,7 @@ impl EntityMeta {
         expected: &str,
         fits: impl Fn(FieldKind) -> bool,
     ) {
-        let field = self
-            .fields
-            .iter()
-            .find(|f| f.name == column)
-            .expect("the column is in fields_of");
+        let field = self.field(column).expect("the column is in fields_of");
         if !fits(field.kind) {
             panic!(
                 "{}: the {role} column {column} must be {expected}",

@@ -100,7 +100,6 @@
 
 mod belongs_to;
 mod built_in;
-mod filter;
 mod has;
 mod load;
 mod many_to_many;
@@ -109,12 +108,12 @@ mod typed;
 pub(crate) mod util;
 
 pub(crate) use built_in::{ReferenceCheck, WrittenKey, reference_check};
-pub use filter::{RelationCondition, SortOrder};
 pub use has::{Arity, Many, One};
 pub use load::{LoadQuery, Loadable};
 pub(crate) use load::{registered, resolve};
 pub use typed::{
     BelongsToOf, Declaration, Finder, FinderFuture, HasManyOf, HasOf, HasOneOf, ManyToManyOf,
+    SortOrder,
 };
 pub use util::target_subquery;
 pub(crate) use util::{ModelOf, key_value, row_id_of_value};
@@ -134,12 +133,11 @@ use crate::meta::FieldKind;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::RepoError;
 
-pub(crate) fn unique<K: RowKey>(keys: &[Option<K>]) -> Vec<K> {
-    let mut seen: HashSet<K> = HashSet::new();
-    keys.iter()
-        .flatten()
-        .filter(|id| seen.insert((*id).clone()))
-        .cloned()
+// In first-seen order.
+pub(crate) fn unique<K: RowKey>(keys: impl IntoIterator<Item = K>) -> Vec<K> {
+    let mut seen = HashSet::new();
+    keys.into_iter()
+        .filter(|key| seen.insert(key.clone()))
         .collect()
 }
 
@@ -225,8 +223,14 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Returns a value snapshot of the association.
     fn info(&self) -> RelationInfo;
 
-    /// Whether a parent row has one value (null if absent) or many (an array).
-    fn cardinality(&self) -> Cardinality;
+    /// Whether a parent row has one value (null if absent) or many (an array). Follows from
+    /// `association_type`.
+    fn cardinality(&self) -> Cardinality {
+        match self.association_type() {
+            AssociationType::ManyToOne | AssociationType::OneToOne => Cardinality::One,
+            AssociationType::OneToMany | AssociationType::ManyToMany => Cardinality::Many,
+        }
+    }
 
     /// Target-side foreign key column (hasMany); `None` for other kinds.
     fn child_foreign_key(&self) -> Option<&'static str> {
@@ -239,7 +243,6 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Checks the association against `owner` after registration and panics if it is invalid.
-    /// Implementations call `require_target` first.
     fn verify(&self, owner: &EntityMeta, registry: &Registry);
 
     /// Returns whether the viewer may use the association.
@@ -305,29 +308,48 @@ pub(crate) fn require_target<'r>(
     target
 }
 
-/// A missing column is ignored (checked elsewhere).
-pub(crate) fn check_key_type(table: &str, column: &str, meta: &EntityMeta, key: KeyKind) {
-    let Some(field) = meta.fields.iter().find(|f| f.name == column) else {
-        return;
-    };
-    if key_kind_of(field.kind) != Some(key) {
+/// `holder` is the entity with the foreign key column: the target, or the join table.
+pub(crate) fn require_foreign_key(
+    owner: &EntityMeta,
+    association: &str,
+    holder: &EntityMeta,
+    column: &str,
+) {
+    if holder.field(column).is_none() {
         panic!(
-            "{table}.{column}: foreign key column type {} does not match the primary key type {} of the target",
-            field.kind.as_str(),
-            key.as_str()
+            "{}: association {association}: foreign key column {column} does not exist on {}",
+            owner.name, holder.name
         );
     }
 }
 
-pub(crate) fn check_binding_key_type(
-    table: &str,
+/// Checks that the foreign key `column` of `holder` has the type of the column it refers to: the
+/// `binding` column of `target`, or its primary key for `None`. `key` is the value type of the
+/// association.
+///
+/// A missing `column` is ignored (checked elsewhere).
+pub(crate) fn check_foreign_key_type(
+    holder: &EntityMeta,
     column: &str,
-    owner: &EntityMeta,
-    binding: &str,
     target: &EntityMeta,
+    binding: Option<&str>,
     key: KeyKind,
 ) {
-    let Some(binding_field) = target.fields.iter().find(|f| f.name == binding) else {
+    let table = &holder.name;
+    let field = holder.field(column);
+    let Some(binding) = binding else {
+        if let Some(field) = field
+            && key_kind_of(field.kind) != Some(target.key)
+        {
+            panic!(
+                "{table}.{column}: foreign key column type {} does not match the primary key type {} of the target",
+                field.kind.as_str(),
+                target.key.as_str()
+            );
+        }
+        return;
+    };
+    let Some(binding_field) = target.field(binding) else {
         panic!(
             "{table}.{column}: bindingKey column {}.{binding} does not exist",
             target.name
@@ -348,10 +370,9 @@ pub(crate) fn check_binding_key_type(
             binding_kind.as_str()
         );
     }
-    let Some(field) = owner.fields.iter().find(|f| f.name == column) else {
-        return;
-    };
-    if key_kind_of(field.kind) != Some(binding_kind) {
+    if let Some(field) = field
+        && key_kind_of(field.kind) != Some(binding_kind)
+    {
         panic!(
             "{table}.{column}: foreign key column type {} does not match bindingKey column {}.{binding} of type {}",
             field.kind.as_str(),

@@ -68,6 +68,7 @@ fn the_futures_of_repo_operations_are_send() {
     assert_send(ctx.begin_immediate());
     assert_send(orders.delete(1));
     assert_send(orders.purge(1));
+    assert_send(orders.to_json(&[]));
 
     let items = orders.has_many(Orders::ITEMS, 1);
     assert_send(items.insert(Default::default()));

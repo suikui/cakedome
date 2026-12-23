@@ -1226,6 +1226,26 @@ async fn json_of_get_detail_and_of_many_rows() {
 }
 
 #[tokio::test]
+async fn json_of_rows_with_an_association_loaded_for_only_some_is_an_error() {
+    let db = db().await;
+    let ctx = ctx(&db);
+    let o1 = full_order(&db, "mix1").await;
+    let o2 = full_order(&db, "mix2").await;
+    let loaded = read_order(&ctx, o1.id, OrdersDome::ITEMS).await;
+    let plain = Loaded::from(ctx.repo::<Orders>().get(o2.id).await.unwrap());
+
+    let mut rows = [loaded, plain];
+    for _ in 0..2 {
+        let error = ctx.repo::<Orders>().to_json(&rows).await.unwrap_err();
+        assert!(
+            matches!(&error, RepoError::Db(e) if e.to_string().contains("association items")),
+            "{error:?}"
+        );
+        rows.reverse();
+    }
+}
+
+#[tokio::test]
 async fn unreadable_columns_are_left_out_also_for_the_system() {
     let db = db().await;
     let c = customer_with_email(&db, "顧客", "a@example.com").await;

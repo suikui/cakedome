@@ -1,17 +1,17 @@
 //! `Containable` and the nested contain `With`: load the associations of rows and attach them.
 
-use crate::dome::Dome;
 use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use sea_orm::EntityTrait;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{DbErr, EntityTrait};
 
 use super::{Loaded, Related, Repo, RepoError};
 use crate::association::{
     Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, ModelOf, key_value, resolve,
 };
+use crate::dome::Dome;
 use crate::json::json_join_of;
 use crate::key::RowKey;
 
@@ -228,10 +228,10 @@ pub(super) fn validate_all<D: Dome>(
     let mut seen = HashSet::new();
     for c in contains {
         if !seen.insert(c.name()) {
-            return Err(RepoError::Db(DbErr::Custom(format!(
+            return Err(RepoError::custom(format!(
                 "association {} is contained twice",
                 c.name()
-            ))));
+            )));
         }
         c.validate()?;
     }
