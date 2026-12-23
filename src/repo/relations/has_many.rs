@@ -19,26 +19,24 @@ where
     ///
     /// Each operation runs in its own transaction and rolls back on `Err`. Inside a transaction it
     /// joins it, and after an `Err` that transaction can only be rolled back (see
-    /// `Context::begin`). It first checks the parent's `can(View)` (`Forbidden`) and locks the parent
-    /// row within `row_access(View)`, soft delete and `before_find` (`NotFound` if missing) as an
-    /// UPDATE of it does (`FOR NO KEY UPDATE` on PostgreSQL, `FOR UPDATE` on MySQL). The parent's
-    /// Edit permission, save hooks and observers are not involved and the parent is not written; to
-    /// change it as well, call `update`, `save_if` or `touch` in the same transaction. Values passed
-    /// with `option` reach the read of the parent.
+    /// `Context::begin`). It first checks the parent's `can(View)` (`Forbidden`) and reads the parent
+    /// row within `row_access(View)`, soft delete and `before_find` (`NotFound` if missing). The
+    /// parent's Edit permission, save hooks and observers are not involved and the parent is not
+    /// written; to change it as well, call `update`, `save_if` or `touch` in the same transaction.
+    /// Values passed with `option` reach the read of the parent.
     ///
-    /// The lock holds until the transaction ends. An operation on the same parent and a delete of
-    /// the parent wait for it. SQLite has no row lock, but there too they wait for another
-    /// connection that is writing, except in a transaction from `Context::begin`: a write that
-    /// races another connection then fails with `Db` (`database is locked`).
+    /// No row is locked, so operations on the same parent do not wait for each other. When the
+    /// result depends on their order, as that of `sync` does, or the parent must not be deleted
+    /// meanwhile, read the parent with `Find::lock_exclusive` first in the same transaction. On
+    /// SQLite an operation waits for another connection that is writing, or fails, like `save`.
     ///
-    /// A child or join row saved directly, such as with `Repo::save`, does not wait for it. Put a
-    /// unique index on the foreign key of a hasOne and on the two keys of a many-to-many: the
+    /// Put a unique index on the foreign key of a hasOne and on the two keys of a many-to-many: the
     /// second of two rows saved at the same time is then `Duplicate`.
     ///
-    /// On MySQL, an operation in a transaction that has already read something sees the children
-    /// and join rows as they were at that first read, unless the transaction is READ COMMITTED.
-    /// There, two transactions that each `save` a child and then run an operation on the same
-    /// parent can also deadlock. Read the parent with `lock_exclusive` first to avoid that.
+    /// On MySQL, an operation in a transaction that has already read something sees the parent, the
+    /// children and the join rows as they were at that first read, unless the transaction is READ
+    /// COMMITTED. With a foreign key constraint there, two transactions that each add a child and
+    /// then update the same parent end in a deadlock, unless they lock the parent first.
     ///
     /// ```text
     /// let tx = ctx.begin().await?;

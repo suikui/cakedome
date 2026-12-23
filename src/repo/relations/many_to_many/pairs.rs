@@ -9,8 +9,8 @@ use super::links::Links;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::not_deleted;
+use crate::repo::RepoError;
 use crate::repo::relations::rows_of_parent;
-use crate::repo::{RepoError, all_shared};
 use crate::row::{IN_LIST_MAX, ModelOf, row_id_of, row_key};
 
 impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
@@ -30,8 +30,7 @@ impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
     }
 
     // The join rows of the parent within the join Dome's `row_access(View)` and `before_find`.
-    // `only` narrows them to the given target values and locks them, as they are about to be
-    // written. The whole list is not locked, for the reason given at `Children::current`.
+    // `only` narrows them to the given target values.
     pub(super) async fn pairs(
         &self,
         parent: &RowId,
@@ -49,13 +48,12 @@ impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
         let mut pairs = Vec::new();
         for values in values.chunks(IN_LIST_MAX) {
             let among = self.target_column.is_in(values.iter().map(Value::from));
-            pairs.extend(find().filter(among).lock_exclusive().all().await?);
+            pairs.extend(find().filter(among).all().await?);
         }
         Ok(pairs)
     }
 
-    // The pairs whose target is within the target Dome's `row_access(View)` and `before_find`. The
-    // targets are read with a shared lock, so that MySQL does not take them from an older snapshot.
+    // The pairs whose target is within the target Dome's `row_access(View)` and `before_find`.
     pub(super) async fn current(
         &self,
         parent: &RowId,
@@ -76,7 +74,6 @@ impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
                 .find()
                 .for_association()
                 .filter(self.target_binding.is_in(targets.iter().cloned()))
-                .lock_shared()
                 .all()
                 .await?;
             visible.extend(
@@ -126,7 +123,7 @@ impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
     }
 
     // The `values` whose target exists and is not soft-deleted, read from the target table itself
-    // without its Dome's `row_access` or `before_find`, with a shared lock like `current`.
+    // without its Dome's `row_access` or `before_find`.
     async fn alive_targets(&self, values: &[RowId]) -> Result<HashSet<RowId>, RepoError> {
         let mut keys: Vec<TK> = values.iter().filter_map(TK::from_row_id).collect();
         keys.sort();
@@ -139,7 +136,7 @@ impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
             if let Some(kept) = &kept {
                 select = select.filter(kept.clone());
             }
-            let rows = all_shared(self.ctx, select).await?;
+            let rows = select.all(&self.ctx.repo_conn().await?).await?;
             alive.extend(
                 rows.iter()
                     .filter_map(|target| row_id_of(target, self.target_binding)),

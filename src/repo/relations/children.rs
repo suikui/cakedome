@@ -14,7 +14,7 @@ use crate::key::{Key, RowId, RowKey};
 use crate::repo::{KnownRefs, Removal, Repo, RepoError, UpdateOptions};
 use crate::row::{ActiveModelOf, ColumnOf, ModelOf, check_key, primary_column, row_key};
 
-// Runs `op` on the registered declaration of a hasMany or hasOne in the transaction that locks the
+// Runs `op` on the registered declaration of a hasMany or hasOne in the transaction that reads the
 // parent.
 pub(super) async fn run_on_children<D: Dome, C: Dome, K: RowKey, A: Arity, R>(
     handle: &Repo<'_, D>,
@@ -24,7 +24,7 @@ pub(super) async fn run_on_children<D: Dome, C: Dome, K: RowKey, A: Arity, R>(
 ) -> Result<R, RepoError> {
     handle
         .write(async |repo| {
-            let parent = repo.read_parent(parent_id.clone()).await?;
+            let parent = repo.get(parent_id.clone()).await?;
             op(Children::open(repo.context(), association, &parent).await?).await
         })
         .await
@@ -127,9 +127,7 @@ impl<'a, C: Dome> Children<'a, C> {
     }
 
     // The children within the child Dome's `row_access(View)` and `before_find`. `only` narrows
-    // them to the given keys and locks them, as they are about to be written. A list is not
-    // locked: where MySQL finds no row it locks the gap, and the first children of two parents
-    // would deadlock.
+    // them to the given keys.
     pub(super) async fn current(
         &self,
         parent: &RowId,
@@ -141,9 +139,7 @@ impl<'a, C: Dome> Children<'a, C> {
             .for_association()
             .filter(self.fk.eq(Value::from(parent)));
         if let Some(ids) = only {
-            find = find
-                .filter(self.pk.is_in(ids.iter().cloned()))
-                .lock_exclusive();
+            find = find.filter(self.pk.is_in(ids.iter().cloned()));
         }
         Ok(find
             .all()
@@ -153,7 +149,7 @@ impl<'a, C: Dome> Children<'a, C> {
             .collect())
     }
 
-    // Locks the current child `id`, or returns `NotFound`.
+    // `NotFound` unless `id` is a current child.
     async fn require_child(&self, id: &Key<C>) -> Result<(), RepoError> {
         let parent = self.parent.value.as_ref().ok_or(RepoError::NotFound)?;
         let found = self.current(parent, Some(std::slice::from_ref(id))).await?;

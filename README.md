@@ -44,8 +44,8 @@ Claude) under the maintainer's direction.
   before they are written.
 - **Virtual fields.** Values computed per row, typed by their Rust type, such as a full name from
   two columns. They are output in JSON and follow `column_access` like columns. A hidden one is not computed, and none is ever written.
-- **Conditional saves.** `save_if(am, Column::Version.eq(3))` locks the row and saves only while
-  the condition holds, for optimistic locking or business rules such as "only drafts".
+- **Conditional saves.** `save_if(am, Column::Version.eq(3))` saves only while the condition
+  holds, also when two saves race, for optimistic locking or business rules such as "only drafts".
 - **SQLite, PostgreSQL and MySQL.** The test suite runs on all three.
 
 ## What cakedome does and what you write
@@ -81,6 +81,8 @@ You write:
   commit. Send notifications such as mail after the commit.
 - Everything around the ORM: HTTP, authentication and sessions, mapping `RepoError` to responses,
   and a generic JSON API if you want one.
+- Row locks (`lock_exclusive`), where another transaction must not change a row between the check
+  and the write (see the [guide](docs/guide.md#7-writing)).
 - Deciding whether a parent with children may be deleted: with a foreign key constraint, whose
   refusal is `Restricted`, or in `before_delete`.
 

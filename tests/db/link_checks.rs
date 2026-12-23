@@ -172,7 +172,7 @@ async fn the_targets_are_read_once_however_many_are_linked() {
 
     for (name, sql) in [("attach", attached), ("sync", synced)] {
         assert_eq!(reads_of(&sql, "master_tags"), 1, "{name}: {sql:#?}");
-        // The parent is locked first, and then checked once as the join rows' own belongsTo.
+        // The parent is read first, and then checked once as the join rows' own belongsTo.
         assert_eq!(reads_of(&sql, "orders"), 2, "{name}: {sql:#?}");
     }
     for id in [order.id, other.id] {

@@ -90,7 +90,7 @@ where
 
     // The conditions a row must meet to be read for `action`: `row_access`, soft delete unless
     // `only_active` is false, and `before_find`.
-    pub(super) async fn row_condition(
+    async fn row_condition(
         &self,
         guard: &Guard<D>,
         action: Action,
@@ -122,7 +122,7 @@ where
             aggregated: Vec::new(),
             relation_error: None,
             drop_found_orders: false,
-            lock: None,
+            lock: false,
         }
     }
 
@@ -134,12 +134,19 @@ where
     pub async fn get(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         let guard = authorize::<D>(self.ctx, Action::View).await?;
         let condition = self.row_condition(&guard, Action::View, true).await?;
-        let model = E::find_by_id(id)
-            .filter(condition)
-            .one(&self.ctx.repo_conn().await?)
+        self.read_row(id, condition)
             .await?
-            .ok_or(RepoError::NotFound)?;
-        Ok(model)
+            .ok_or(RepoError::NotFound)
+    }
+
+    // The row `id` if it meets `condition`.
+    async fn read_row(
+        &self,
+        id: Key<D>,
+        condition: Condition,
+    ) -> Result<Option<E::Model>, RepoError> {
+        let select = E::find_by_id(id).filter(condition);
+        Ok(select.one(&self.ctx.repo_conn().await?).await?)
     }
 
     /// Reads one row like `get` and contains the associations of `Dome::default_contain`.
@@ -218,12 +225,11 @@ where
     /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), `before_save` and the
     ///   validation. Sets the primary key (`new_key`), `created` and `modified` unless
     ///   `before_save` wrote them, and, for soft delete, `is_active` before the write.
-    /// - Update: `can(Edit)`, then reads and locks the current row under `row_access(Edit)`, soft
-    ///   delete and `before_find` (`NotFound` if missing), then `can_write` per `Set` column
-    ///   (primary key excluded). Without `Set` columns it returns the current row and calls neither
-    ///   the hooks nor the validation; otherwise it runs `before_save` and the validation, then
-    ///   sets `modified` unless `before_save` set it. `created` changes only if `before_save` sets
-    ///   it.
+    /// - Update: `can(Edit)`, then reads the current row under `row_access(Edit)`, soft delete and
+    ///   `before_find` (`NotFound` if missing), then `can_write` per `Set` column (primary key
+    ///   excluded). Without `Set` columns it returns the current row and calls neither the hooks
+    ///   nor the validation; otherwise it runs `before_save` and the validation, then sets
+    ///   `modified` unless `before_save` set it. `created` changes only if `before_save` sets it.
     ///
     /// The validation sees the values after `before_save`: `Dome::validate`, belongsTo targets
     /// (`invalid_ref`, without any association `finder`), unique groups and string keys. Errors are returned together as
@@ -235,11 +241,15 @@ where
     /// it: after any `Err` of the save, validation errors included, that transaction can only be
     /// rolled back. To go on without the row, save it in a savepoint (see `Context::begin`).
     ///
-    /// The row lock of an update holds until the transaction ends. SQLite has no row lock: a save
-    /// outside a transaction, or in one from `Context::begin_immediate`, waits for another
-    /// connection that is writing (up to the busy timeout). In one from `Context::begin` the write
-    /// follows the reads, so if another connection writes in between, the save fails at once with
-    /// `Db` (`database is locked`). Retry the whole transaction then.
+    /// No row is locked. Another connection can change the row between that read and the write, and
+    /// the update then goes by what was read; if it deleted the row, the update is `NotFound`. To
+    /// hold others back, read the row with `Find::lock_exclusive` first in the same transaction, or
+    /// in `before_save`. To refuse the update when a value has changed, use `save_if`.
+    ///
+    /// On SQLite a save outside a transaction, or in one from `Context::begin_immediate`, waits for
+    /// another connection that is writing (up to the busy timeout). In one from `Context::begin`
+    /// the write follows the reads, so if another connection writes in between, the save fails at
+    /// once with `Db` (`database is locked`). Retry the whole transaction then.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
         self.write(async |repo| {
             if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
@@ -290,18 +300,19 @@ where
     ///
     /// Updates only: a `NotSet` primary key is a `Db(Custom)` error before the DB is touched; it
     /// never inserts. Order: registration and `ManagedColumn`, `can(Edit)`, then the row is read
-    /// under `row_access(Edit)`, soft delete and `before_find` with `SELECT … FOR UPDATE`
-    /// (`NotFound` if missing), `can_write` per column (`Forbidden`), then `condition` is
-    /// checked against the locked row in the same transaction (`Conflict` if it does not hold),
-    /// even when no column changes. The rest is the update path of `save`: `before_save`,
-    /// validation, `modified`, `after_save` and observers. A `Conflict` changes nothing and runs
-    /// no hook.
+    /// under `row_access(Edit)`, soft delete and `before_find` (`NotFound` if missing),
+    /// `can_write` per column (`Forbidden`), then `condition` is checked (`Conflict` if it does
+    /// not hold), even when no column changes. The rest is the update path of `save`:
+    /// `before_save`, validation, `modified`, `after_save` and observers.
     ///
-    /// Runs in one transaction as `save`. The row lock holds until that transaction ends, so
-    /// another `save_if` of the same row waits for it, then checks its own condition against the
-    /// committed row. SQLite has no row lock, but there too the later save waits, except in a
-    /// transaction from `Context::begin`: it then fails with `Db` (`database is locked`) instead,
-    /// and never overwrites.
+    /// `condition` is also in the `WHERE` of the UPDATE. If another connection changed the row
+    /// after the check so that it no longer holds, or deleted the row, that is a `Conflict` too,
+    /// and nothing is overwritten; only then have `before_save` and the validation already run. A
+    /// `Conflict` changes nothing. On MySQL, a subquery in `condition` that reads the table being
+    /// updated is a `Db` error; check such a rule in `before_save`. SQLx must also report the rows
+    /// matched, as it does unless `found_rows(false)` is set.
+    ///
+    /// Runs in one transaction as `save`; see there for SQLite.
     ///
     /// ```text
     /// let changes = products::ActiveModel {
@@ -380,8 +391,8 @@ where
     /// Checks `can(Edit)` and reads the row under `row_access(Edit)` (`NotFound` if missing); skips
     /// `can_write` and `validate`. Writes nothing when there is no `modified` column.
     ///
-    /// Like `save`, it runs in one transaction, or joins the one it is called in, and locks the
-    /// row until that transaction ends; see `save` for its failures.
+    /// Like `save`, it runs in one transaction, or joins the one it is called in; see `save` for
+    /// its failures.
     pub async fn touch(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         self.write(async |repo| repo.touch_row(id).await).await
     }
@@ -410,8 +421,10 @@ where
     /// tx.commit().await?;
     /// ```
     ///
-    /// The row is read with `SELECT … FOR UPDATE` before `before_delete`, so an association
-    /// operation that adds a child to the row commits before the hook runs.
+    /// No row is locked, as in `save`, so a child can be added after `before_delete` counted them.
+    /// Where that matters, read the parent with `Find::lock_exclusive` first in the same
+    /// transaction, both here and where children are added. A row that another connection deleted
+    /// after it was read is `NotFound`.
     ///
     /// Runs in one transaction, so an `Err` from `after_delete` or an observer leaves no change.
     /// Inside a transaction it joins it and fails it on an `Err`, `Restricted` included, like

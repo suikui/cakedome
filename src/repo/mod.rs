@@ -14,7 +14,6 @@ mod find_with;
 mod guard;
 mod handle;
 mod loaded;
-mod lock;
 mod relations;
 
 pub use before_find::{FindOptions, FindQuery};
@@ -29,7 +28,6 @@ pub use handle::Repo;
 pub(crate) use handle::{KnownRefs, Removal, UpdateOptions};
 pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
-pub(crate) use lock::all_shared;
 pub use relations::{BelongsToHandle, HasManyHandle, HasOneHandle, ManyToManyHandle};
 
 use sea_orm::DbErr;

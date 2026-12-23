@@ -11,7 +11,6 @@ use sea_orm::{
 
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition};
-use super::lock::RowLock;
 use super::{FindOptions, RepoError};
 use crate::association::{Arity, Association, HasManyOf, HasOf, Loadable, registered};
 use crate::context::Context;
@@ -80,7 +79,7 @@ pub struct Find<'c, D: Dome> {
     pub(super) relation_error: Option<RepoError>,
     /// Set by `Chunks`, whose pages follow the primary key only.
     pub(super) drop_found_orders: bool,
-    pub(super) lock: Option<RowLock>,
+    pub(super) lock: bool,
 }
 
 #[derive(Clone)]
@@ -133,7 +132,7 @@ where
         self
     }
 
-    /// Reads the rows with an exclusive row lock, for checks a service makes before writing them.
+    /// Reads the rows with an exclusive row lock, for checks made before writing them.
     ///
     /// Use it inside a transaction from `Context::begin`, with the `Repo` of that transaction:
     /// outside one, the lock is released when the statement ends. On PostgreSQL and MySQL the
@@ -141,6 +140,10 @@ where
     /// until this one ends. SQLite has no row lock: nothing is locked, and a write that races
     /// another connection fails at the write with `Db` (`database is locked`). A transaction begun
     /// with `Context::begin_immediate` waits for the other connection instead.
+    ///
+    /// cakedome locks no row on its own; this is how to keep other transactions from changing the
+    /// rows. In a hook such as `before_save`, use the `ctx` it is given and go by the rows read
+    /// here: its `before` was read earlier, without the lock.
     ///
     /// Only the rows of this Dome that `all` returns are locked, also after `contain`,
     /// `contain_default`, `with_count`, `with_exists` and in each page of `chunk_by_id`. The
@@ -160,12 +163,7 @@ where
     /// tx.commit().await?;
     /// ```
     pub fn lock_exclusive(mut self) -> Self {
-        self.lock = Some(RowLock::Exclusive);
-        self
-    }
-
-    pub(crate) fn lock_shared(mut self) -> Self {
-        self.lock = Some(RowLock::Shared);
+        self.lock = true;
         self
     }
 
@@ -245,8 +243,8 @@ where
         if let Some(offset) = offset {
             select = select.offset(offset);
         }
-        if let Some(lock) = lock {
-            select = lock.on(select, backend);
+        if lock {
+            select = select.lock_exclusive();
         }
         Ok(select.all(&conn).await?)
     }

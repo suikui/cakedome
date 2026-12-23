@@ -54,6 +54,8 @@ mod large_sets;
 mod link_checks;
 #[path = "../db/lookups.rs"]
 mod lookups;
+#[path = "../db/no_row_locks.rs"]
+mod no_row_locks;
 #[path = "../db/observers.rs"]
 mod observers;
 #[path = "../db/order_columns.rs"]

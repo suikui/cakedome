@@ -14,12 +14,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
-- `save`, `update` and `touch` read the row without a lock. Another connection could move the row
-  out of `row_access(Edit)` or soft-delete it before the update was written, and the update went
-  through. On MySQL a transaction that had read the row earlier checked that old version even
-  without a race. The row is now locked when it is read (`FOR NO KEY UPDATE` on PostgreSQL, which
-  does not wait for rows that refer to it, and `FOR UPDATE` on MySQL). A row deleted in between is
-  now `NotFound` instead of a `Db` error.
+- An update of a row that another connection deleted after it was read was a `Db` error. It is now
+  `NotFound`.
 - `Transaction::commit` returned `Ok` although the database had already ended the transaction and
   its changes were gone, such as after an ignored deadlock of `touch` or `lock_exclusive` on MySQL.
   It is now an error, like every commit after a failure (see Changed).
@@ -61,12 +57,20 @@ All notable changes to this project are documented in this file. The format is b
 - `touch` outside a transaction runs in its own, like a save.
 - `attach` and `sync` check the new targets in one statement instead of one per target, and do not
   repeat the check for a belongsTo of the join table's Dome to the same parent or target.
-- The association operations no longer keep a hasOne or a pair single by themselves when another
-  transaction saves such a row directly through its own Repo. **Add a unique index** on the foreign
-  key of a hasOne and on the two keys of a join table; the later row is then `Duplicate`. The
-  operations still wait for one another on the same parent. They read the current rows without a
-  lock, so on MySQL a transaction that has already read something sees them as of that read, unless
-  it is READ COMMITTED.
+- **Breaking**. cakedome no longer locks rows on its own. Before, `save_if`, `save_patch`, `delete`,
+  `purge`, `belongs_to(..).select` and `clear` read the row with `SELECT … FOR UPDATE`, association
+  operations locked the parent, and the rows a save refers to were read with a shared lock. They are
+  now read without one, and operations on the same parent no longer wait for one another. **Where
+  another transaction must not change a row between the check and the write, lock it first** with
+  `Find::lock_exclusive`, in the transaction or in a hook, as shown in the guide. On PostgreSQL the
+  database role no longer needs `UPDATE` on the tables a save only refers to.
+- `save_if` and `save_patch_if` check the condition a second time in the `WHERE` of the UPDATE instead
+  of locking the row, so racing saves still end in `Conflict`. `before_save` and the validation may
+  have run by then, and on MySQL the condition cannot read the same table in a subquery.
+- The association operations no longer keep a hasOne or a pair single when two of them run at the same
+  time. **Add a unique index** on the foreign key of a hasOne and on the two keys of a join table; the
+  later row is then `Duplicate`. On MySQL a transaction that has already read something sees the parent
+  and its rows as of that read, unless it is READ COMMITTED.
 - **Breaking**. The schema describes a field with SeaORM's own type: `FieldSchema::column_type` is a
   `ColumnType` and replaces `kind`, and `is_virtual` tells a virtual field from a column. The type of
   a virtual field follows from its Rust type, such as `String(StringLen::None)` for `String`.

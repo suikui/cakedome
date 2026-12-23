@@ -5,8 +5,8 @@ use std::collections::HashSet;
 
 use sea_orm::sea_query::ValueType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, Condition, EntityTrait, IdenStatic, IntoActiveModel, Iterable,
-    ModelTrait, PrimaryKeyTrait, Value,
+    ActiveModelBehavior, ActiveModelTrait, ActiveValue, Condition, DbErr, EntityTrait, IdenStatic,
+    IntoActiveModel, Iterable, ModelTrait, PrimaryKeyTrait, QueryFilter, Value,
 };
 
 use super::Repo;
@@ -21,7 +21,6 @@ use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
 use crate::repo::RepoError;
 use crate::repo::guard::{Guard, authorize};
-use crate::repo::lock::{RowLock, one_locked};
 use crate::row::{ActiveModelOf, ColumnOf, primary_column, row_key, strip_same_values};
 
 // References the caller has already checked, which an insert does not check again: the name of a
@@ -30,7 +29,7 @@ pub(crate) type KnownRefs = HashSet<(&'static str, RowId)>;
 
 #[derive(Default)]
 pub(crate) struct UpdateOptions {
-    // `Conflict` if the locked row does not meet it.
+    // `Conflict` if the row does not meet it.
     pub(crate) condition: Option<Condition>,
     // Leaves out values equal to the current row, after the column permissions are checked on the
     // full input.
@@ -101,16 +100,15 @@ where
             self.check_string_keys(&am, KeyCheck::Lookup)?;
         }
         let id = primary_key_value::<D>(&am, pk)?;
-        let lock = if condition.is_some() || skip_unchanged {
-            RowLock::Exclusive
-        } else {
-            RowLock::Update
-        };
-        let before = self.lock_for_update(&guard, id.clone(), lock).await?;
+        let before = self.row_to_edit(&guard, id.clone()).await?;
         let access = guard.column_access(self.ctx).await?;
         let mut changed = check_writable::<E>(&access, &am, pk, WriteMode::Edit)?;
-        if let Some(condition) = condition {
-            self.check_condition(id, condition).await?;
+        // Checked again by the UPDATE; here, a conflict that is already known is returned before
+        // the hooks and the validation run.
+        if let Some(condition) = &condition
+            && self.read_row(id, condition.clone()).await?.is_none()
+        {
+            return Err(RepoError::Conflict);
         }
         if skip_unchanged && changed {
             changed = strip_same_values::<D>(&mut am, &before);
@@ -140,7 +138,7 @@ where
         {
             am.try_set(column, Value::from(clock::now()))?;
         }
-        let model = am.update(&self.ctx.repo_conn().await?).await?;
+        let model = self.write_update(am, condition).await?;
         self.finish_save(&guard.dome, &model, Some(&before)).await?;
         Ok(model)
     }
@@ -148,13 +146,36 @@ where
     pub(super) async fn touch_row(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         let guard = authorize::<D>(self.ctx, Action::Edit).await?;
         let modified = modified_column::<E>(self.ctx.registry().registered_meta::<D>()?);
-        let before = self.lock_for_update(&guard, id, RowLock::Update).await?;
+        let before = self.row_to_edit(&guard, id).await?;
         let Some(modified) = modified else {
             return Ok(before);
         };
         let mut am = before.into_active_model();
         am.try_set(modified, Value::from(clock::now()))?;
-        Ok(am.update(&self.ctx.repo_conn().await?).await?)
+        self.write_update(am, None).await
+    }
+
+    // `ActiveModelTrait::update` with `condition` added to the `WHERE`. Finding no row is a
+    // `Conflict` with a `condition` and `NotFound` without one.
+    pub(super) async fn write_update(
+        &self,
+        am: E::ActiveModel,
+        condition: Option<Condition>,
+    ) -> Result<E::Model, RepoError> {
+        let conn = self.ctx.repo_conn().await?;
+        let am = ActiveModelBehavior::before_save(am, &conn, false).await?;
+        let mut update = E::update(am).validate()?;
+        let mut missing = RepoError::NotFound;
+        if let Some(condition) = condition {
+            update = update.filter(condition);
+            missing = RepoError::Conflict;
+        }
+        let model = match update.exec(&conn).await {
+            // `RecordNotFound` when the hooks left no column to set: the row is then only read.
+            Err(DbErr::RecordNotUpdated | DbErr::RecordNotFound(_)) => return Err(missing),
+            updated => updated?,
+        };
+        Ok(<E::ActiveModel as ActiveModelBehavior>::after_save(model, &conn, false).await?)
     }
 
     // Runs before any authorization, Hook or DB access.
@@ -177,23 +198,11 @@ where
         })
     }
 
-    async fn lock_for_update(
-        &self,
-        guard: &Guard<D>,
-        id: Key<D>,
-        lock: RowLock,
-    ) -> Result<E::Model, RepoError> {
+    async fn row_to_edit(&self, guard: &Guard<D>, id: Key<D>) -> Result<E::Model, RepoError> {
         let condition = self.row_condition(guard, Action::Edit, true).await?;
-        one_locked::<D>(self.ctx, id, condition, lock)
+        self.read_row(id, condition)
             .await?
             .ok_or(RepoError::NotFound)
-    }
-
-    async fn check_condition(&self, id: Key<D>, condition: Condition) -> Result<(), RepoError> {
-        match one_locked::<D>(self.ctx, id, condition, RowLock::Exclusive).await? {
-            Some(_) => Ok(()),
-            None => Err(RepoError::Conflict),
-        }
     }
 
     // `required` when no key can be generated and the DB cannot AUTO_INCREMENT one.

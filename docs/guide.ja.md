@@ -44,7 +44,7 @@ use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 ```
 
-MySQL では、分離レベルを READ COMMITTED（PostgreSQL の既定と同じ）にしてください。MySQL の既定のままだと、先に何かを読んだトランザクションには、子や中間テーブルの行がその最初の読み取りの時点の内容に見えます。親をロックした後の `sync` でも、古い一覧を使うことがあります。DB サーバー（`transaction_isolation`）か、接続プールで設定します。
+MySQL では、分離レベルを READ COMMITTED（PostgreSQL の既定と同じ）にしてください。MySQL の既定のままだと、先に何かを読んだトランザクションには、子や中間テーブルの行がその最初の読み取りの時点の内容に見えます。自分で親をロックした後の `sync` でも、古い一覧を使うことがあります。DB サーバー（`transaction_isolation`）か、接続プールで設定します。
 
 ```rust
 use sea_orm::{ConnectOptions, Database, sqlx::Executor as _};
@@ -503,7 +503,7 @@ tags.attach(vec![tag.id]).await?;
 | 多対多 | `belongs_to_many(A, id)` | `attach(ids)`・`detach(ids)`・`detach_all()`・`sync(ids)`・`update_join(target, changes)` |
 
 - 操作で指定しなかった行は、そのまま残ります。子を削除するのは `delete` と `delete_all` だけです。`sync` が消すのは中間テーブルの行だけで、タグ自体は残ります。
-- 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。親は、操作の間に消されないようにトランザクションの終わりまでロックしますが、書きません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`save_if`・`touch` を呼びます。
+- 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。親は読むだけで、書くこともロックすることもしません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`save_if`・`touch` を呼びます。
 - 「確定した注文には明細を足せない」のような決まりはアプリが書きます。親のフックは呼ばれないので、明細の Dome の `before_save` かサービスで注文を確かめます。
 - 子の外部キーと、中間テーブルの行の2つのキーは、cakedome が親から入れます。自分で入れると `ManagedColumn` です。別の親の子は `NotFound`、選べない相手は `invalid_ref` になります。子や中間テーブルの Dome の `before_save` は、そのキーを変えられます。そのときは、変えた値で検証して保存します。
 - `update`・`update_join` は、入れた列をすべて列の権限で確かめます（今の行と同じ値の列も）。その後、今の行と違う値だけを書きます。
@@ -527,16 +527,69 @@ tx.repo::<OrdersDome>()
 tx.commit().await?;
 ```
 
-`save_if(am, 条件)` は、行が条件を満たすときだけ更新します。行をロックし、ふだんの権限・`row_access`・列の権限を確かめた後、`before_save` の前に、同じトランザクションで条件を確かめます。条件が偽なら `Conflict` で、何も変えず、フックも observer も呼びません。条件には、バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）、DB から読んだ `modified`、`Column::Status.eq("draft")` のような業務の条件、またそれらを `Condition::all()` でまとめたものを使えます。`save` と `update` は条件を確かめませんが、`row_access` を確かめる前に行をロックするので、書き込むまでに別の接続がその行を変えることはありません。
+`save_if(am, 条件)` は、行が条件を満たすときだけ更新します。ふだんの権限・`row_access`・列の権限を確かめた後、`before_save` の前に条件を確かめ、書くときにも `UPDATE` の `WHERE` でもう一度確かめます。そのため、同時に行われた保存を上書きしません。条件が偽なら `Conflict` で、何も変えません。1回目の確かめは、もう古くなっている保存を、フックや検証の前に断るためのものです。`before_save` が呼ばれた後に `Conflict` になるのは、2回の確かめの間に別の接続が書いたときだけです。条件には、バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）、DB から読んだ `modified`、`Column::Status.eq("draft")` のような業務の条件、またそれらを `Condition::all()` でまとめたものを使えます。`save` と `update` は条件を確かめません。
 
-自分で確かめたいことがあるときは、`find().lock_exclusive()` で行を `SELECT … FOR UPDATE` で読み、トランザクションの終わりまでロックできます（SQLite には行のロックがありません）。例えば、親を更新せずに子を変えるとき、先に親の条件を確かめるのに使えます。
+MySQL では、更新する表そのものを副問い合わせで読む条件は、`Db` エラー（1093）になります。例えば「この顧客に、ほかに未払いの注文が無い」です。このような決まりは `before_save` で確かめてください。また、SQLx が「条件に合った行の数」を返す既定の設定のまま使ってください（`found_rows(false)` にしない）。
 
-子を変えるトランザクションの順番で結果が変わるときも、トランザクションの最初の読み取りとして、この方法で親をロックしてください。cakedome は順番を決めません。関連の操作は、同じ親への別の操作を待ちますが、子や中間テーブルの行をその Repo で直接保存する処理は待ちません。MySQL では、次の点にも気を付けてください。
+**cakedome は自分から行をロックしません。必要な所で、自分でロックしてください。** cakedome は、`row_access` の中の行を読み、フックを呼び、主キーで行を書きます。その間に別の接続が行を変えることがあります。それで困る所では、トランザクションの最初に、`find().lock_exclusive()`（`SELECT … FOR UPDATE`）で行を読んでください。ほかのトランザクションの変更は、このトランザクションが終わるまで待ちます。
 
-- 先に何かを読んだトランザクションの中の操作には、子や中間テーブルの行が、その最初の読み取りの時点の内容に見えます。READ COMMITTED（[準備](#1-準備)）なら、最新の内容に見えます。
-- 子を保存してから同じ親への関連の操作をするトランザクションが2つ重なると、デッドロックになります。先に親をロックすれば避けられます。
+```rust
+let tx = ctx.begin().await?;
+let in_tx = tx.repo::<OrdersDome>();
+in_tx
+    .find()
+    .filter(orders::Column::Id.eq(order.id))
+    .lock_exclusive()
+    .all()
+    .await?;
+in_tx.update(order.id, changes).await?;
+tx.commit().await?;
+```
 
-cakedome も、書き込みを決めるために読む行をロックします。更新する行、関連の操作の親、保存が参照する行（belongsTo の参照先と、`select`・`attach`・`sync` の対象。共有ロック）です。PostgreSQL は、DB のロールがその表の少なくとも1列に `UPDATE` 権限を持たないと、共有ロックでも行のロックを拒否します。書き込む表だけでなく、保存が参照する表にも `UPDATE` 権限を与えてください。`SELECT` 権限だけでは、保存が `permission denied` で失敗します。
+フックの中でロックすると、すべての保存で決まりを守れます。フックに渡される `ctx` は保存と同じトランザクションの中なので、ロックはそれが終わるまで続きます。
+
+```rust
+// OrdersDome の中。before_delete でも、渡された行で同じように書けます
+async fn before_save(
+    &self,
+    ctx: &Context,
+    _am: &mut orders::ActiveModel,
+    _mode: WriteMode,
+    before: Option<&orders::Model>,
+) -> Result<(), RepoError> {
+    let Some(before) = before else {
+        return Ok(()); // 新しい注文
+    };
+    let rows = ctx
+        .repo::<OrdersDome>()
+        .find()
+        .filter(orders::Column::Id.eq(before.id))
+        .lock_exclusive()
+        .all()
+        .await?;
+    match rows.first() {
+        Some(order) if !order.title.starts_with("closed") => Ok(()),
+        _ => Err(RepoError::Forbidden),
+    }
+}
+```
+
+- ここで読んだ行で判断してください。フックに渡される `before` は、ロックする前に読んだ行です。
+- `find` には `can(View)` と `row_access(View)` がかかります。利用者に見えない行をロックするときは、`ctx.conn()` で読みます。
+- PostgreSQL は、DB のロールがその表の少なくとも1列に `UPDATE` 権限を持たないと、ロックを拒否します。
+- SQLite には行のロックが無く、`lock_exclusive` は何もロックしません。読んでから書くトランザクションは `begin_immediate`（下記）で始めてください。
+
+ロックしないと、別のトランザクションが同時に動いたときに、次のことが起こりえます。
+
+- `row_access` の外に出たばかりの行や、論理削除されたばかりの行の更新が通る。行そのものが消えていれば `NotFound`。
+- フックと observer に渡る「変更前の行」が古い。`save_patch`・`select`・子の `update` が、別のトランザクションが変えたばかりの値を「今と同じ」と見て書かない。
+- `before_delete` で数えた後に子が増える。子を足している間に、親が論理削除される。外部キー制約が止めるのは、行を消す削除だけです。
+- 同じ親への2つの `sync` の結果が混ざる。
+
+順番に動かしたいときは、それぞれのトランザクションの最初の読み取りで、親をロックしてください。MySQL では、次の点にも気を付けてください。
+
+- 先に何かを読んだトランザクションの中の操作には、行が、その最初の読み取りの時点の内容に見えます。READ COMMITTED（[準備](#1-準備)）なら、最新の内容に見えます。
+- 外部キー制約があると、「子を足してから同じ親を更新する」トランザクションが2つ重なったときに、デッドロックになります。先に親をロックすれば避けられます。
 
 `commit` せずに `Transaction` を捨てると、取り消されます。保存・削除・`touch`・関連の操作は、呼んだトランザクションに加わります。トランザクションの外では、1つずつ別のトランザクションで動きます。入れ子の `begin` は savepoint を開きます。
 
@@ -603,7 +656,7 @@ PostgreSQL と MySQL では `begin` と同じです。保存やこのトラン�
 | `delete(id)` | 有効フラグを false にする | `NotDeletable` | 行を消す |
 | `purge(id)` | 行を消す（無効にした行も） | 行を消す | 行を消す |
 
-どちらも `can(Delete)`・`row_access(Delete)`・`before_find` を確かめて行をロックし、`before_delete` を呼び、削除して `after_delete` を呼びます。子や中間テーブルの行は変えません。**残っているかも調べません。**
+どちらも `can(Delete)`・`row_access(Delete)`・`before_find` を確かめ、`before_delete` を呼び、削除して `after_delete` を呼びます。子や中間テーブルの行は変えません。**残っているかも調べません。**
 
 | したいこと | 方法 |
 |---|---|
@@ -625,7 +678,7 @@ async fn before_delete(&self, ctx: &Context, order: &orders::Model) -> Result<()
 }
 ```
 
-この数え方には、利用者に見えない明細も入ります（`ctx.repo` で数えると入りません）。明細は論理削除の表なので、削除済みの行は条件で除きます。除かないと、`delete_all` で明細を消した後も親を削除できません。親の行は `before_delete` の前にロックします。親への belongsTo がある子の保存は、そのロックが外れるのを待つので、数えた後に子が増えることはありません。
+この数え方には、利用者に見えない明細も入ります（`ctx.repo` で数えると入りません）。明細は論理削除の表なので、削除済みの行は条件で除きます。除かないと、`delete_all` で明細を消した後も親を削除できません。数えた直後に、別のトランザクションが明細を足すことはあります。それで困るなら、この削除の前と、明細を足す所の両方で、先に注文をロックしてください。
 
 子と一緒に親を削除するときは、同じトランザクションで先に子を外します。
 
@@ -723,7 +776,7 @@ async fn add_customer(
 | `before_find` | 行を読む前。条件と並びを足す |
 | `before_save` | 権限・対象の行・列・条件を確かめた後、検証の前。書く値を変えるか、`Err(RepoError::Forbidden)` で断る |
 | `after_save` | 書き込みの後（トランザクションの中、observer の前） |
-| `before_delete` | `row_access(Delete)` の中で行を見つけてロックした後。`Err(RepoError::Forbidden)` で断る。まだ使われているときは `Restricted` |
+| `before_delete` | `row_access(Delete)` の中で行を見つけた後。`Err(RepoError::Forbidden)` で断る。まだ使われているときは `Restricted` |
 | `after_delete` | 削除と purge の後（トランザクションの中、observer の前） |
 
 `validate`（すべての保存の業務の決まり）はフックではありませんが、同じ順番の中で呼ばれます。保存は次の順に進みます。
@@ -734,7 +787,7 @@ async fn add_customer(
 4. `save_if`・`save_patch_if` の条件（偽なら `Conflict`）。
 5. `before_save`。
 6. `validate`・参照先・一意の確かめ。`before_save` が入れた値も対象。
-7. 書き込み。`created`・`modified`・キーは cakedome が入れる。
+7. 書き込み。`created`・`modified`・キーは cakedome が入れる。更新では、4 の条件をもう一度確かめる。
 8. `after_save` と observer。
 
 `before_save` が入れた値には `column_access` を当てません。変更した利用者のような読み取り専用の列も、フックなら入れられます。その値は `Context` に入れた利用者から決め、別の入力の列から写さないでください。更新の主キーか論理削除のフラグを変えると、`ManagedColumn` です。フックが入れた `created`・`modified` は、その値のまま書きます。書く列が無い更新は、5〜8 を何も行いません。検証エラーを直して保存をやり直すと、`before_save` はもう一度呼ばれるので、DB の外への副作用を持たせないでください。

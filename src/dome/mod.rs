@@ -308,7 +308,7 @@ pub trait Dome: Send + Sync + 'static {
     }
 
     /// Runs just before a delete (soft or hard) and a purge, after the row is read under
-    /// `can(Delete)`, `row_access(Delete)` and `before_find` and locked. Does nothing by default.
+    /// `can(Delete)`, `row_access(Delete)` and `before_find`. Does nothing by default.
     ///
     /// `model` is the row read before the delete. `Err` aborts the delete; return
     /// `RepoError::Forbidden` to refuse a row the caller may not delete.

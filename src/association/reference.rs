@@ -11,15 +11,13 @@ use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::active_filter;
 use crate::policy::{Action, resolve};
-use crate::repo::{Find, RepoError, all_shared};
+use crate::repo::{Find, RepoError};
 use crate::row::{ColumnOf, IN_LIST_MAX, primary_column, row_id_of, row_key};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
 ///
 /// False without `can(View)` on `D`; otherwise the row must be within `row_access` and soft delete,
-/// and active if `D` is Activatable. The row is read with a shared lock as strong as the database's
-/// own foreign key check takes (`FOR KEY SHARE` on PostgreSQL, `FOR SHARE` on MySQL, none on
-/// SQLite), so that MySQL sees a row committed after the first read of the transaction.
+/// and active if `D` is Activatable.
 pub(crate) async fn selectable<D: Dome>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
     selectable_by::<D, Key<D>>(ctx, primary_column::<D>(), id).await
 }
@@ -69,12 +67,7 @@ async fn find_selectable<D: Dome>(
     if !can_view::<D>(ctx).await? {
         return Ok(None);
     }
-    let mut find = ctx
-        .repo::<D>()
-        .find()
-        .for_association()
-        .filter(condition)
-        .lock_shared();
+    let mut find = ctx.repo::<D>().find().for_association().filter(condition);
     if let Some(active) = active_filter::<D::Entity>(ctx.registry().registered_meta::<D>()?) {
         find = find.filter(active);
     }
@@ -84,8 +77,7 @@ async fn find_selectable<D: Dome>(
 /// Returns the `column` values among `ids` whose rows match the association condition.
 ///
 /// Permissions and soft delete are deliberately skipped: the condition alone defines which rows are
-/// related, so the targets an association operation accepts do not depend on the viewer. Read with
-/// a shared lock like `selectable`.
+/// related, so the targets an association operation accepts do not depend on the viewer.
 pub(crate) async fn matching_by<D: Dome, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<D>,
@@ -98,7 +90,7 @@ pub(crate) async fn matching_by<D: Dome, K: RowKey>(
         return Ok(HashSet::new());
     }
     let select = D::Entity::find().filter(column.is_in(ids)).filter(filter);
-    let rows = all_shared(ctx, select).await?;
+    let rows = select.all(&ctx.repo_conn().await?).await?;
     Ok(rows.iter().filter_map(|m| row_id_of(m, column)).collect())
 }
 
@@ -117,7 +109,6 @@ pub(crate) async fn foreign_key_values<D: Dome>(
     Ok(ids.iter().map(|id| found.get(id).cloned()).collect())
 }
 
-// Read with a shared lock like `selectable`.
 async fn binding_values<D: Dome>(
     ctx: &Context,
     column: ColumnOf<D>,
@@ -128,7 +119,7 @@ async fn binding_values<D: Dome>(
     let mut values = HashMap::new();
     for ids in ids.chunks(IN_LIST_MAX) {
         let select = D::Entity::find().filter(primary_column::<D>().is_in(ids.iter().cloned()));
-        let rows = all_shared(ctx, select).await?;
+        let rows = select.all(&ctx.repo_conn().await?).await?;
         values.extend(
             rows.iter()
                 .filter_map(|m| Some((row_key::<D>(m)?.into_row_id(), row_id_of(m, column)?))),

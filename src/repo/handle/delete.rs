@@ -1,4 +1,4 @@
-//! Authorizes and locks the row, then runs the hooks around the delete. Rows that refer to it are
+//! Authorizes and reads the row, then runs the hooks around the delete. Rows that refer to it are
 //! left to the constraints of the database and to `before_delete`. The caller holds the
 //! transaction, as for a save.
 
@@ -13,7 +13,6 @@ use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::RepoError;
 use crate::repo::guard::authorize;
-use crate::repo::lock::{RowLock, one_locked};
 use crate::row::{row_id_of, row_key};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,7 +33,7 @@ where
     }
 
     // Deletes `id`, a row an association operation chose when the columns of `expected` had
-    // those values. A hook of an earlier row may have changed them since: the row locked for the
+    // those values. A hook of an earlier row may have changed them since: the row read for the
     // delete is compared, and on a difference `left()` is returned before `before_delete`.
     pub(crate) async fn remove_member(
         &self,
@@ -42,16 +41,16 @@ where
         expected: &[(E::Column, RowId)],
         left: impl FnOnce() -> RepoError,
     ) -> Result<(), RepoError> {
-        self.remove(id, Removal::Delete, |locked| {
+        self.remove(id, Removal::Delete, |row| {
             let same = expected
                 .iter()
-                .all(|(column, value)| row_id_of(locked, *column).as_ref() == Some(value));
+                .all(|(column, value)| row_id_of(row, *column).as_ref() == Some(value));
             if same { Ok(()) } else { Err(left()) }
         })
         .await
     }
 
-    // `check` sees the locked row before `before_delete` does.
+    // `check` sees the row before `before_delete` does.
     async fn remove(
         &self,
         id: Key<D>,
@@ -66,9 +65,8 @@ where
         }
         let guard = authorize::<D>(ctx, Action::Delete).await?;
         let condition = self.row_condition(&guard, Action::Delete, !purge).await?;
-        // Locked before `before_delete`, so that an association operation adding a child to this row
-        // commits first and the hook sees the child.
-        let model = one_locked::<D>(ctx, id, condition, RowLock::Exclusive)
+        let model = self
+            .read_row(id, condition)
             .await?
             .ok_or(RepoError::NotFound)?;
         check(&model)?;
@@ -88,13 +86,16 @@ where
                 if let Some(modified) = modified_column::<E>(meta) {
                     am.try_set(modified, Value::from(clock::now()))?;
                 }
-                am.update(&ctx.repo_conn().await?).await?;
+                self.write_update(am, None).await?;
             }
             None => {
-                E::delete_by_id(id.clone())
+                let deleted = E::delete_by_id(id.clone())
                     .exec(&ctx.repo_conn().await?)
                     .await
                     .map_err(delete_error)?;
+                if deleted.rows_affected == 0 {
+                    return Err(RepoError::NotFound);
+                }
             }
         }
         guard.dome.after_delete(ctx, &model).await?;

@@ -16,10 +16,10 @@ where
 {
     /// Returns the hasOne operations of `association` on the row `parent_id`.
     ///
-    /// Each operation checks and locks the parent like those of `has_many`, in its own transaction
-    /// or the one it is called in: the parent needs only `can(View)` and `row_access(View)`, and is
-    /// not written. As described there, an `Err` fails the transaction it joined, and a unique
-    /// index on the foreign key keeps the row single.
+    /// Each operation checks the parent like those of `has_many`, in its own transaction or the one
+    /// it is called in: the parent needs only `can(View)` and `row_access(View)`, and is not
+    /// written. As described there, an `Err` fails the transaction it joined, and a unique index on
+    /// the foreign key keeps the row single.
     pub fn has_one<C: Dome, K: RowKey>(
         &self,
         association: HasOneOf<D, C, K>,
@@ -46,8 +46,8 @@ where
 /// Every operation first tells the current row: the row with the parent's value in the foreign
 /// key that is not soft-deleted, read from the table itself. More than one such row is a `Db`
 /// error. A row hidden by the child Dome's `row_access(View)` or `before_find` makes the operation
-/// `Forbidden`. `update`, `delete` and `nullify` then lock the row and are `NotFound` if it is no
-/// longer the parent's.
+/// `Forbidden`. `update`, `delete` and `nullify` then read the row again and are `NotFound` if it
+/// is no longer the parent's.
 pub struct HasOneHandle<'c, D: Dome, C: Dome, K: RowKey> {
     handle: Repo<'c, D>,
     association: HasOneOf<D, C, K>,
@@ -125,9 +125,9 @@ where
 }
 
 impl<C: Dome> Children<'_, C> {
-    // The one current row of a hasOne, not locked. Every row the association has must be current,
-    // so a hidden row is `Forbidden` without telling whether one is hidden. A row committed
-    // between the two reads is only among the current ones, and is not a hidden one.
+    // The one current row of a hasOne. Every row the association has must be current, so a hidden
+    // row is `Forbidden` without telling whether one is hidden. A row committed between the two
+    // reads is only among the current ones, and is not a hidden one.
     async fn the_one(&self, parent: &RowId) -> Result<Option<ModelOf<C>>, RepoError> {
         let several = || {
             RepoError::custom(format!(

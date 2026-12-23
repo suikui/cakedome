@@ -1,5 +1,5 @@
-//! Conditional saves: `save_if` and `save_patch_if` check the condition on the locked row, after
-//! the permission and row_access checks, and change nothing when it is false.
+//! Conditional saves: `save_if` and `save_patch_if` check the condition after the permission and
+//! row_access checks, and change nothing when it is false.
 
 use crate::common::User;
 use crate::common::columns;

@@ -22,10 +22,10 @@ where
 {
     /// Returns the many-to-many operations of `association` on the row `parent_id`.
     ///
-    /// Each operation checks and locks the parent like those of `has_many`, in its own transaction
-    /// or the one it is called in: the parent needs only `can(View)` and `row_access(View)`, and is
-    /// not written. As described there, an `Err` fails the transaction it joined, and a unique
-    /// index on the two keys of the join table keeps each pair single.
+    /// Each operation checks the parent like those of `has_many`, in its own transaction or the one
+    /// it is called in: the parent needs only `can(View)` and `row_access(View)`, and is not
+    /// written. As described there, an `Err` fails the transaction it joined, and a unique index on
+    /// the two keys of the join table keeps each pair single.
     ///
     /// To delete a row, release its join rows first in the same transaction:
     ///
@@ -88,8 +88,8 @@ where
     /// with the position of the id and the column as `field`, one per error.
     ///
     /// A pair hidden by the join Dome's `row_access(View)` or `before_find` is not a current pair,
-    /// nor is one another transaction is saving through the join Dome's Repo, so its target gets a
-    /// second pair. A unique index on the parent and target columns refuses that (`Duplicate`).
+    /// nor is one that another transaction is adding, so its target gets a second pair. A unique
+    /// index on the parent and target columns refuses that (`Duplicate`).
     pub async fn attach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         self.run(async |links| links.attach(ids).await).await
     }
@@ -99,9 +99,9 @@ where
     ///
     /// Before writing: a NULL parent `binding_key` value is a `Validation` error `invalid` under
     /// `name`, and a repeated id is `duplicate` in a `RepoError::IndexedValidation` with its
-    /// position in `ids`. The pairs are those of the start, locked: if a hook of an earlier pair
-    /// moves a later one away from the parent or its target, it is a `Db` error, and if it deletes
-    /// one, it is `NotFound`. Pairs a hook adds are kept.
+    /// position in `ids`. The pairs are those of the start: if a hook of an earlier pair or another
+    /// transaction moves a later one away from the parent or its target, it is a `Db` error, and if
+    /// it deletes one, it is `NotFound`. Pairs a hook adds are kept.
     pub async fn detach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         self.run(async |links| links.detach(ids).await).await
     }
@@ -127,10 +127,11 @@ where
     /// release every join row; `detach_all` does. The ids are checked like `attach`.
     ///
     /// The pairs to delete and add are decided at the start, and the pairs are not read again at
-    /// the end: pairs that a hook, or another transaction through the join Dome's Repo, adds or
-    /// removes are the app's. If one of them moves a pair to delete away from the parent or its
-    /// target, it is a `Db` error, and if it deletes one, it is `NotFound`. Adding a pair that
-    /// another transaction has saved is `Duplicate` with the unique index described for `attach`.
+    /// the end: pairs that a hook or another transaction adds or removes are the app's, such as
+    /// those of another `sync` at the same time. If one of them moves a pair to delete away from the
+    /// parent or its target, it is a `Db` error, and if it deletes one, it is `NotFound`. Adding a
+    /// pair that another transaction has saved is `Duplicate` with the unique index described for
+    /// `attach`.
     pub async fn sync(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         self.run(async |links| links.sync(ids).await).await
     }
@@ -154,14 +155,14 @@ where
             .await
     }
 
-    // Runs `op` on the registered declaration in the transaction that locks the parent.
+    // Runs `op` on the registered declaration in the transaction that reads the parent.
     async fn run<R>(
         &self,
         op: impl AsyncFnOnce(Links<'_, J, T, TK>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
         self.handle
             .write(async |repo| {
-                let parent = repo.read_parent(self.parent_id.clone()).await?;
+                let parent = repo.get(self.parent_id.clone()).await?;
                 op(Links::open(repo.context(), self.association, &parent).await?).await
             })
             .await

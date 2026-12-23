@@ -29,6 +29,7 @@ mod keys;
 mod large_sets;
 mod link_checks;
 mod lookups;
+mod no_row_locks;
 mod observers;
 mod order_columns;
 mod own_association;

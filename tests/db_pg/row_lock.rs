@@ -1,4 +1,5 @@
-//! Tests that need row locks (PostgreSQL, MySQL); the SQLite counterpart is `db/sqlite_only.rs`.
+//! Writes that race each other, and the rows that an application locks with `lock_exclusive`
+//! (PostgreSQL, MySQL); the SQLite counterpart is `db/sqlite_only.rs`.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -9,7 +10,6 @@ use std::time::Duration;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::patch::Patching;
 use cakedome::policy::Action;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::{Context, Transaction};
@@ -19,17 +19,16 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
     IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder,
 };
-use serde_json::json;
 use tokio::sync::Barrier;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::backend::db;
-use crate::common::{columns, registry};
+use crate::common::registry;
 use crate::entities::{
     customer_billings, customer_notes, customers, master_tags, orders, setting_order_tags,
 };
-use crate::relation_edit::{insert_order, raw_order};
+use crate::relation_edit::insert_order;
 use crate::support::{
     context, insert_customer, insert_tag, past, raw_customer, system_context, user,
 };
@@ -52,8 +51,8 @@ fn rename(id: i64, name: &str) -> customers::ActiveModel {
     }
 }
 
-/// `save_if` reads the row with `SELECT … FOR UPDATE`, so a save queued behind an uncommitted one
-/// waits, re-reads, finds its `modified` condition false and gets `Conflict`.
+/// The second save finds its condition true, as it cannot see the uncommitted row. Its UPDATE then
+/// waits and checks the condition again on the committed row.
 #[tokio::test]
 async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
     let db = db().await;
@@ -83,7 +82,7 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
         tx.rollback().await.unwrap();
         res.map(|_| ())
     });
-    // Commit the first save while the second waits for its row lock.
+    // Commit the first save while the UPDATE of the second waits for it.
     tokio::time::sleep(Duration::from_millis(300)).await;
     first.commit().await.unwrap();
     let res = second.await.unwrap();
@@ -178,7 +177,7 @@ async fn race(
     tokio::join!(save("a"), save("b"))
 }
 
-/// Without a transaction around it, the row lock of the first save would be released at once.
+/// Both saves find the condition true before either writes.
 #[tokio::test]
 async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
     let db = db().await;
@@ -261,45 +260,27 @@ async fn note_bodies(db: &sea_orm::DatabaseConnection) -> Vec<String> {
         .collect()
 }
 
-/// Inserts a note of `id` on another connection while `first` holds the parent.
-fn spawn_second_insert(
-    db: &sea_orm::DatabaseConnection,
-    id: i64,
-) -> tokio::task::JoinHandle<Result<(), RepoError>> {
-    let racing = noted_context(db);
-    tokio::spawn(async move {
-        racing
-            .repo::<NotedCustomers>()
-            .has_many(NotedCustomers::NOTES, id)
-            .insert(note("second"))
-            .await
-            .map(drop)
-    })
+async fn lock_customer<D: Dome<Entity = customers::Entity>>(ctx: &Context, id: i64) {
+    let find = ctx.repo::<D>().find().filter(customers::Column::Id.eq(id));
+    assert_eq!(find.lock_exclusive().all().await.unwrap().len(), 1);
 }
 
-/// An operation locks the parent as an UPDATE of it does, so an operation on the same parent from
-/// another transaction waits for the first to commit, and neither writes the parent.
 #[tokio::test]
-async fn operations_on_one_parent_run_one_after_the_other() {
+async fn operations_on_one_parent_do_not_wait_for_each_other() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
+    let add = async |ctx: &Context, body: &str| {
+        let repo = ctx.repo::<NotedCustomers>();
+        let notes = repo.has_many(NotedCustomers::NOTES, row.id);
+        notes.insert(note(body)).await.unwrap();
+    };
 
     let first = ctx.begin().await.unwrap();
-    first
-        .repo::<NotedCustomers>()
-        .has_many(NotedCustomers::NOTES, row.id)
-        .insert(note("first"))
-        .await
-        .unwrap();
-    let second = spawn_second_insert(&db, row.id);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !second.is_finished(),
-        "the second operation waits for the parent"
-    );
+    add(&first, "first").await;
+    let second = timeout(Duration::from_secs(5), add(&ctx, "second"));
+    second.await.expect("the second operation waits");
     first.commit().await.unwrap();
-    second.await.unwrap().unwrap();
 
     assert_eq!(note_bodies(&db).await, ["first", "second"]);
     assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
@@ -429,15 +410,16 @@ async fn before_delete_sees_a_child_committed_after_the_first_read_of_the_transa
     assert_eq!(note_bodies(&db).await, ["late"]);
 }
 
-/// A parent delete locks the parent before `before_delete`, so it waits for an operation that adds
-/// a child, and the hook then sees the child.
+/// `before_delete` counts the children. Without the lock it could count before the other transaction
+/// commits one.
 #[tokio::test]
-async fn a_parent_delete_racing_an_operation_that_adds_a_child_waits_and_then_sees_it() {
+async fn a_delete_that_locks_the_parent_first_sees_a_child_added_under_the_same_lock() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
 
     let first = ctx.begin().await.unwrap();
+    lock_customer::<NotedCustomers>(&first, row.id).await;
     first
         .repo::<NotedCustomers>()
         .has_many(NotedCustomers::NOTES, row.id)
@@ -446,7 +428,12 @@ async fn a_parent_delete_racing_an_operation_that_adds_a_child_waits_and_then_se
         .unwrap();
     let racing = noted_context(&db);
     let id = row.id;
-    let second = tokio::spawn(async move { racing.repo::<NotedCustomers>().delete(id).await });
+    let second = tokio::spawn(async move {
+        let tx = racing.begin().await.unwrap();
+        lock_customer::<NotedCustomers>(&tx, id).await;
+        let deleted = tx.repo::<NotedCustomers>().delete(id).await;
+        tx.finish(deleted).await
+    });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!second.is_finished(), "the delete waits for the parent");
     first.commit().await.unwrap();
@@ -455,129 +442,6 @@ async fn a_parent_delete_racing_an_operation_that_adds_a_child_waits_and_then_se
     assert!(matches!(res, Err(RepoError::Restricted)), "{res:?}");
     assert!(raw_customer(&db, row.id).await.unwrap().is_active);
     assert_eq!(note_bodies(&db).await, ["first"]);
-}
-
-/// The target of a new pair is locked no more than the database's own foreign key locks it: on
-/// PostgreSQL (`FOR KEY SHARE`) an update of its other columns goes on at once, while MySQL has
-/// only `FOR SHARE`, so the update waits for the attach to commit.
-#[tokio::test]
-async fn a_target_checked_by_an_uncommitted_attach_blocks_its_update_only_on_mysql() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let tag = insert_tag(&db, "t1", true).await;
-    let ctx = tag_context(&db);
-
-    let first = ctx.begin().await.unwrap();
-    first
-        .repo::<TagOrders>()
-        .belongs_to_many(TagOrders::TAGS, order.id)
-        .attach(vec![tag.id])
-        .await
-        .unwrap();
-    let conn: sea_orm::DatabaseConnection = (*db).clone();
-    let tag_id = tag.id;
-    let rename = tokio::spawn(async move {
-        master_tags::Entity::update_many()
-            .col_expr(
-                master_tags::Column::Name,
-                sea_orm::sea_query::Expr::value("改名"),
-            )
-            .filter(master_tags::Column::Id.eq(tag_id))
-            .exec(&conn)
-            .await
-            .map(drop)
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let waits = !rename.is_finished();
-    first.commit().await.unwrap();
-    rename.await.unwrap().unwrap();
-
-    let on_mysql = db.get_database_backend() == sea_orm::DbBackend::MySql;
-    assert_eq!(waits, on_mysql, "the update waits only on MySQL");
-}
-
-struct OwnedOrders;
-
-impl OwnedOrders {
-    const CUSTOMER: BelongsToOf<Self, Customers> =
-        BelongsToOf::new("customer", orders::Column::CustomerId);
-}
-
-impl Dome for OwnedOrders {
-    type Entity = orders::Entity;
-
-    crate::common::can_by_user!();
-
-    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        e.conventions().association(Self::CUSTOMER)
-    }
-}
-
-fn owned_context(db: &sea_orm::DatabaseConnection) -> Context {
-    let mut r = full_registry();
-    r.add(OwnedOrders);
-    r.verify();
-    context(db, user(&["entity.orders.*", "entity.customers.*"]), r)
-}
-
-/// Values equal to the current row are left out of an update, so the row they are compared with
-/// must be the latest committed one, not the snapshot MySQL keeps from the first read.
-#[tokio::test]
-async fn select_in_an_older_transaction_writes_over_a_key_committed_after_its_first_read() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_customer(&db, "other", true).await;
-    let ctx = owned_context(&db);
-
-    let tx = ctx.begin().await.unwrap();
-    tx.repo::<OwnedOrders>().get(order.id).await.unwrap();
-    owned_context(&db)
-        .repo::<OwnedOrders>()
-        .belongs_to(OwnedOrders::CUSTOMER, order.id)
-        .select(other.id)
-        .await
-        .unwrap();
-
-    let selected = tx
-        .repo::<OwnedOrders>()
-        .belongs_to(OwnedOrders::CUSTOMER, order.id)
-        .select(order.customer_id)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-
-    assert_eq!(selected.customer_id, order.customer_id);
-    assert_eq!(
-        raw_order(&db, order.id).await.customer_id,
-        order.customer_id
-    );
-}
-
-#[tokio::test]
-async fn save_patch_in_an_older_transaction_writes_over_a_value_committed_after_its_first_read() {
-    let db = db().await;
-    let row = insert_customer(&db, "first", true).await;
-    let ctx = context(&db, user(ALL), full_registry());
-
-    let tx = ctx.begin().await.unwrap();
-    tx.repo::<Customers>().get(row.id).await.unwrap();
-    context(&db, user(ALL), full_registry())
-        .repo::<Customers>()
-        .save(rename(row.id, "between"))
-        .await
-        .unwrap();
-
-    let repo = tx.repo::<Customers>();
-    let patch = repo
-        .patch(Some(row.id), &columns(json!({"name": "first"})))
-        .await
-        .unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
-    tx.commit().await.unwrap();
-
-    assert_eq!(saved.name, "first");
-    let name = raw_customer(&db, row.id).await.map(|c| c.name);
-    assert_eq!(name.as_deref(), Some("first"));
 }
 
 // ---- save, update and touch ----
@@ -645,9 +509,8 @@ fn numbered() -> customers::ActiveModel {
 const LOCK_ROWS: &str = "UPDATE customers SET name = 'locked'";
 const DELETE_SOFTLY: &str = "UPDATE customers SET is_active = FALSE";
 
-/// `row_access` and soft delete are checked on the row the update writes.
 #[tokio::test]
-async fn another_connection_cannot_change_a_row_between_its_check_and_its_update() {
+async fn a_row_locked_first_does_not_change_between_the_checks_of_an_update_and_the_write() {
     let db = db().await;
     for sql in [LOCK_ROWS, DELETE_SOFTLY, "DELETE FROM customers"] {
         let row = insert_customer(&db, "row", true).await;
@@ -658,11 +521,10 @@ async fn another_connection_cannot_change_a_row_between_its_check_and_its_update
         };
         let ctx = guarded_context(&db, Some(interference.clone()));
 
-        let saved = ctx
-            .repo::<Guarded>()
-            .update(row.id, numbered())
-            .await
-            .unwrap();
+        let tx = ctx.begin().await.unwrap();
+        lock_customer::<Guarded>(&tx, row.id).await;
+        let saved = tx.repo::<Guarded>().update(row.id, numbered()).await;
+        let saved = tx.finish(saved).await.unwrap();
 
         assert_eq!(
             (saved.name.as_str(), saved.is_active, saved.account_no),
@@ -674,9 +536,9 @@ async fn another_connection_cannot_change_a_row_between_its_check_and_its_update
     }
 }
 
-/// MySQL's plain reads come from the snapshot of the transaction's first read.
+/// With MySQL's own default, REPEATABLE READ, the row would be read as it was at the first read.
 #[tokio::test]
-async fn an_update_and_a_touch_in_an_older_transaction_check_the_latest_row() {
+async fn an_update_and_a_touch_in_a_read_committed_transaction_check_the_latest_row() {
     let db = db().await;
     for (sql, touching) in [
         (LOCK_ROWS, false),
@@ -686,7 +548,7 @@ async fn an_update_and_a_touch_in_an_older_transaction_check_the_latest_row() {
     ] {
         let row = insert_customer(&db, "row", true).await;
         let ctx = guarded_context(&db, None);
-        let tx = ctx.begin().await.unwrap();
+        let tx = ctx.begin_with(IsolationLevel::ReadCommitted).await.unwrap();
         let repo = tx.repo::<Guarded>();
         repo.get(row.id).await.unwrap();
         db.execute_unprepared(sql).await.unwrap();
@@ -708,56 +570,106 @@ async fn an_update_and_a_touch_in_an_older_transaction_check_the_latest_row() {
 }
 
 #[tokio::test]
-async fn a_touch_waits_for_an_uncommitted_change_and_checks_the_changed_row() {
+async fn a_touch_of_a_row_that_another_transaction_deletes_waits_and_is_not_found() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
-    let ctx = guarded_context(&db, None);
+    let ctx = context(&db, user(ALL), full_registry());
 
     let first = ctx.begin().await.unwrap();
-    first.conn().execute_unprepared(LOCK_ROWS).await.unwrap();
-    let racing = guarded_context(&db, None);
-    let second = tokio::spawn(async move { racing.repo::<Guarded>().touch(row.id).await });
+    let delete = "DELETE FROM customers";
+    first.conn().execute_unprepared(delete).await.unwrap();
+    let racing = context(&db, user(ALL), full_registry());
+    let second = tokio::spawn(async move { racing.repo::<Customers>().touch(row.id).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!second.is_finished());
     first.commit().await.unwrap();
 
     let touched = second.await.unwrap();
     assert!(matches!(touched, Err(RepoError::NotFound)), "{touched:?}");
-    let stored = raw_customer(&db, row.id).await.unwrap();
-    assert_eq!(stored.modified, row.modified);
 }
 
-/// A row that refers to this one holds a shared lock on it until it is committed. On PostgreSQL an
-/// update that keeps the key does not wait for that lock. MySQL has only `FOR SHARE`, which holds
-/// back every update.
-#[tokio::test]
-async fn an_update_does_not_wait_for_an_uncommitted_row_that_refers_to_it() {
-    let db = db().await;
-    if db.get_database_backend() == sea_orm::DbBackend::MySql {
-        return;
-    }
-    let customer = insert_customer(&db, "row", true).await;
-    let ctx = owned_context(&db);
-    let tx = ctx.begin().await.unwrap();
-    tx.repo::<OwnedOrders>()
-        .save(orders::ActiveModel {
-            customer_id: Set(customer.id),
-            title: Set("注文".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+/// Its hooks lock the row and read it again, and refuse one named "locked".
+struct Rechecking;
 
-    let other = owned_context(&db);
-    let repo = other.repo::<Customers>();
-    let updated = timeout(
-        Duration::from_secs(5),
-        repo.save(rename(customer.id, "new")),
-    );
-    assert_eq!(updated.await.expect("the save waits").unwrap().name, "new");
-    let touched = timeout(Duration::from_secs(5), repo.touch(customer.id));
-    touched.await.expect("the touch waits").unwrap();
-    tx.commit().await.unwrap();
+impl Rechecking {
+    async fn recheck(ctx: &Context, id: i64) -> Result<(), RepoError> {
+        let rows = ctx
+            .repo::<Self>()
+            .find()
+            .filter(customers::Column::Id.eq(id))
+            .lock_exclusive()
+            .all()
+            .await?;
+        match rows.first() {
+            Some(row) if row.name != "locked" => Ok(()),
+            _ => Err(RepoError::Forbidden),
+        }
+    }
+}
+
+#[async_trait]
+impl Dome for Rechecking {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    async fn before_save(
+        &self,
+        ctx: &Context,
+        _am: &mut customers::ActiveModel,
+        _mode: WriteMode,
+        before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        match before {
+            Some(before) => Self::recheck(ctx, before.id).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn before_delete(
+        &self,
+        ctx: &Context,
+        customer: &customers::Model,
+    ) -> Result<(), RepoError> {
+        Self::recheck(ctx, customer.id).await
+    }
+}
+
+#[tokio::test]
+async fn a_hook_that_locks_the_row_sees_a_change_committed_after_the_row_was_read() {
+    let db = db().await;
+    let rechecking = || {
+        let mut r = registry();
+        r.add(Rechecking).conventions();
+        context(&db, user(ALL), r)
+    };
+    for deleting in [false, true] {
+        let id = insert_customer(&db, "row", true).await.id;
+        let write = |ctx: Context| async move {
+            let repo = ctx.repo::<Rechecking>();
+            if deleting {
+                repo.delete(id).await
+            } else {
+                repo.update(id, numbered()).await.map(drop)
+            }
+        };
+
+        let first = rechecking().begin().await.unwrap();
+        first.conn().execute_unprepared(LOCK_ROWS).await.unwrap();
+        let second = tokio::spawn(write(rechecking()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "deleting: {deleting}");
+        first.commit().await.unwrap();
+
+        let refused = second.await.unwrap();
+        assert!(
+            matches!(refused, Err(RepoError::Forbidden)),
+            "deleting: {deleting}: {refused:?}"
+        );
+        let unlock = "UPDATE customers SET name = 'row'";
+        db.execute_unprepared(unlock).await.unwrap();
+        write(rechecking()).await.unwrap();
+    }
 }
 
 /// What a transaction got after it waited for the row `id`, which the other one holds.
@@ -999,58 +911,57 @@ async fn the_first_rows_of_one_parent_do_not_hold_back_those_of_another() {
     first.commit().await.unwrap();
 }
 
-/// The shared lock that each save takes on the parent does not hold back the lock of an operation
-/// on PostgreSQL. MySQL has no such lock, so there the application locks the parent first.
-#[tokio::test]
-async fn saving_a_child_and_then_operating_on_its_parent_does_not_deadlock() {
-    let db = db().await;
-    let on_mysql = db.get_database_backend() == sea_orm::DbBackend::MySql;
-    for lock_first in [false, true] {
-        if on_mysql && !lock_first {
-            continue;
-        }
-        let customer = insert_customer(&db, "row", true).await.id;
-        let both_saved = Arc::new(Barrier::new(2));
-        let run = |ctx: Context, both_saved: Arc<Barrier>| async move {
-            let tx = ctx.begin().await.unwrap();
-            let accounts = tx.repo::<Accounts>();
-            if lock_first {
-                let row = accounts.find().filter(customers::Column::Id.eq(customer));
-                row.lock_exclusive().all().await.unwrap();
-            }
-            let order = orders::ActiveModel {
-                customer_id: Set(customer),
-                title: Set("注文".to_string()),
-                ..Default::default()
-            };
-            tx.repo::<AccountOrders>().save(order).await.unwrap();
-            if !lock_first {
-                both_saved.wait().await;
-            }
-            let notes = accounts.has_many(Accounts::NOTES, customer);
-            let added = notes.insert(note("added")).await.map(drop);
-            tx.finish(added).await
-        };
-        let one = run(
-            account_context(&db, Billings::default()),
-            both_saved.clone(),
-        );
-        let two = run(account_context(&db, Billings::default()), both_saved);
-
-        let (one, two) = tokio::join!(tokio::spawn(one), tokio::spawn(two));
-
-        one.unwrap().unwrap();
-        two.unwrap().unwrap();
+async fn add_foreign_keys(db: &DatabaseConnection) {
+    for table in ["orders", "customer_notes"] {
+        let key = "FOREIGN KEY (customer_id) REFERENCES customers (id)";
+        let sql = format!("ALTER TABLE {table} ADD {key}");
+        db.execute_unprepared(&sql).await.unwrap();
     }
 }
 
-/// With only a shared lock on the parent, MySQL could not let either transaction update it.
+/// The database's own check of a foreign key locks the parent only against changes.
 #[tokio::test]
-async fn adding_a_child_and_then_updating_the_parent_does_not_deadlock() {
+async fn saving_a_child_and_then_operating_on_its_parent_does_not_deadlock() {
     let db = db().await;
+    add_foreign_keys(&db).await;
+    let customer = insert_customer(&db, "row", true).await.id;
+    let both_saved = Arc::new(Barrier::new(2));
+    let run = |ctx: Context, both_saved: Arc<Barrier>| async move {
+        let tx = ctx.begin().await.unwrap();
+        let order = orders::ActiveModel {
+            customer_id: Set(customer),
+            title: Set("注文".to_string()),
+            ..Default::default()
+        };
+        tx.repo::<AccountOrders>().save(order).await.unwrap();
+        both_saved.wait().await;
+        let accounts = tx.repo::<Accounts>();
+        let notes = accounts.has_many(Accounts::NOTES, customer);
+        let added = notes.insert(note("added")).await.map(drop);
+        tx.finish(added).await
+    };
+    let one = run(
+        account_context(&db, Billings::default()),
+        both_saved.clone(),
+    );
+    let two = run(account_context(&db, Billings::default()), both_saved);
+
+    let (one, two) = tokio::join!(tokio::spawn(one), tokio::spawn(two));
+
+    one.unwrap().unwrap();
+    two.unwrap().unwrap();
+}
+
+/// On MySQL the check of the foreign key leaves a shared lock on the parent, and two transactions
+/// that both hold one cannot update it. Each locks the parent first instead.
+#[tokio::test]
+async fn adding_a_child_and_then_updating_the_locked_parent_does_not_deadlock() {
+    let db = db().await;
+    add_foreign_keys(&db).await;
     let customer = insert_customer(&db, "row", true).await.id;
     let run = |ctx: Context| async move {
         let tx = ctx.begin().await.unwrap();
+        lock_customer::<Accounts>(&tx, customer).await;
         let accounts = tx.repo::<Accounts>();
         let notes = accounts.has_many(Accounts::NOTES, customer);
         notes.insert(note("added")).await.unwrap();
@@ -1066,6 +977,43 @@ async fn adding_a_child_and_then_updating_the_parent_does_not_deadlock() {
     one.unwrap().unwrap();
     two.unwrap().unwrap();
     assert_eq!(note_bodies(&db).await, ["added", "added"]);
+}
+
+/// PostgreSQL refuses every row lock to a role that may only read the table.
+#[tokio::test]
+async fn a_save_needs_only_select_on_the_tables_it_refers_to() {
+    let db = db().await;
+    if db.get_database_backend() != sea_orm::DbBackend::Postgres {
+        return;
+    }
+    let customer = insert_customer(&db, "row", true).await.id;
+    let ctx = account_context(&db, Billings::default());
+    let schema = db.name().unwrap();
+    let role = format!("{schema}_role");
+
+    // The role goes away with the rollback.
+    let tx = ctx.begin().await.unwrap();
+    for sql in [
+        format!("CREATE ROLE {role}"),
+        format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
+        format!("GRANT USAGE ON ALL SEQUENCES IN SCHEMA {schema} TO {role}"),
+        format!("GRANT SELECT ON customers TO {role}"),
+        format!("GRANT SELECT, INSERT ON orders, customer_notes TO {role}"),
+        format!("SET LOCAL ROLE {role}"),
+    ] {
+        tx.conn().execute_unprepared(&sql).await.unwrap();
+    }
+    let order = orders::ActiveModel {
+        customer_id: Set(customer),
+        title: Set("注文".to_string()),
+        ..Default::default()
+    };
+    let saved = tx.repo::<AccountOrders>().save(order).await;
+    saved.unwrap();
+    let accounts = tx.repo::<Accounts>();
+    let notes = accounts.has_many(Accounts::NOTES, customer);
+    notes.insert(note("added")).await.unwrap();
+    tx.rollback().await.unwrap();
 }
 
 /// The unique index keeps a pair single: a pair saved outside `attach` is not waited for when the

@@ -48,7 +48,7 @@ use sea_orm::entity::prelude::*;
 
 On MySQL, use the isolation level READ COMMITTED, the default of PostgreSQL. With MySQL's own
 default, a transaction that has already read something sees the children and join rows as they were
-at that first read, so a `sync` can work from an old list even after it locked the parent. Set it
+at that first read, so a `sync` can work from an old list even after you locked the parent. Set it
 on the server (`transaction_isolation`) or on the pool:
 
 ```rust
@@ -597,10 +597,9 @@ below).
 - Rows an operation does not name are kept. A child is deleted only by `delete` or `delete_all`.
   `sync` deletes join rows only; the tags themselves are kept.
 - An operation on children or join rows needs only the parent's View: `can(View)` and the parent
-  within `row_access(View)`, otherwise `Forbidden` or `NotFound`. The parent is locked until the
-  transaction ends, so that it is not deleted meanwhile, but never written: its Edit, its save
-  hooks and its `modified` are not involved. To change the parent as well, call `update`, `save_if`
-  or `touch` on it in the same transaction.
+  within `row_access(View)`, otherwise `Forbidden` or `NotFound`. The parent is only read, neither
+  written nor locked: its Edit, its save hooks and its `modified` are not involved. To change the
+  parent as well, call `update`, `save_if` or `touch` on it in the same transaction.
 - A rule such as "no items on a confirmed order" belongs to the application: check the order in
   the item Dome's `before_save`, or in your service, since the order's hooks do not run.
 - cakedome sets the child's foreign key and the join row's two keys from the parent; setting them
@@ -640,35 +639,91 @@ tx.repo::<OrdersDome>()
 tx.commit().await?;
 ```
 
-`save_if(am, condition)` updates a row only while the condition holds on it. It locks the row,
-runs the usual permission, `row_access` and column checks, then checks the condition in the same
-transaction, before `before_save`. A false condition is `Conflict`: nothing changes and no hook or
-observer runs. The condition can be
-a version column (`Column::Version.eq(read)`, with the next version set in `am`), the `modified`
-value read from the database, a business rule such as `Column::Status.eq("draft")`, or several of
-them with `Condition::all()`. `save` and `update` check no condition, but they also lock the row
-before they check `row_access`, so another connection cannot change it before it is written.
+`save_if(am, condition)` updates a row only while the condition holds on it. After the usual
+permission, `row_access` and column checks it checks the condition, before `before_save`, and then
+again in the `WHERE` of the UPDATE, so that a save made at the same time is not overwritten. A false
+condition is `Conflict` and nothing changes. The first check refuses a save that is already out of
+date before any hook or validation runs; only when another connection writes between the two checks
+has `before_save` run. The condition can be a version column (`Column::Version.eq(read)`, with the
+next version set in `am`), the `modified` value read from the database, a business rule such as
+`Column::Status.eq("draft")`, or several of them with `Condition::all()`. `save` and `update` check
+no condition.
 
-For checks of your own, `find().lock_exclusive()` reads rows with `SELECT … FOR UPDATE` until the
-transaction ends (SQLite has no row lock). Use it, for example, to check a condition on the parent
-before changing its children without updating it.
+On MySQL, a condition with a subquery on the table being updated is a `Db` error (1093), such as "no
+other order of this customer is unpaid": check such a rule in `before_save`. SQLx must also report
+the rows matched, as it does unless you set `found_rows(false)`.
 
-Lock the parent this way, as the first read of the transaction, when the result depends on the
-order in which transactions change its children. cakedome does not order them for you: an
-association operation waits for another one on the same parent, but not for a child or join row
-that is saved directly through its own Repo. On MySQL,
+**cakedome locks no row on its own; lock where you need it.** It reads the row within `row_access`,
+runs your hooks and writes the row by its primary key. Another connection can change the row in
+between. Where that matters, read the row with `find().lock_exclusive()` (`SELECT … FOR
+UPDATE`) first in the transaction. Others then wait with their changes until it ends:
 
-- an operation in a transaction that has already read something sees the children and join rows as
-  they were at that first read, unless the transaction is READ COMMITTED ([Setup](#1-setup));
-- two transactions that each save a child and then run an association operation on the same parent
-  end in a deadlock, unless they lock the parent first.
+```rust
+let tx = ctx.begin().await?;
+let in_tx = tx.repo::<OrdersDome>();
+in_tx
+    .find()
+    .filter(orders::Column::Id.eq(order.id))
+    .lock_exclusive()
+    .all()
+    .await?;
+in_tx.update(order.id, changes).await?;
+tx.commit().await?;
+```
 
-cakedome also locks the rows it reads to decide a write: the row it updates, the parent of an
-association operation, and the rows a save refers to (belongsTo targets and the targets of
-`select`, `attach` and `sync`, with a shared lock). PostgreSQL refuses a row lock, even a shared
-one, unless the database role has the `UPDATE` privilege on at least one column of the table. Grant
-it on the tables a save refers to as well as the ones it writes; with `SELECT` alone the save
-fails with `permission denied`.
+Or lock it in a hook, and the rule holds for every save. The `ctx` of a hook is in the transaction of
+the save, so the lock lasts until that ends:
+
+```rust
+// In OrdersDome; `before_delete` can do the same with the row it is given.
+async fn before_save(
+    &self,
+    ctx: &Context,
+    _am: &mut orders::ActiveModel,
+    _mode: WriteMode,
+    before: Option<&orders::Model>,
+) -> Result<(), RepoError> {
+    let Some(before) = before else {
+        return Ok(()); // a new order
+    };
+    let rows = ctx
+        .repo::<OrdersDome>()
+        .find()
+        .filter(orders::Column::Id.eq(before.id))
+        .lock_exclusive()
+        .all()
+        .await?;
+    match rows.first() {
+        Some(order) if !order.title.starts_with("closed") => Ok(()),
+        _ => Err(RepoError::Forbidden),
+    }
+}
+```
+
+- Decide on the row read here. The `before` of the hook was read earlier, without the lock.
+- `find` applies `can(View)` and `row_access(View)`. To lock rows the user cannot see, query through
+  `ctx.conn()`.
+- PostgreSQL refuses the lock unless the database role has the `UPDATE` privilege on at least one
+  column of the table.
+- SQLite has no row lock, and `lock_exclusive` locks nothing there. Begin a transaction that reads
+  before it writes with `begin_immediate` (below).
+
+Without a lock, while another transaction runs at the same time,
+
+- an update can go through on a row that has just left `row_access` or was soft-deleted. If the row
+  itself is gone, the write is `NotFound`;
+- the `before` given to hooks and observers can be out of date, and `save_patch`, `select` and the
+  `update` of a child can leave out a value that the other transaction has just changed;
+- a child can be added after `before_delete` counted them, and a parent can be soft-deleted while a
+  child is added to it. A foreign key constraint stops only physical deletes;
+- two `sync` calls on the same parent can mix their results.
+
+To put such transactions in order, lock the parent in each of them, as its first read. On MySQL,
+
+- an operation in a transaction that has already read something sees the rows as they were at that
+  first read, unless the transaction is READ COMMITTED ([Setup](#1-setup));
+- with a foreign key constraint, two transactions that each add a child and then update the same
+  parent end in a deadlock, unless they lock the parent first.
 
 Dropping a `Transaction` without `commit` rolls back. Saves, deletes, `touch` and association
 operations join the transaction they are called on; outside one, each runs in its own. A nested
@@ -759,8 +814,8 @@ Deleting:
 | `delete(id)` | sets the active flag to false | `NotDeletable` | deletes the row |
 | `purge(id)` | deletes the row (also when already deactivated) | deletes the row | deletes the row |
 
-Both check `can(Delete)`, `row_access(Delete)` and `before_find`, lock the row, run
-`before_delete`, delete and run `after_delete`. They never change children or join rows, and **they
+Both check `can(Delete)`, `row_access(Delete)` and `before_find`, run `before_delete`, delete and
+run `after_delete`. They never change children or join rows, and **they
 do not check whether any are left**:
 
 | To | Do this |
@@ -785,9 +840,8 @@ async fn before_delete(&self, ctx: &Context, order: &orders::Model) -> Result<()
 
 This counts the items the user cannot see too, which `ctx.repo` would leave out. The items here are
 soft-deleted, so the count skips the deleted ones: they would refuse the delete even after
-`delete_all`. The parent is locked before
-`before_delete` runs, and saving a child whose Dome has a belongsTo to the parent waits for that lock,
-so no child is added after the count.
+`delete_all`. Another transaction can still add an item right after the count. If that must not
+happen, lock the order first, both before this delete and wherever items are added.
 
 To delete a parent with its children, release them first in the same transaction:
 
@@ -914,7 +968,7 @@ a question.
 | `before_find` | Before rows are read: add conditions and ordering |
 | `before_save` | After the permission, row, column and condition checks, before validation: change the values to write, or refuse with `Err(RepoError::Forbidden)` |
 | `after_save` | After the write, inside the transaction, before the observers |
-| `before_delete` | After the row is found within `row_access(Delete)` and locked: refuse with `Err(RepoError::Forbidden)`, or `Restricted` when it is still in use |
+| `before_delete` | After the row is found within `row_access(Delete)`: refuse with `Err(RepoError::Forbidden)`, or `Restricted` when it is still in use |
 | `after_delete` | After a delete or purge, inside the transaction, before the observers |
 
 `validate` (business rules on every save) is not a hook but runs in the same order. A save runs:
@@ -926,7 +980,8 @@ a question.
 4. The condition of `save_if` and `save_patch_if` (`Conflict`).
 5. `before_save`.
 6. `validate`, reference and unique checks, on the values from `before_save` too.
-7. The write, with `created`, `modified` and the key set by cakedome.
+7. The write, with `created`, `modified` and the key set by cakedome. An UPDATE checks the condition
+   of step 4 again.
 8. `after_save` and the observers.
 
 Values `before_save` sets are not checked against `column_access`, so it can fill a read-only

@@ -113,15 +113,28 @@ impl Dome for OrdersDome {
 
     async fn before_save(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         am: &mut orders::ActiveModel,
         mode: WriteMode,
-        _before: Option<&orders::Model>,
+        before: Option<&orders::Model>,
     ) -> Result<(), RepoError> {
         if mode == WriteMode::Add && am.title.is_not_set() {
             am.title = Set("Untitled".to_string());
         }
-        Ok(())
+        let Some(before) = before else {
+            return Ok(()); // a new order
+        };
+        let rows = ctx
+            .repo::<OrdersDome>()
+            .find()
+            .filter(orders::Column::Id.eq(before.id))
+            .lock_exclusive()
+            .all()
+            .await?;
+        match rows.first() {
+            Some(order) if !order.title.starts_with("closed") => Ok(()),
+            _ => Err(RepoError::Forbidden),
+        }
     }
 
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
@@ -456,6 +469,23 @@ async fn guide_examples_run() {
         })
         .await
         .unwrap();
+    let changes = orders::ActiveModel {
+        title: Set("closed".into()),
+        ..Default::default()
+    };
+    let tx = ctx.begin().await.unwrap();
+    let in_tx = tx.repo::<OrdersDome>();
+    in_tx
+        .find()
+        .filter(orders::Column::Id.eq(draft.id))
+        .lock_exclusive()
+        .all()
+        .await
+        .unwrap();
+    in_tx.update(draft.id, changes.clone()).await.unwrap();
+    tx.commit().await.unwrap();
+    let refused = orders.update(draft.id, changes).await;
+    assert!(matches!(refused, Err(RepoError::Forbidden)));
     orders.purge(draft.id).await.unwrap();
 }
 

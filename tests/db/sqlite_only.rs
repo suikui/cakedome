@@ -38,9 +38,9 @@ fn rename(id: i64, name: &str) -> customers::ActiveModel {
     }
 }
 
-/// SQLite has no row locks, so `FOR UPDATE` is dropped from the reads of `save_if`. The later
-/// save cannot see uncommitted values and passes the `modified` condition, but fails with a DB
-/// error when it cannot take the write lock (MySQL waits for the first commit and returns `Conflict`).
+/// The later save cannot see uncommitted values and passes the `modified` condition, but fails with a
+/// DB error when it cannot take the write lock (PostgreSQL and MySQL wait for the first commit and
+/// return `Conflict`).
 #[tokio::test]
 async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
     let file = FileDb::new().await;
@@ -243,8 +243,8 @@ async fn note_bodies(db: &sea_orm::DatabaseConnection, customer: i64) -> Vec<Str
         .collect()
 }
 
-/// Without row locks the delete cannot wait for an uncommitted child of another transaction; it
-/// fails when it cannot take the write lock, and deletes nothing.
+/// The delete does not wait for the other transaction; it fails when it cannot take the write lock,
+/// and deletes nothing.
 #[tokio::test]
 async fn a_delete_all_racing_an_uncommitted_child_fails_and_deletes_nothing() {
     let file = FileDb::new().await;
