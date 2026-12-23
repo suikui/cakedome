@@ -1,7 +1,9 @@
 //! Table settings: cakedome acts only on what the Dome sets, not on column names. Verified with
 //! other column names (`inserted_at`, `alive`, `position`...). No DB.
 
-use cakedome::DefaultDome;
+mod common;
+
+use crate::common::PlainDome;
 use cakedome::dome::DomeConfig;
 use cakedome::meta::{FieldMeta, Lifecycle, default_order, fields_of};
 use cakedome::registry::{EntityMeta, Registry};
@@ -40,11 +42,6 @@ fn odd(t: DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity> {
         .default(widgets::Column::Position, json!(1))
 }
 
-/// `odd` with `title` as the display field.
-fn titled(t: DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity> {
-    odd(t).display_field(widgets::Column::Title)
-}
-
 fn registry() -> Registry {
     Registry::new()
 }
@@ -54,7 +51,7 @@ fn meta_with(
     f: impl FnOnce(DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity>,
 ) -> EntityMeta {
     let mut r = registry();
-    f(r.add(DefaultDome::<widgets::Entity>::new()));
+    f(r.add(PlainDome::<widgets::Entity>::new()));
     r.verify();
     r.meta_of::<widgets::Entity>().unwrap().clone()
 }
@@ -123,7 +120,7 @@ fn the_registry_keeps_the_settings_of_registered_entities_only() {
     let mut r = registry();
     assert!(r.meta_of::<widgets::Entity>().is_none());
 
-    odd(r.add(DefaultDome::<widgets::Entity>::new()));
+    odd(r.add(PlainDome::<widgets::Entity>::new()));
     assert_eq!(
         r.meta_of::<widgets::Entity>().unwrap().lifecycle,
         Lifecycle::SoftDelete("alive")
@@ -160,43 +157,6 @@ fn setting_a_role_again_keeps_explicit_settings() {
         field(&meta.fields, "position").default,
         Some(json!(5)),
         "the explicit default is not replaced"
-    );
-}
-
-#[test]
-fn display_field_defaults_to_the_primary_key() {
-    let meta = meta_with(odd);
-
-    assert_eq!(
-        meta.display_field, "id",
-        "primary key unless the Dome sets one, even with a title column"
-    );
-}
-
-#[test]
-fn setting_the_lifecycle_does_not_change_the_display_field() {
-    let meta = meta_with(|t| odd(t).display_field(widgets::Column::Title).hard_delete());
-    assert_eq!(meta.display_field, "title");
-
-    assert_eq!(meta_with(|t| odd(t).hard_delete()).display_field, "id");
-}
-
-#[test]
-fn shared_settings_choose_the_display_field() {
-    assert_eq!(meta_with(titled).display_field, "title");
-}
-
-#[test]
-fn a_later_display_field_overrides_the_shared_one() {
-    let meta = meta_with(|t| titled(t).display_field(widgets::Column::Id));
-    assert_eq!(meta.display_field, "id");
-}
-
-#[test]
-fn setting_the_lifecycle_keeps_the_shared_display_field() {
-    assert_eq!(
-        meta_with(|t| titled(t).hard_delete()).display_field,
-        "title"
     );
 }
 

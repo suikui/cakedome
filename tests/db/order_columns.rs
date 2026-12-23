@@ -5,21 +5,16 @@ use crate::common::Conventions;
 
 use chrono::NaiveDate;
 
-use cakedome::Context;
-use cakedome::association::{HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
-use cakedome::policy::ColumnAccess;
-use cakedome::repo::RepoError;
-use cakedome::schema::FieldSchema;
+use cakedome::association::HasManyOf;
+use cakedome::dome::{Dome, DomeConfig};
 use sea_orm::ActiveValue::Set;
-use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, ColumnType, DatabaseConnection};
 
 use crate::common::registry;
-use crate::entities::{master_tags, orders, setting_order_tags};
+use crate::entities::orders;
 use crate::relation_edit::insert_order;
-use crate::schema_view::{Field, field, fields, id_field, names, nested, string};
-use crate::support::{context, create_table, db, identity};
+use crate::schema_view::{Field, field};
+use crate::support::{context, create_table, db, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -53,6 +48,8 @@ macro_rules! ordered_by {
         impl Dome for $child {
             type Entity = deliveries::Entity;
 
+            crate::common::can_by_user!();
+
             fn initialize(
                 t: DomeConfig<'_, deliveries::Entity>,
             ) -> DomeConfig<'_, deliveries::Entity> {
@@ -69,6 +66,8 @@ macro_rules! ordered_by {
 
         impl Dome for $parent {
             type Entity = orders::Entity;
+
+            crate::common::can_by_user!();
 
             fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
                 t.conventions().association(Self::DELIVERIES)
@@ -122,7 +121,7 @@ async fn an_order_column_of_any_sortable_type_orders_the_association_then_the_ke
     r.add(ByPosition);
     r.add(DeliveriesByPosition);
     r.verify();
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let rows = ctx
         .repo::<ByPosition>()
         .find()
@@ -142,7 +141,7 @@ async fn an_order_column_of_any_sortable_type_orders_the_association_then_the_ke
     r.add(ByName);
     r.add(DeliveriesByName);
     r.verify();
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let rows = ctx
         .repo::<ByName>()
         .find()
@@ -162,7 +161,7 @@ async fn an_order_column_of_any_sortable_type_orders_the_association_then_the_ke
     r.add(ByDate);
     r.add(DeliveriesByDate);
     r.verify();
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let rows = ctx
         .repo::<ByDate>()
         .find()
@@ -184,113 +183,19 @@ async fn an_order_column_of_any_sortable_type_orders_the_association_then_the_ke
 }
 
 #[tokio::test]
-async fn the_order_column_is_an_input_field_of_the_has_many_schema() {
+async fn the_order_column_is_an_input_field() {
     let db = db().await;
     create_table(&db, deliveries::Entity).await;
     let mut r = registry();
     r.add(ByDate);
     r.add(DeliveriesByDate);
     r.verify();
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
 
-    let schema = ctx
-        .repo::<ByDate>()
-        .schema()
-        .contain(ByDate::DELIVERIES)
-        .build()
-        .await
-        .unwrap();
+    let schema = ctx.repo::<DeliveriesByDate>().schema().await.unwrap();
 
-    let deliveries = nested(&schema, "deliveries");
     assert_eq!(
-        names(&deliveries.fields),
-        ["id", "name", "position", "delivery_date"]
-    );
-    assert_eq!(
-        field(&deliveries.fields, "delivery_date"),
+        field(&schema.fields, "delivery_date"),
         Field::new("delivery_date", ColumnType::Date)
     );
-}
-
-type Tags = DefaultDome<master_tags::Entity>;
-
-/// Join rows whose order column `seq` is read-only, or hidden with `hide`.
-struct Links {
-    hide: bool,
-}
-
-#[async_trait]
-impl Dome for Links {
-    type Entity = setting_order_tags::Entity;
-
-    fn initialize(
-        t: DomeConfig<'_, setting_order_tags::Entity>,
-    ) -> DomeConfig<'_, setting_order_tags::Entity> {
-        t.conventions()
-    }
-
-    async fn column_access(
-        &self,
-        _ctx: &Context,
-    ) -> Result<ColumnAccess<setting_order_tags::Entity>, RepoError> {
-        let seq = setting_order_tags::Column::Seq;
-        Ok(if self.hide {
-            ColumnAccess::all().hide(seq)
-        } else {
-            ColumnAccess::all().read_only(seq)
-        })
-    }
-}
-
-struct TaggedOrders;
-
-impl TaggedOrders {
-    const TAGS: ManyToManyOf<Self, Links, Tags> = ManyToManyOf::new(
-        "tags",
-        setting_order_tags::Column::OrderId,
-        setting_order_tags::Column::TagId,
-    );
-}
-
-impl Dome for TaggedOrders {
-    type Entity = orders::Entity;
-
-    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        t.conventions().association(Self::TAGS)
-    }
-}
-
-async fn join_fields(db: &DatabaseConnection, hide: bool) -> Vec<FieldSchema> {
-    let mut r = registry();
-    r.add(TaggedOrders);
-    r.add(Links { hide });
-    r.add(Tags::new()).conventions();
-    r.verify();
-    let ctx = context(db, identity(ALL), r);
-    let schema = ctx
-        .repo::<TaggedOrders>()
-        .schema()
-        .contain(TaggedOrders::TAGS)
-        .build()
-        .await
-        .unwrap();
-    nested(&schema, "tags").fields.clone()
-}
-
-#[tokio::test]
-async fn the_join_schema_follows_the_column_access_of_the_order_column() {
-    let db = db().await;
-
-    let read_only = join_fields(&db, false).await;
-    let hidden = join_fields(&db, true).await;
-
-    assert_eq!(
-        fields(&read_only),
-        [
-            id_field(),
-            Field::new("seq", ColumnType::Integer).read_only(),
-            Field::new("note", string(50)).nullable(),
-        ]
-    );
-    assert_eq!(names(&hidden), ["id", "note"]);
 }

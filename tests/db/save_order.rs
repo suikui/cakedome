@@ -1,12 +1,13 @@
 //! The order of a save: permissions, the current row, the caller's columns, the condition,
 //! `before_save`, then validation of the values it produced, the write and the hooks after it. And
-//! the order of a delete: `before_delete` comes before the reference check.
+//! the order of a delete: `before_delete`, the write and the hooks after it.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{PatchError, Patching};
@@ -19,9 +20,9 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait};
 use serde_json::json;
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, past, raw_customer};
+use crate::support::{Log, context, db, insert_customer, past, raw_customer, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -35,6 +36,8 @@ struct Stamped {
 #[async_trait]
 impl Dome for Stamped {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions().unique([customers::Column::Email])
@@ -103,7 +106,7 @@ fn stamped_context(db: &DatabaseConnection, log: &Log) -> Context {
     let mut r = registry();
     r.add(Stamped { log: log.clone() });
     r.observe(Observer(log.clone()));
-    context(db, identity(ALL), r)
+    context(db, user(ALL), r)
 }
 
 fn named(name: &str) -> customers::ActiveModel {
@@ -184,7 +187,7 @@ async fn a_read_only_column_from_the_caller_is_refused_before_before_save() {
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
 
     let patch = repo
-        .patch(Some(c.id), &json!({"data": {"account_no": 7}}))
+        .patch(Some(c.id), &columns(json!({"account_no": 7})))
         .await;
     let errors = match patch {
         Err(PatchError::Invalid(errors)) => errors,
@@ -266,7 +269,7 @@ async fn an_update_that_writes_nothing_runs_no_hook_or_validation() {
         .await
         .unwrap();
     let patch = repo
-        .patch(Some(c.id), &json!({"data": {"name": "a"}}))
+        .patch(Some(c.id), &columns(json!({"name": "a"})))
         .await
         .unwrap();
     repo.save_patch(patch).await.unwrap();
@@ -280,13 +283,15 @@ async fn an_update_that_writes_nothing_runs_no_hook_or_validation() {
 struct Retargeting;
 
 impl Retargeting {
-    const CUSTOMER: BelongsToOf<Self, DefaultDome<customers::Entity>> =
+    const CUSTOMER: BelongsToOf<Self, PlainDome<customers::Entity>> =
         BelongsToOf::new("customer", orders::Column::CustomerId);
 }
 
 #[async_trait]
 impl Dome for Retargeting {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions().association(Self::CUSTOMER)
@@ -313,9 +318,9 @@ async fn a_reference_set_by_before_save_is_checked() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
-    r.add(DefaultDome::<customers::Entity>::new()).conventions();
+    r.add(PlainDome::<customers::Entity>::new()).conventions();
     r.add(Retargeting);
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let order = |title: String| orders::ActiveModel {
         customer_id: Set(c.id),
         title: Set(title),
@@ -336,19 +341,21 @@ async fn a_reference_set_by_before_save_is_checked() {
     assert_eq!(orders::Entity::find().all(&*db).await.unwrap(), []);
 }
 
-/// Refuses to delete an order titled "locked"; the hook is logged.
+/// Refuses to delete an order titled "locked"; the delete hooks are logged.
 struct Guarded {
     log: Log,
 }
 
 impl Guarded {
-    const ITEMS: HasManyOf<Self, DefaultDome<order_items::Entity>> =
+    const ITEMS: HasManyOf<Self, PlainDome<order_items::Entity>> =
         HasManyOf::new("items", order_items::Column::OrderId);
 }
 
 #[async_trait]
 impl Dome for Guarded {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions().association(Self::ITEMS)
@@ -359,6 +366,15 @@ impl Dome for Guarded {
         if model.title == "locked" {
             return Err(RepoError::Forbidden);
         }
+        Ok(())
+    }
+
+    async fn after_delete(&self, ctx: &Context, model: &orders::Model) -> Result<(), RepoError> {
+        let row = orders::Entity::find_by_id(model.id)
+            .one(&ctx.conn())
+            .await?;
+        let active = row.is_some_and(|row| row.is_active);
+        self.log.push(format!("after_delete active={active}"));
         Ok(())
     }
 }
@@ -392,21 +408,20 @@ async fn order_with_an_item(db: &DatabaseConnection, title: &str) -> orders::Mod
 }
 
 #[tokio::test]
-async fn before_delete_comes_before_the_reference_check() {
+async fn before_delete_comes_before_the_write_and_after_delete_follows_it() {
     let db = db().await;
     let locked = order_with_an_item(&db, "locked").await;
     let open = order_with_an_item(&db, "open").await;
     let log = Log::default();
     let mut r: Registry = registry();
     r.add(Guarded { log: log.clone() });
-    r.add(DefaultDome::<order_items::Entity>::new())
-        .conventions();
-    let ctx = context(&db, identity(ALL), r);
+    r.add(PlainDome::<order_items::Entity>::new()).conventions();
+    let ctx = context(&db, user(ALL), r);
     let repo = ctx.repo::<Guarded>();
 
     let res = repo.delete(locked.id).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = repo.delete(open.id).await;
-    assert!(matches!(res, Err(RepoError::Restricted(_))), "{res:?}");
-    assert_eq!(log.take(), ["before_delete", "before_delete"]);
+    assert_eq!(log.take(), ["before_delete"]);
+    repo.delete(open.id).await.unwrap();
+    assert_eq!(log.take(), ["before_delete", "after_delete active=false"]);
 }

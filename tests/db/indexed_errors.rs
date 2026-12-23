@@ -2,10 +2,11 @@
 //! caller passed and, for a join row, the column; the app builds the screen's field names.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 
 use cakedome::Context;
 use cakedome::association::ManyToManyOf;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
@@ -16,7 +17,7 @@ use sea_orm::prelude::async_trait::async_trait;
 use crate::common::registry;
 use crate::entities::{master_tags, orders, setting_order_tags};
 use crate::relation_edit::{InputErrors, indexed, insert_order, insert_pair, pairs_of};
-use crate::support::{context, db, identity, insert_tag};
+use crate::support::{context, db, insert_tag, user};
 
 struct Orders;
 
@@ -31,6 +32,8 @@ impl Orders {
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::TAGS)
     }
@@ -44,6 +47,8 @@ struct CheckedLinks {
 #[async_trait]
 impl Dome for CheckedLinks {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_save(
         &self,
@@ -69,7 +74,7 @@ impl Dome for CheckedLinks {
     }
 }
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 const ALL: &[&str] = &[
     "entity.orders.*",
@@ -83,7 +88,7 @@ fn links_context(db: &DatabaseConnection, refused: i64) -> Context {
     r.add(CheckedLinks { refused }).conventions();
     r.add(Tags::new()).conventions();
     r.verify();
-    context(db, identity(ALL), r)
+    context(db, user(ALL), r)
 }
 
 fn errors(list: &[(usize, Option<&str>, &'static str)]) -> InputErrors {

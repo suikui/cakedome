@@ -8,33 +8,29 @@ pub use config::{DomeConfig, FieldConfig};
 pub(crate) use virtual_field::TypedVirtual;
 pub use virtual_field::{VirtualField, VirtualFieldConfig, VirtualFn, VirtualFuture, VirtualType};
 
-use std::marker::PhantomData;
-
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{Condition, EntityName, EntityTrait};
+use sea_orm::{Condition, EntityName, EntityTrait, IntoActiveModel, PrimaryKeyTrait};
 
 use crate::context::Context;
 use crate::key::{Key, RowKey};
 use crate::marshal::{FieldErrors, WriteMode};
-use crate::policy::{Action, ColumnAccess, entity_permission};
-use crate::repo::{FindOptions, FindQuery, RepoEntity, RepoError};
+use crate::policy::{Action, ColumnAccess};
+use crate::repo::{FindOptions, FindQuery, RepoError};
 use crate::validate::ValidationInput;
 
 /// Per-Entity configuration, permissions, validation and hooks.
 ///
-/// Every method has a default, so a Dome that needs nothing else names only its Entity. Register
-/// the Dome with `Registry::add`. Values that exist only at startup go in the Dome's fields.
+/// Every method but `can` has a default, so a Dome that needs nothing else names its Entity and
+/// answers `can`. Register the Dome with `Registry::add`. Values that exist only at startup go in
+/// the Dome's fields.
 ///
 /// `get`, `find`, `save` and `delete` are methods of the `Repo` returned by `ctx.repo::<D>()`
 /// and cannot be overridden, so the permissions cannot be bypassed; use `can`, `row_access`,
 /// `column_access`, `validate` and the hooks instead.
 ///
-/// System work, such as batches and seeds, runs in a Context made with `BasicIdentity::system()`
-/// and goes through the same methods. Its Identity answers true to every `ctx.identity().can(..)`
-/// and to `is_system()`, and its `user_id()` is `None`, but this Dome's own `can`, `row_access`,
-/// `column_access`, `validate` and hooks still apply to it. Anonymous and the system both have no
-/// `user_id()`, so decisions on `user_id()` must handle `None`; check `is_system()` to treat the
-/// system apart.
+/// cakedome does not know the user of the request. The application adds it to the `Context` with
+/// `with_extension`, and these methods read it with `ctx.extension::<AppUser>()`. Batches and seeds
+/// go through the same methods; to let one do more, have your user type say so and allow it here.
 ///
 /// Within one `Context` (and the transactions begun from it), `can`, `row_access` and
 /// `column_access` are called once per Dome type and argument and the result is reused, even if
@@ -44,19 +40,19 @@ use crate::validate::ValidationInput;
 /// The hooks are `before_find`, `before_save`, `after_save`, `before_delete` and `after_delete`.
 /// A save checks `can`, reads the current row on update and checks the caller's columns, then
 /// runs `before_save`, `validate`, the write and `after_save`. A delete checks `can` and reads the
-/// row, then runs `before_delete`, the reference check, the delete and `after_delete`.
+/// row, then runs `before_delete`, the delete and `after_delete`.
 ///
-/// The permission methods and hooks are async, so an impl that overrides one needs
-/// `#[async_trait]` (`sea_orm::prelude::async_trait`).
+/// The permission methods and hooks are async, so an impl needs `#[async_trait]`
+/// (`sea_orm::prelude::async_trait`).
 ///
 /// ```ignore
-/// impl Dome for CountriesDome {
-///     type Entity = countries::Entity;
-/// }
-///
 /// #[async_trait]
 /// impl Dome for OrdersDome {
 ///     type Entity = orders::Entity;
+///
+///     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+///         Ok(ctx.extension::<AppUser>().is_some_and(|user| user.admin || action == Action::View))
+///     }
 ///
 ///     async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
 ///         Ok(Condition::all().add(orders::Column::IsPublic.eq(true)))
@@ -70,9 +66,9 @@ use crate::validate::ValidationInput;
 /// ```
 #[async_trait]
 pub trait Dome: Send + Sync + 'static {
-    type Entity: RepoEntity;
+    type Entity: DomeEntity;
 
-    /// Returns the name used by the Registry, schema, permission strings and association targets.
+    /// Returns the name used by the Registry, schema and association targets.
     /// Defaults to the table name, which SQL uses on its own.
     fn dome_name() -> &'static str
     where
@@ -89,9 +85,8 @@ pub trait Dome: Send + Sync + 'static {
         t
     }
 
-    /// Returns the association paths that `get_detail`, `find().contain_default()` and a schema
-    /// without `contain` use, chosen per request (for example from a `Context` extension). Empty by
-    /// default.
+    /// Returns the association paths that `get_detail` and `find().contain_default()` read, chosen
+    /// per request (for example from a `Context` extension). Empty by default.
     ///
     /// A path is dot-separated (`"items.product"`) and may have any number of levels. Each time the
     /// paths are used, every level is checked against the registered associations: an empty or
@@ -107,25 +102,73 @@ pub trait Dome: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Returns whether the action is allowed; the default checks `entity.<name>.<action>`.
+    /// Returns whether the action is allowed. It has no default, because cakedome does not know the
+    /// user.
     ///
-    /// Called first by every `Repo` operation. When false, no DB read happens and the result
-    /// is `Forbidden` (403) for a logged-in identity or `Unauthenticated` (401) otherwise.
-    /// Overriding replaces the default; call it yourself for actions that should keep it.
-    /// Row-dependent checks belong in `row_access`, `before_save` or `before_delete`.
+    /// Called first by every `Repo` operation. When false, the result is `Forbidden` and no DB read
+    /// happens. Row-dependent checks belong in `row_access`, `before_save` or `before_delete`.
     ///
-    /// ```text
-    /// Ok(match action {
-    ///     Action::Delete => false,
-    ///     _ => ctx.identity().can(&entity_permission::<CustomersDome>(action)),
-    /// })
+    /// Refusing a caller who is not logged in is up to this method. Refuse with `Ok(false)`, not
+    /// `Err`: it also decides whether an association is usable, where false leaves the association
+    /// out and an `Err` fails the whole read.
+    ///
+    /// ```rust
+    /// # mod customers {
+    /// #     use sea_orm::entity::prelude::*;
+    /// #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    /// #     #[sea_orm(table_name = "customers")]
+    /// #     pub struct Model {
+    /// #         #[sea_orm(primary_key)]
+    /// #         pub id: i64,
+    /// #     }
+    /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    /// #     pub enum Relation {}
+    /// #     impl ActiveModelBehavior for ActiveModel {}
+    /// # }
+    /// # use cakedome::prelude::*;
+    /// # struct AppUser {
+    /// #     admin: bool,
+    /// # }
+    /// # struct CustomersDome;
+    /// #[async_trait]
+    /// impl Dome for CustomersDome {
+    ///     type Entity = customers::Entity;
+    ///
+    ///     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+    ///         let Some(user) = ctx.extension::<AppUser>() else {
+    ///             return Ok(false); // not logged in
+    ///         };
+    ///         Ok(user.admin || action == Action::View)
+    ///     }
+    /// }
     /// ```
-    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError>
-    where
-        Self: Sized,
-    {
-        Ok(ctx.identity().can(&entity_permission::<Self>(action)))
-    }
+    ///
+    /// The same Dome without it does not compile:
+    ///
+    /// ```compile_fail,E0046
+    /// # mod customers {
+    /// #     use sea_orm::entity::prelude::*;
+    /// #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    /// #     #[sea_orm(table_name = "customers")]
+    /// #     pub struct Model {
+    /// #         #[sea_orm(primary_key)]
+    /// #         pub id: i64,
+    /// #     }
+    /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    /// #     pub enum Relation {}
+    /// #     impl ActiveModelBehavior for ActiveModel {}
+    /// # }
+    /// # use cakedome::prelude::*;
+    /// # struct AppUser {
+    /// #     admin: bool,
+    /// # }
+    /// # struct CustomersDome;
+    /// #[async_trait]
+    /// impl Dome for CustomersDome {
+    ///     type Entity = customers::Entity;
+    /// }
+    /// ```
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError>;
 
     /// Returns the condition for visible and touchable rows; the default is no restriction.
     ///
@@ -135,8 +178,7 @@ pub trait Dome: Send + Sync + 'static {
     /// the DB yet (refuse an add in `before_save`). This is the only place to restrict visible
     /// rows, so lists, counts and gets share one SQL condition.
     ///
-    /// With an anonymous identity, `user_id` is `None`, so a condition like `owner_id = NULL`
-    /// matches nothing.
+    /// If `can` allows callers without a user, handle them here as well.
     ///
     /// ```text
     /// Ok(match action {
@@ -151,10 +193,10 @@ pub trait Dome: Send + Sync + 'static {
     /// Returns the readable and writable columns and the per-row hiding conditions; the default
     /// allows everything (`ColumnAccess::all()`).
     ///
-    /// `read_where` conditions apply to output, display names, search and the `q` of choices, not
-    /// to sorting (`unsortable`). Output reads the ids matching the condition once and omits the
-    /// column in other rows; `id` and `modified` are always shown. Typed Models cannot hide
-    /// columns, so this takes effect in JSON output and search.
+    /// `read_where` conditions apply to JSON output, not to the filters and orders of a `Find`.
+    /// Output reads the ids matching the condition once and omits the column in other rows; `id`
+    /// and `modified` are always shown. Typed Models cannot hide columns, so `get` and `find`
+    /// return them all.
     ///
     /// An association is usable when the target's `can(View)` (and the join table's, for
     /// many-to-many) is true and, for belongsTo, the foreign key column is readable here.
@@ -171,11 +213,10 @@ pub trait Dome: Send + Sync + 'static {
     ///
     /// `primary` is false when the ORM itself reads an association target (contain, filters across
     /// associations, belongsTo checks, the current children and join rows of an association
-    /// operation, RefBy defaults). `options` are the values passed with `Repo::option` or
-    /// `Find::option`.
+    /// operation). `options` are the values passed with `Repo::option` or `Find::option`.
     ///
     /// Not applied to unique checks, the reads that make sure an association operation sees every
-    /// row of the parent, the reference check before a delete, or `read_where`.
+    /// row of the parent, or `read_where`.
     /// Reading another Entity through `ctx.repo` is allowed; reading the same one fails with
     /// `BeforeFindReentered`. It runs once per query, so keep it cheap.
     async fn before_find(
@@ -217,7 +258,7 @@ pub trait Dome: Send + Sync + 'static {
     /// caller writes and the condition of `save_if`. Not called by an update that writes no
     /// column.
     ///
-    /// It may change `am`, for example to fill in columns from the Identity. The values it sets are
+    /// It may change `am`, for example to fill in columns from the user. The values it sets are
     /// validated with the caller's (`validate`, belongsTo references, unique groups, string keys),
     /// but `column_access` is not applied to them, so it can write read-only columns. It cannot
     /// change the primary key of an update or write the soft delete flag: each fails with
@@ -266,12 +307,17 @@ pub trait Dome: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Runs just before a delete (soft or hard), after the row is read under `can(Delete)`,
-    /// `row_access(Delete)` and `before_find`, and before the references to it are checked
-    /// (`Restricted`). Does nothing by default.
+    /// Runs just before a delete (soft or hard) and a purge, after the row is read under
+    /// `can(Delete)`, `row_access(Delete)` and `before_find` and locked. Does nothing by default.
     ///
     /// `model` is the row read before the delete. `Err` aborts the delete; return
     /// `RepoError::Forbidden` to refuse a row the caller may not delete.
+    ///
+    /// cakedome does not check whether children or join rows are left. A foreign key constraint of
+    /// the database stops a physical delete (`RepoError::Restricted`), but not a soft delete, as the
+    /// row stays. To refuse a soft delete, count the children here and return `Restricted`. Count
+    /// them with SeaORM on `ctx.conn()`: `ctx.repo` leaves out the rows the caller may not view. If
+    /// the children are soft-deleted, filter on their flag, or the deleted ones refuse the delete too.
     async fn before_delete(
         &self,
         _ctx: &Context,
@@ -294,22 +340,22 @@ pub trait Dome: Send + Sync + 'static {
     }
 }
 
-/// A Dome with default configuration and permissions, for tests and Entities that need no setup.
-pub struct DefaultDome<E>(PhantomData<fn() -> E>);
-
-impl<E> DefaultDome<E> {
-    pub fn new() -> Self {
-        Self(PhantomData)
-    }
+/// An Entity a Dome can be written for: a single-column primary key of type `RowKey`, and a Model and
+/// ActiveModel that are `Send + Sync`.
+pub trait DomeEntity:
+    EntityTrait<
+        PrimaryKey: PrimaryKeyTrait<ValueType: RowKey>,
+        Model: Send + Sync + IntoActiveModel<<Self as EntityTrait>::ActiveModel>,
+        ActiveModel: Send + Sync,
+    >
+{
 }
 
-impl<E> Default for DefaultDome<E> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl<E: RepoEntity> Dome for DefaultDome<E> {
-    type Entity = E;
+impl<E> DomeEntity for E
+where
+    E: EntityTrait,
+    E::PrimaryKey: PrimaryKeyTrait<ValueType: RowKey>,
+    E::Model: Send + Sync + IntoActiveModel<E::ActiveModel>,
+    E::ActiveModel: Send + Sync,
+{
 }

@@ -1,13 +1,9 @@
-//! Permission checks, the request's `Identity` and the kind of operation (`Action`).
+//! Permission checks and the kind of operation (`Action`).
 
-pub(crate) mod columns;
-mod identity;
-mod permission;
+mod columns;
 pub(crate) mod resolve;
 mod table;
 
 pub use columns::{ColumnAccess, ColumnMark, ReadField, VirtualMark};
 pub(crate) use columns::{table_readable, table_writable};
-pub use identity::{BasicIdentity, Identity};
-pub use permission::{InvalidPattern, PermissionSet, is_valid_pattern};
-pub use table::{Action, entity_permission};
+pub use table::Action;

@@ -3,9 +3,9 @@
 mod common;
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::collections::HashSet;
 
-use cakedome::DefaultDome;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::Dome;
 use cakedome::key::{Key, KeyKind, RowId, RowKey};
@@ -146,11 +146,11 @@ mod text_key {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Docs = DefaultDome<docs::Entity>;
-type Countries = DefaultDome<countries::Entity>;
-type Orders = DefaultDome<orders::Entity>;
-type OrderDocs = DefaultDome<setting_order_docs::Entity>;
-type BadRefs = DefaultDome<bad_refs::Entity>;
+type Docs = PlainDome<docs::Entity>;
+type Countries = PlainDome<countries::Entity>;
+type Orders = PlainDome<orders::Entity>;
+type OrderDocs = PlainDome<setting_order_docs::Entity>;
+type BadRefs = PlainDome<bad_refs::Entity>;
 
 const DOC_ORDER: BelongsToOf<Docs, Orders> = BelongsToOf::new("order", docs::Column::OrderId);
 const ORDER_DOCS: HasManyOf<Orders, Docs> = HasManyOf::new("docs", docs::Column::OrderId);
@@ -277,15 +277,6 @@ fn arbitrary_codes_are_rejected_by_both_key_types() {
 }
 
 #[test]
-fn primary_keys_are_excluded_from_defaults_but_codes_are_present() {
-    let r = registry();
-    let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
-    let defaults = cakedome::marshal::defaults_json(fields, |_| true);
-    assert!(!defaults.contains_key("id"));
-    assert_eq!(defaults.get("code"), Some(&json!(null)));
-}
-
-#[test]
 fn a_business_code_round_trips_without_becoming_a_key() {
     let r = registry();
     let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
@@ -327,6 +318,8 @@ struct NumberedCountries;
 
 impl Dome for NumberedCountries {
     type Entity = countries::Entity;
+
+    crate::common::can_by_user!();
 
     fn new_key(&self) -> Option<Key<Self>> {
         Some(81)
@@ -602,7 +595,7 @@ fn many_to_many_join_foreign_key_type_mismatch_panics() {
 #[should_panic(expected = "auto_increment")]
 fn auto_increment_on_non_integer_key_panics() {
     let mut r = Registry::new();
-    r.add(DefaultDome::<auto_uuid::Entity>::new()).conventions();
+    r.add(PlainDome::<auto_uuid::Entity>::new()).conventions();
 }
 
 #[test]
@@ -611,5 +604,5 @@ fn auto_increment_on_non_integer_key_panics() {
 )]
 fn a_text_primary_key_panics() {
     let mut r = Registry::new();
-    r.add(DefaultDome::<text_key::Entity>::new()).conventions();
+    r.add(PlainDome::<text_key::Entity>::new()).conventions();
 }

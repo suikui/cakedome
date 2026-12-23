@@ -3,10 +3,11 @@
 //! columns set to their current values write nothing and call no hook.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::policy::ColumnAccess;
 use cakedome::repo::RepoError;
@@ -17,11 +18,11 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait};
 use crate::common::registry;
 use crate::entities::setting_order_tags as links;
 use crate::entities::{customer_billings, customers, master_tags, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
 
 const ALL: &[&str] = &["entity.*"];
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 /// Order items whose `tag_id` is read-only.
 struct Items(Log);
@@ -29,6 +30,8 @@ struct Items(Log);
 #[async_trait]
 impl Dome for Items {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         t.conventions()
@@ -70,6 +73,8 @@ struct Billings(Log);
 #[async_trait]
 impl Dome for Billings {
     type Entity = customer_billings::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(
         t: DomeConfig<'_, customer_billings::Entity>,
@@ -113,6 +118,8 @@ struct Links(Log);
 #[async_trait]
 impl Dome for Links {
     type Entity = links::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, links::Entity>) -> DomeConfig<'_, links::Entity> {
         t.conventions()
@@ -160,6 +167,8 @@ impl Orders {
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions()
             .association(Self::ITEMS)
@@ -178,6 +187,8 @@ impl Customers {
 impl Dome for Customers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions().association(Self::BILLING)
     }
@@ -192,7 +203,7 @@ fn logged_context(db: &DatabaseConnection) -> (Context, Log) {
     r.add(Billings(log.clone()));
     r.add(Links(log.clone()));
     r.add(Tags::new()).conventions();
-    (context(db, identity(ALL), r), log)
+    (context(db, user(ALL), r), log)
 }
 
 async fn insert_order(db: &DatabaseConnection) -> orders::Model {

@@ -17,7 +17,7 @@ use tokio::time::timeout;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{context, db, identity, insert_customer};
+use crate::support::{context, db, insert_customer, user};
 
 /// Extension: reads of `Customers` save a row first.
 struct SavesOnFind;
@@ -31,6 +31,8 @@ struct Customers;
 #[async_trait]
 impl Dome for Customers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -120,7 +122,7 @@ async fn lose(ctx: &Context) {
 fn customers_context(db: &DatabaseConnection) -> Context {
     let mut r = registry();
     r.add(Customers).conventions();
-    context(db, identity(&["*"]), r)
+    context(db, user(&["*"]), r)
 }
 
 fn customer(name: &str) -> customers::ActiveModel {

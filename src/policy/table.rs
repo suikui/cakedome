@@ -1,6 +1,4 @@
-//! The operation kind `Action` and permission strings used by policies.
-
-use crate::dome::Dome;
+//! The operation kind `Action`.
 
 /// The kind of operation a policy decides on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -22,9 +20,4 @@ impl Action {
             Action::Delete => "delete",
         }
     }
-}
-
-/// Returns `entity.<dome name>.<action>`.
-pub fn entity_permission<D: Dome>(action: Action) -> String {
-    format!("entity.{}.{}", D::dome_name(), action.as_str())
 }

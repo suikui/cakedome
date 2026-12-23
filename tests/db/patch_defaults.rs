@@ -1,14 +1,9 @@
 //! Defaults of an add `patch` fill only the columns the caller can write. An omitted read-only
-//! column stays `NotSet` for `before_save` or the DB to fill, and its dynamic default is not
-//! computed.
-
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! column stays `NotSet` for `before_save` or the DB to fill.
 
 use crate::common::Conventions;
 
 use cakedome::Context;
-use cakedome::defaults::DynamicDefault;
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
@@ -17,11 +12,11 @@ use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{DatabaseConnection, EntityTrait};
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::customers;
-use crate::support::{Log, context, db, identity};
+use crate::support::{Log, context, db, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -35,6 +30,8 @@ struct Customers {
 #[async_trait]
 impl Dome for Customers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions()
@@ -72,28 +69,15 @@ impl Dome for Customers {
     }
 }
 
-/// Counts its calls.
-struct Counted(Arc<AtomicUsize>);
-
-#[async_trait]
-impl DynamicDefault for Counted {
-    async fn value(&self, _ctx: &Context) -> Result<Value, RepoError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(json!("dynamic@example.com"))
-    }
-}
-
-fn customers_context(db: &DatabaseConnection, read_only: bool) -> (Context, Log, Arc<AtomicUsize>) {
+fn customers_context(db: &DatabaseConnection, read_only: bool) -> (Context, Log) {
     let log = Log::default();
-    let calls = Arc::new(AtomicUsize::new(0));
     let mut r = registry();
     r.add(Customers {
         read_only,
         log: log.clone(),
-    })
-    .default_from(customers::Column::Email, Counted(calls.clone()));
+    });
     r.verify();
-    (context(db, identity(ALL), r), log, calls)
+    (context(db, user(ALL), r), log)
 }
 
 async fn stored(db: &DatabaseConnection, id: i64) -> customers::Model {
@@ -107,11 +91,11 @@ async fn stored(db: &DatabaseConnection, id: i64) -> customers::Model {
 #[tokio::test]
 async fn an_omitted_read_only_column_gets_no_default() {
     let db = db().await;
-    let (ctx, log, calls) = customers_context(&db, true);
+    let (ctx, log) = customers_context(&db, true);
     let repo = ctx.repo::<Customers>();
 
     let patch = repo
-        .patch(None, &json!({"data": {"name": "田中"}}))
+        .patch(None, &columns(json!({"name": "田中"})))
         .await
         .unwrap();
     assert_eq!(
@@ -121,44 +105,38 @@ async fn an_omitted_read_only_column_gets_no_default() {
     let saved = repo.save_patch(patch).await.unwrap();
 
     assert_eq!(log.take(), ["email not set, account_no not set"]);
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "the dynamic default is not computed"
-    );
     let row = stored(&db, saved.id).await;
     assert_eq!((row.email, row.account_no), (None, None));
 }
 
 #[tokio::test]
-async fn an_omitted_writable_column_gets_the_dynamic_default_before_the_fixed_one() {
+async fn an_omitted_writable_column_gets_its_default() {
     let db = db().await;
-    let (ctx, log, calls) = customers_context(&db, false);
+    let (ctx, log) = customers_context(&db, false);
     let repo = ctx.repo::<Customers>();
 
     let patch = repo
-        .patch(None, &json!({"data": {"name": "田中"}}))
+        .patch(None, &columns(json!({"name": "田中"})))
         .await
         .unwrap();
     let saved = repo.save_patch(patch).await.unwrap();
 
     assert_eq!(log.take(), ["email set, account_no set"]);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let row = stored(&db, saved.id).await;
     assert_eq!(
         (row.email.as_deref(), row.account_no),
-        (Some("dynamic@example.com"), Some(7))
+        (Some("fixed@example.com"), Some(7))
     );
 }
 
 #[tokio::test]
 async fn a_read_only_column_with_its_default_value_is_still_refused() {
     let db = db().await;
-    let (ctx, log, _calls) = customers_context(&db, true);
+    let (ctx, log) = customers_context(&db, true);
     let repo = ctx.repo::<Customers>();
 
     let in_json = repo
-        .patch(None, &json!({"data": {"name": "田中", "account_no": 7}}))
+        .patch(None, &columns(json!({"name": "田中", "account_no": 7})))
         .await
         .err();
     match in_json {
@@ -170,7 +148,7 @@ async fn a_read_only_column_with_its_default_value_is_still_refused() {
     }
 
     let mut patch = repo
-        .patch(None, &json!({"data": {"name": "田中"}}))
+        .patch(None, &columns(json!({"name": "田中"})))
         .await
         .unwrap();
     patch.am.account_no = Set(Some(7));
@@ -189,4 +167,91 @@ async fn a_read_only_column_with_its_default_value_is_still_refused() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// `before_save` fills the name of a new customer, which has no default and cannot be NULL.
+struct NamedCustomers {
+    read_only: bool,
+    log: Log,
+}
+
+#[async_trait]
+impl Dome for NamedCustomers {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        t.conventions()
+    }
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+        Ok(if self.read_only {
+            ColumnAccess::all().read_only(customers::Column::Name)
+        } else {
+            ColumnAccess::all()
+        })
+    }
+
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        am: &mut customers::ActiveModel,
+        mode: WriteMode,
+        _before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        self.log.push("before_save");
+        if mode == WriteMode::Add {
+            am.name = Set("named".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn named_context(db: &DatabaseConnection, read_only: bool) -> (Context, Log) {
+    let log = Log::default();
+    let mut r = registry();
+    r.add(NamedCustomers {
+        read_only,
+        log: log.clone(),
+    });
+    r.verify();
+    (context(db, user(ALL), r), log)
+}
+
+#[tokio::test]
+async fn before_save_fills_an_omitted_required_column_the_caller_cannot_write() {
+    let db = db().await;
+    let (ctx, log) = named_context(&db, true);
+    let repo = ctx.repo::<NamedCustomers>();
+
+    let patch = repo.patch(None, &columns(json!({}))).await.unwrap();
+    let saved = repo.save_patch(patch).await.unwrap();
+
+    assert_eq!(log.take(), ["before_save"]);
+    assert_eq!(stored(&db, saved.id).await.name, "named");
+}
+
+#[tokio::test]
+async fn an_omitted_required_column_the_caller_can_write_is_refused_before_before_save() {
+    let db = db().await;
+    let (ctx, log) = named_context(&db, false);
+
+    let refused = ctx
+        .repo::<NamedCustomers>()
+        .patch(None, &columns(json!({})))
+        .await
+        .err();
+
+    match refused {
+        Some(PatchError::Invalid(errors)) => {
+            let codes: Vec<&str> = errors.0["name"].iter().map(|e| e.code).collect();
+            assert_eq!(codes, ["required"]);
+        }
+        other => panic!("expected required on name: {other:?}"),
+    }
+    assert!(log.take().is_empty(), "before_save is not called");
 }

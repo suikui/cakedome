@@ -4,12 +4,10 @@
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultDome;
+use crate::common::PlainDome;
 use cakedome::association::{BelongsToOf, RelationInfo, RelationKind};
-use cakedome::defaults::RefBy;
 use cakedome::dome::Dome;
 use cakedome::meta::Lifecycle;
-use cakedome::policy::{Action, BasicIdentity, PermissionSet, entity_permission};
 use cakedome::registry::Registry;
 use sea_orm::{DbBackend, EntityTrait, QueryTrait};
 
@@ -34,7 +32,7 @@ mod tenant_products {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-/// Same table name as the default-DB product, different `code` type (shows which one `RefBy` used).
+/// Same table name as the default-DB product and another `code` type.
 mod common_products {
     use sea_orm::entity::prelude::*;
 
@@ -80,20 +78,18 @@ struct CommonProducts;
 impl Dome for CommonProducts {
     type Entity = common_products::Entity;
 
+    crate::common::can_by_user!();
+
     fn dome_name() -> &'static str {
         "common_master_products"
     }
 }
 
-type TenantProducts = DefaultDome<tenant_products::Entity>;
-type Items = DefaultDome<items::Entity>;
+type TenantProducts = PlainDome<tenant_products::Entity>;
+type Items = PlainDome<items::Entity>;
 
 const COMMON_PRODUCT: BelongsToOf<Items, CommonProducts> =
     BelongsToOf::new("common_product", items::Column::CommonProductId);
-
-fn identity(patterns: &[&str]) -> BasicIdentity {
-    BasicIdentity::user(1, None, PermissionSet::new(patterns.iter().copied()))
-}
 
 fn registry() -> Registry {
     let mut r = Registry::new();
@@ -120,49 +116,8 @@ fn name_defaults_to_the_table_name() {
 fn registering_two_domes_with_the_same_name_panics() {
     let mut r = common::registry();
     r.add(TenantProducts::new()).conventions();
-    r.add(DefaultDome::<common_products::Entity>::new())
+    r.add(PlainDome::<common_products::Entity>::new())
         .conventions();
-}
-
-#[tokio::test]
-async fn permission_string_uses_the_dome_name() {
-    assert_eq!(
-        entity_permission::<CommonProducts>(Action::View),
-        "entity.common_master_products.view"
-    );
-    assert_eq!(
-        entity_permission::<TenantProducts>(Action::Edit),
-        "entity.master_products.edit"
-    );
-
-    // A default-DB product's permission does not cover the common product.
-    let tenant_only = common::context(identity(&["entity.master_products.view"]));
-    assert!(
-        TenantProducts::new()
-            .can(&tenant_only, Action::View)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !CommonProducts
-            .can(&tenant_only, Action::View)
-            .await
-            .unwrap()
-    );
-
-    let common_viewer = common::context(identity(&["entity.common_master_products.view"]));
-    assert!(
-        CommonProducts
-            .can(&common_viewer, Action::View)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !TenantProducts::new()
-            .can(&common_viewer, Action::View)
-            .await
-            .unwrap()
-    );
 }
 
 #[test]
@@ -216,50 +171,6 @@ fn shared_settings_still_see_the_table_name() {
     let meta = r.meta_of::<common_products::Entity>().unwrap();
     assert_eq!(meta.lifecycle, Lifecycle::Activatable("is_active"));
     assert_eq!(meta.uniques, vec![vec!["code"]]);
-}
-
-#[test]
-fn ref_by_finds_the_target_by_dome_type() {
-    // The common `code` is an integer; looking up by table name would hit the default-DB product
-    // (string) and mismatch.
-    let mut r = registry();
-    r.add(DefaultDome::<defaults_owner::Entity>::new())
-        .conventions()
-        .default_from(
-            defaults_owner::Column::CommonProductId,
-            RefBy::new::<CommonProducts>(common_products::Column::Code, 5),
-        );
-    r.verify();
-}
-
-#[test]
-#[should_panic(expected = "common_master_products.code")]
-fn ref_by_message_uses_the_dome_name() {
-    let mut r = registry();
-    r.add(DefaultDome::<defaults_owner::Entity>::new())
-        .conventions()
-        .default_from(
-            defaults_owner::Column::CommonProductId,
-            RefBy::new::<CommonProducts>(common_products::Column::Code, "x"),
-        );
-    r.verify();
-}
-
-mod defaults_owner {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "defaults_owner")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i64,
-        pub common_product_id: Option<i64>,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
 }
 
 #[test]

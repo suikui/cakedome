@@ -5,15 +5,15 @@ use sea_orm::{DbErr, EntityTrait};
 use super::has_many::Children;
 use crate::association::util::{ActiveModelOf, ModelOf};
 use crate::association::{HasOneOf, row_key};
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
-use crate::repo::{Repo, RepoEntity, RepoError};
+use crate::repo::{Repo, RepoError};
 
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     /// Returns the hasOne operations of `association` on the row `parent_id`.
     ///
@@ -58,7 +58,7 @@ pub struct HasOneHandle<'c, D: Dome, C: Dome, K: RowKey> {
 impl<'c, D, E, C, K> HasOneHandle<'c, D, C, K>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
     C: Dome,
     K: RowKey,
 {

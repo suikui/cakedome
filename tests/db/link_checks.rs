@@ -2,17 +2,12 @@
 //! same rows through its own belongsTo associations.
 
 use crate::common::Conventions;
-use std::any::Any;
 
 use cakedome::Context;
-use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, ManyToManyOf, RelationInfo,
-};
+use cakedome::association::{BelongsToOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::key::RowId;
-use cakedome::marshal::WriteMode;
+use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::policy::Action;
-use cakedome::registry::{EntityMeta, Registry};
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
@@ -39,6 +34,8 @@ impl Orders {
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::TAGS)
     }
@@ -50,6 +47,8 @@ struct Tags;
 #[async_trait]
 impl Dome for Tags {
     type Entity = master_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
@@ -85,6 +84,8 @@ struct StrictTags;
 impl Dome for StrictTags {
     type Entity = strict_tags::Entity;
 
+    crate::common::can_by_user!();
+
     fn dome_name() -> &'static str {
         "strict_tags"
     }
@@ -100,6 +101,8 @@ struct Links;
 #[async_trait]
 impl Dome for Links {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_save(
         &self,
@@ -235,87 +238,85 @@ async fn a_belongs_to_of_the_join_row_to_another_dome_is_still_checked() {
     assert!(pairs_of(&db, order.id).await.is_empty());
 }
 
-/// The order of a join row. A save may refer to it only while it has no join row yet.
-#[derive(Debug)]
-struct EmptyOrder(BelongsToOf<Links, Orders>);
+/// Join rows of which an order takes only one.
+struct OnlyLink;
 
 #[async_trait]
-impl Association for EmptyOrder {
-    fn name(&self) -> &'static str {
-        self.0.name()
+impl Dome for OnlyLink {
+    type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(
+        e: DomeConfig<'_, setting_order_tags::Entity>,
+    ) -> DomeConfig<'_, setting_order_tags::Entity> {
+        e.association(BelongsToOf::<Self, OneTagOrders>::new(
+            "order",
+            setting_order_tags::Column::OrderId,
+        ))
     }
 
-    fn target(&self) -> &'static str {
-        self.0.target()
-    }
-
-    fn info(&self) -> RelationInfo {
-        self.0.info()
-    }
-
-    fn cardinality(&self) -> Cardinality {
-        self.0.cardinality()
-    }
-
-    fn owner_foreign_key(&self) -> Option<&'static str> {
-        self.0.owner_foreign_key()
-    }
-
-    fn verify(&self, _owner: &EntityMeta, _registry: &Registry) {}
-
-    async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
-        self.0.usable(ctx).await
-    }
-
-    fn association_type(&self) -> AssociationType {
-        self.0.association_type()
-    }
-
-    async fn matching_condition(
+    async fn before_save(
         &self,
         ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        self.0.matching_condition(ctx, target).await
-    }
-
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        self.0.typed_contain()
-    }
-
-    async fn check_exists(&self, ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
-        let pairs = setting_order_tags::Entity::find()
-            .filter(setting_order_tags::Column::OrderId.eq(sea_orm::Value::from(id)))
+        am: &mut setting_order_tags::ActiveModel,
+        _mode: WriteMode,
+        _before: Option<&setting_order_tags::Model>,
+    ) -> Result<(), RepoError> {
+        am.seq = Set(0);
+        let links = setting_order_tags::Entity::find()
+            .filter(setting_order_tags::Column::OrderId.eq(*am.order_id.as_ref()))
             .count(&ctx.conn())
             .await?;
-        Ok(pairs == 0)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
+        if links == 0 {
+            return Ok(());
+        }
+        let mut errors = FieldErrors::default();
+        errors.add("order_id", "taken", "The order has a tag");
+        Err(RepoError::Validation(errors))
     }
 }
 
+struct OneTagOrders;
+
+impl OneTagOrders {
+    const TAGS: ManyToManyOf<Self, OnlyLink, Tags> = ManyToManyOf::new(
+        "tags",
+        setting_order_tags::Column::OrderId,
+        setting_order_tags::Column::TagId,
+    );
+}
+
+impl Dome for OneTagOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::TAGS)
+    }
+}
+
+/// The order is checked once for all rows, but a condition of the application runs for each.
 #[tokio::test]
-async fn an_association_of_the_application_checks_every_join_row() {
+async fn before_save_of_the_join_dome_runs_for_every_join_row() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let first = insert_tag(&db, "t1", true).await;
     let second = insert_tag(&db, "t2", true).await;
     let mut r = registry();
-    r.add(Orders);
+    r.add(OneTagOrders);
     r.add(Tags).conventions();
-    r.add(Links).add_association(EmptyOrder(BelongsToOf::new(
-        "order",
-        setting_order_tags::Column::OrderId,
-    )));
+    r.add(OnlyLink);
     r.verify();
     let ctx = system_context(&db, r);
-    let links = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
+    let links = ctx
+        .repo::<OneTagOrders>()
+        .belongs_to_many(OneTagOrders::TAGS, order.id);
 
     let ids = vec![first.id, second.id];
     let field = || Some("order_id".to_string());
-    let expected = ("tags", vec![(1, field(), "invalid_ref")]);
+    let expected = ("tags", vec![(1, field(), "taken")]);
     assert_eq!(indexed(links.attach(ids.clone()).await), expected);
     assert_eq!(indexed(links.sync(ids).await), expected);
     assert!(pairs_of(&db, order.id).await.is_empty());
@@ -336,6 +337,8 @@ impl Peers {
 impl Dome for Peers {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::PEERS)
     }
@@ -348,6 +351,8 @@ struct PeerLinks;
 #[async_trait]
 impl Dome for PeerLinks {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(
         e: DomeConfig<'_, setting_order_tags::Entity>,

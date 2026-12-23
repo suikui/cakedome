@@ -1,8 +1,9 @@
 //! Many-to-many through a join table without an order column.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::association::ManyToManyOf;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::registry::Registry;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
@@ -10,11 +11,11 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_tag_links, orders};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, insert_customer, insert_tag, past, user};
 
-type Customers = DefaultDome<customers::Entity>;
-type Links = DefaultDome<order_tag_links::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Links = PlainDome<order_tag_links::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 struct OrdersDome;
 
@@ -28,6 +29,8 @@ impl OrdersDome {
 
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::TAGS)
@@ -85,7 +88,7 @@ async fn sync_works_without_an_order_column() {
     let order = insert_order(&db).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
-    let ctx = context(&db, identity(ALL), links_registry());
+    let ctx = context(&db, user(ALL), links_registry());
     let tags = ctx
         .repo::<OrdersDome>()
         .belongs_to_many(OrdersDome::TAGS, order.id);
@@ -103,7 +106,7 @@ async fn attach_and_detach_work_without_an_order_column() {
     let order = insert_order(&db).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
-    let ctx = context(&db, identity(ALL), links_registry());
+    let ctx = context(&db, user(ALL), links_registry());
     let tags = ctx
         .repo::<OrdersDome>()
         .belongs_to_many(OrdersDome::TAGS, order.id);
@@ -122,7 +125,7 @@ async fn targets_are_read_in_the_join_table_key_order() {
     let order = insert_order(&db).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
-    let ctx = context(&db, identity(ALL), links_registry());
+    let ctx = context(&db, user(ALL), links_registry());
     let repo = ctx.repo::<OrdersDome>();
     repo.belongs_to_many(OrdersDome::TAGS, order.id)
         .attach(vec![b.id, a.id])

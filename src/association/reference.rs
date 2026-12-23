@@ -5,12 +5,12 @@ use crate::dome::Dome;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::sea_query::SimpleExpr;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect, Value};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
 use super::util::{ColumnOf, IN_LIST_MAX, can_view, primary_column, row_id_of, row_key};
 use crate::context::Context;
 use crate::key::{Key, RowId, RowKey};
-use crate::meta::{active_filter, soft_delete_column};
+use crate::meta::active_filter;
 use crate::repo::{Find, RepoError, all_shared};
 
 /// Returns whether the row `id` can be chosen as a foreign-key target.
@@ -19,7 +19,7 @@ use crate::repo::{Find, RepoError, all_shared};
 /// and active if `D` is Activatable. The row is read with a shared lock as strong as the database's
 /// own foreign key check takes (`FOR KEY SHARE` on PostgreSQL, `FOR SHARE` on MySQL, none on
 /// SQLite), so that MySQL sees a row committed after the first read of the transaction.
-pub async fn selectable<D: Dome>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
+pub(crate) async fn selectable<D: Dome>(ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
     selectable_by::<D, Key<D>>(ctx, primary_column::<D>(), id, None).await
 }
 
@@ -123,35 +123,4 @@ pub(crate) async fn binding_values<D: Dome>(
         );
     }
     Ok(values)
-}
-
-// A locking read sees the latest rows even in an older MySQL snapshot. A single reference
-// suffices. In particular no join to the target, finder or permission can hide a reference.
-pub(super) async fn restrict<D: Dome>(
-    ctx: &Context,
-    name: &str,
-    fk: ColumnOf<D>,
-    parent: &RowId,
-    physical: bool,
-) -> Result<(), RepoError> {
-    let mut query = D::Entity::find().filter(fk.eq(Value::from(parent)));
-    if !physical && let Some(alive) = not_soft_deleted::<D>(ctx)? {
-        query = query.filter(alive);
-    }
-    if query
-        .lock_exclusive()
-        .one(&ctx.repo_conn().await?)
-        .await?
-        .is_some()
-    {
-        return Err(RepoError::Restricted(name.to_string()));
-    }
-    Ok(())
-}
-
-fn not_soft_deleted<D: Dome>(
-    ctx: &Context,
-) -> Result<Option<sea_orm::sea_query::SimpleExpr>, RepoError> {
-    let meta = ctx.registry().registered_meta::<D>()?;
-    Ok(soft_delete_column::<D::Entity>(meta)?.map(|c| c.eq(true)))
 }

@@ -11,13 +11,13 @@ use sea_orm::{
 
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition};
-use super::{FindOptions, RepoEntity, RepoError};
+use super::{FindOptions, RepoError};
 use crate::association::util::ColumnOf;
 use crate::association::{
     Arity, Association, HasManyOf, HasOf, Loadable, primary_column, registered,
 };
 use crate::context::Context;
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::RowKey;
 use crate::policy::Action;
 
@@ -146,7 +146,7 @@ pub(super) struct RelationMatch {
 impl<'c, D, E> Find<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     /// Adds a condition with AND.
     pub fn filter(mut self, condition: impl IntoCondition) -> Self {
@@ -279,7 +279,7 @@ where
         self
     }
 
-    /// Returns the matching rows. Fails with `Forbidden` or `Unauthenticated` without `can(View)`.
+    /// Returns the matching rows. Fails with `Forbidden` without `can(View)`.
     pub async fn all(self) -> Result<Vec<E::Model>, RepoError> {
         let ctx = self.ctx;
         let (limit, offset, lock) = (self.limit, self.offset, self.lock);

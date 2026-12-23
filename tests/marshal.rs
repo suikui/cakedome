@@ -3,8 +3,8 @@
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultDome;
-use cakedome::marshal::{FieldErrors, WriteMode, defaults_json, from_json, to_json};
+use crate::common::PlainDome;
+use cakedome::marshal::{FieldErrors, WriteMode, from_json, to_json};
 use cakedome::messages::Messages;
 use cakedome::meta::{FieldKind, FieldMeta};
 use cakedome::registry::Registry;
@@ -137,7 +137,7 @@ mod configs {
 
 fn registry() -> Registry {
     let mut r = common::registry();
-    r.add(DefaultDome::<samples::Entity>::new())
+    r.add(PlainDome::<samples::Entity>::new())
         .conventions()
         .field(samples::Column::Active, |f| f.default(json!(true)))
         .field(samples::Column::Points, |f| f.default(json!(0)))
@@ -303,7 +303,7 @@ fn registry_sets_default_and_hidden() {
 #[test]
 fn fields_of_an_unregistered_entity_are_none() {
     let mut r = common::registry();
-    r.add(DefaultDome::<samples::Entity>::new()).conventions();
+    r.add(PlainDome::<samples::Entity>::new()).conventions();
 
     assert_eq!(r.fields_of::<samples::Entity>().unwrap().len(), 13);
     assert!(r.fields_of::<unsized_strings::Entity>().is_none());
@@ -646,29 +646,6 @@ fn field_errors_serialize_as_map_of_lists() {
     );
 }
 
-#[test]
-fn defaults_json_lists_input_fields_with_defaults() {
-    let json = defaults_json(&fields(), all);
-
-    assert_eq!(
-        Value::Object(json),
-        json!({
-            "name": null,
-            "email": null,
-            "note": null,
-            "credit_limit": null,
-            "points": 0,
-            "active": true,
-            "started_on": null,
-            "happened_at": null,
-        }),
-        "excludes primary key, managed and hidden columns"
-    );
-
-    let json = defaults_json(&fields(), |f| f.name != "email");
-    assert!(!json.contains_key("email"), "excludes unreadable columns");
-}
-
 // ---- Schema ----
 
 mod defined_items {
@@ -698,6 +675,8 @@ mod defined_items {
 
     impl Dome for DefinedItemsDome {
         type Entity = Entity;
+
+        crate::common::can_by_user!();
 
         fn initialize(e: DomeConfig<'_, Entity>) -> DomeConfig<'_, Entity> {
             e.conventions()
@@ -760,7 +739,7 @@ fn merge_prefixed_puts_the_prefix_before_each_key() {
 
 fn amount_fields() -> Vec<FieldMeta> {
     let mut r = common::registry();
-    r.add(DefaultDome::<amounts::Entity>::new()).conventions();
+    r.add(PlainDome::<amounts::Entity>::new()).conventions();
     r.fields_of::<amounts::Entity>()
         .expect("registered")
         .to_vec()
@@ -792,7 +771,7 @@ fn decimal_column_has_its_precision_and_scale() {
 #[should_panic(expected = "unsized_decimals.amount")]
 fn decimal_without_precision_and_scale_panics_at_registration() {
     let mut r = common::registry();
-    r.add(DefaultDome::<unsized_decimals::Entity>::new())
+    r.add(PlainDome::<unsized_decimals::Entity>::new())
         .conventions();
 }
 
@@ -858,7 +837,7 @@ fn decimal_rejects_other_forms_and_too_many_digits() {
 
 fn measure_fields() -> Vec<FieldMeta> {
     let mut r = common::registry();
-    r.add(DefaultDome::<measures::Entity>::new()).conventions();
+    r.add(PlainDome::<measures::Entity>::new()).conventions();
     r.fields_of::<measures::Entity>()
         .expect("registered")
         .to_vec()
@@ -912,7 +891,7 @@ fn double_reads_json_numbers_only() {
 
 fn config_fields() -> Vec<FieldMeta> {
     let mut r = common::registry();
-    r.add(DefaultDome::<configs::Entity>::new()).conventions();
+    r.add(PlainDome::<configs::Entity>::new()).conventions();
     r.fields_of::<configs::Entity>()
         .expect("registered")
         .to_vec()

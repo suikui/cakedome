@@ -1,9 +1,10 @@
 //! Body conversion and save (`cakedome::patch`) called directly, without an HTTP layer.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::registry::Registry;
@@ -11,12 +12,12 @@ use sea_orm::prelude::Decimal;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{Value, json};
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::{configs, customers, logs, measures, order_items, orders, prices};
-use crate::support::{context, db, identity, insert_customer, past};
+use crate::support::{context, db, insert_customer, past, user};
 
-type Customers = DefaultDome<customers::Entity>;
-type Items = DefaultDome<order_items::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Items = PlainDome<order_items::Entity>;
 
 struct OrdersDome;
 
@@ -28,6 +29,8 @@ impl OrdersDome {
 
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -69,21 +72,35 @@ async fn insert_order(db: &DatabaseConnection, customer_id: i64, title: &str) ->
     .unwrap()
 }
 
+/// The names are columns and nothing else, whatever their values look like.
 #[tokio::test]
-async fn patch_rejects_a_body_whose_data_is_not_an_object() {
+async fn every_key_is_a_column_name() {
     let db = db().await;
-    let ctx = context(&db, identity(ALL), orders_registry());
+    let ctx = context(&db, user(ALL), orders_registry());
+    let repo = ctx.repo::<OrdersDome>();
+    let input = columns(json!({
+        "data": {"title": "x"},
+        "associated": ["items"],
+        "acceptWarnings": 1,
+        "items": [{"name": "A"}],
+        "customer": {"id": 1},
+        "modified": "2020-01-01T00:00:00Z",
+        "id": 1,
+    }));
 
-    let res = ctx
-        .repo::<OrdersDome>()
-        .patch(None, &json!({"data": 1}))
-        .await;
-
-    assert!(
-        matches!(res, Err(PatchError::BadRequest(_))),
-        "{:?}",
-        res.err()
-    );
+    for id in [None, Some(1)] {
+        match repo.patch(id, &input).await {
+            Err(PatchError::Invalid(errors)) => {
+                for name in ["data", "associated", "acceptWarnings", "items", "customer"] {
+                    assert_eq!(errors.0[name][0].code, "unknown", "{name}");
+                }
+                for name in ["modified", "id"] {
+                    assert_eq!(errors.0[name][0].code, "read_only", "{name}");
+                }
+            }
+            other => panic!("expected Invalid: {:?}", other.err()),
+        }
+    }
 }
 
 #[tokio::test]
@@ -91,7 +108,7 @@ async fn save_patch_if_returns_a_conflict_without_reading_the_row_again() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let o = insert_order(&db, c.id, "now").await;
-    let ctx = context(&db, identity(ALL), orders_registry());
+    let ctx = context(&db, user(ALL), orders_registry());
     order_items::ActiveModel {
         order_id: Set(o.id),
         name: Set("A".to_string()),
@@ -108,7 +125,7 @@ async fn save_patch_if_returns_a_conflict_without_reading_the_row_again() {
 
     let stale = past() - chrono::Duration::seconds(1);
     let p = repo
-        .patch(Some(o.id), &json!({"data": {"title": "x"}}))
+        .patch(Some(o.id), &columns(json!({"title": "x"})))
         .await
         .unwrap();
     let res = repo
@@ -126,18 +143,18 @@ async fn save_patch_if_returns_a_conflict_without_reading_the_row_again() {
 
 #[tokio::test]
 async fn decimal_is_saved_and_read_back() {
-    type Prices = DefaultDome<prices::Entity>;
+    type Prices = PlainDome<prices::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Prices::new()).conventions();
-    let ctx = context(&db, identity(&["entity.prices.*"]), r);
+    let ctx = context(&db, user(&["entity.prices.*"]), r);
     let repo = ctx.repo::<Prices>();
 
     let saved = repo
         .save_patch(
             repo.patch(
                 None,
-                &json!({"data": {"amount": "1234.5", "discount": "0.10"}}),
+                &columns(json!({"amount": "1234.5", "discount": "0.10"})),
             )
             .await
             .unwrap(),
@@ -158,16 +175,16 @@ async fn decimal_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn double_is_saved_and_read_back() {
-    type Measures = DefaultDome<measures::Entity>;
+    type Measures = PlainDome<measures::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Measures::new()).conventions();
-    let ctx = context(&db, identity(&["entity.measures.*"]), r);
+    let ctx = context(&db, user(&["entity.measures.*"]), r);
     let repo = ctx.repo::<Measures>();
 
     let saved = repo
         .save_patch(
-            repo.patch(None, &json!({"data": {"ratio": 1.25, "weight": null}}))
+            repo.patch(None, &columns(json!({"ratio": 1.25, "weight": null})))
                 .await
                 .unwrap(),
         )
@@ -183,17 +200,17 @@ async fn double_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn json_is_saved_and_read_back() {
-    type Configs = DefaultDome<configs::Entity>;
+    type Configs = PlainDome<configs::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Configs::new()).conventions();
-    let ctx = context(&db, identity(&["entity.configs.*"]), r);
+    let ctx = context(&db, user(&["entity.configs.*"]), r);
     let repo = ctx.repo::<Configs>();
     let data = json!({"tags": ["a", "b"], "limit": 3, "nested": {"on": true}});
 
     let saved = repo
         .save_patch(
-            repo.patch(None, &json!({"data": {"data": data, "extra": null}}))
+            repo.patch(None, &columns(json!({"data": data, "extra": null})))
                 .await
                 .unwrap(),
         )
@@ -210,7 +227,7 @@ async fn json_is_saved_and_read_back() {
 
 #[tokio::test]
 async fn messages_on_the_registry_replace_validation_texts() {
-    type Customers = DefaultDome<customers::Entity>;
+    type Customers = PlainDome<customers::Entity>;
     let db = db().await;
     let mut r = registry();
     r.add(Customers::new()).conventions();
@@ -218,10 +235,10 @@ async fn messages_on_the_registry_replace_validation_texts() {
         ("required", "必須です"),
         ("max_length", "{max}文字までです"),
     ]);
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Customers>();
 
-    match repo.patch(None, &json!({"data": {"nothing": 1}})).await {
+    match repo.patch(None, &columns(json!({"nothing": 1}))).await {
         Err(PatchError::Invalid(errors)) => {
             assert_eq!(errors.0["name"][0].message, "必須です");
             assert_eq!(
@@ -232,7 +249,7 @@ async fn messages_on_the_registry_replace_validation_texts() {
         other => panic!("expected Invalid: {:?}", other.err()),
     }
     match repo
-        .patch(None, &json!({"data": {"name": "x".repeat(51)}}))
+        .patch(None, &columns(json!({"name": "x".repeat(51)})))
         .await
     {
         Err(PatchError::Invalid(errors)) => {
@@ -242,15 +259,15 @@ async fn messages_on_the_registry_replace_validation_texts() {
     }
 }
 
-type Logs = DefaultDome<logs::Entity>;
+type Logs = PlainDome<logs::Entity>;
 
 async fn patch_and_save<D: Dome>(
     ctx: &Context,
     id: Key<D>,
-    body: Value,
+    input: Value,
 ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
     let repo = ctx.repo::<D>();
-    let patch = repo.patch(Some(id), &body).await?;
+    let patch = repo.patch(Some(id), &columns(input)).await?;
     repo.save_patch(patch).await
 }
 
@@ -266,37 +283,11 @@ async fn a_table_without_a_modified_column_is_updated_without_the_lock() {
     .unwrap();
     let mut r = registry();
     r.add(Logs::new()).conventions();
-    let ctx = context(&db, identity(&["entity.logs.*"]), r);
+    let ctx = context(&db, user(&["entity.logs.*"]), r);
 
-    let saved = patch_and_save::<Logs>(&ctx, log.id, json!({"data": {"message": "b"}}))
+    let saved = patch_and_save::<Logs>(&ctx, log.id, json!({"message": "b"}))
         .await
         .unwrap();
-
-    assert_eq!(saved.message, "b");
-}
-
-#[tokio::test]
-async fn a_table_without_a_modified_column_ignores_modified_in_the_body() {
-    let db = db().await;
-    let log = logs::ActiveModel {
-        message: Set("a".to_string()),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
-    let mut r = registry();
-    r.add(Logs::new()).conventions();
-    let ctx = context(&db, identity(&["entity.logs.*"]), r);
-    let stale = (past() - chrono::Duration::days(1)).to_rfc3339();
-
-    let saved = patch_and_save::<Logs>(
-        &ctx,
-        log.id,
-        json!({"data": {"message": "b"}, "modified": stale}),
-    )
-    .await
-    .unwrap();
 
     assert_eq!(saved.message, "b");
 }

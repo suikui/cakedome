@@ -1,6 +1,6 @@
-//! The save stages: read the body, convert the input, persist.
+//! The save stages: convert the input, persist.
 
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use sea_orm::{ActiveModelTrait, Condition};
 use serde_json::{Map, Value as Json};
 
@@ -12,71 +12,33 @@ use crate::marshal::{FieldErrors, WriteMode, try_from_json};
 use crate::policy::{self, Action, resolve};
 use crate::registry::EntityMeta;
 use crate::repo::FindOptions;
-use crate::repo::RepoEntity;
 use crate::repo::RepoError;
 
 impl<D, E> Marshaller<D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
-    pub(super) async fn read_body(
-        &self,
-        ctx: &Context,
-        meta: &EntityMeta,
-        id: Option<&Key<D>>,
-        body: &Json,
-    ) -> Result<Map<String, Json>, PatchError> {
-        if body.get("associated").is_some() {
-            return Err(PatchError::BadRequest(
-                "associated is not supported; patch accepts one row".into(),
-            ));
-        }
-        let data = body
-            .get("data")
-            .and_then(Json::as_object)
-            .ok_or_else(|| PatchError::BadRequest("data is not an object".into()))?;
-        // Refused rather than ignored, so a client still sending the expected time does not
-        // silently lose its check.
-        if let Some(key) = meta.modified_column
-            && body.get(key).is_some()
-        {
-            return Err(PatchError::BadRequest(format!(
-                "{key} at the top level is not read; pass the expected value to save_patch_if"
-            )));
-        }
-        let mode = if id.is_some() {
-            WriteMode::Edit
-        } else {
-            WriteMode::Add
-        };
-        ctx.repo::<D>()
-            .check(match mode {
-                WriteMode::Edit => Action::Edit,
-                WriteMode::Add => Action::Add,
-            })
-            .await?;
-        Ok(data.clone())
-    }
-
     pub(super) async fn marshal(
         &self,
         ctx: &Context,
         meta: &EntityMeta,
-        id: Option<&Key<D>>,
-        mut data: Map<String, Json>,
+        id: Option<Key<D>>,
+        columns: &Map<String, Json>,
     ) -> Result<Patch<D>, PatchError> {
-        let mode = if id.is_some() {
-            WriteMode::Edit
-        } else {
-            WriteMode::Add
+        let (mode, action) = match id {
+            Some(_) => (WriteMode::Edit, Action::Edit),
+            None => (WriteMode::Add, Action::Add),
         };
+        ctx.repo::<D>().check(action).await?;
         let access = resolve::column_access(ctx, &*self.dome).await?;
         let messages = ctx.registry().messages();
-        // Taken out so that `try_from_json` does not report them as unknown columns.
+        // Virtual fields are taken out so that `try_from_json` does not report them as unknown
+        // columns.
+        let mut columns = columns.clone();
         let mut refused = FieldErrors::default();
         for v in &meta.virtual_fields {
-            if data.remove(v.name).is_some() {
+            if columns.remove(v.name).is_some() {
                 let code = if access.can_read_named(v.name) {
                     "read_only"
                 } else {
@@ -91,28 +53,9 @@ where
                 f.hidden = true;
             }
         }
-        // Computed only for the columns `try_from_json` fills with a default.
-        if id.is_none() {
-            for (name, default) in ctx.registry().dynamic_defaults::<E>() {
-                if data.contains_key(name) {
-                    continue;
-                }
-                let Some(f) = input_fields.iter_mut().find(|f| f.name == name) else {
-                    continue;
-                };
-                if f.hidden
-                    || f.primary_key
-                    || f.managed
-                    || !policy::table_writable::<E>(&access, f)
-                {
-                    continue;
-                }
-                f.default = Some(default.value(ctx).await?);
-            }
-        }
         let parsed = try_from_json::<E>(
             &input_fields,
-            &data,
+            &columns,
             mode,
             |f| policy::table_writable::<E>(&access, f),
             messages,
@@ -125,13 +68,10 @@ where
                 return Err(PatchError::Invalid(errors));
             }
         };
-        if let Some(id) = id {
+        if let Some(id) = &id {
             am.try_set(primary_column::<D>(), id.clone().into())?;
         }
-        Ok(Patch {
-            am,
-            id: id.cloned(),
-        })
+        Ok(Patch { am, id })
     }
 
     pub(super) async fn persist(

@@ -1,25 +1,21 @@
 //! Registration checks without a DB: binding key types, `DomeConfig`
-//! settings and the small `layer` functions.
+//! settings.
 
 mod common;
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 
-use cakedome::DefaultDome;
+use cakedome::Context;
 use cakedome::association::{
-    BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf, RelationInfo, SortOrder,
+    BelongsToOf, FinderFuture, HasManyOf, HasOneOf, LoadQuery, ManyToManyOf, RelationInfo,
+    SortOrder,
 };
-use cakedome::defaults::DynamicDefault;
-use cakedome::dome::DomeConfig;
-use cakedome::messages::Messages;
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::meta::FieldKind;
-use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::registry::Registry;
-use cakedome::repo::RepoError;
-use cakedome::{Context, layer};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition};
-use serde_json::{Value as Json, json};
 
 mod lines {
     use sea_orm::entity::prelude::*;
@@ -69,46 +65,6 @@ mod products {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-mod master_kinds {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "master_kinds")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i64,
-        #[sea_orm(column_type = "String(StringLen::N(20))")]
-        pub code: String,
-        #[sea_orm(column_type = "String(StringLen::N(50))")]
-        pub name: String,
-        pub is_active: bool,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-mod notes {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "notes")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i64,
-        #[sea_orm(column_type = "String(StringLen::N(50))")]
-        pub body: String,
-        pub is_active: bool,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
 mod accounts {
     use sea_orm::entity::prelude::*;
 
@@ -120,6 +76,8 @@ mod accounts {
         pub public_id: Uuid,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub username: String,
+        #[sea_orm(column_type = "String(StringLen::N(50))")]
+        pub nickname: String,
         pub employee_no: i64,
         pub is_admin: bool,
         pub joined_at: DateTimeUtc,
@@ -142,6 +100,7 @@ mod posts {
         pub account_id: i64,
         pub author_key: Uuid,
         pub reviewer_no: i64,
+        pub parent_id: i64,
         #[sea_orm(column_type = "String(StringLen::N(50))")]
         pub title: String,
     }
@@ -227,14 +186,14 @@ mod post_groups {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Lines = DefaultDome<lines::Entity>;
-type Products = DefaultDome<products::Entity>;
-type Accounts = DefaultDome<accounts::Entity>;
-type Posts = DefaultDome<posts::Entity>;
-type Groups = DefaultDome<groups::Entity>;
-type AccountGroups = DefaultDome<account_groups::Entity>;
-type Comments = DefaultDome<comments::Entity>;
-type PostGroups = DefaultDome<post_groups::Entity>;
+type Lines = PlainDome<lines::Entity>;
+type Products = PlainDome<products::Entity>;
+type Accounts = PlainDome<accounts::Entity>;
+type Posts = PlainDome<posts::Entity>;
+type Groups = PlainDome<groups::Entity>;
+type AccountGroups = PlainDome<account_groups::Entity>;
+type Comments = PlainDome<comments::Entity>;
+type PostGroups = PlainDome<post_groups::Entity>;
 
 #[test]
 fn text_columns_keep_their_field_kind() {
@@ -262,9 +221,7 @@ fn bound_registry(f: impl FnOnce(&mut Registry)) -> Registry {
 
 #[test]
 fn association_lookup_preserves_names_direction_and_registration_order() {
-    const REVIEWER: BelongsToOf<Posts, Accounts> =
-        BelongsToOf::new("reviewer", posts::Column::ReviewerNo);
-    const PARENT: BelongsToOf<Posts, Posts> = BelongsToOf::new("parent", posts::Column::ReviewerNo);
+    const PARENT: BelongsToOf<Posts, Posts> = BelongsToOf::new("parent", posts::Column::ParentId);
     let mut r = common::registry();
     r.add(Posts::new())
         .conventions()
@@ -367,6 +324,341 @@ fn several_declarations_on_the_same_rows_are_accepted_and_report_their_filter() 
     assert_eq!(flags("latest"), (false, false));
     assert_eq!(flags("groups"), (false, false));
     assert_eq!(flags("more_groups"), (false, false));
+}
+
+// ---- one target for each foreign key ----
+
+/// Another entity on the table of `accounts`.
+mod members {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "accounts")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+struct Members;
+
+#[async_trait]
+impl Dome for Members {
+    type Entity = members::Entity;
+
+    crate::common::can_by_user!();
+
+    fn dome_name() -> &'static str {
+        "members"
+    }
+}
+
+const REVIEWER: BelongsToOf<Posts, Accounts> =
+    BelongsToOf::new("reviewer", posts::Column::ReviewerNo);
+
+fn every_account(_ctx: &Context, q: LoadQuery<Accounts>) -> FinderFuture<'_, Accounts> {
+    Box::pin(async move { Ok(q) })
+}
+
+fn every_comment(_ctx: &Context, q: LoadQuery<Comments>) -> FinderFuture<'_, Comments> {
+    Box::pin(async move { Ok(q) })
+}
+
+/// `verify` refuses the registration and names the foreign key and, for both declarations, the
+/// association and what it refers to.
+fn assert_conflict(r: Registry, foreign_key: &str, declarations: [(&str, &str); 2]) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.verify()));
+    let message = *result
+        .expect_err("the registration is accepted")
+        .downcast::<String>()
+        .unwrap();
+    let [first, second] = declarations;
+    for part in [foreign_key, first.0, first.1, second.0, second.1] {
+        assert!(message.contains(part), "{part} is not in: {message}");
+    }
+}
+
+#[test]
+fn two_belongs_to_of_one_column_with_different_targets_are_refused() {
+    const PARENT: BelongsToOf<Posts, Posts> = BelongsToOf::new("parent", posts::Column::ReviewerNo);
+    const BY_NO: BelongsToOf<Posts, Accounts, i64> =
+        BelongsToOf::new("by_no", posts::Column::ReviewerNo)
+            .binding_key(accounts::Column::EmployeeNo);
+    const FOUND: BelongsToOf<Posts, Accounts, i64> =
+        BelongsToOf::new("found", posts::Column::ReviewerNo)
+            .binding_key(accounts::Column::EmployeeNo)
+            .finder(every_account);
+    let reviewer = ("posts.reviewer", "accounts.id");
+
+    for r in [
+        managed(
+            |c| {
+                c.association(REVIEWER).association(PARENT);
+            },
+            |_| {},
+        ),
+        managed(
+            |c| {
+                c.association(PARENT).association(REVIEWER);
+            },
+            |_| {},
+        ),
+        managed(
+            |c| {
+                c.add_association(REVIEWER).add_association(PARENT);
+            },
+            |_| {},
+        ),
+    ] {
+        assert_conflict(
+            r,
+            "posts.reviewer_no",
+            [reviewer, ("posts.parent", "posts.id")],
+        );
+    }
+    let r = managed(
+        |c| {
+            c.association(REVIEWER).association(BY_NO);
+        },
+        |_| {},
+    );
+    assert_conflict(
+        r,
+        "posts.reviewer_no",
+        [reviewer, ("posts.by_no", "accounts.employee_no")],
+    );
+    let r = managed(
+        |c| {
+            c.association(REVIEWER).association(FOUND);
+        },
+        |_| {},
+    );
+    assert_conflict(
+        r,
+        "posts.reviewer_no",
+        [reviewer, ("posts.found", "accounts.employee_no")],
+    );
+}
+
+/// Two Domes of one table may let different users view a row.
+#[test]
+fn two_belongs_to_of_one_column_to_two_domes_of_a_table_are_refused() {
+    const MEMBER: BelongsToOf<Posts, Members> =
+        BelongsToOf::new("member", posts::Column::ReviewerNo);
+    let mut r = managed(
+        |c| {
+            c.association(REVIEWER).association(MEMBER);
+        },
+        |_| {},
+    );
+    r.add(Members);
+    assert_conflict(
+        r,
+        "posts.reviewer_no",
+        [
+            ("posts.reviewer", "accounts.id"),
+            ("posts.member", "members.id"),
+        ],
+    );
+}
+
+#[test]
+fn parents_that_write_one_foreign_key_with_different_targets_are_refused() {
+    const WRITTEN: HasManyOf<Accounts, Comments> =
+        HasManyOf::new("written", comments::Column::AccountId);
+    const ODD: HasManyOf<Posts, Comments> = HasManyOf::new("odd", comments::Column::AccountId);
+    const ODD_ONE: HasOneOf<Posts, Comments> =
+        HasOneOf::new("odd_one", comments::Column::AccountId);
+    const BY_NO: HasManyOf<Accounts, Comments, i64> =
+        HasManyOf::new("by_no", comments::Column::AccountId)
+            .binding_key(accounts::Column::EmployeeNo);
+    let written = ("accounts.written", "accounts.id");
+
+    let r = managed(
+        |c| {
+            c.association(ODD);
+        },
+        |c| {
+            c.association(WRITTEN);
+        },
+    );
+    assert_conflict(
+        r,
+        "comments.account_id",
+        [written, ("posts.odd", "posts.id")],
+    );
+    let r = managed(
+        |c| {
+            c.add_association(ODD_ONE);
+        },
+        |c| {
+            c.association(WRITTEN);
+        },
+    );
+    assert_conflict(
+        r,
+        "comments.account_id",
+        [written, ("posts.odd_one", "posts.id")],
+    );
+    let r = managed(
+        |_| {},
+        |c| {
+            c.association(BY_NO).association(WRITTEN);
+        },
+    );
+    assert_conflict(
+        r,
+        "comments.account_id",
+        [written, ("accounts.by_no", "accounts.employee_no")],
+    );
+}
+
+#[test]
+fn a_belongs_to_that_differs_from_the_declaration_of_the_parent_is_refused() {
+    const PARENT: BelongsToOf<Posts, Posts> = BelongsToOf::new("parent", posts::Column::AccountId);
+    let r = managed(
+        |c| {
+            c.association(PARENT);
+        },
+        |c| {
+            c.association(POSTS);
+        },
+    );
+    assert_conflict(
+        r,
+        "posts.account_id",
+        [
+            ("posts.parent", "posts.id"),
+            ("accounts.posts", "accounts.id"),
+        ],
+    );
+}
+
+#[test]
+fn both_foreign_keys_of_a_join_table_are_compared() {
+    const OTHER_PARENT: ManyToManyOf<Accounts, PostGroups, Groups> = ManyToManyOf::new(
+        "other_parent",
+        post_groups::Column::PostId,
+        post_groups::Column::GroupId,
+    );
+    const OTHER_TARGET: ManyToManyOf<Posts, PostGroups, Accounts> = ManyToManyOf::new(
+        "other_target",
+        post_groups::Column::PostId,
+        post_groups::Column::GroupId,
+    );
+    const JOIN_ROWS: HasManyOf<Accounts, PostGroups> =
+        HasManyOf::new("join_rows", post_groups::Column::GroupId);
+
+    let r = managed(
+        |c| {
+            c.association(POST_GROUPS);
+        },
+        |c| {
+            c.association(OTHER_PARENT);
+        },
+    );
+    assert_conflict(
+        r,
+        "post_groups.post_id",
+        [
+            ("posts.groups", "posts.id"),
+            ("accounts.other_parent", "accounts.id"),
+        ],
+    );
+    let r = managed(
+        |c| {
+            c.association(POST_GROUPS).association(OTHER_TARGET);
+        },
+        |_| {},
+    );
+    assert_conflict(
+        r,
+        "post_groups.group_id",
+        [
+            ("posts.groups", "groups.id"),
+            ("posts.other_target", "accounts.id"),
+        ],
+    );
+    let r = managed(
+        |c| {
+            c.association(POST_GROUPS);
+        },
+        |c| {
+            c.association(JOIN_ROWS);
+        },
+    );
+    assert_conflict(
+        r,
+        "post_groups.group_id",
+        [
+            ("posts.groups", "groups.id"),
+            ("accounts.join_rows", "accounts.id"),
+        ],
+    );
+}
+
+/// A declaration of a parent with a condition only reads.
+#[test]
+fn parents_with_a_condition_may_share_a_foreign_key() {
+    const WRITTEN: HasManyOf<Accounts, Comments> =
+        HasManyOf::new("written", comments::Column::AccountId);
+    const FILTERED: HasManyOf<Posts, Comments> =
+        HasManyOf::new("filtered", comments::Column::AccountId).filter(some_comments);
+    const FOUND: HasOneOf<Posts, Comments> =
+        HasOneOf::new("found", comments::Column::AccountId).finder(every_comment);
+    const LINKED: ManyToManyOf<Accounts, PostGroups, Accounts> = ManyToManyOf::new(
+        "linked",
+        post_groups::Column::PostId,
+        post_groups::Column::GroupId,
+    )
+    .finder(every_account);
+    managed(
+        |c| {
+            c.association(POST_GROUPS)
+                .association(FILTERED)
+                .association(FOUND);
+        },
+        |c| {
+            c.association(WRITTEN).association(LINKED);
+        },
+    )
+    .verify();
+}
+
+#[test]
+fn declarations_of_one_target_agree_however_they_are_written() {
+    const BY_ID: BelongsToOf<Posts, Accounts, i64> =
+        BelongsToOf::new("by_id", posts::Column::AccountId).binding_key(accounts::Column::Id);
+    const POSTS_BY_ID: HasManyOf<Accounts, Posts, i64> =
+        HasManyOf::new("posts_by_id", posts::Column::AccountId).binding_key(accounts::Column::Id);
+    const GROUPS_BY_ID: ManyToManyOf<Posts, PostGroups, Groups, i64, i64> = ManyToManyOf::new(
+        "groups_by_id",
+        post_groups::Column::PostId,
+        post_groups::Column::GroupId,
+    )
+    .binding_key(posts::Column::Id)
+    .target_binding_key(groups::Column::Id);
+    // The other Dome of the table; only the belongsTo of one Dome must name the same Dome.
+    const MEMBER_POSTS: HasManyOf<Members, Posts> =
+        HasManyOf::new("posts", posts::Column::AccountId);
+    let mut r = managed(
+        |c| {
+            c.association(AUTHOR)
+                .association(BY_ID)
+                .association(POST_GROUPS)
+                .association(GROUPS_BY_ID);
+        },
+        |c| {
+            c.association(POSTS).association(POSTS_BY_ID);
+        },
+    );
+    r.add(Members).association(MEMBER_POSTS);
+    r.verify();
 }
 
 #[test]
@@ -549,7 +841,7 @@ fn string_binding_keys_are_accepted_on_both_sides_of_a_join() {
     const LABELS: ManyToManyOf<Posts, Accounts, Groups, String, String> = ManyToManyOf::new(
         "labels",
         accounts::Column::Username,
-        accounts::Column::Username,
+        accounts::Column::Nickname,
     )
     .binding_key(posts::Column::Title)
     .target_binding_key(groups::Column::Label);
@@ -644,102 +936,6 @@ fn an_empty_unique_adds_nothing() {
     assert!(r.meta_of::<products::Entity>().unwrap().uniques.is_empty());
 }
 
-// ---- layer ----
-
-#[test]
-fn json_to_value_converts_to_the_column_type() {
-    let fields = common::fields::<lines::Entity>();
-    let field = |name: &str| fields.iter().find(|f| f.name == name).unwrap();
-    let messages = Messages::default();
-
-    assert_eq!(
-        layer::json_to_value(field("quantity"), &json!(5), &messages).unwrap(),
-        sea_orm::Value::from(5_i32)
-    );
-    assert_eq!(
-        layer::json_to_value(field("name"), &json!("品目"), &messages).unwrap(),
-        sea_orm::Value::from("品目".to_string())
-    );
-    assert_eq!(
-        layer::json_to_value(field("note"), &Json::Null, &messages).unwrap(),
-        sea_orm::Value::String(None)
-    );
-}
-
-#[test]
-fn json_to_value_reports_code_message_and_values() {
-    let fields = common::fields::<lines::Entity>();
-    let field = |name: &str| fields.iter().find(|f| f.name == name).unwrap();
-    let messages = Messages::default();
-
-    let (code, text, values) =
-        layer::json_to_value(field("quantity"), &json!("x"), &messages).unwrap_err();
-    assert_eq!(code, "type");
-    assert_eq!(text, "The value has an invalid format");
-    assert!(values.is_empty());
-
-    let (code, _, _) = layer::json_to_value(field("name"), &Json::Null, &messages).unwrap_err();
-    assert_eq!(code, "required");
-
-    let long = "あ".repeat(51);
-    let (code, text, values) =
-        layer::json_to_value(field("name"), &json!(long), &messages).unwrap_err();
-    assert_eq!(code, "max_length");
-    assert_eq!(text, "Must be at most 50 characters");
-    assert_eq!(values["max"], json!(50));
-    assert_eq!(values["unit"], json!("chars"));
-
-    let custom = Messages::new(&[("type", "bad value")]);
-    let (_, text, _) = layer::json_to_value(field("quantity"), &json!("x"), &custom).unwrap_err();
-    assert_eq!(text, "bad value");
-}
-
-#[test]
-fn active_filter_is_some_only_for_an_activatable_table() {
-    let filter =
-        layer::active_filter::<master_kinds::Entity>(&common::meta::<master_kinds::Entity>());
-    assert_eq!(filter, Some(master_kinds::Column::IsActive.eq(true)));
-    assert!(layer::active_filter::<notes::Entity>(&common::meta::<notes::Entity>()).is_none());
-    assert!(layer::active_filter::<lines::Entity>(&common::meta::<lines::Entity>()).is_none());
-}
-
-struct Fixed(&'static str);
-
-#[async_trait]
-impl DynamicDefault for Fixed {
-    async fn value(&self, _ctx: &Context) -> Result<Json, RepoError> {
-        Ok(json!(self.0))
-    }
-}
-
-#[tokio::test]
-async fn dynamic_defaults_are_returned_in_registration_order() {
-    let mut r = common::registry();
-    r.add(Lines::new())
-        .conventions()
-        .default_from(lines::Column::Name, Fixed("first"))
-        .default_from(lines::Column::Note, Fixed("note"))
-        .default_from(lines::Column::Name, Fixed("second"));
-
-    let defaults = layer::dynamic_defaults::<lines::Entity>(&r);
-    let columns: Vec<_> = defaults.iter().map(|(c, _)| *c).collect();
-    assert_eq!(columns, ["note", "name"]);
-    let ctx = common::context(BasicIdentity::user(1, None, PermissionSet::new(["*"])));
-    assert_eq!(defaults[1].1.value(&ctx).await.unwrap(), json!("second"));
-
-    assert!(layer::dynamic_defaults::<products::Entity>(&r).is_empty());
-    assert!(layer::dynamic_defaults::<lines::Entity>(&common::registry()).is_empty());
-}
-
-#[test]
-fn dome_of_returns_the_arc_that_add_holds() {
-    let mut r = common::registry();
-    let config = r.add(Products::new()).conventions();
-    let from_config = layer::dome_of::<Products>(&config);
-    let registered = r.dome::<Products>().unwrap();
-    assert!(std::sync::Arc::ptr_eq(&from_config, &registered));
-}
-
 // ---- declarations added with add_association ----
 
 mod coded_targets {
@@ -780,6 +976,8 @@ macro_rules! other_dome {
         struct $name;
         impl cakedome::dome::Dome for $name {
             type Entity = $entity;
+
+            crate::common::can_by_user!();
         }
     };
 }
@@ -845,13 +1043,13 @@ fn many_to_many_with_another_join_table_type_added_with_add_association_panics()
 
 #[test]
 fn a_target_whose_primary_key_is_not_id_added_with_add_association_registers() {
-    const BAD: BelongsToOf<DefaultDome<coded_refs::Entity>, DefaultDome<coded_targets::Entity>> =
+    const BAD: BelongsToOf<PlainDome<coded_refs::Entity>, PlainDome<coded_targets::Entity>> =
         BelongsToOf::new("bad", coded_refs::Column::TargetKey);
     let mut r = common::registry();
-    r.add(DefaultDome::<coded_refs::Entity>::new())
+    r.add(PlainDome::<coded_refs::Entity>::new())
         .conventions()
         .add_association(BAD);
-    r.add(DefaultDome::<coded_targets::Entity>::new())
+    r.add(PlainDome::<coded_targets::Entity>::new())
         .conventions();
     r.verify();
 }

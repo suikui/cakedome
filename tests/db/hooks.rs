@@ -17,7 +17,7 @@ use tokio::time::timeout;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{Log, context, db, identity, insert_customer, raw_customer};
+use crate::support::{Log, context, db, insert_customer, raw_customer, user};
 
 /// Records hook calls.
 /// - `validate` errors on name `ng`.
@@ -44,6 +44,8 @@ fn name_of(am: &customers::ActiveModel) -> String {
 #[async_trait]
 impl Dome for Hooked {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
         let name = name_of(input.after);
@@ -125,7 +127,7 @@ fn hooked(db: &DatabaseConnection) -> (Context, Log) {
     let mut r: Registry = registry();
     r.add(Hooked { log: log.clone() }).conventions();
     r.verify();
-    (context(db, identity(&["entity.customers.*"]), r), log)
+    (context(db, user(&["entity.customers.*"]), r), log)
 }
 
 fn new_customer(name: &str) -> customers::ActiveModel {
@@ -473,6 +475,8 @@ struct NamingHook;
 impl Dome for NamingHook {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     async fn before_save(
         &self,
         _ctx: &Context,
@@ -492,7 +496,7 @@ async fn a_before_save_value_is_written_only_with_a_column_to_write() {
     let mut r = registry();
     r.add(NamingHook).conventions();
     r.verify();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<NamingHook>();
 
     let saved = repo

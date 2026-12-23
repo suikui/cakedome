@@ -1,13 +1,16 @@
 //! `use cakedome::prelude::*;` is enough to write and register Domes and to use their Repos;
 //! globbing it together with sea-orm's prelude causes no name clashes.
 
+mod common;
+
 use std::sync::Arc;
 
-use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 use sea_orm::{ConnectOptions, Database, Schema, Set};
 use serde_json::json;
+
+use crate::common::columns;
 
 mod customers {
     use sea_orm::entity::prelude::*;
@@ -52,7 +55,20 @@ mod orders {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Customers = DefaultDome<customers::Entity>;
+struct User;
+
+struct Plain<E>(std::marker::PhantomData<fn() -> E>);
+
+#[async_trait]
+impl<E: DomeEntity> Dome for Plain<E> {
+    type Entity = E;
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<User>().is_some())
+    }
+}
+
+type Customers = Plain<customers::Entity>;
 
 struct OrdersDome;
 
@@ -79,7 +95,7 @@ impl Dome for OrdersDome {
     }
 
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
-        Ok(action != Action::Delete && ctx.identity().is_authenticated())
+        Ok(action != Action::Delete && ctx.extension::<User>().is_some())
     }
 
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
@@ -137,20 +153,14 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
     .unwrap();
     let mut registry = Registry::new();
     registry
-        .add(Customers::new())
+        .add(Plain(std::marker::PhantomData::<fn() -> customers::Entity>))
         .soft_delete(customers::Column::IsActive)
         .created_column(customers::Column::Created)
         .modified_column(customers::Column::Modified);
     registry.add(OrdersDome);
     registry.verify();
     let _: Lifecycle = registry.meta_of::<orders::Entity>().unwrap().lifecycle;
-    let identity = BasicIdentity::user(
-        1,
-        None,
-        PermissionSet::new(["entity.customers.*", "entity.orders.*"]),
-    );
-    let ctx = Context::new(identity, db, Arc::new(registry));
-    let _: &dyn Identity = ctx.identity();
+    let ctx = Context::new(db, Arc::new(registry)).with_extension(User);
 
     let tx: Transaction = ctx.begin().await.unwrap();
     let customer = tx
@@ -166,7 +176,7 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
     let patch = orders
         .patch(
             None,
-            &json!({"data": {"customer_id": customer.id, "title": "o"}}),
+            &columns(json!({"customer_id": customer.id, "title": "o"})),
         )
         .await
         .unwrap();

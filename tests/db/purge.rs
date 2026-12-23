@@ -1,9 +1,10 @@
 //! Physical deletes regardless of the table lifecycle (`Repo::purge`).
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -16,12 +17,12 @@ use sea_orm::{
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders};
 use crate::support::{
-    Log, context, db, identity, insert_customer, insert_tag, past, raw_customer, system_context,
+    Log, context, db, insert_customer, insert_tag, past, raw_customer, system_context, user,
 };
 
-type Customers = DefaultDome<customers::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
-type Items = DefaultDome<order_items::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
+type Items = PlainDome<order_items::Entity>;
 
 struct OrdersDome;
 
@@ -29,11 +30,26 @@ impl OrdersDome {
     const ITEMS: HasManyOf<Self, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 }
 
+/// Refuses to delete an order while it has an item, soft-deleted ones included.
+#[async_trait]
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::ITEMS)
+    }
+
+    async fn before_delete(&self, ctx: &Context, order: &orders::Model) -> Result<(), RepoError> {
+        let items = order_items::Entity::find()
+            .filter(order_items::Column::OrderId.eq(order.id))
+            .count(&ctx.conn())
+            .await?;
+        if items > 0 {
+            return Err(RepoError::Restricted);
+        }
+        Ok(())
     }
 }
 
@@ -45,6 +61,8 @@ struct ScopedCustomers {
 #[async_trait]
 impl Dome for ScopedCustomers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_delete(
         &self,
@@ -111,7 +129,7 @@ async fn purge_removes_soft_deleted_and_active_rows() {
     let b = insert_customer(&db, "b", true).await;
     let mut r = registry();
     r.add(Customers::new()).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Customers>();
     repo.delete(a.id).await.unwrap();
     assert!(
@@ -132,7 +150,7 @@ async fn purge_removes_a_master_row_that_delete_refuses() {
     let tag = insert_tag(&db, "t", true).await;
     let mut r = registry();
     r.add(Tags::new()).conventions();
-    let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
+    let ctx = context(&db, user(&["entity.master_tags.*"]), r);
     let repo = ctx.repo::<Tags>();
 
     let deleted = repo.delete(tag.id).await;
@@ -155,16 +173,8 @@ async fn purge_needs_delete_permission_applies_row_access_and_runs_delete_hooks(
     let inside = insert_customer(&db, "a_in", true).await;
     let outside = insert_customer(&db, "b_out", true).await;
     let log = Log::default();
-    let viewer = context(
-        &db,
-        identity(&["entity.customers.view"]),
-        scoped_registry(&log),
-    );
-    let deleter = context(
-        &db,
-        identity(&["entity.customers.*"]),
-        scoped_registry(&log),
-    );
+    let viewer = context(&db, user(&["entity.customers.view"]), scoped_registry(&log));
+    let deleter = context(&db, user(&["entity.customers.*"]), scoped_registry(&log));
 
     let forbidden = viewer.repo::<ScopedCustomers>().purge(inside.id).await;
     let hidden = deleter.repo::<ScopedCustomers>().purge(outside.id).await;
@@ -205,7 +215,7 @@ async fn the_system_purges_with_the_default_permissions_but_only_within_row_acce
 }
 
 #[tokio::test]
-async fn purge_is_restricted_by_children_including_soft_deleted_ones() {
+async fn before_delete_can_refuse_a_delete_and_a_purge_while_children_are_left() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let order = insert_order(&db, c.id).await;
@@ -214,29 +224,23 @@ async fn purge_is_restricted_by_children_including_soft_deleted_ones() {
     r.add(Items::new()).conventions();
     r.add(OrdersDome);
     r.verify();
-    let ctx = context(
-        &db,
-        identity(&["entity.orders.*", "entity.order_items.*"]),
-        r,
-    );
+    // The caller can neither view nor delete the items.
+    let ctx = context(&db, user(&["entity.orders.*"]), r);
     let orders = ctx.repo::<OrdersDome>();
 
-    let res = orders.purge(order.id).await;
-    assert!(
-        matches!(&res, Err(RepoError::Restricted(name)) if name == "items"),
-        "{res:?}"
-    );
-    orders.delete(order.id).await.unwrap();
+    for res in [orders.delete(order.id).await, orders.purge(order.id).await] {
+        assert!(matches!(res, Err(RepoError::Restricted)), "{res:?}");
+    }
 
-    let order_left = orders::Entity::find_by_id(order.id)
+    let items = order_items::Entity::find().filter(order_items::Column::OrderId.eq(order.id));
+    assert_eq!(items.count(&*db).await.unwrap(), 1);
+    let left = orders::Entity::find_by_id(order.id)
         .one(&*db)
         .await
         .unwrap();
-    let items_left = order_items::Entity::find()
-        .filter(order_items::Column::OrderId.eq(order.id))
-        .count(&*db)
-        .await
-        .unwrap();
-    assert!(order_left.is_some_and(|o| !o.is_active));
-    assert_eq!(items_left, 1);
+    assert!(left.is_some_and(|o| o.is_active));
+
+    order_items::Entity::delete_many().exec(&*db).await.unwrap();
+    orders.purge(order.id).await.unwrap();
+    assert!(orders::Entity::find().all(&*db).await.unwrap().is_empty());
 }

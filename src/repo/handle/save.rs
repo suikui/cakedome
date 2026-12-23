@@ -13,7 +13,7 @@ use super::checks::KeyCheck;
 use crate::association::primary_column;
 use crate::association::util::{ActiveModelOf, ColumnOf, ModelOf, strip_same_values};
 use crate::clock;
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, KeyKind, RowKey};
 use crate::marshal::WriteMode;
 use crate::meta::{Lifecycle, column_named, flag_column, resolve_uniques};
@@ -21,12 +21,12 @@ use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
 use crate::repo::guard::{Guard, authorize};
-use crate::repo::{RepoEntity, RepoError, update_lock};
+use crate::repo::{RepoError, update_lock};
 
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     // An update leaves out values equal to the current row after the column permissions are
     // checked.

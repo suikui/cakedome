@@ -1,13 +1,14 @@
 //! Tests that only hold on SQLite; the row-lock DBs are in `db_pg/row_lock.rs`.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::dome::{DefaultDome, Dome};
+use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
@@ -17,9 +18,9 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrde
 use crate::backend::FileDb;
 use crate::common::registry;
 use crate::entities::{customer_notes, customers};
-use crate::support::{context, identity, insert_customer, past, raw_customer};
+use crate::support::{context, insert_customer, past, raw_customer, user};
 
-type Customers = DefaultDome<customers::Entity>;
+type Customers = PlainDome<customers::Entity>;
 
 const ALL: &[&str] = &["entity.customers.*"];
 
@@ -45,7 +46,7 @@ async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
     let file = FileDb::new().await;
     let db = &file.db;
     let row = insert_customer(db, "row", true).await;
-    let ctx = context(db, identity(ALL), full_registry());
+    let ctx = context(db, user(ALL), full_registry());
 
     let first = ctx.begin().await.unwrap();
     first
@@ -79,6 +80,8 @@ struct Racing(Arc<AtomicUsize>);
 impl Dome for Racing {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     async fn before_save(
         &self,
         _ctx: &Context,
@@ -106,7 +109,7 @@ async fn race(
     let save = |name: &'static str| {
         let mut r = registry();
         r.add(Racing(arrived.clone())).conventions();
-        let ctx = context(db, identity(ALL), r);
+        let ctx = context(db, user(ALL), r);
         let (id, modified) = (row.id, row.modified);
         async move {
             ctx.repo::<Racing>()
@@ -142,7 +145,7 @@ async fn a_single_save_waits_for_another_connection_to_commit() {
     let file = FileDb::new().await;
     let db = &file.db;
     let row = insert_customer(db, "row", true).await;
-    let ctx = context(db, identity(ALL), full_registry());
+    let ctx = context(db, user(ALL), full_registry());
 
     let first = ctx.begin_immediate().await.unwrap();
     first
@@ -150,7 +153,7 @@ async fn a_single_save_waits_for_another_connection_to_commit() {
         .save(rename(row.id, "first"))
         .await
         .unwrap();
-    let racing = context(db, identity(ALL), full_registry());
+    let racing = context(db, user(ALL), full_registry());
     let second = tokio::spawn(async move {
         racing
             .repo::<Customers>()
@@ -174,7 +177,7 @@ async fn transactions_of_begin_immediate_read_and_write_one_after_the_other() {
     let row = insert_customer(db, "row", true).await;
 
     let add_one = || {
-        let ctx = context(db, identity(ALL), full_registry());
+        let ctx = context(db, user(ALL), full_registry());
         async move {
             let tx = ctx.begin_immediate().await.unwrap();
             let repo = tx.repo::<Customers>();
@@ -204,6 +207,8 @@ impl NotedCustomers {
 impl Dome for NotedCustomers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(
         t: cakedome::dome::DomeConfig<'_, customers::Entity>,
     ) -> cakedome::dome::DomeConfig<'_, customers::Entity> {
@@ -211,7 +216,7 @@ impl Dome for NotedCustomers {
     }
 }
 
-type Notes = DefaultDome<customer_notes::Entity>;
+type Notes = PlainDome<customer_notes::Entity>;
 
 async fn insert_note(db: &sea_orm::DatabaseConnection, customer: i64, body: &str) {
     customer_notes::ActiveModel {
@@ -252,7 +257,7 @@ async fn a_delete_all_racing_an_uncommitted_child_fails_and_deletes_nothing() {
     r.add(Notes::new()).conventions();
     let ctx = context(
         db,
-        identity(&["entity.customers.*", "entity.customer_notes.*"]),
+        user(&["entity.customers.*", "entity.customer_notes.*"]),
         r,
     );
 
@@ -282,7 +287,7 @@ async fn a_delete_all_racing_an_uncommitted_child_fails_and_deletes_nothing() {
 #[tokio::test]
 async fn begin_with_is_an_error_on_sqlite_and_begin_still_works() {
     let db = crate::support::db().await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     let with_level = ctx
         .begin_with(sea_orm::IsolationLevel::RepeatableRead)
@@ -291,95 +296,4 @@ async fn begin_with_is_an_error_on_sqlite_and_begin_still_works() {
     plain.commit().await.unwrap();
 
     assert!(with_level.is_err());
-}
-
-mod string_keys {
-    use crate::common::Conventions;
-
-    use cakedome::association::HasManyOf;
-    use cakedome::dome::{Dome, DomeConfig};
-    use cakedome::registry::{Registry, VerifyKeysError};
-    use sea_orm::entity::prelude::*;
-    use sea_orm::{ConnectOptions, ConnectionTrait, DatabaseConnection};
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "p")]
-    pub struct Model {
-        #[sea_orm(
-            primary_key,
-            auto_increment = false,
-            column_type = "String(StringLen::N(10))"
-        )]
-        pub id: String,
-        #[sea_orm(column_type = "String(StringLen::N(10))", nullable)]
-        pub parent: Option<String>,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-    impl ActiveModelBehavior for ActiveModel {}
-
-    struct Nodes;
-    impl Dome for Nodes {
-        type Entity = Entity;
-
-        fn initialize(e: DomeConfig<'_, Entity>) -> DomeConfig<'_, Entity> {
-            e.conventions()
-                .association(HasManyOf::<Self, Self>::new("children", Column::Parent))
-        }
-    }
-
-    fn registry() -> Registry {
-        let mut r = crate::common::registry();
-        r.add(Nodes);
-        r.verify();
-        r
-    }
-
-    async fn refused(db: &DatabaseConnection, column: &str, collation: &str) {
-        let Err(VerifyKeysError::Columns(problems)) = registry().verify_keys(db).await else {
-            panic!("expected p.{column} to be refused");
-        };
-        assert_eq!(problems.len(), 1);
-        assert_eq!(problems[0].column, column);
-        assert!(problems[0].reason.contains(collation), "{problems:?}");
-    }
-
-    #[tokio::test]
-    async fn a_table_named_p_and_an_unrelated_lookup_index_are_allowed() {
-        let db = crate::support::db().await;
-        db.execute_unprepared(
-            "CREATE TABLE p(id TEXT PRIMARY KEY, parent TEXT COLLATE binary); \
-             CREATE INDEX lookup ON p(parent COLLATE NOCASE)",
-        )
-        .await
-        .unwrap();
-        registry().verify_keys(&db).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_unindexed_foreign_key_cannot_use_a_custom_collation() {
-        let mut options = ConnectOptions::new("sqlite::memory:");
-        options.max_connections(1).map_sqlx_sqlite_opts(|o| {
-            o.collation("sku", |a, b| a.replace('-', "").cmp(&b.replace('-', "")))
-        });
-        let db = crate::support::connect(options).await;
-        // SQL would find A-B as a child of AB, but Rust would omit it on a round trip.
-        db.execute_unprepared("CREATE TABLE p(id TEXT PRIMARY KEY, parent TEXT COLLATE sku)")
-            .await
-            .unwrap();
-        refused(&db, "parent", "sku").await;
-    }
-
-    #[tokio::test]
-    async fn a_primary_key_index_cannot_override_the_column_collation() {
-        let db = crate::support::db().await;
-        db.execute_unprepared(
-            "CREATE TABLE p(id TEXT COLLATE BINARY NOT NULL, parent TEXT, \
-             PRIMARY KEY(id COLLATE NOCASE))",
-        )
-        .await
-        .unwrap();
-        refused(&db, "id", "NOCASE").await;
-    }
 }

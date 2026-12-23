@@ -3,12 +3,13 @@
 //! `ManagedColumn`. A creation or modification time it sets is saved instead of the current time.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 
 use chrono::{DateTime, TimeZone, Utc};
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -22,11 +23,11 @@ use crate::common::registry;
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, order_tag_links, orders,
 };
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
 
 const ALL: &[&str] = &["entity.*"];
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 /// Moves every item it saves to the order `to`.
 struct MovingItems {
@@ -41,6 +42,8 @@ impl MovingItems {
 #[async_trait]
 impl Dome for MovingItems {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         t.conventions().association(Self::ORDER)
@@ -67,6 +70,8 @@ struct MovingPairs {
 #[async_trait]
 impl Dome for MovingPairs {
     type Entity = order_tag_links::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_save(
         &self,
@@ -100,6 +105,8 @@ impl Orders {
 #[async_trait]
 impl Dome for Orders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions()
@@ -197,7 +204,7 @@ async fn a_hook_can_move_a_new_child_to_another_parent() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let other = insert_order(&db, "別の注文").await;
-    let ctx = context(&db, identity(ALL), moving(other.id, not_moving_pairs()));
+    let ctx = context(&db, user(ALL), moving(other.id, not_moving_pairs()));
 
     let saved = ctx
         .repo::<Orders>()
@@ -217,7 +224,7 @@ async fn a_hook_can_move_an_existing_child_to_another_parent() {
     let order = insert_order(&db, "注文").await;
     let other = insert_order(&db, "別の注文").await;
     let item = insert_item(&db, order.id, "鉛筆").await;
-    let ctx = context(&db, identity(ALL), moving(other.id, not_moving_pairs()));
+    let ctx = context(&db, user(ALL), moving(other.id, not_moving_pairs()));
 
     let changes = order_items::ActiveModel {
         name: Set("ペン".to_string()),
@@ -248,7 +255,7 @@ async fn a_parent_a_hook_moves_a_child_to_is_checked_like_any_reference() {
     .update(&*db)
     .await
     .unwrap();
-    let ctx = context(&db, identity(ALL), moving(deleted.id, not_moving_pairs()));
+    let ctx = context(&db, user(ALL), moving(deleted.id, not_moving_pairs()));
 
     let res = ctx
         .repo::<Orders>()
@@ -276,7 +283,7 @@ async fn a_hook_can_point_a_new_pair_at_another_parent_and_target() {
     let other_tag = insert_tag(&db, "b", true).await;
     let ctx = context(
         &db,
-        identity(ALL),
+        user(ALL),
         moving(
             order.id,
             MovingPairs {
@@ -301,6 +308,8 @@ struct UntaggingItems;
 #[async_trait]
 impl Dome for UntaggingItems {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         t.conventions()
@@ -329,6 +338,8 @@ impl TaggedTags {
 impl Dome for TaggedTags {
     type Entity = master_tags::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
         t.conventions().association(Self::ITEMS)
     }
@@ -342,7 +353,7 @@ async fn a_hook_that_unsets_the_key_of_a_new_child_saves_it_without_the_parent()
     let mut r = registry();
     r.add(TaggedTags);
     r.add(UntaggingItems);
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
 
     let item = order_items::ActiveModel {
         order_id: Set(order.id),
@@ -377,6 +388,8 @@ struct MovingNotes {
 impl Dome for MovingNotes {
     type Entity = customer_notes::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(
         t: DomeConfig<'_, customer_notes::Entity>,
     ) -> DomeConfig<'_, customer_notes::Entity> {
@@ -406,6 +419,8 @@ impl NotedCustomers {
 impl Dome for NotedCustomers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions().association(Self::NOTES)
     }
@@ -429,7 +444,7 @@ async fn nullify_succeeds_when_a_hook_moves_the_child_instead() {
     let mut r = registry();
     r.add(NotedCustomers);
     r.add(MovingNotes { to: other.id });
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
 
     ctx.repo::<NotedCustomers>()
         .has_many(NotedCustomers::NOTES, customer.id)
@@ -465,6 +480,8 @@ struct Stamping {
 #[async_trait]
 impl Dome for Stamping {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions()
@@ -506,7 +523,7 @@ fn stamping_context(db: &DatabaseConnection, dome: Stamping) -> (Context, Log) {
     let log = dome.log.clone();
     let mut r = registry();
     r.add(dome);
-    (context(db, identity(ALL), r), log)
+    (context(db, user(ALL), r), log)
 }
 
 fn new_customer() -> customers::ActiveModel {
@@ -552,6 +569,8 @@ async fn a_hook_can_deactivate_an_activatable_row() {
     impl Dome for Deactivating {
         type Entity = master_tags::Entity;
 
+        crate::common::can_by_user!();
+
         fn initialize(
             t: DomeConfig<'_, master_tags::Entity>,
         ) -> DomeConfig<'_, master_tags::Entity> {
@@ -573,7 +592,7 @@ async fn a_hook_can_deactivate_an_activatable_row() {
     let db = db().await;
     let mut r = registry();
     r.add(Deactivating);
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
 
     let saved = ctx
         .repo::<Deactivating>()

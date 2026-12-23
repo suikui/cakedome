@@ -7,15 +7,12 @@ use std::sync::Arc;
 use sea_orm::{EntityTrait, IdenStatic};
 use serde_json::Value;
 
-use super::Dome;
+use super::DomeEntity;
 use super::virtual_field::{TypedVirtual, VirtualField, VirtualFieldConfig, VirtualType};
 use crate::association::{Association, Declaration};
-use crate::defaults::DynamicDefault;
-use crate::json::{JOIN_DATA_KEY, LABEL_KEY};
+use crate::json::JOIN_DATA_KEY;
 use crate::meta::{FieldMeta, Lifecycle, column_named};
-use crate::policy::ReadField;
 use crate::registry::{EntityMeta, Entry, Registry};
-use crate::repo::RepoEntity;
 
 /// Settings of a registered entity, returned by `Registry::add` and received by `Dome::initialize`.
 /// Methods chain.
@@ -53,10 +50,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    pub(crate) fn dome_of<D: Dome<Entity = E>>(&self) -> Arc<D> {
-        self.registry.dome::<D>().expect("registered by add()")
-    }
-
     /// Configures a field: `f` receives a `FieldConfig` and returns it.
     pub fn field(mut self, column: E::Column, f: impl FnOnce(FieldConfig) -> FieldConfig) -> Self {
         let name = column.as_str();
@@ -86,12 +79,18 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// #     pub enum Relation {}
     /// #     impl ActiveModelBehavior for ActiveModel {}
     /// # }
-    /// # use cakedome::DefaultDome;
-    /// # use cakedome::meta::Lifecycle;
-    /// # use cakedome::registry::Registry;
+    /// # use cakedome::prelude::*;
+    /// # struct CustomersDome;
+    /// # #[async_trait]
+    /// # impl Dome for CustomersDome {
+    /// #     type Entity = customers::Entity;
+    /// #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+    /// #         Ok(true)
+    /// #     }
+    /// # }
     /// let mut registry = Registry::new();
     /// registry
-    ///     .add(DefaultDome::<customers::Entity>::new())
+    ///     .add(CustomersDome)
     ///     .activatable(customers::Column::IsActive);
     /// assert_eq!(
     ///     registry.meta_of::<customers::Entity>().unwrap().lifecycle,
@@ -126,11 +125,18 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// #     pub enum Relation {}
     /// #     impl ActiveModelBehavior for ActiveModel {}
     /// # }
-    /// # use cakedome::DefaultDome;
-    /// # use cakedome::registry::Registry;
+    /// # use cakedome::prelude::*;
+    /// # struct CustomersDome;
+    /// # #[async_trait]
+    /// # impl Dome for CustomersDome {
+    /// #     type Entity = customers::Entity;
+    /// #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+    /// #         Ok(true)
+    /// #     }
+    /// # }
     /// let mut registry = Registry::new();
     /// registry
-    ///     .add(DefaultDome::<customers::Entity>::new())
+    ///     .add(CustomersDome)
     ///     .activatable(orders::Column::IsActive);
     /// ```
     pub fn activatable(mut self, column: E::Column) -> Self {
@@ -204,21 +210,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Sets a default computed per request for omitted columns on an add and for the initial values
-    /// of a new row; it wins over the fixed `default`, the later call on a column wins, and updates
-    /// do not use it. On an add it is computed only when the caller can write the column.
-    pub fn default_from(
-        mut self,
-        column: E::Column,
-        default: impl DynamicDefault + 'static,
-    ) -> Self {
-        let name = column.as_str();
-        let list = &mut self.entry().dynamic_defaults;
-        list.retain(|(n, _)| *n != name);
-        list.push((name, Arc::new(default)));
-        self
-    }
-
     /// Hides a column: it is treated as nonexistent, never read, written or shown in the schema.
     pub fn hidden(mut self, column: E::Column) -> Self {
         self.meta().field_mut(column.as_str()).hidden = true;
@@ -229,8 +220,8 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// `HasOneOf` / `ManyToManyOf`).
     ///
     /// A declaration of another entity than `E` fails to compile. Panics, naming the association,
-    /// if the target primary key is not a single `id`, or the name is reserved (`_label`) or equals
-    /// a column, registered virtual field or registered association.
+    /// if the target primary key is not a single `id`, or the name equals a column, registered
+    /// virtual field or registered association.
     /// `Registry::verify` checks that targets and join tables are registered and that foreign key
     /// columns exist.
     ///
@@ -243,9 +234,6 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     fn check_association_name(&mut self, name: &str) {
         let table = self.meta().name.clone();
-        if name == LABEL_KEY {
-            panic!("{table}: association name {LABEL_KEY} is reserved");
-        }
         if column_named::<E>(name).is_some() {
             panic!("{table}: association name {name} is the same as a column name");
         }
@@ -257,10 +245,13 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// Adds an association, for an app's own association kinds.
     ///
     /// Built-in declarations are added with `association`. When a built-in declaration is added
-    /// here instead, `Registry::verify` still checks that its Dome types match the registered ones.
+    /// here instead, `Registry::verify` still checks it like one added there.
     ///
-    /// Panics if the name is reserved, equals a column name or a registered virtual field, or
-    /// duplicates a registered association.
+    /// An association of the app's own only reads: `Registry::verify` does not compare it with the
+    /// other associations on its foreign key, and a save does not check the row it points at.
+    ///
+    /// Panics if the name equals a column name or a registered virtual field, or duplicates a
+    /// registered association.
     pub fn add_association(mut self, association: impl Association) -> Self {
         let name = association.name();
         self.check_association_name(name);
@@ -273,29 +264,19 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         meta.relations.push(association);
         self
     }
-
-    /// Sets the field whose value is the `_label` of a contained row in the JSON output (default:
-    /// the primary key): a column or a virtual field of `E`.
-    ///
-    /// A virtual field may be registered before or after this call; `Registry::verify` panics if
-    /// it is not registered.
-    pub fn display_field<K>(mut self, field: impl ReadField<E, K>) -> Self {
-        self.meta().set_display_field(field.field_name());
-        self
-    }
 }
 
-impl<E: RepoEntity> DomeConfig<'_, E> {
+impl<E: DomeEntity> DomeConfig<'_, E> {
     /// Registers a virtual field: a value computed per row by the `value` function, output in JSON
     /// and shown read-only in the schema after the columns, in registration order. `configure`
     /// receives a `VirtualFieldConfig` and returns it.
     ///
     /// A field of another entity than `E` fails to compile.
     ///
-    /// Panics, naming the field, if the name is reserved (`_label`, `_joinData`) or equals a
-    /// column, a registered association or a registered virtual field, if there is no `value`,
-    /// or if a `Decimal` or `Option<Decimal>` field has no `decimal(precision, scale)` or one with
-    /// a `precision` of 0 or a `scale` over `precision`.
+    /// Panics, naming the field, if the name is reserved (`_joinData`) or equals a column, a
+    /// registered association or a registered virtual field, if there is no `value`, or if a
+    /// `Decimal` or `Option<Decimal>` field has no `decimal(precision, scale)` or one with a
+    /// `precision` of 0 or a `scale` over `precision`.
     ///
     /// ```text
     /// .virtual_field(Self::FULL_NAME, |f| f.value(full_name))
@@ -308,7 +289,7 @@ impl<E: RepoEntity> DomeConfig<'_, E> {
     ) -> Self {
         let name = field.name();
         let table = self.meta().name.clone();
-        if name == LABEL_KEY || name == JOIN_DATA_KEY {
+        if name == JOIN_DATA_KEY {
             panic!("{table}: virtual field name {name} is reserved");
         }
         if column_named::<E>(name).is_some() {

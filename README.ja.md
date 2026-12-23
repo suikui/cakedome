@@ -14,13 +14,13 @@
 
 ## 特徴
 
-- **読み書きは、必ず Dome の権限の判定を通ります。** `can` は操作をしてよいか、`row_access` はどの行を見たり変えたりできるか、`column_access` はどの列を読み書きできるかを決めます。どれも書かない Dome でも、`entity.<名前>.<操作>` の権限を求めます。1行ごとの拒否は `before_save`・`before_delete` に書きます。判定を省く方法はありません。シードやバッチは `BasicIdentity::system()` の `Context` で動かします。システムはすべての権限の文字列を持ちますが、Dome の独自の決まりは効きます。
-- **キー。** 主キーは `i64`・`Uuid`・`String` のどれかの1列です。外部キーとその参照先（`binding_key` を含む）には同じ型を使います。文字列のキーは完全一致で比べるので、`Registry::verify_keys` で、キーの列が同じ比べ方をするかを接続ごとに検査します（MySQL では、照合順序が `utf8mb4_0900_bin` の `VARCHAR`）。SQLite で文字列キーを使う場合は、cakedome の `sqlite` feature を有効にし、列と主キー・一意索引の該当列に組み込みの `BINARY` を使います。
+- **読み書きは、必ず Dome の権限の判定を通ります。** `can` は操作をしてよいか、`row_access` はどの行を見たり変えたりできるか、`column_access` はどの列を読み書きできるかを決めます。`can` は必ず書きます（書かないとコンパイルエラーになります）。1行ごとの拒否は `before_save`・`before_delete` に書きます。バッチでも、判定を省く方法はありません。cakedome は利用者・役割・権限を持たず、これらのメソッドが `Context` からアプリの利用者を取り出して決めます。
+- **キー。** 主キーは `i64`・`Uuid`・`String` のどれかの1列です。外部キーとその参照先（`binding_key` を含む）には同じ型を使います。文字列のキーは完全一致で比べるので、DB の列も同じ比べ方をする設定にしてください（MySQL では、照合順序が `utf8mb4_0900_bin` の `VARCHAR`）。DB ごとの設定はガイドにあります。
 - **型付きの関連。** `BelongsToOf`・`HasManyOf`・`HasOneOf`・`ManyToManyOf` を、型付きの列で定数として宣言します。外部キーを間違えるとコンパイルが通りません。関連ごとに `IN` の1回のクエリで読み（`load`・`contain`）、関連をまたいで絞り込みます。行を保存しても関連には書き込みません。関連の操作は、アプリが1つずつ呼びます（`has_many(..).insert`・`belongs_to_many(..).sync`）。まとめるときはトランザクションの中で呼びます。子の操作に要るのは親の閲覧の権限だけで、親は書きません。
 - **テーブルの扱い方。** 論理削除・有効無効のフラグと作成・更新日時の列を、各 Dome が指定し、cakedome が管理します。列の名前からは推測しません。
 - **JSON の入出力。** リクエストの値を ActiveModel にし、検証のエラーをコードと値（`required`、`max_length {max}` など）で返します。行は、読める列だけの JSON にします。既定の文言は英語で、表を渡せば訳せます。
 - **フックと observer。** `before_find`・`before_save`・`after_save`・`before_delete`・`after_delete` と、すべての変更で呼ぶ observer。`before_save` で入れた値も、書く前に検証します。
-- **仮想フィールド。** 2つの列から作る氏名のような、行ごとに計算する値を、Rust の型付きで宣言します。JSON に出し、行を表す `display_field` にも使えます。列と同じく `column_access` に従い、隠したものは計算しません。DB には書きません。
+- **仮想フィールド。** 2つの列から作る氏名のような、行ごとに計算する値を、Rust の型付きで宣言します。JSON に出します。列と同じく `column_access` に従い、隠したものは計算しません。DB には書きません。
 - **条件付きの保存。** `save_if(am, Column::Version.eq(3))` は行をロックし、条件が成り立つときだけ保存します。楽観ロックにも、「下書きの間だけ」のような業務の条件にも使えます。
 - **SQLite・PostgreSQL・MySQL。** テストは3つすべてで回しています。
 
@@ -30,31 +30,58 @@ cakedome がすること:
 
 - すべての読み書きで権限を確かめます。`can`・`row_access`・`column_access` の答えは、1つの `Context` の中で使い回します。
 - SeaORM で行を読み書きします。論理削除、作成・更新日時、条件付きの保存、トランザクション（入れ子は savepoint）を扱います。
-- 関連を読み、関連をまたいで絞り込みます。アプリが選んだ関連の操作を、所属と権限を確かめながら行います。子や中間行が残る親の削除は `Restricted` で断ります。先に外すときは、同じトランザクションで子の操作を呼んでから親を削除します。
+- 関連を読み、関連をまたいで絞り込みます。アプリが選んだ関連の操作を、所属と権限を確かめながら行います。
 - リクエストの値を ActiveModel にし（型・長さの確かめ、一意・参照先の確かめ）、行を JSON にします。
 - 起動のときに登録（列と Rust の型、関連のキー）を確かめます。既定の `contain` の道のりは、使うときに確かめます。
 
 アプリが書くこと:
 
 - SeaORM の Entity と、DB の表（migration）。cakedome は表を作りません。重複してはいけない値には一意索引を付けてください。cakedome の確かめでは、別のトランザクションがこれから書く値は分かりません（[ガイド](docs/guide.ja.md#2-テーブルの設定)）。
-- Entity ごとの Dome（`impl Dome`）。既定でよければ `DefaultDome`。削除の方式・cakedome が入れる列・既定値・一意の組・関連・権限・検証・フックを書きます。共通の決まりは、各 Dome から呼ぶ関数にまとめます。
-- ユーザーの型（`impl Identity`）。または、権限の文字列で判定する `BasicIdentity`。
+- Entity ごとの Dome（`impl Dome`）。削除の方式・cakedome が入れる列・既定値・一意の組・関連・権限・検証・フックを書きます。共通の決まりは、各 Dome から呼ぶ関数か、同じ決まりの表で使い回す1つの Dome にまとめます。
+- 利用者の型と、その利用者が何をしてよいか（`can`）。ログインしていない人を断るのも `can` の役目です。
 - 起動のとき: `Registry` を作り、必要なら訳した文言（`set_messages`）と observer を足して、`verify()` を呼びます。
-- リクエストごと: Identity、使う DB の接続、権限の判定が読む値（`with_extension`）を持つ `Context` を作ります。
+- リクエストごと: 使う DB の接続で `Context` を作り、利用者など、権限の判定が読む値を入れます（`with_extension`）。
 - 複数の操作をまとめるトランザクション: 始めて、その Repo で操作を呼び、確定します。メールなどの通知は、確定の後にアプリが送ります。
-- ORM の外のこと: HTTP、認証とセッション、`RepoError` を応答にすること、汎用の JSON API（欲しければ。部品は `layer` にあります）。
+- ORM の外のこと: HTTP、認証とセッション、`RepoError` を応答にすること、汎用の JSON API（欲しければ）。
+- 子が残っている親を削除してよいか。外部キー制約（断られた削除は `Restricted` になる）か `before_delete` で決めます。
 
 ## 例
 
 ```rust
 use std::sync::Arc;
 
-use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-type CustomersDome = DefaultDome<customers::Entity>;
+/// The user of the request, a type of your own.
+struct User {
+    admin: bool,
+}
+
+/// Only admins delete, and nobody does anything without logging in.
+fn allowed(ctx: &Context, action: Action) -> bool {
+    ctx.extension::<User>()
+        .is_some_and(|user| user.admin || action != Action::Delete)
+}
+
+struct CustomersDome;
+
+#[async_trait]
+impl Dome for CustomersDome {
+    type Entity = customers::Entity;
+
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.soft_delete(customers::Column::IsActive)
+            .created_column(customers::Column::Created)
+            .modified_column(customers::Column::Modified)
+    }
+
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        Ok(allowed(ctx, action))
+    }
+}
 
 struct OrdersDome;
 
@@ -67,7 +94,6 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    // Each Dome names its lifecycle and managed columns.
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.soft_delete(orders::Column::IsActive)
             .created_column(orders::Column::Created)
@@ -75,26 +101,20 @@ impl Dome for OrdersDome {
             .association(Self::CUSTOMER)
     }
 
-    // Logged-in users may do anything but delete.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
-        Ok(action != Action::Delete && ctx.identity().is_authenticated())
+        Ok(allowed(ctx, action))
     }
 }
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let mut registry = Registry::new();
-    registry
-        .add(CustomersDome::new())
-        .soft_delete(customers::Column::IsActive)
-        .created_column(customers::Column::Created)
-        .modified_column(customers::Column::Modified);
+    registry.add(CustomersDome);
     registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
     // One Context per request: who is asking, and which connection to use.
-    let identity = BasicIdentity::user(1, None, PermissionSet::new(["entity.customers.*"]));
-    let ctx = Context::new(identity, db, registry);
+    let ctx = Context::new(db, registry).with_extension(User { admin: false });
 
     let customer = ctx
         .repo::<CustomersDome>()
@@ -130,9 +150,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 | `Dome` | Entity ごとの設定・権限（`can`・`row_access`・`column_access`）・検証・フック |
 | `Repo` | Dome の Entity の行を、その権限を通して読み書きする。`ctx.repo::<D>()` が返す |
 | `Registry` | すべての Dome。起動のときに1回作り、`verify()` で確かめる |
-| `Context` | 1つのリクエストの Identity・接続・アプリの値。`ctx.repo::<D>()` が `Repo` を返す |
-| `Identity` | アプリのユーザーの型。`BasicIdentity` は `entity.orders.edit` のような権限の文字列で判定する |
-| `layer` | ORM の上に層（JSON の API など）を作るための部品 |
+| `Context` | 1つのリクエストの接続と、利用者などアプリの値。`ctx.repo::<D>()` が `Repo` を返す |
 
 ## DB ごとの注意
 

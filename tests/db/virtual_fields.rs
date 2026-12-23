@@ -19,12 +19,12 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, ColumnType, DatabaseConnection, DbErr, Set};
 use serde_json::{Value, json};
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
 use crate::schema_view::{
-    Field, computed, computed_string, field, fields, find_field, names, nested, string,
+    Field, computed, computed_string, field, fields, find_field, names, string,
 };
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, insert_customer, insert_tag, past, user};
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
 const ALL: &[&str] = &["entity.*"];
@@ -57,8 +57,8 @@ fn caption<'a>(ctx: &'a Context, row: &'a customers::Model) -> VirtualFuture<'a,
     })
 }
 
-/// Customers whose display name is the virtual `caption`, hidden with `name` from an identity
-/// without `customers.view_name`.
+/// Customers with a virtual `caption`, hidden with `name` from a user without
+/// `customers.view_name`.
 struct Customers;
 
 impl Customers {
@@ -69,10 +69,11 @@ impl Customers {
 impl Dome for Customers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions()
             .virtual_field(Self::CAPTION, |f| f.value(caption))
-            .display_field(Self::CAPTION)
     }
 
     async fn column_access(
@@ -80,7 +81,7 @@ impl Dome for Customers {
         ctx: &Context,
     ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
         let access = ColumnAccess::all();
-        if ctx.identity().can("customers.view_name") {
+        if crate::common::user_can(ctx, "customers.view_name") {
             return Ok(access);
         }
         Ok(access.hide(customers::Column::Name).hide(Self::CAPTION))
@@ -91,6 +92,8 @@ struct Tags;
 
 impl Dome for Tags {
     type Entity = master_tags::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
         t.conventions()
@@ -112,6 +115,8 @@ impl Items {
 
 impl Dome for Items {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         t.conventions().virtual_field(Self::LINE, |f| f.value(line))
@@ -138,6 +143,8 @@ impl Links {
 impl Dome for Links {
     type Entity = setting_order_tags::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(
         t: DomeConfig<'_, setting_order_tags::Entity>,
     ) -> DomeConfig<'_, setting_order_tags::Entity> {
@@ -162,6 +169,8 @@ impl Orders {
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions()
             .association(Self::CUSTOMER)
@@ -181,11 +190,11 @@ fn orders_registry() -> Registry {
     r
 }
 
-/// A Context with the Calls counter; `names` lets the identity view the names.
+/// A Context with the Calls counter; `names` lets the user view the names.
 fn counted(db: &DatabaseConnection, names: bool) -> (Context, Calls) {
     let calls = Calls::default();
     let patterns = if names { WITH_NAMES } else { ALL };
-    let ctx = context(db, identity(patterns), orders_registry()).with_extension(calls.clone());
+    let ctx = context(db, user(patterns), orders_registry()).with_extension(calls.clone());
     (ctx, calls)
 }
 
@@ -261,7 +270,7 @@ async fn order_json(ctx: &Context, id: i64) -> Result<Value, RepoError> {
 }
 
 #[tokio::test]
-async fn a_visible_virtual_field_is_output_and_labels_a_target_once_per_row() {
+async fn a_visible_virtual_field_is_output_and_computed_once_per_row() {
     let db = db().await;
     let (ctx, calls) = counted(&db, true);
     let c = insert_customer(&db, "山田", true).await;
@@ -283,18 +292,14 @@ async fn a_visible_virtual_field_is_output_and_labels_a_target_once_per_row() {
         order["customer"],
         json!({
             "id": c.id, "name": "山田", "email": null, "account_no": null,
-            "created": TS, "modified": TS, "caption": caption, "_label": caption,
+            "created": TS, "modified": TS, "caption": caption,
         })
     );
-    assert_eq!(
-        calls.get(),
-        2,
-        "the JSON and the _label share one computation"
-    );
+    assert_eq!(calls.get(), 2);
 }
 
 #[tokio::test]
-async fn a_hidden_virtual_field_is_not_computed_and_the_label_is_the_key() {
+async fn a_hidden_virtual_field_is_not_computed() {
     let db = db().await;
     let (ctx, calls) = counted(&db, false);
     let c = insert_customer(&db, "山田", true).await;
@@ -313,7 +318,6 @@ async fn a_hidden_virtual_field_is_not_computed_and_the_label_is_the_key() {
         order["customer"],
         json!({
             "id": c.id, "email": null, "account_no": null, "created": TS, "modified": TS,
-            "_label": c.id.to_string(),
         })
     );
     assert_eq!(calls.get(), 0);
@@ -325,7 +329,7 @@ async fn the_schema_shows_a_visible_virtual_field_read_only_without_computing_it
     let (named, named_calls) = counted(&db, true);
     let (unnamed, unnamed_calls) = counted(&db, false);
 
-    let schema = named.repo::<Customers>().schema().build().await.unwrap();
+    let schema = named.repo::<Customers>().schema().await.unwrap();
     assert_eq!(
         names(&schema.fields),
         [
@@ -343,18 +347,16 @@ async fn the_schema_shows_a_visible_virtual_field_read_only_without_computing_it
         field(&schema.fields, "name"),
         Field::new("name", string(50))
     );
-    assert_eq!(schema.entity.display_field, "caption");
 
-    let schema = unnamed.repo::<Customers>().schema().build().await.unwrap();
+    let schema = unnamed.repo::<Customers>().schema().await.unwrap();
     assert_eq!(find_field(&schema.fields, "caption"), None);
     assert_eq!(find_field(&schema.fields, "name"), None);
-    assert_eq!(schema.entity.display_field, "id");
 
     assert_eq!((named_calls.get(), unnamed_calls.get()), (0, 0));
 }
 
 #[tokio::test]
-async fn the_join_data_and_the_nested_schemas_show_the_virtual_fields_of_their_dome() {
+async fn the_children_and_the_join_data_show_the_virtual_fields_of_their_dome() {
     let db = db().await;
     let (ctx, _) = counted(&db, true);
     let c = insert_customer(&db, "山田", true).await;
@@ -382,24 +384,6 @@ async fn the_join_data_and_the_nested_schemas_show_the_virtual_fields_of_their_d
             "note_text": "なし",
         })
     );
-
-    let schema = ctx
-        .repo::<Orders>()
-        .schema()
-        .contain(Orders::ITEMS)
-        .contain(Orders::TAGS)
-        .build()
-        .await
-        .unwrap();
-    let items = &nested(&schema, "items").fields;
-    assert_eq!(
-        names(items),
-        ["id", "name", "tag_id", "seq", "created", "modified", "line"]
-    );
-    assert_eq!(field(items, "line"), computed_string("line"));
-    let join = &nested(&schema, "tags").fields;
-    assert_eq!(names(join), ["id", "seq", "note", "note_text"]);
-    assert_eq!(field(join, "note_text"), computed_string("note_text"));
 }
 
 /// Every type a virtual field can have, computed from a customer.
@@ -420,6 +404,8 @@ impl Typed {
 
 impl Dome for Typed {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions()
@@ -462,7 +448,7 @@ async fn each_type_of_virtual_field_has_its_json_value_and_schema_type() {
     let mut r = registry();
     r.add(Typed);
     r.verify();
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let c = customers::ActiveModel {
         name: Set("山田".to_string()),
         account_no: Set(Some(123)),
@@ -509,7 +495,7 @@ async fn each_type_of_virtual_field_has_its_json_value_and_schema_type() {
         ]
     );
 
-    let schema = ctx.repo::<Typed>().schema().build().await.unwrap();
+    let schema = ctx.repo::<Typed>().schema().await.unwrap();
     let column_names = ["id", "name", "email", "account_no", "created", "modified"];
     let (columns, virtuals) = schema.fields.split_at(column_names.len());
     assert_eq!(names(columns), column_names);
@@ -550,12 +536,12 @@ async fn patch_refuses_a_virtual_field_read_only_when_visible_and_unknown_when_h
     let (named, calls) = counted(&db, true);
     let (unnamed, _) = counted(&db, false);
     let c = insert_customer(&db, "山田", true).await;
-    let body = json!({"data": {"caption": "別名"}});
+    let body = columns(json!({"caption": "別名"}));
 
     let edit = named.repo::<Customers>().patch(Some(c.id), &body).await;
     let add = named
         .repo::<Customers>()
-        .patch(None, &json!({"data": {"name": "新規", "caption": "別名"}}))
+        .patch(None, &columns(json!({"name": "新規", "caption": "別名"})))
         .await;
     let hidden = unnamed.repo::<Customers>().patch(Some(c.id), &body).await;
 
@@ -588,6 +574,8 @@ impl Ranked {
 
 impl Dome for Ranked {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions().virtual_field(Self::RANK, |f| f.value(rank))
@@ -635,13 +623,13 @@ async fn a_value_reads_the_db_or_what_the_app_put_on_the_context() {
     };
 
     let looked_up = Calls::default();
-    let ctx = context(&db, identity(ALL), ranked()).with_extension(looked_up.clone());
+    let ctx = context(&db, user(ALL), ranked()).with_extension(looked_up.clone());
     assert_eq!(ranks_of(rows(ctx).await), [json!(7), json!(9)]);
     assert_eq!(looked_up.get(), 2);
 
     let prefetched = Calls::default();
     let ranks = Ranks(HashMap::from([(ids[0], 7), (ids[1], 9)]));
-    let ctx = context(&db, identity(ALL), ranked())
+    let ctx = context(&db, user(ALL), ranked())
         .with_extension(prefetched.clone())
         .with_extension(ranks);
     assert_eq!(ranks_of(rows(ctx).await), [json!(7), json!(9)]);
@@ -661,6 +649,8 @@ impl Failing {
 impl Dome for Failing {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions()
             .virtual_field(Self::BROKEN, |f| f.value(broken))
@@ -676,6 +666,8 @@ impl FailingOrders {
 
 impl Dome for FailingOrders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions().association(Self::CUSTOMER)
@@ -693,7 +685,7 @@ async fn an_error_of_a_value_is_returned_for_a_top_row_and_a_target() {
     r.add(Failing);
     r.add(FailingOrders);
     r.verify();
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let c = insert_customer(&db, "山田", true).await;
     let o = insert_order(&db, c.id).await;
 
@@ -715,5 +707,5 @@ async fn an_error_of_a_value_is_returned_for_a_top_row_and_a_target() {
     let target = ctx.repo::<FailingOrders>().to_json_one(&row).await;
     assert!(is_broken(&target), "{target:?}");
 
-    ctx.repo::<Failing>().schema().build().await.unwrap();
+    ctx.repo::<Failing>().schema().await.unwrap();
 }

@@ -3,12 +3,12 @@
 
 use sea_orm::EntityTrait;
 
+use crate::context::Context;
 use crate::marshal::WriteMode;
-use crate::policy::Identity;
 
 /// The content about to be saved, passed to `Dome::validate`.
 pub struct ValidationInput<'a, E: EntityTrait> {
-    pub identity: &'a dyn Identity,
+    pub ctx: &'a Context,
     /// Add or update.
     pub mode: WriteMode,
     /// The current row for an update; `None` for an add.

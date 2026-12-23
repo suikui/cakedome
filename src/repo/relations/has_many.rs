@@ -11,27 +11,26 @@ use crate::association::util::{
 };
 use crate::association::{Arity, HasManyOf, HasOf, primary_column, row_key};
 use crate::context::Context;
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
-use crate::repo::{Repo, RepoEntity, RepoError};
+use crate::repo::{Repo, RepoError};
 
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     /// Returns the hasMany operations of `association` on the row `parent_id`.
     ///
     /// Each operation runs in its own transaction and rolls back on `Err`. Inside a transaction it
     /// joins it, and after an `Err` that transaction can only be rolled back (see
-    /// `Context::begin`). It first checks the parent's `can(View)` (`Forbidden`, or
-    /// `Unauthenticated` if not logged in) and locks the parent row within `row_access(View)`, soft
-    /// delete and `before_find` (`NotFound` if missing) as an UPDATE of it does (`FOR NO KEY
-    /// UPDATE` on PostgreSQL, `FOR UPDATE` on MySQL). The parent's Edit permission, save hooks and
-    /// observers are not involved and the parent is not written; to change it as well, call
-    /// `update`, `save_if` or `touch` in the same transaction. Values passed with `option` reach
-    /// the read of the parent.
+    /// `Context::begin`). It first checks the parent's `can(View)` (`Forbidden`) and locks the parent
+    /// row within `row_access(View)`, soft delete and `before_find` (`NotFound` if missing) as an
+    /// UPDATE of it does (`FOR NO KEY UPDATE` on PostgreSQL, `FOR UPDATE` on MySQL). The parent's
+    /// Edit permission, save hooks and observers are not involved and the parent is not written; to
+    /// change it as well, call `update`, `save_if` or `touch` in the same transaction. Values passed
+    /// with `option` reach the read of the parent.
     ///
     /// The lock holds until the transaction ends. An operation on the same parent and a delete of
     /// the parent wait for it. SQLite has no row lock, but there too they wait for another
@@ -87,7 +86,7 @@ pub struct HasManyHandle<'c, D: Dome, C: Dome, K: RowKey> {
 impl<'c, D, E, C, K> HasManyHandle<'c, D, C, K>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
     C: Dome,
     K: RowKey,
 {

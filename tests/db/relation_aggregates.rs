@@ -1,12 +1,13 @@
 //! Counting children per parent: `with_count`, `with_exists`, and reading them in a transaction.
 
 use crate::common::Conventions;
+use crate::common::User;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf};
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::policy::{Action, BasicIdentity};
+use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::{FindOptions, FindQuery, Loaded, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
@@ -18,7 +19,7 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{countries, customer_notes, customers, documents, order_items, orders};
-use crate::support::{Log, TestDb, context, db, identity, insert_customer, past};
+use crate::support::{Log, TestDb, context, db, insert_customer, past, user};
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -42,6 +43,8 @@ struct ItemsDome {
 #[async_trait]
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -80,13 +83,6 @@ impl OrdersDome {
         HasManyOf::new("pending", order_items::Column::OrderId).filter(not_done);
     const FIRST_ITEM: HasOneOf<Self, ItemsDome> =
         HasOneOf::new("first_item", order_items::Column::OrderId);
-    /// Items whose order id matches the customer number.
-    const CUSTOMER_ITEMS: HasManyOf<Self, ItemsDome> =
-        HasManyOf::new("customer_items", order_items::Column::OrderId)
-            .binding_key(orders::Column::CustomerId);
-    const SAME_CUSTOMER: HasManyOf<Self, OrdersDome> =
-        HasManyOf::new("same_customer", orders::Column::CustomerId)
-            .binding_key(orders::Column::CustomerId);
     /// Not registered: the name of `ITEMS` with other types.
     const ITEMS_AS_NOTES: HasManyOf<Self, NotesDome> =
         HasManyOf::new("items", customer_notes::Column::CustomerId);
@@ -97,12 +93,35 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
             .association(Self::PENDING)
             .association(Self::FIRST_ITEM)
-            .association(Self::CUSTOMER_ITEMS)
+    }
+}
+
+/// Orders whose items hold the customer number.
+struct NumberedOrders;
+
+impl NumberedOrders {
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId)
+        .binding_key(orders::Column::CustomerId);
+    const SAME_CUSTOMER: HasManyOf<Self, NumberedOrders> =
+        HasManyOf::new("same_customer", orders::Column::CustomerId)
+            .binding_key(orders::Column::CustomerId);
+}
+
+impl Dome for NumberedOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions()
+            .association(Self::ITEMS)
             .association(Self::SAME_CUSTOMER)
     }
 }
@@ -111,6 +130,8 @@ struct NotesDome;
 
 impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
+
+    crate::common::can_by_user!();
 }
 
 struct CustomersDome;
@@ -118,18 +139,34 @@ struct CustomersDome;
 impl CustomersDome {
     const NOTES: HasManyOf<Self, NotesDome> =
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
-    const ACCOUNT_NOTES: HasManyOf<Self, NotesDome> =
-        HasManyOf::new("account_notes", customer_notes::Column::CustomerId)
-            .binding_key(customers::Column::AccountNo);
 }
 
 impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
-        e.conventions()
-            .association(Self::NOTES)
-            .association(Self::ACCOUNT_NOTES)
+        e.conventions().association(Self::NOTES)
+    }
+}
+
+/// Customers whose notes hold the account number.
+struct NumberedCustomers;
+
+impl NumberedCustomers {
+    const NOTES: HasManyOf<Self, NotesDome> =
+        HasManyOf::new("notes", customer_notes::Column::CustomerId)
+            .binding_key(customers::Column::AccountNo);
+}
+
+impl Dome for NumberedCustomers {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.conventions().association(Self::NOTES)
     }
 }
 
@@ -144,6 +181,8 @@ impl CountriesDome {
 
 impl Dome for CountriesDome {
     type Entity = countries::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, countries::Entity>) -> DomeConfig<'_, countries::Entity> {
         e.conventions().association(Self::SAME_REGION)
@@ -162,6 +201,8 @@ impl DocumentsDome {
 impl Dome for DocumentsDome {
     type Entity = documents::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, documents::Entity>) -> DomeConfig<'_, documents::Entity> {
         e.conventions().association(Self::SAME_FOLDER)
     }
@@ -174,10 +215,31 @@ struct Setup {
 }
 
 fn setup(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
-    setup_as(db, identity(patterns))
+    setup_as(db, user(patterns))
 }
 
-fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
+/// The Domes bound to a column other than the primary key.
+fn numbered_setup(db: &DatabaseConnection) -> Setup {
+    let log = Log::default();
+    let reassign = Reassign::default();
+    let mut r: Registry = registry();
+    r.add(ItemsDome {
+        log: log.clone(),
+        reassign: reassign.clone(),
+    })
+    .conventions();
+    r.add(NumberedOrders);
+    r.add(NotesDome).conventions();
+    r.add(NumberedCustomers);
+    r.verify();
+    Setup {
+        ctx: context(db, user(ALL), r),
+        log,
+        reassign,
+    }
+}
+
+fn setup_as(db: &DatabaseConnection, user: User) -> Setup {
     let log = Log::default();
     let reassign = Reassign::default();
     let mut r: Registry = registry();
@@ -193,7 +255,7 @@ fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
     r.add(DocumentsDome);
     r.verify();
     Setup {
-        ctx: context(db, identity, r),
+        ctx: context(db, user, r),
         log,
         reassign,
     }
@@ -386,32 +448,6 @@ async fn an_unusable_association_is_forbidden_even_without_parents() {
 }
 
 #[tokio::test]
-async fn an_anonymous_caller_is_unauthenticated_before_the_association_is_checked() {
-    let db = db().await;
-    let s = setup_as(&db, BasicIdentity::anonymous());
-    let repo = || s.ctx.repo::<OrdersDome>();
-
-    let count = repo().find().with_count(OrdersDome::ITEMS).all().await;
-    let exists = repo()
-        .find()
-        .contain(OrdersDome::ITEMS)
-        .with_exists(OrdersDome::FIRST_ITEM)
-        .all()
-        .await;
-    let has = repo().find().has(OrdersDome::ITEMS).count().await;
-
-    assert!(
-        matches!(count, Err(RepoError::Unauthenticated)),
-        "{count:?}"
-    );
-    assert!(
-        matches!(exists, Err(RepoError::Unauthenticated)),
-        "{exists:?}"
-    );
-    assert!(matches!(has, Err(RepoError::Unauthenticated)), "{has:?}");
-}
-
-#[tokio::test]
 async fn only_the_requested_aggregates_are_loaded() {
     let db = db().await;
     insert_table(&db).await;
@@ -553,7 +589,7 @@ async fn the_system_counts_children_within_row_access_and_the_other_conditions()
     ] {
         insert_item(&db, o.id, name, active).await;
     }
-    let s = setup_as(&db, BasicIdentity::system());
+    let s = setup_as(&db, User::system());
     s.log.take();
 
     let rows = s
@@ -603,36 +639,33 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
         .await
         .unwrap();
     }
-    let s = setup(&db, ALL);
-
-    let rows = s
+    let by_id = setup(&db, ALL)
         .ctx
         .repo::<CustomersDome>()
         .find()
+        .order_by_asc(customers::Column::Name)
         .with_count(CustomersDome::NOTES)
-        .with_count(CustomersDome::ACCOUNT_NOTES)
+        .all()
+        .await
+        .unwrap();
+    let by_number = numbered_setup(&db)
+        .ctx
+        .repo::<NumberedCustomers>()
+        .find()
+        .order_by_asc(customers::Column::Name)
+        .with_count(NumberedCustomers::NOTES)
         .all()
         .await
         .unwrap();
 
-    let mut got: Vec<(String, u64, u64)> = rows
+    let names: Vec<&str> = by_id.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["numbered", "unnumbered"]);
+    let by_id = by_id.iter().map(|c| c.count(CustomersDome::NOTES).unwrap());
+    assert_eq!(by_id.collect::<Vec<_>>(), [2, 0]);
+    let by_number = by_number
         .iter()
-        .map(|r| {
-            (
-                r.name.clone(),
-                r.count(CustomersDome::NOTES).unwrap(),
-                r.count(CustomersDome::ACCOUNT_NOTES).unwrap(),
-            )
-        })
-        .collect();
-    got.sort();
-    assert_eq!(
-        got,
-        [
-            ("numbered".to_string(), 2, 3),
-            ("unnumbered".to_string(), 0, 0)
-        ]
-    );
+        .map(|c| c.count(NumberedCustomers::NOTES).unwrap());
+    assert_eq!(by_number.collect::<Vec<_>>(), [3, 0]);
 }
 
 #[tokio::test]
@@ -755,21 +788,21 @@ async fn shared_binding_keys_agree_across_count_has_and_contain() {
     for id in [22, 11, 22] {
         insert_item(&db, id, "item", true).await;
     }
-    let s = setup(&db, ALL);
-    let repo = || s.ctx.repo::<OrdersDome>();
+    let s = numbered_setup(&db);
+    let repo = || s.ctx.repo::<NumberedOrders>();
 
     let rows = repo()
         .find()
         .order_by_asc(orders::Column::Id)
-        .with_count(OrdersDome::CUSTOMER_ITEMS)
-        .with_exists(OrdersDome::CUSTOMER_ITEMS)
-        .with_count(OrdersDome::SAME_CUSTOMER)
+        .with_count(NumberedOrders::ITEMS)
+        .with_exists(NumberedOrders::ITEMS)
+        .with_count(NumberedOrders::SAME_CUSTOMER)
         .all()
         .await
         .unwrap();
     let with_items: Vec<i64> = repo()
         .find()
-        .has(OrdersDome::CUSTOMER_ITEMS)
+        .has(NumberedOrders::ITEMS)
         .order_by_asc(orders::Column::Id)
         .all()
         .await
@@ -783,9 +816,9 @@ async fn shared_binding_keys_agree_across_count_has_and_contain() {
         .map(|o| {
             (
                 o.id,
-                o.count(OrdersDome::CUSTOMER_ITEMS).unwrap(),
-                o.exists(OrdersDome::CUSTOMER_ITEMS).unwrap(),
-                o.count(OrdersDome::SAME_CUSTOMER).unwrap(),
+                o.count(NumberedOrders::ITEMS).unwrap(),
+                o.exists(NumberedOrders::ITEMS).unwrap(),
+                o.count(NumberedOrders::SAME_CUSTOMER).unwrap(),
             )
         })
         .collect();
@@ -805,19 +838,19 @@ async fn shared_binding_keys_agree_across_count_has_and_contain() {
     let contained = repo()
         .find()
         .order_by_asc(orders::Column::Id)
-        .contain(OrdersDome::CUSTOMER_ITEMS)
-        .contain(OrdersDome::SAME_CUSTOMER)
+        .contain(NumberedOrders::ITEMS)
+        .contain(NumberedOrders::SAME_CUSTOMER)
         .all()
         .await
         .unwrap();
     for row in contained {
         let &(_, count, _, peers) = expected.iter().find(|(id, ..)| *id == row.id).unwrap();
         assert_eq!(
-            u64::try_from(row.related(OrdersDome::CUSTOMER_ITEMS).unwrap().len()).unwrap(),
+            u64::try_from(row.related(NumberedOrders::ITEMS).unwrap().len()).unwrap(),
             count
         );
         assert_eq!(
-            u64::try_from(row.related(OrdersDome::SAME_CUSTOMER).unwrap().len()).unwrap(),
+            u64::try_from(row.related(NumberedOrders::SAME_CUSTOMER).unwrap().len()).unwrap(),
             peers
         );
     }
@@ -923,24 +956,24 @@ async fn a_binding_key_changed_after_the_rows_are_read_is_counted_with_its_new_v
     let c = insert_customer(&db, "c", true).await;
     let order = insert_order(&db, c.id, "A").await;
     insert_item(&db, 42, "B", true).await;
-    let s = setup(&db, ALL);
+    let s = numbered_setup(&db);
     *s.reassign.lock().unwrap() = Some((order.id, 42));
 
     let rows = s
         .ctx
-        .repo::<OrdersDome>()
+        .repo::<NumberedOrders>()
         .find()
         .filter(orders::Column::Id.eq(order.id))
-        .with_count(OrdersDome::CUSTOMER_ITEMS)
-        .with_exists(OrdersDome::CUSTOMER_ITEMS)
+        .with_count(NumberedOrders::ITEMS)
+        .with_exists(NumberedOrders::ITEMS)
         .all()
         .await
         .unwrap();
 
     assert!(s.reassign.lock().unwrap().is_none());
     assert_eq!(rows[0].customer_id, c.id);
-    assert_eq!(rows[0].count(OrdersDome::CUSTOMER_ITEMS), Ok(1));
-    assert_eq!(rows[0].exists(OrdersDome::CUSTOMER_ITEMS), Ok(true));
+    assert_eq!(rows[0].count(NumberedOrders::ITEMS), Ok(1));
+    assert_eq!(rows[0].exists(NumberedOrders::ITEMS), Ok(true));
 }
 
 #[tokio::test]

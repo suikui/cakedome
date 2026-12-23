@@ -4,7 +4,7 @@
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultDome;
+use crate::common::PlainDome;
 use cakedome::registry::Registry;
 
 mod offset_created {
@@ -115,7 +115,7 @@ fn registry() -> Registry {
 #[should_panic(expected = "offset_created.created")]
 fn fixed_offset_created_column_panics_on_registration() {
     registry()
-        .add(DefaultDome::<offset_created::Entity>::new())
+        .add(PlainDome::<offset_created::Entity>::new())
         .conventions();
 }
 
@@ -123,14 +123,14 @@ fn fixed_offset_created_column_panics_on_registration() {
 #[should_panic(expected = "offset_input.shipped_at")]
 fn fixed_offset_input_datetime_panics_on_registration() {
     registry()
-        .add(DefaultDome::<offset_input::Entity>::new())
+        .add(PlainDome::<offset_input::Entity>::new())
         .conventions();
 }
 
 #[test]
 fn an_i64_order_column_registers() {
     let mut r = registry();
-    r.add(DefaultDome::<setting_wide_seq::Entity>::new())
+    r.add(PlainDome::<setting_wide_seq::Entity>::new())
         .conventions();
     r.verify();
     let meta = r.meta_of::<setting_wide_seq::Entity>().unwrap();
@@ -141,14 +141,14 @@ fn an_i64_order_column_registers() {
 #[should_panic(expected = "narrow_column.quantity")]
 fn column_and_rust_type_mismatch_panics_on_registration() {
     registry()
-        .add(DefaultDome::<narrow_column::Entity>::new())
+        .add(PlainDome::<narrow_column::Entity>::new())
         .conventions();
 }
 
 #[test]
 fn entity_with_matching_types_registers() {
     let mut r = registry();
-    r.add(DefaultDome::<all_kinds::Entity>::new()).conventions();
+    r.add(PlainDome::<all_kinds::Entity>::new()).conventions();
     r.verify();
 }
 
@@ -156,7 +156,7 @@ fn entity_with_matching_types_registers() {
 fn panic_message_names_the_rust_type_to_use() {
     let message = std::panic::catch_unwind(|| {
         registry()
-            .add(DefaultDome::<offset_created::Entity>::new())
+            .add(PlainDome::<offset_created::Entity>::new())
             .conventions();
     })
     .expect_err("registration panics");

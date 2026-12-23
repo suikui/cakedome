@@ -2,12 +2,12 @@
 //! refused, the foreign key is checked, and conflicts report the current row.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::{
     BelongsToOf, FinderFuture, HasManyOf, HasOneOf, LoadQuery, ManyToManyOf,
 };
-use cakedome::defaults::DynamicDefault;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::marshal::FieldErrors;
 use cakedome::patch::{PatchError, Patching};
@@ -22,16 +22,16 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::{
     customer_billings, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, insert_customer, insert_tag, past, user};
 
-type Tags = DefaultDome<master_tags::Entity>;
-type OrderTags = DefaultDome<setting_order_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
+type OrderTags = PlainDome<setting_order_tags::Entity>;
 
 fn is_ng(value: &sea_orm::ActiveValue<String>) -> bool {
     matches!(value, Set(v) if v == "ng")
@@ -48,6 +48,8 @@ impl ItemsDome {
 
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions()
@@ -67,6 +69,8 @@ struct BillingsDome;
 #[async_trait]
 impl Dome for BillingsDome {
     type Entity = customer_billings::Entity;
+
+    crate::common::can_by_user!();
 
     fn validate(
         &self,
@@ -90,6 +94,8 @@ impl CustomersDome {
 
 impl Dome for CustomersDome {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
@@ -129,6 +135,8 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
@@ -147,15 +155,6 @@ const ALL: &[&str] = &[
     "entity.master_tags.*",
 ];
 
-struct Untitled;
-
-#[async_trait]
-impl DynamicDefault for Untitled {
-    async fn value(&self, _ctx: &Context) -> Result<Value, RepoError> {
-        Ok(json!("無題"))
-    }
-}
-
 fn context_for(db: &DatabaseConnection, patterns: &[&str]) -> Context {
     let mut r: Registry = registry();
     r.add(Tags::new()).conventions();
@@ -164,26 +163,22 @@ fn context_for(db: &DatabaseConnection, patterns: &[&str]) -> Context {
     r.add(BillingsDome).conventions();
     r.add(CustomersDome);
     r.add(OrdersDome)
-        .default_from(orders::Column::Title, Untitled);
+        .default(orders::Column::Title, json!("無題"));
     r.verify();
-    context(db, identity(patterns), r)
+    context(db, user(patterns), r)
 }
 
 fn all_context(db: &DatabaseConnection) -> Context {
     context_for(db, ALL)
 }
 
-fn edit(data: Value) -> Value {
-    json!({"data": data})
-}
-
 async fn run<D: Dome>(
     ctx: &Context,
     id: Option<Key<D>>,
-    body: &Value,
+    input: &Map<String, Value>,
 ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
     let repo = ctx.repo::<D>();
-    let patch = repo.patch(id, body).await?;
+    let patch = repo.patch(id, input).await?;
     repo.save_patch(patch).await
 }
 
@@ -281,7 +276,7 @@ async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
     let res = run::<OrdersDome>(
         &ctx,
         Some(o.id),
-        &edit(json!({
+        &columns(json!({
             "title": "変更",
             "items": [{"name": "a"}],
             "tags": [tag.id],
@@ -300,7 +295,7 @@ async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
     let res = run::<CustomersDome>(
         &ctx,
         Some(c.id),
-        &edit(json!({"billing": {"billing_name": "請求先"}})),
+        &columns(json!({"billing": {"billing_name": "請求先"}})),
     )
     .await;
     assert_eq!(invalid(res), pairs(&[("billing", "unknown")]));
@@ -313,25 +308,13 @@ async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
 }
 
 #[tokio::test]
-async fn accept_warnings_from_an_older_client_is_not_read() {
-    let db = db().await;
-    let c = insert_customer(&db, "顧客", true).await;
-    let ctx = all_context(&db);
-    let body = json!({"data": {"customer_id": c.id, "title": "注文"}, "acceptWarnings": 1});
-
-    run::<OrdersDome>(&ctx, None, &body).await.unwrap();
-
-    assert_eq!(count::<orders::Entity>(&db).await, 1);
-}
-
-#[tokio::test]
 async fn the_foreign_key_must_point_at_a_row_the_caller_can_choose() {
     let db = db().await;
     let fine = insert_customer(&db, "顧客", true).await;
     let blocked = insert_customer(&db, "blocked", true).await;
     let ctx = all_context(&db);
     let no_view = context_for(&db, &["entity.orders.*"]);
-    let body = |customer_id: i64| json!({"data": {"title": "注文", "customer_id": customer_id}});
+    let body = |customer_id: i64| columns(json!({"title": "注文", "customer_id": customer_id}));
 
     let by_finder = run::<OrdersDome>(&ctx, None, &body(blocked.id)).await;
     let without_view = run::<OrdersDome>(&no_view, None, &body(fine.id)).await;
@@ -352,6 +335,8 @@ async fn patch_exposes_the_id_and_needs_a_registered_dome() {
 
     impl Dome for Stray {
         type Entity = crate::entities::logs::Entity;
+
+        crate::common::can_by_user!();
     }
 
     let db = db().await;
@@ -360,16 +345,16 @@ async fn patch_exposes_the_id_and_needs_a_registered_dome() {
     let ctx = all_context(&db);
     let patch = ctx
         .repo::<OrdersDome>()
-        .patch(Some(o.id), &edit(json!({"title": "変更"})))
+        .patch(Some(o.id), &columns(json!({"title": "変更"})))
         .await
         .unwrap();
-    let elsewhere = context(&db, identity(ALL), registry());
+    let elsewhere = context(&db, user(ALL), registry());
 
     assert_eq!(patch.id(), Some(&o.id));
     let unregistered = elsewhere.repo::<OrdersDome>().save_patch(patch).await;
     let stray = ctx
         .repo::<Stray>()
-        .patch(None, &json!({"data": {"message": "x"}}))
+        .patch(None, &columns(json!({"message": "x"})))
         .await;
 
     assert!(
@@ -385,31 +370,6 @@ async fn patch_exposes_the_id_and_needs_a_registered_dome() {
         stray.err()
     );
     assert_eq!(raw_order(&db, o.id).await.title, "注文");
-}
-
-#[test]
-fn a_target_key_is_read_from_json_for_a_typed_association() {
-    let mut r: Registry = registry();
-    r.add(Tags::new()).conventions();
-    r.add(OrderTags::new()).conventions();
-    r.add(ItemsDome);
-    r.add(BillingsDome).conventions();
-    r.add(CustomersDome);
-    r.add(OrdersDome);
-    r.verify();
-    let relations = r.relations_of::<orders::Entity>().unwrap();
-    let customer = relations.iter().find(|a| a.name() == "customer").unwrap();
-
-    use cakedome::key::RowId;
-    use cakedome::layer::target_id_from_json;
-    assert_eq!(
-        target_id_from_json::<OrdersDome>(customer.as_ref(), &json!(5)),
-        Some(RowId::Int(5))
-    );
-    assert_eq!(
-        target_id_from_json::<OrdersDome>(customer.as_ref(), &json!("x")),
-        None
-    );
 }
 
 // ---- conflicts of save_patch_if ----
@@ -433,6 +393,8 @@ impl ProbeCustomers {
 #[async_trait]
 impl Dome for ProbeCustomers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::BILLING)
@@ -477,11 +439,11 @@ async fn stale_save(
     r.add(BillingsDome).conventions();
     r.add(ProbeCustomers { probe });
     r.verify();
-    let ctx = context(db, identity(ALL), r);
+    let ctx = context(db, user(ALL), r);
     let repo = ctx.repo::<ProbeCustomers>();
     let stale = past() - chrono::Duration::seconds(1);
     let patch = repo
-        .patch(Some(c.id), &edit(json!({"name": "変更"})))
+        .patch(Some(c.id), &columns(json!({"name": "変更"})))
         .await
         .unwrap();
     if drop_billings {
@@ -506,25 +468,29 @@ async fn a_conflict_does_not_read_the_row_again() {
 }
 
 #[tokio::test]
-async fn a_dynamic_default_fills_an_omitted_column_on_add_only() {
+async fn a_default_fills_an_omitted_column_on_add_only() {
     let db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
     let ctx = all_context(&db);
 
-    let omitted = run::<OrdersDome>(&ctx, None, &json!({"data": {"customer_id": c.id}}))
+    let omitted = run::<OrdersDome>(&ctx, None, &columns(json!({"customer_id": c.id})))
         .await
         .unwrap();
     let sent = run::<OrdersDome>(
         &ctx,
         None,
-        &json!({"data": {"customer_id": c.id, "title": "指定"}}),
+        &columns(json!({"customer_id": c.id, "title": "指定"})),
     )
     .await
     .unwrap();
     let other = insert_customer(&db, "別の顧客", true).await;
-    let edited = run::<OrdersDome>(&ctx, Some(sent.id), &edit(json!({"customer_id": other.id})))
-        .await
-        .unwrap();
+    let edited = run::<OrdersDome>(
+        &ctx,
+        Some(sent.id),
+        &columns(json!({"customer_id": other.id})),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(omitted.title, "無題");
     assert_eq!(sent.title, "指定");

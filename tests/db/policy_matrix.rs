@@ -4,11 +4,12 @@
 //! and reports every row that differs.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome};
+use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::{Action, ColumnAccess};
@@ -18,11 +19,11 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
 use serde_json::json;
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::{master_tags, order_items, order_tag_links, orders};
-use crate::support::{context, db, identity, insert_tag, past};
+use crate::support::{context, db, insert_tag, past, user};
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 /// What a case refuses.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,7 +191,6 @@ enum Outcome {
     Empty,
     Forbidden,
     NotFound,
-    Restricted,
     /// The association was not loaded (a read that drops an unusable association).
     Dropped,
     JsonWithTitle,
@@ -203,7 +203,6 @@ fn failure(e: RepoError) -> Outcome {
     match e {
         RepoError::Forbidden => Outcome::Forbidden,
         RepoError::NotFound => Outcome::NotFound,
-        RepoError::Restricted(_) => Outcome::Restricted,
         RepoError::Validation(errors) => invalid(&errors),
         other => Outcome::Other(format!("{other:?}")),
     }
@@ -314,7 +313,7 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
     r.verify();
     let ctx = context(
         db,
-        identity(&[
+        user(&[
             "entity.orders.*",
             "entity.order_items.*",
             "entity.order_tag_links.*",
@@ -462,14 +461,14 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
             done(deleted.await)
         }
         Op::PatchAdd => {
-            let body = json!({"data": {"customer_id": 1, "title": "patched"}});
+            let body = columns(json!({"customer_id": 1, "title": "patched"}));
             match repo.patch(None, &body).await {
                 Ok(patch) => patched(repo.save_patch(patch).await),
                 Err(e) => patch_failure(e),
             }
         }
         Op::PatchEdit => {
-            let body = json!({"data": {"title": "patched"}});
+            let body = columns(json!({"title": "patched"}));
             match repo.patch(Some(id), &body).await {
                 Ok(patch) => patched(repo.save_patch(patch).await),
                 Err(e) => patch_failure(e),
@@ -562,20 +561,19 @@ fn rows() -> Vec<(Op, Deny, Outcome)> {
     row(Touch, ColumnRead, Outcome::Ok);
     row(Touch, EntityEdit, Outcome::Ok);
 
-    // The order still has its item and tag, which a plain delete or purge refuses only after the
-    // Policy has passed.
-    for (op, allowed) in [
-        (Delete, Outcome::Restricted),
-        (Purge, Outcome::Restricted),
-        (DeleteWithChildren, Outcome::Ok),
-    ] {
-        row(op, Deny::None, allowed.clone());
+    for op in [Delete, Purge, DeleteWithChildren] {
+        row(op, Deny::None, Outcome::Ok);
         row(op, Can(Action::Delete), Outcome::Forbidden);
-        row(op, Can(Edit), allowed.clone());
+        row(op, Can(Edit), Outcome::Ok);
         row(op, Scope(Action::Delete), Outcome::NotFound);
-        row(op, Scope(Edit), allowed.clone());
+        row(op, Scope(Edit), Outcome::Ok);
         row(op, EntityDelete, Outcome::Forbidden);
-        row(op, EntityEdit, allowed);
+        row(op, EntityEdit, Outcome::Ok);
+    }
+    // A plain delete does not look at the item and the tag of the order.
+    for op in [Delete, Purge] {
+        row(op, ChildCan(Action::Delete), Outcome::Ok);
+        row(op, JoinCan(Action::Delete), Outcome::Ok);
     }
     // Releasing the children needs only the parent's View.
     row(DeleteWithChildren, Can(View), Outcome::Forbidden);

@@ -3,11 +3,12 @@
 //! adds are the app's.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -19,11 +20,11 @@ use sea_orm::{
 use crate::common::registry;
 use crate::entities::{customer_notes, customers, master_tags, orders, setting_order_tags};
 use crate::relation_edit::{insert_order, record_sql};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, insert_customer, insert_tag, past, user};
 
 const ALL: &[&str] = &["entity.*"];
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 /// Side effects of the delete hooks, set by a test and used once.
 #[derive(Clone, Default)]
@@ -47,6 +48,8 @@ struct Notes(Hooks);
 #[async_trait]
 impl Dome for Notes {
     type Entity = customer_notes::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(
         t: DomeConfig<'_, customer_notes::Entity>,
@@ -86,6 +89,8 @@ impl Customers {
 impl Dome for Customers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions().association(Self::NOTES)
     }
@@ -96,6 +101,8 @@ struct Links(Hooks);
 #[async_trait]
 impl Dome for Links {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(
         t: DomeConfig<'_, setting_order_tags::Entity>,
@@ -159,6 +166,8 @@ impl Orders {
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions().association(Self::TAGS)
     }
@@ -173,7 +182,7 @@ fn hooked_context(db: &DatabaseConnection) -> (Context, Hooks) {
     r.add(Links(hooks.clone()));
     r.add(Tags::new()).conventions();
     r.verify();
-    (context(db, identity(ALL), r), hooks)
+    (context(db, user(ALL), r), hooks)
 }
 
 async fn insert_note(db: &DatabaseConnection, customer: i64, body: &str) -> customer_notes::Model {

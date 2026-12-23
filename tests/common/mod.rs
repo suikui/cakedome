@@ -1,11 +1,15 @@
 //! Settings shared by cakedome tests.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports, unused_macros)]
 
-use cakedome::dome::{DefaultDome, DomeConfig};
+use std::marker::PhantomData;
+
+use cakedome::Context;
+use cakedome::dome::DomeEntity;
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::meta::{FieldMeta, column_named};
+use cakedome::policy::Action;
 use cakedome::registry::{EntityMeta, Registry};
-use cakedome::repo::RepoEntity;
 use sea_orm::EntityTrait;
 use serde_json::json;
 
@@ -64,21 +68,112 @@ impl<E: EntityTrait> Conventions for DomeConfig<'_, E> {
 }
 
 /// Context without a DB (for permission-only tests; reading the DB fails).
-pub fn context(identity: impl cakedome::policy::Identity) -> cakedome::Context {
-    cakedome::Context::new(
-        identity,
+pub fn context(user: User) -> Context {
+    Context::new(
         sea_orm::DatabaseConnection::default(),
         std::sync::Arc::new(registry()),
     )
+    .with_extension(user)
 }
 
-/// The meta of `E` registered alone with `DefaultDome` and `conventions`.
-pub fn meta<E: RepoEntity>() -> EntityMeta {
+/// The meta of `E` registered alone with `PlainDome` and `conventions`.
+pub fn meta<E: DomeEntity>() -> EntityMeta {
     let mut r = registry();
-    r.add(DefaultDome::<E>::new()).conventions();
+    r.add(PlainDome::<E>::new()).conventions();
     r.meta_of::<E>().expect("registered above").clone()
 }
 
-pub fn fields<E: RepoEntity>() -> Vec<FieldMeta> {
+pub fn fields<E: DomeEntity>() -> Vec<FieldMeta> {
     meta::<E>().fields
+}
+
+/// The user of the tests' application, an extension of the `Context`. A permission is
+/// `entity.<dome name>.<action>`, given as itself, `<prefix>.*` or `*`.
+#[derive(Clone, Debug)]
+pub struct User {
+    permissions: Vec<String>,
+}
+
+impl User {
+    pub fn new(permissions: &[&str]) -> Self {
+        Self {
+            permissions: permissions.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    /// Has every permission, for batches.
+    pub fn system() -> Self {
+        Self::new(&["*"])
+    }
+
+    fn has(&self, permission: &str) -> bool {
+        self.permissions.iter().any(|p| match p.strip_suffix('*') {
+            Some(prefix) => permission.starts_with(prefix),
+            None => p == permission,
+        })
+    }
+}
+
+pub fn user_can(ctx: &Context, permission: &str) -> bool {
+    ctx.extension::<User>()
+        .is_some_and(|user| user.has(permission))
+}
+
+pub fn allowed<D: Dome>(ctx: &Context, action: Action) -> bool {
+    let permission = format!("entity.{}.{}", D::dome_name(), action.as_str());
+    user_can(ctx, &permission)
+}
+
+/// `Dome::can` by the permissions of the `User`, also in an impl without `#[async_trait]`.
+macro_rules! can_by_user {
+    () => {
+        fn can<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            ctx: &'life1 cakedome::Context,
+            action: cakedome::policy::Action,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<bool, cakedome::repo::RepoError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok($crate::common::allowed::<Self>(ctx, action)) })
+        }
+    };
+}
+pub(crate) use can_by_user;
+
+/// The Dome of an entity that needs nothing but `can`.
+pub struct PlainDome<E>(PhantomData<fn() -> E>);
+
+impl<E> PlainDome<E> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<E> Default for PlainDome<E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<E: DomeEntity> Dome for PlainDome<E> {
+    type Entity = E;
+
+    crate::common::can_by_user!();
+}
+
+/// The columns and values of one row, as `patch` takes them.
+pub fn columns(row: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    match row {
+        serde_json::Value::Object(columns) => columns,
+        other => panic!("not an object: {other}"),
+    }
 }

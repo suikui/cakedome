@@ -17,7 +17,7 @@ use sea_orm::{ActiveModelTrait, Condition, DatabaseConnection, EntityTrait};
 
 use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, past, system_context};
+use crate::support::{Log, context, db, insert_customer, past, system_context, user};
 
 fn email_of(am: &customers::ActiveModel) -> Option<String> {
     match &am.email {
@@ -43,6 +43,8 @@ struct Guarded {
 #[async_trait]
 impl Dome for Guarded {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
         self.log.push("validate");
@@ -103,7 +105,7 @@ fn guarded_registry(log: &Log) -> Registry {
 fn guarded(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log) {
     let log = Log::default();
     let r = guarded_registry(&log);
-    (context(db, identity(patterns), r), log)
+    (context(db, user(patterns), r), log)
 }
 
 fn new_customer(name: &str) -> customers::ActiveModel {
@@ -245,6 +247,8 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::ITEMS)
     }
@@ -288,11 +292,7 @@ fn setup<P: Dome>(db: &DatabaseConnection, parent: P, refuse_can: bool) -> Setup
     });
     r.verify();
     Setup {
-        ctx: context(
-            db,
-            identity(&["entity.orders.*", "entity.order_items.*"]),
-            r,
-        ),
+        ctx: context(db, user(&["entity.orders.*", "entity.order_items.*"]), r),
         hooks,
         changes,
     }

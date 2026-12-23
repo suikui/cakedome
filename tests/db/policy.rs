@@ -2,26 +2,29 @@
 //! delete hooks that refuse a single row.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
-use cakedome::dome::{DefaultDome, Dome};
+use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{Action, ColumnAccess, entity_permission};
+use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait};
 use serde_json::json;
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::customers;
-use crate::support::{Log, context, db, identity, insert_customer, past, raw_customer};
+use crate::support::{Log, context, db, insert_customer, past, raw_customer, user};
 
 /// Nothing but the Entity: every operation needs `entity.customers.<action>`.
 struct Plain;
 
 impl Dome for Plain {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 }
 
 /// Rows whose name starts with `a` are in reach; `a_locked` rows refuse saves and deletes.
@@ -33,6 +36,8 @@ struct Guarded {
 #[async_trait]
 impl Dome for Guarded {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customers::Column::Name.starts_with("a")))
@@ -75,7 +80,7 @@ impl Dome for Overridden {
         Ok(match action {
             Action::View => true,
             Action::Delete => false,
-            _ => ctx.identity().can(&entity_permission::<Self>(action)),
+            _ => crate::common::allowed::<Self>(ctx, action),
         })
     }
 }
@@ -86,6 +91,8 @@ struct Columned;
 #[async_trait]
 impl Dome for Columned {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     async fn column_access(
         &self,
@@ -148,10 +155,10 @@ async fn a_dome_with_only_an_entity_checks_the_default_permissions() {
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
     r.add(Plain).conventions();
-    let denied = context(&db, identity(&[]), r);
+    let denied = context(&db, user(&[]), r);
     let mut r = registry();
     r.add(Plain).conventions();
-    let viewer = context(&db, identity(&["entity.customers.view"]), r);
+    let viewer = context(&db, user(&["entity.customers.view"]), r);
 
     let res = denied.repo::<Plain>().get(c.id).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
@@ -166,9 +173,9 @@ async fn default_dome_checks_the_default_permissions() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
-    r.add(DefaultDome::<customers::Entity>::new()).conventions();
-    let ctx = context(&db, identity(&["entity.customers.view"]), r);
-    let repo = ctx.repo::<DefaultDome<customers::Entity>>();
+    r.add(PlainDome::<customers::Entity>::new()).conventions();
+    let ctx = context(&db, user(&["entity.customers.view"]), r);
+    let repo = ctx.repo::<PlainDome<customers::Entity>>();
 
     assert_eq!(repo.find().count().await.unwrap(), 1);
     let res = repo.delete(c.id).await;
@@ -182,7 +189,7 @@ async fn an_overridden_can_replaces_the_default() {
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
     r.add(Overridden).conventions();
-    let ctx = context(&db, identity(&["entity.customers.delete"]), r);
+    let ctx = context(&db, user(&["entity.customers.delete"]), r);
     let repo = ctx.repo::<Overridden>();
 
     assert_eq!(repo.get(c.id).await.unwrap(), c);
@@ -200,7 +207,7 @@ async fn row_access_limits_reads_updates_and_deletes() {
     let outside = insert_customer(&db, "b_outside", true).await;
     let mut r = registry();
     r.add(Guarded::default()).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
 
     assert_eq!(repo.find().count().await.unwrap(), 1);
@@ -221,7 +228,7 @@ async fn before_save_refuses_a_row() {
     let open = insert_customer(&db, "a_open", true).await;
     let mut r = registry();
     r.add(Guarded::default()).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
 
     let denied = repo.save(rename(locked.id, "a_changed")).await;
@@ -239,7 +246,7 @@ async fn before_delete_refuses_a_row() {
     let open = insert_customer(&db, "a_open", true).await;
     let mut r = registry();
     r.add(Guarded::default()).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
 
     let denied = repo.delete(locked.id).await;
@@ -256,7 +263,7 @@ async fn an_update_that_writes_nothing_skips_before_save() {
     let log = Log::default();
     let mut r = registry();
     r.add(Guarded { log: log.clone() }).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
 
     let saved = ctx
         .repo::<Guarded>()
@@ -277,10 +284,10 @@ async fn an_unchanged_patch_still_checks_row_access_and_columns() {
     let outside = insert_customer(&db, "b_outside", true).await;
     let mut r = registry();
     r.add(Guarded::default()).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
     let mut patch = repo
-        .patch(Some(outside.id), &json!({"data": {}}))
+        .patch(Some(outside.id), &columns(json!({})))
         .await
         .unwrap();
     patch.am.name = Set(outside.name.clone());
@@ -293,9 +300,9 @@ async fn an_unchanged_patch_still_checks_row_access_and_columns() {
     let c = insert_customer(&db, "a", true).await;
     let mut r = registry();
     r.add(Columned).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Columned>();
-    let mut patch = repo.patch(Some(c.id), &json!({"data": {}})).await.unwrap();
+    let mut patch = repo.patch(Some(c.id), &columns(json!({}))).await.unwrap();
     patch.am.name = Set(c.name.clone());
     let result = repo.save_patch(patch).await;
     assert!(
@@ -309,7 +316,7 @@ async fn can_answers_for_each_action() {
     let db = db().await;
     let mut r = registry();
     r.add(Plain).conventions();
-    let ctx = context(&db, identity(&["entity.customers.view"]), r);
+    let ctx = context(&db, user(&["entity.customers.view"]), r);
     let repo = ctx.repo::<Plain>();
 
     assert!(repo.can(Action::View).await.unwrap());
@@ -321,7 +328,7 @@ async fn column_access_returns_the_dome_columns() {
     let db = db().await;
     let mut r = registry();
     r.add(Columned).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
 
     let access = ctx.repo::<Columned>().column_access().await.unwrap();
 
@@ -334,7 +341,7 @@ async fn column_access_returns_the_dome_columns() {
 #[tokio::test]
 async fn can_and_column_access_need_a_registered_dome() {
     let db = db().await;
-    let ctx = context(&db, identity(&["entity.customers.*"]), registry());
+    let ctx = context(&db, user(&["entity.customers.*"]), registry());
 
     let can = ctx.repo::<Plain>().can(Action::View).await;
     let columns = ctx.repo::<Columned>().column_access().await;
@@ -351,7 +358,7 @@ async fn an_answer_found_in_a_transaction_goes_away_with_a_rollback() {
     let db = db().await;
     let mut r = registry();
     r.add(Granted::default()).conventions();
-    let ctx = context(&db, identity(&[]), r);
+    let ctx = context(&db, user(&[]), r);
 
     for dropped in [false, true] {
         let tx = ctx.begin().await.unwrap();
@@ -373,7 +380,7 @@ async fn an_answer_found_in_a_savepoint_goes_away_with_its_rollback() {
     let db = db().await;
     let mut r = registry();
     r.add(Granted::default()).conventions();
-    let ctx = context(&db, identity(&[]), r);
+    let ctx = context(&db, user(&[]), r);
 
     let tx = ctx.begin().await.unwrap();
     let savepoint = tx.begin().await.unwrap();
@@ -388,7 +395,7 @@ async fn an_answer_found_in_a_committed_savepoint_goes_away_with_the_transaction
     let db = db().await;
     let mut r = registry();
     r.add(Granted::default()).conventions();
-    let ctx = context(&db, identity(&[]), r);
+    let ctx = context(&db, user(&[]), r);
 
     let tx = ctx.begin().await.unwrap();
     let savepoint = tx.begin().await.unwrap();
@@ -407,7 +414,7 @@ async fn answers_are_reused_across_commits() {
     let log = Log::default();
     let mut r = registry();
     r.add(Granted { log: log.clone() }).conventions();
-    let ctx = context(&db, identity(&[]), r);
+    let ctx = context(&db, user(&[]), r);
     grant(&ctx).await;
 
     // Each save outside a transaction runs in one of its own.

@@ -36,11 +36,11 @@ use sea_orm::{
 };
 
 use super::guard::{authorize, registered};
-use super::{Repo, RepoEntity, RepoError, update_lock};
+use super::{Repo, RepoError, update_lock};
 use crate::association::util::ColumnOf;
 use crate::association::{Association, RelationInfo, resolve};
 use crate::context::{Context, Transaction};
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId};
 use crate::meta::soft_delete_column;
 use crate::policy::Action;
@@ -48,7 +48,7 @@ use crate::policy::Action;
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     // Opens or joins the transaction of one association operation and locks the parent `id` in it.
     // A failed check rolls it back.

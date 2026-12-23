@@ -1,9 +1,9 @@
-//! Static entity info (`EntityMeta`), built at registration and independent of Identity. No DB.
+//! Static entity info (`EntityMeta`), built at registration and independent of the user. No DB.
 
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultDome;
+use crate::common::PlainDome;
 use cakedome::association::{BelongsToOf, HasManyOf, RelationKind};
 use cakedome::meta::Lifecycle;
 
@@ -65,22 +65,20 @@ mod items {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Colors = DefaultDome<master_colors::Entity>;
-type Items = DefaultDome<items::Entity>;
+type Colors = PlainDome<master_colors::Entity>;
+type Items = PlainDome<items::Entity>;
 
 #[test]
 fn meta_collects_the_static_information_of_an_entity() {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions()
-        .display_field(master_colors::Column::Name)
         .association(HasManyOf::<Colors, Items>::new(
             "items",
             items::Column::ColorId,
         ));
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<items::Entity>::new())
         .conventions()
-        .display_field(items::Column::Title)
         .association(BelongsToOf::<Items, Colors>::new(
             "color",
             items::Column::ColorId,
@@ -90,7 +88,6 @@ fn meta_collects_the_static_information_of_an_entity() {
     let colors = r.meta_of::<master_colors::Entity>().unwrap();
     assert_eq!(colors.name, "master_colors");
     assert_eq!(colors.lifecycle, Lifecycle::Activatable("is_active"));
-    assert_eq!(colors.display_field, "name");
     assert_eq!(colors.relations.len(), 1);
     assert_eq!(colors.relations[0].info().kind, RelationKind::HasMany);
     let names: Vec<&str> = colors.fields.iter().map(|f| f.name).collect();
@@ -99,13 +96,12 @@ fn meta_collects_the_static_information_of_an_entity() {
     let items = r.meta_of::<items::Entity>().unwrap();
     assert_eq!(items.lifecycle, Lifecycle::SoftDelete("is_active"));
     assert_eq!(items.order_column, Some("seq"));
-    assert_eq!(items.display_field, "title");
 }
 
 #[test]
 fn meta_can_be_looked_up_by_table_name() {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions();
 
     assert_eq!(r.meta("master_colors").unwrap().name, "master_colors");
@@ -116,18 +112,12 @@ fn meta_can_be_looked_up_by_table_name() {
 #[test]
 fn accessors_read_the_same_meta() {
     let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
-        .conventions()
-        .display_field(items::Column::Title);
+    r.add(PlainDome::<items::Entity>::new()).conventions();
 
     let meta = r.meta_of::<items::Entity>().unwrap();
     assert_eq!(
         r.fields_of::<items::Entity>().unwrap(),
         meta.fields.as_slice()
-    );
-    assert_eq!(
-        r.display_field_of::<items::Entity>(),
-        Some(meta.display_field)
     );
 }
 
@@ -141,6 +131,8 @@ struct SystemColorsDome;
 
 impl cakedome::Dome for SystemColorsDome {
     type Entity = master_colors::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(
         e: cakedome::dome::DomeConfig<'_, master_colors::Entity>,
@@ -227,6 +219,8 @@ struct PrefixedItemsDome {
 
 impl cakedome::Dome for PrefixedItemsDome {
     type Entity = items::Entity;
+
+    crate::common::can_by_user!();
 }
 
 impl AppTable for PrefixedItemsDome {

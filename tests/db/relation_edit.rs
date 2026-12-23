@@ -2,11 +2,12 @@
 //! `attach`, each in its own transaction or together in the caller's.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::time::Duration;
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::registry::Registry;
@@ -24,9 +25,9 @@ use crate::common::registry;
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
 
-type Notes = DefaultDome<customer_notes::Entity>;
+type Notes = PlainDome<customer_notes::Entity>;
 
 /// Logs its save hooks; `before_save` refuses to edit an order titled "locked".
 struct Orders {
@@ -51,6 +52,8 @@ impl Orders {
 #[async_trait]
 impl Dome for Orders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -95,6 +98,8 @@ struct Items {
 impl Dome for Items {
     type Entity = order_items::Entity;
 
+    crate::common::can_by_user!();
+
     fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
         if matches!(&input.after.name, Set(name) if name == "ng") {
             errors.add("name", "ng", "使えない名前");
@@ -134,6 +139,8 @@ pub(crate) struct OrderTags;
 impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
 
+    crate::common::can_by_user!();
+
     async fn before_save(
         &self,
         _ctx: &Context,
@@ -157,6 +164,8 @@ impl Tags {
 impl Dome for Tags {
     type Entity = master_tags::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
         e.conventions().association(Self::ITEMS)
     }
@@ -173,6 +182,8 @@ impl Customers {
 
 impl Dome for Customers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::NOTES)
@@ -226,7 +237,7 @@ fn edit_registry() -> (Registry, Logs) {
 
 fn edit_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) {
     let (r, logs) = edit_registry();
-    (context(db, identity(patterns), r), logs)
+    (context(db, user(patterns), r), logs)
 }
 
 pub(crate) async fn insert_order(db: &DatabaseConnection, title: &str) -> orders::Model {

@@ -1,11 +1,11 @@
-//! Single-row JSON conversion and persistence.
+//! Conversion of the column values of one row from JSON, and persistence.
 
 use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::IntoCondition;
 use sea_orm::{DbErr, EntityTrait};
-use serde_json::Value as Json;
+use serde_json::{Map, Value as Json};
 
 use crate::context::Context;
 use crate::dome::Dome;
@@ -27,8 +27,6 @@ pub enum PatchError {
     /// The condition of `save_patch_if` is false. The row is not read again: an app that shows
     /// the latest row reads it with the primary key of the saved `patch.am`.
     Conflict,
-    /// The body has a wrong shape.
-    BadRequest(String),
 }
 
 impl From<RepoError> for PatchError {
@@ -63,11 +61,11 @@ pub(crate) fn marshaller_of<T: Dome>(ctx: &Context) -> Option<Marshaller<T>> {
     })
 }
 
-/// A converted body, not yet saved. Change `am` if needed, then pass it to `save_patch` or
+/// Converted column values, not yet saved. Change `am` if needed, then pass it to `save_patch` or
 /// `save_patch_if`.
 ///
 /// ```text
-/// let mut p = repo.patch(Some(id), &body).await?;
+/// let mut p = repo.patch(Some(id), &columns).await?;
 /// p.am.note = Set(Some("added in code".into()));
 /// repo.save_patch(p).await?;
 /// ```
@@ -90,21 +88,35 @@ impl<D: Dome> Patch<D> {
 ///
 /// ```text
 /// let repo = ctx.repo::<OrdersDome>();
-/// let mut p = repo.patch(Some(id), &body).await?;   // does not save
+/// let mut p = repo.patch(Some(id), &columns).await?;   // does not save
 /// p.am.note = Set(Some("added in code".into()));
-/// let saved = repo.save_patch(p).await?;            // writes this row
+/// let saved = repo.save_patch(p).await?;               // writes this row
 /// ```
 #[async_trait]
 pub trait Patching<D: Dome> {
-    /// Converts a single row. Association keys are rejected as unknown fields, and virtual fields
-    /// as `read_only` (`unknown` when hidden).
+    /// Converts the column values of one row, without saving them. With `None` they are a new row,
+    /// with `Some` a change of the row with that primary key, which is not read here.
     ///
-    /// The update time column is set by the Repo, and a body with it at the top level (beside
-    /// `data`) is a `BadRequest`: to save only if the row is unchanged, pass the expected value to
-    /// `save_patch_if` as a condition.
-    async fn patch(&self, id: Option<Key<D>>, body: &Json) -> Result<Patch<D>, PatchError>;
+    /// A key of `columns` is a column name and nothing else. An application whose requests wrap the
+    /// columns or carry more beside them (associated rows, the expected update time) takes them
+    /// apart first: associations have their own operations, and a condition goes to
+    /// `save_patch_if`.
+    ///
+    /// Checks `can(Add)` or `can(Edit)`, then the column permissions, then converts the values as
+    /// `marshal::from_json` does. A column left out stays as it is on an update. On an insert it
+    /// gets its default; without one it is an error (`required`) unless NULL is allowed. Errors on
+    /// the input are `Invalid`:
+    ///
+    /// - `unknown`: no such column or a hidden one, also the name of an association.
+    /// - `read_only`: a column the caller cannot enter, also the primary key of an update, and a
+    ///   virtual field. `Repo::schema` tells which ones can be entered.
+    async fn patch(
+        &self,
+        id: Option<Key<D>>,
+        columns: &Map<String, Json>,
+    ) -> Result<Patch<D>, PatchError>;
 
-    /// Saves a converted body in one transaction.
+    /// Saves converted values in one transaction.
     ///
     /// Inside a transaction it joins it, and an `Err` fails it like that of `Repo::save`.
     ///
@@ -125,7 +137,7 @@ pub trait Patching<D: Dome> {
     /// primary key of the saved `patch.am`.
     ///
     /// ```text
-    /// let p = repo.patch(Some(id), &body).await?;
+    /// let p = repo.patch(Some(id), &columns).await?;
     /// let saved = repo.save_patch_if(p, products::Column::Version.eq(expected)).await?;
     /// ```
     async fn save_patch_if(
@@ -137,14 +149,17 @@ pub trait Patching<D: Dome> {
 
 #[async_trait]
 impl<'c, D: Dome> Patching<D> for Repo<'c, D> {
-    async fn patch(&self, id: Option<Key<D>>, body: &Json) -> Result<Patch<D>, PatchError> {
+    async fn patch(
+        &self,
+        id: Option<Key<D>>,
+        columns: &Map<String, Json>,
+    ) -> Result<Patch<D>, PatchError> {
         let ctx = self.context();
         let marshaller = marshaller_of::<D>(ctx)
             .ok_or_else(|| RepoError::NotRegistered(D::dome_name().to_string()))?;
         let meta = marshaller.meta(ctx)?;
         ctx.check_usable()?;
-        let data = marshaller.read_body(ctx, meta, id.as_ref(), body).await?;
-        marshaller.marshal(ctx, meta, id.as_ref(), data).await
+        marshaller.marshal(ctx, meta, id, columns).await
     }
 
     async fn save_patch(

@@ -1,14 +1,13 @@
 //! `Repo`, the entry point that reads and writes the rows of a Dome's Entity through its
 //! permissions, and the queries and results it returns.
 //!
-//! Supported Entities have a single-column primary key of type `i64`, `Uuid` or `String`. With
-//! string keys, the connection must be one that `Registry::verify_keys` returned.
+//! Supported Entities have a single-column primary key of type `i64`, `Uuid` or `String`.
 
 mod aggregate;
 mod before_find;
 mod chunks;
 mod contain;
-pub(crate) mod contain_by_name;
+mod contain_by_name;
 mod find;
 mod find_with;
 mod guard;
@@ -20,8 +19,7 @@ pub use before_find::{FindOptions, FindQuery};
 pub use chunks::Chunks;
 pub use contain::{Containable, With};
 pub use contain_by_name::typed_contain;
-pub(crate) use contain_by_name::{NameTree, load_related};
-pub(crate) use contain_by_name::{TypedDecl, typed_decl_of};
+pub(crate) use contain_by_name::typed_decl_of;
 pub use find::Find;
 pub(crate) use find::{all_shared, update_lock};
 pub use find_with::FindWith;
@@ -31,18 +29,15 @@ pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
 pub use relations::{BelongsToHandle, HasManyHandle, HasOneHandle, ManyToManyHandle};
 
-use sea_orm::{DbErr, EntityTrait, IntoActiveModel, PrimaryKeyTrait};
+use sea_orm::DbErr;
 use serde::Serialize;
 
-use crate::key::RowKey;
 use crate::marshal::{FieldError, FieldErrors};
 use crate::messages::Messages;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RepoError {
-    #[error("not authenticated")]
-    Unauthenticated,
     #[error("forbidden")]
     Forbidden,
     #[error("not found")]
@@ -53,10 +48,10 @@ pub enum RepoError {
     ManagedColumn(String),
     #[error("entity cannot be deleted (deactivate it instead)")]
     NotDeletable,
-    /// A row of the association still refers to the row to delete (`delete`, `purge`). Holds the
-    /// association name.
-    #[error("rows of association {0} still reference this row")]
-    Restricted(String),
+    /// A foreign key constraint of the database stopped a physical delete (`delete`, `purge`).
+    /// `Dome::before_delete` can return it as well, to refuse a row that is still in use.
+    #[error("the row is still referenced")]
+    Restricted,
     /// Second-stage input validation (`Dome::validate`) failed.
     #[error("invalid input")]
     Validation(FieldErrors),
@@ -75,11 +70,6 @@ pub enum RepoError {
     Duplicate,
     #[error(transparent)]
     Db(DbErr),
-    /// The registry has string keys, and the connection was not checked by its `verify_keys`.
-    #[error(
-        "the registry has string keys, so pass the connection returned by its Registry::verify_keys to Context::new"
-    )]
-    UnverifiedKeys,
     /// `before_find` read the same Entity again.
     #[error("before_find read the same entity again: {0}")]
     BeforeFindReentered(String),
@@ -126,24 +116,4 @@ impl From<DbErr> for RepoError {
             RepoError::Db(e)
         }
     }
-}
-
-/// An Entity a Repo can handle: a single-column primary key of type `RowKey`, and a Model and
-/// ActiveModel that are `Send + Sync`.
-pub trait RepoEntity:
-    EntityTrait<
-        PrimaryKey: PrimaryKeyTrait<ValueType: RowKey>,
-        Model: Send + Sync + IntoActiveModel<<Self as EntityTrait>::ActiveModel>,
-        ActiveModel: Send + Sync,
-    >
-{
-}
-
-impl<E> RepoEntity for E
-where
-    E: EntityTrait,
-    E::PrimaryKey: PrimaryKeyTrait<ValueType: RowKey>,
-    E::Model: Send + Sync + IntoActiveModel<E::ActiveModel>,
-    E::ActiveModel: Send + Sync,
-{
 }

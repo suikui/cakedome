@@ -1,8 +1,8 @@
+use crate::common::User;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
-use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::registry::Registry;
 use chrono::{DateTime, TimeZone, Utc};
 use sea_orm::{
@@ -169,16 +169,16 @@ async fn create<E: EntityTrait>(db: &DatabaseConnection, schema: &Schema, entity
     db.execute_unprepared(&sql).await.unwrap();
 }
 
-pub fn identity(patterns: &[&str]) -> BasicIdentity {
-    BasicIdentity::user(1, None, PermissionSet::new(patterns.iter().copied()))
+pub fn user(permissions: &[&str]) -> User {
+    User::new(permissions)
 }
 
-pub fn context(db: &DatabaseConnection, identity: BasicIdentity, registry: Registry) -> Context {
-    Context::new(identity, db.clone(), Arc::new(registry))
+pub fn context(db: &DatabaseConnection, user: User, registry: Registry) -> Context {
+    Context::new(db.clone(), Arc::new(registry)).with_extension(user)
 }
 
 pub fn system_context(db: &DatabaseConnection, registry: Registry) -> Context {
-    context(db, BasicIdentity::system(), registry)
+    context(db, User::system(), registry)
 }
 
 /// created / modified for directly inserted rows; always differs from the time a Repo writes.

@@ -3,6 +3,7 @@ use std::any::Any;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
 
+use super::built_in::{BuiltIn, ReferenceCheck, WrittenKey};
 use super::load::narrowed;
 use super::reference::{selectable, selectable_by};
 use super::typed::{order_names, require_single_key};
@@ -59,10 +60,6 @@ where
 
     fn cardinality(&self) -> Cardinality {
         Cardinality::One
-    }
-
-    fn owner_foreign_key(&self) -> Option<&'static str> {
-        Some(self.foreign_key.as_str())
     }
 
     fn binding_key(&self) -> Option<&'static str> {
@@ -126,11 +123,8 @@ where
         self
     }
 
-    async fn check_exists(&self, ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
-        match self.binding_key {
-            None => selectable::<T>(ctx, id).await,
-            Some(binding) => selectable_by::<T, K>(ctx, binding, id, None).await,
-        }
+    fn built_in(&self) -> Option<&dyn BuiltIn> {
+        Some(self)
     }
 
     async fn matching_condition(
@@ -139,6 +133,44 @@ where
         target: Condition,
     ) -> Result<Condition, RepoError> {
         matching::<S, T, K>(self, ctx, target).await
+    }
+}
+
+impl<S: Dome, T: Dome, K: RowKey> BuiltIn for BelongsToOf<S, T, K>
+where
+    <S::Entity as EntityTrait>::Column: Send + Sync,
+{
+    // `select` writes through a declaration with a `finder` too.
+    fn written_keys(&self) -> Vec<WrittenKey> {
+        vec![WrittenKey::new::<S, T>(
+            self.foreign_key,
+            self.binding_column(),
+        )]
+    }
+
+    fn reference_check(&self) -> Option<&dyn ReferenceCheck> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl<S: Dome, T: Dome, K: RowKey> ReferenceCheck for BelongsToOf<S, T, K>
+where
+    <S::Entity as EntityTrait>::Column: Send + Sync,
+{
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn foreign_key(&self) -> &'static str {
+        self.foreign_key.as_str()
+    }
+
+    async fn check_exists(&self, ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
+        match self.binding_key {
+            None => selectable::<T>(ctx, id).await,
+            Some(binding) => selectable_by::<T, K>(ctx, binding, id, None).await,
+        }
     }
 }
 

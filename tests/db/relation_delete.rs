@@ -1,15 +1,15 @@
-//! Deleting a parent: `delete` and `purge` change no child and are refused while a registered
-//! association still references the parent; the caller cleans the children up first, in the same
-//! transaction.
+//! Deleting a parent: `delete` and `purge` neither look for nor change the children and join rows.
+//! The caller cleans them up first, in the same transaction, and a foreign key constraint of the
+//! database is reported as `Restricted`.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::meta::{Lifecycle, column_named};
 use cakedome::policy::Action;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -25,7 +25,9 @@ use crate::entities::{
 use crate::relation_edit::{
     Changes, codes, insert_item, insert_order, insert_pair, items_of, pairs_of, raw_order,
 };
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past, raw_customer};
+use crate::support::{
+    Log, context, create_table, db, insert_customer, insert_tag, past, raw_customer, user,
+};
 
 /// Orders: items (soft delete, NOT NULL foreign key) and tags (join rows).
 struct Orders;
@@ -41,6 +43,8 @@ impl Orders {
 
 impl Dome for Orders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -59,6 +63,8 @@ struct Items {
 #[async_trait]
 impl Dome for Items {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -117,6 +123,8 @@ struct OrderTags;
 impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
 
+    crate::common::can_by_user!();
+
     async fn before_save(
         &self,
         _ctx: &Context,
@@ -131,23 +139,17 @@ impl Dome for OrderTags {
     }
 }
 
-type Tags = DefaultDome<master_tags::Entity>;
-type Notes = DefaultDome<customer_notes::Entity>;
-type Billings = DefaultDome<customer_billings::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
+type Notes = PlainDome<customer_notes::Entity>;
+type Billings = PlainDome<customer_billings::Entity>;
 
-fn pinned() -> Condition {
-    Condition::all().add(customer_notes::Column::Body.eq("pinned"))
-}
-
-/// Customers (soft delete): notes (nullable foreign key), an alias of the pinned notes, and the
-/// billing address (hasOne, NOT NULL foreign key).
+/// Customers (soft delete): notes (nullable foreign key) and the billing address (hasOne, NOT NULL
+/// foreign key).
 struct Customers;
 
 impl Customers {
     const NOTES: HasManyOf<Self, Notes> =
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
-    const PINNED: HasManyOf<Self, Notes> =
-        HasManyOf::new("pinned", customer_notes::Column::CustomerId).filter(pinned);
     const BILLING: HasOneOf<Self, Billings> =
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
@@ -155,42 +157,12 @@ impl Customers {
 impl Dome for Customers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::NOTES)
-            .association(Self::PINNED)
             .association(Self::BILLING)
-    }
-}
-
-/// Customers that declare only the pinned notes.
-struct PinnedOnly;
-
-impl PinnedOnly {
-    const PINNED: HasManyOf<Self, Notes> =
-        HasManyOf::new("pinned", customer_notes::Column::CustomerId).filter(pinned);
-}
-
-impl Dome for PinnedOnly {
-    type Entity = customers::Entity;
-
-    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
-        e.conventions().association(Self::PINNED)
-    }
-}
-
-/// Replaces the lifecycle of the table with the one listed for it, if any.
-fn with_lifecycle<'a, E: EntityTrait>(
-    t: DomeConfig<'a, E>,
-    lifecycles: &[(&str, Lifecycle)],
-) -> DomeConfig<'a, E> {
-    let table = E::default().table_name();
-    let flag = |name| column_named::<E>(name).expect("the flag is a column of the table");
-    match lifecycles.iter().find(|(t, _)| *t == table) {
-        None => t,
-        Some((_, Lifecycle::HardDelete)) => t.hard_delete(),
-        Some((_, Lifecycle::SoftDelete(name))) => t.soft_delete(flag(name)),
-        Some((_, Lifecycle::Activatable(name))) => t.activatable(flag(name)),
     }
 }
 
@@ -210,38 +182,27 @@ struct Setup {
     moving: Arc<Mutex<Option<(i64, i64)>>>,
 }
 
-fn delete_context_with(
-    db: &DatabaseConnection,
-    patterns: &[&str],
-    lifecycles: &'static [(&'static str, Lifecycle)],
-) -> Setup {
+fn delete_context(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
     let changes = Log::default();
     let moving = Arc::default();
     let mut r = crate::common::registry();
-    with_lifecycle(r.add(Orders), lifecycles);
-    with_lifecycle(
-        r.add(Items {
-            moving: Arc::clone(&moving),
-        })
-        .conventions(),
-        lifecycles,
-    );
-    with_lifecycle(r.add(OrderTags).conventions(), lifecycles);
-    with_lifecycle(r.add(Tags::new()).conventions(), lifecycles);
-    with_lifecycle(r.add(Customers), lifecycles);
-    with_lifecycle(r.add(Notes::new()).conventions(), lifecycles);
-    with_lifecycle(r.add(Billings::new()).conventions(), lifecycles);
+    r.add(Orders);
+    r.add(Items {
+        moving: Arc::clone(&moving),
+    })
+    .conventions();
+    r.add(OrderTags).conventions();
+    r.add(Tags::new()).conventions();
+    r.add(Customers);
+    r.add(Notes::new()).conventions();
+    r.add(Billings::new()).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
     Setup {
-        ctx: context(db, identity(patterns), r),
+        ctx: context(db, user(patterns), r),
         changes,
         moving,
     }
-}
-
-fn delete_context(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
-    delete_context_with(db, patterns, &[])
 }
 
 async fn insert_note(
@@ -290,10 +251,6 @@ async fn tags_left(db: &DatabaseConnection) -> usize {
     master_tags::Entity::find().all(db).await.unwrap().len()
 }
 
-fn is_restricted<T: std::fmt::Debug>(result: &Result<T, RepoError>, name: &str) -> bool {
-    matches!(result, Err(RepoError::Restricted(n)) if n == name)
-}
-
 fn is_db_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
     matches!(result, Err(RepoError::Db(DbErr::Custom(m))) if m.contains(text))
 }
@@ -315,114 +272,206 @@ async fn delete_order_with_children(ctx: &Context, id: i64) -> Result<(), RepoEr
 // ---- a direct delete ----
 
 #[tokio::test]
-async fn a_direct_delete_is_restricted_while_an_association_references_the_parent() {
+async fn a_direct_delete_leaves_the_children_and_the_join_rows() {
     let db = db().await;
-    let with_item = insert_order(&db, "明細あり").await;
-    let item = insert_item(&db, with_item.id, "a", true).await;
+    let mut orders_left = Vec::new();
+    let mut items = Vec::new();
+    for name in ["shown", "secret", "other_tenant"] {
+        let order = insert_order(&db, name).await;
+        items.push(insert_item(&db, order.id, name, true).await);
+        items.push(insert_item(&db, order.id, "gone", false).await);
+        orders_left.push(order);
+    }
     let with_tag = insert_order(&db, "タグあり").await;
     let tag = insert_tag(&db, "t", true).await;
     insert_pair(&db, with_tag.id, tag.id, "n").await;
-    let with_billing = insert_customer(&db, "請求先あり", true).await;
-    insert_billing(&db, with_billing.id).await;
-    let with_note = insert_customer(&db, "メモあり", true).await;
-    insert_note(&db, with_note.id, "memo").await;
-    let empty = insert_order(&db, "空").await;
+    let customer = insert_customer(&db, "顧客", true).await;
+    let billing = insert_billing(&db, customer.id).await;
+    let note = insert_note(&db, customer.id, "memo").await;
     let s = delete_context(&db, ALL);
     let (orders, customers) = (s.ctx.repo::<Orders>(), s.ctx.repo::<Customers>());
 
-    for res in [
-        orders.delete(with_item.id).await,
-        orders.purge(with_item.id).await,
-    ] {
-        assert!(is_restricted(&res, "items"), "{res:?}");
+    for order in &orders_left {
+        orders.delete(order.id).await.unwrap();
+        assert!(!raw_order(&db, order.id).await.is_active);
+        orders.purge(order.id).await.unwrap();
     }
-    let res = orders.delete(with_tag.id).await;
-    assert!(is_restricted(&res, "tags"), "{res:?}");
-    let res = customers.delete(with_billing.id).await;
-    assert!(is_restricted(&res, "billing"), "{res:?}");
-    // The unfiltered declaration comes first, so its name is reported.
-    let res = customers.delete(with_note.id).await;
-    assert!(is_restricted(&res, "notes"), "{res:?}");
-    assert!(s.changes.take().is_empty());
+    orders.purge(with_tag.id).await.unwrap();
+    customers.delete(customer.id).await.unwrap();
+    customers.purge(customer.id).await.unwrap();
 
-    assert_eq!(raw_order(&db, with_item.id).await, with_item);
-    assert_eq!(items_of(&db, with_item.id).await, [item]);
+    assert!(orders::Entity::find().all(&*db).await.unwrap().is_empty());
+    assert_eq!(raw_customer(&db, customer.id).await, None);
+    let mut left = Vec::new();
+    for order in &orders_left {
+        left.extend(items_of(&db, order.id).await);
+    }
+    assert_eq!(left, items);
     assert_eq!(pairs_of(&db, with_tag.id).await.len(), 1);
-    assert_eq!(billings_of(&db).await.len(), 1);
-    assert_eq!(notes_of(&db).await.len(), 1);
-    assert!(raw_customer(&db, with_note.id).await.unwrap().is_active);
-
-    orders.delete(empty.id).await.unwrap();
-    assert!(!raw_order(&db, empty.id).await.is_active);
-    assert_eq!(s.changes.take(), ["orders:delete"]);
+    assert_eq!(billings_of(&db).await, [billing]);
+    assert_eq!(notes_of(&db).await, [note]);
+    let mut changes = s.changes.take();
+    changes.dedup();
+    assert_eq!(changes, ["orders:delete", "customers:delete"]);
 }
 
-#[tokio::test]
-async fn children_the_caller_cannot_see_still_restrict_the_delete() {
-    let db = db().await;
-    let secret = insert_order(&db, "見えない明細").await;
-    insert_item(&db, secret.id, "secret", true).await;
-    let tenant = insert_order(&db, "別テナントの明細").await;
-    insert_item(&db, tenant.id, "other_tenant", true).await;
-    let customer = insert_customer(&db, "固定メモだけ", true).await;
-    insert_note(&db, customer.id, "plain").await;
-    let s = delete_context(&db, ALL);
+// ---- a foreign key constraint of the database ----
 
-    for id in [secret.id, tenant.id] {
-        let res = s.ctx.repo::<Orders>().delete(id).await;
-        assert!(is_restricted(&res, "items"), "{res:?}");
+mod albums {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "albums")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        pub is_active: bool,
     }
 
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// `album_id` has a foreign key constraint without `ON DELETE`.
+mod photos {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "photos")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        pub album_id: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {
+        #[sea_orm(
+            belongs_to = "super::albums::Entity",
+            from = "Column::AlbumId",
+            to = "super::albums::Column::Id"
+        )]
+        Album,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Logs its delete hooks.
+struct Albums {
+    log: Log,
+}
+
+#[async_trait]
+impl Dome for Albums {
+    type Entity = albums::Entity;
+
+    crate::common::can_by_user!();
+
+    async fn before_delete(&self, _ctx: &Context, _model: &albums::Model) -> Result<(), RepoError> {
+        self.log.push("before_delete");
+        Ok(())
+    }
+
+    async fn after_delete(&self, _ctx: &Context, _model: &albums::Model) -> Result<(), RepoError> {
+        self.log.push("after_delete");
+        Ok(())
+    }
+}
+
+type Photos = PlainDome<photos::Entity>;
+
+/// An album with one photo, both active.
+async fn album_with_a_photo(db: &DatabaseConnection) -> (albums::Model, photos::Model) {
+    create_table(db, albums::Entity).await;
+    create_table(db, photos::Entity).await;
+    let album = albums::ActiveModel {
+        is_active: Set(true),
+        ..Default::default()
+    };
+    let album = album.insert(db).await.unwrap();
+    let photo = photos::ActiveModel {
+        album_id: Set(album.id),
+        ..Default::default()
+    };
+    let photo = photo.insert(db).await.unwrap();
+    (album, photo)
+}
+
+/// No association is registered: only the database knows that photos refer to albums.
+fn albums_context(db: &DatabaseConnection, soft_delete: bool) -> (Context, Log) {
+    let log = Log::default();
     let mut r = crate::common::registry();
-    r.add(PinnedOnly);
-    r.add(Notes::new()).conventions();
+    let albums = r.add(Albums { log: log.clone() });
+    if soft_delete {
+        albums.soft_delete(albums::Column::IsActive);
+    }
+    r.add(Photos::new());
     r.verify();
-    let pinned_only = context(&db, identity(ALL), r);
-    // The note is not pinned, but the filter does not narrow the check.
-    let res = pinned_only.repo::<PinnedOnly>().delete(customer.id).await;
-    assert!(is_restricted(&res, "pinned"), "{res:?}");
-    assert!(raw_customer(&db, customer.id).await.unwrap().is_active);
+    (context(db, user(&["entity.*"]), r), log)
 }
 
 #[tokio::test]
-async fn soft_deleted_children_restrict_only_a_physical_delete() {
+async fn a_physical_delete_stopped_by_a_foreign_key_constraint_is_restricted() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let gone = insert_item(&db, order.id, "gone", false).await;
-    let s = delete_context(&db, ALL);
-    let orders = s.ctx.repo::<Orders>();
+    let (album, photo) = album_with_a_photo(&db).await;
+    let (hard, hard_log) = albums_context(&db, false);
+    let (soft, soft_log) = albums_context(&db, true);
 
-    let res = orders.purge(order.id).await;
-    assert!(is_restricted(&res, "items"), "{res:?}");
-    orders.delete(order.id).await.unwrap();
-    assert!(!raw_order(&db, order.id).await.is_active);
-    let res = orders.purge(order.id).await;
-    assert!(is_restricted(&res, "items"), "{res:?}");
-    assert_eq!(items_of(&db, order.id).await, [gone]);
-
-    let hard = insert_order(&db, "物理削除の注文").await;
-    insert_item(&db, hard.id, "gone", false).await;
-    let s = delete_context_with(&db, ALL, &[("orders", Lifecycle::HardDelete)]);
-    let res = s.ctx.repo::<Orders>().delete(hard.id).await;
-    assert!(is_restricted(&res, "items"), "{res:?}");
-    assert_eq!(raw_order(&db, hard.id).await, hard);
-}
-
-#[tokio::test]
-async fn deactivated_children_restrict_a_soft_delete() {
-    let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    insert_item(&db, order.id, "inactive", false).await;
-    let s = delete_context_with(
-        &db,
-        ALL,
-        &[("order_items", Lifecycle::Activatable("is_active"))],
+    for res in [
+        hard.repo::<Albums>().delete(album.id).await,
+        hard.repo::<Albums>().purge(album.id).await,
+        soft.repo::<Albums>().purge(album.id).await,
+    ] {
+        assert!(matches!(res, Err(RepoError::Restricted)), "{res:?}");
+    }
+    assert_eq!(hard_log.take(), ["before_delete", "before_delete"]);
+    assert_eq!(soft_log.take(), ["before_delete"]);
+    assert_eq!(albums::Entity::find().all(&*db).await.unwrap(), [album]);
+    assert_eq!(
+        photos::Entity::find().all(&*db).await.unwrap(),
+        std::slice::from_ref(&photo)
     );
 
-    let res = s.ctx.repo::<Orders>().delete(order.id).await;
+    hard.repo::<Photos>().delete(photo.id).await.unwrap();
+    hard.repo::<Albums>().delete(photo.album_id).await.unwrap();
+    assert!(albums::Entity::find().all(&*db).await.unwrap().is_empty());
+}
 
-    assert!(is_restricted(&res, "items"), "{res:?}");
-    assert!(raw_order(&db, order.id).await.is_active);
+#[tokio::test]
+async fn a_soft_delete_is_not_stopped_by_a_foreign_key_constraint() {
+    let db = db().await;
+    let (album, photo) = album_with_a_photo(&db).await;
+    let (ctx, log) = albums_context(&db, true);
+
+    ctx.repo::<Albums>().delete(album.id).await.unwrap();
+
+    assert_eq!(log.take(), ["before_delete", "after_delete"]);
+    let left = albums::Entity::find().all(&*db).await.unwrap();
+    assert_eq!(
+        left.iter().map(|a| a.is_active).collect::<Vec<_>>(),
+        [false]
+    );
+    assert_eq!(photos::Entity::find().all(&*db).await.unwrap(), [photo]);
+}
+
+#[tokio::test]
+async fn a_save_stopped_by_a_foreign_key_constraint_is_a_db_error() {
+    let db = db().await;
+    let (album, _) = album_with_a_photo(&db).await;
+    let (ctx, _) = albums_context(&db, false);
+
+    let res = ctx
+        .repo::<Photos>()
+        .insert(photos::ActiveModel {
+            album_id: Set(album.id + 1),
+            ..Default::default()
+        })
+        .await;
+
+    assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
 }
 
 // ---- cleaning up first ----
@@ -605,7 +654,7 @@ async fn a_child_that_refuses_its_delete_rolls_everything_back() {
 }
 
 #[tokio::test]
-async fn a_reference_left_restricts_the_delete_and_dropping_rolls_back() {
+async fn dropping_the_transaction_restores_the_children_and_the_parent() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let a = insert_item(&db, order.id, "a", true).await;
@@ -621,8 +670,7 @@ async fn a_reference_left_restricts_the_delete_and_dropping_rolls_back() {
         .delete_all()
         .await
         .unwrap();
-    let res = orders.delete(order.id).await;
-    assert!(is_restricted(&res, "tags"), "{res:?}");
+    orders.delete(order.id).await.unwrap();
     drop(tx);
     assert_eq!(raw_order(&db, order.id).await, order);
     assert_eq!(items_of(&db, order.id).await, std::slice::from_ref(&a));

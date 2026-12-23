@@ -26,7 +26,7 @@ Associations are declared on the Domes instead.
 9. [Hooks and observers](#9-hooks-and-observers)
 10. [Messages](#10-messages)
 11. [Values on the Context](#11-values-on-the-context)
-12. [Building layers](#12-building-layers)
+12. [Schema](#12-schema)
 
 ## 1. Setup
 
@@ -38,9 +38,8 @@ cakedome = "0.3"
 sea-orm = { version = "2.0", features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
 ```
 
-Enable the database driver and async runtime your application uses on SeaORM. For string keys
-on SQLite, also enable the `sqlite` feature on cakedome so `Registry::verify_keys` can read
-the column collations. Most items come in with:
+Enable the database driver and async runtime your application uses on SeaORM. Most items come in
+with:
 
 ```rust
 use cakedome::prelude::*;
@@ -67,6 +66,21 @@ options.map_sqlx_mysql_pool_opts(|pool| {
 });
 let db = Database::connect(options).await?;
 ```
+
+String keys (a `String` primary key, and the string columns associations join on) match exactly:
+`JP`, `jp` and `JP ` are three keys. Give their columns a definition that compares and stores
+strings the same way. cakedome does not check it.
+
+| Database | Column of a string key |
+|---|---|
+| MySQL | `VARCHAR` with the collation `utf8mb4_0900_bin` |
+| PostgreSQL | `varchar` or `text` with a deterministic collation (the default is one), in a UTF-8 database. The two columns an association joins have the same collation, or one of them the default |
+| SQLite | TEXT affinity, such as `VARCHAR` or `TEXT`, with the built-in `BINARY` collation (the default), also in primary keys and unique indexes |
+
+On MySQL and PostgreSQL, make the column at least as long as in the entity. If the database takes
+`abc` and `ABC` for the same key, `contain` and `load` leave out the orders with `abc` of the
+customer `ABC`, although `has` and `with_count` count them, and a `sync` removes a pair that differs
+only in case and adds it again.
 
 ## 2. Table settings
 
@@ -119,17 +133,56 @@ transactions pass the check together, the index refuses the later row and the sa
 out of the index: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
 and SQLite, `… ON billings ((CASE WHEN is_active THEN customer_id END))` on MySQL.
 
+**Foreign key constraints.** cakedome does not create them either, and it does not look for children
+when a parent is deleted ([section 7](#7-writing)). Add a constraint to every foreign key whose parent
+must not be removed while it is in use. Leave out `ON DELETE`: with the default `NO ACTION` the
+refused delete is `RepoError::Restricted`. With `ON DELETE RESTRICT`, PostgreSQL and SQLite refuse the
+delete too, but SeaORM does not recognize their error and it stays a `Db` error. SQLite checks
+constraints only with `PRAGMA foreign_keys = ON`, which sqlx sets by default.
+
 ## 3. Domes
 
-Each entity has a Dome (`impl Dome`): configuration, permissions, validation and hooks. Every
-method has a default, so a Dome that needs nothing names only its entity. `DefaultDome<E>` is a
-Dome with every default. The rows of the entity are read and written through the `Repo` that
-`ctx.repo::<D>()` returns ([section 6](#6-reading)).
+Each entity has a Dome (`impl Dome`): configuration, permissions, validation and hooks. `can`,
+which decides who may do what, is always written ([section 4](#4-permissions)); every other method
+has a default. The tables that share one rule can share one Dome, such as `AppDome` below. The rows
+of the entity are read and written through the `Repo` that `ctx.repo::<D>()` returns
+([section 6](#6-reading)).
 
 ```rust
-type CustomersDome = DefaultDome<customers::Entity>;
-type OrderItemsDome = DefaultDome<order_items::Entity>;
-type TagsDome = DefaultDome<master_tags::Entity>;
+/// Who is asking. The application defines it and sets it on the `Context`.
+pub struct AppUser {
+    pub id: i64,
+    pub admin: bool,
+}
+
+fn is_admin(ctx: &Context) -> bool {
+    ctx.extension::<AppUser>().is_some_and(|user| user.admin)
+}
+
+/// The Dome of a table without rules of its own: users read it and admins write it.
+pub struct AppDome<E>(PhantomData<fn() -> E>);
+
+impl<E> AppDome<E> {
+    pub(crate) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+#[async_trait]
+impl<E: DomeEntity> Dome for AppDome<E> {
+    type Entity = E;
+
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        let Some(user) = ctx.extension::<AppUser>() else {
+            return Ok(false); // not logged in
+        };
+        Ok(user.admin || action == Action::View)
+    }
+}
+
+type CustomersDome = AppDome<customers::Entity>;
+type OrderItemsDome = AppDome<order_items::Entity>;
+type TagsDome = AppDome<master_tags::Entity>;
 
 pub struct OrdersDome;
 
@@ -152,7 +205,6 @@ impl Dome for OrdersDome {
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         use orders::Column::{Created, IsActive, Modified};
         tracked(e, IsActive, Created, Modified)
-            .display_field(orders::Column::Title)
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -187,6 +239,10 @@ pub struct OrderTagsDome;
 #[async_trait]
 impl Dome for OrderTagsDome {
     type Entity = setting_order_tags::Entity;
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<AppUser>().is_some())
+    }
 
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
@@ -225,17 +281,24 @@ restrict writes and never writes the order column.
 A belongsTo `finder` applies when the target is read and to `belongs_to(A, id).select(target)`.
 The reference check of a save applies none: it only requires a target the user can select
 through the target's Dome, once per foreign key column. Check a rule every save must follow in
-`validate`. Associations join on each entity's primary key, whatever its column name; it must be a
-single column.
+`before_save` if it reads the database, and in `validate` otherwise. Associations join on each entity's primary key, whatever its column name; it
+must be a single column.
+
+**One foreign key, one target.** The declarations that can write a foreign key must refer to the same
+column of the same table, or `Registry::verify` panics: every belongsTo, and the hasMany, hasOne and
+many-to-many without a `filter` or `finder`. Several belongsTo of one Dome on one foreign key must also
+have the same target Dome, because the reference check goes through its permissions. Any number of them
+may read the same target with different conditions, such as `customer` and a `corporate_customer` with a
+`finder`. Declarations with a `filter` or `finder` only read, so they may share a foreign key with
+others, such as the comments of articles and of photos told apart by `comments.kind`.
 
 Other settings in `initialize`:
 
 | Method | Purpose |
 |---|---|
-| `default(column, json)`, `default_from(column, dynamic)` | Fixed and per-request defaults on an add (`CurrentUserId`, `RefBy` or your `DynamicDefault`), for omitted columns the caller can write. A column the caller cannot write stays unset: fill it in `before_save` or with a database default |
+| `default(column, json)` | A fixed default on an add, for an omitted column the caller can write. A column the caller cannot write stays unset: fill it in `before_save` or with a database default |
 | `hidden(column)` | Never read, written or shown |
 | `unique([columns])` | Unique checks |
-| `display_field(field)` | The column or virtual field that stands for a row, output as `_label` on the rows of an association |
 | `virtual_field(field, \|f\| f.value(..))` | A value computed per row for the JSON output (below) |
 | `skip_observer(name)` | Skip an observer for this entity |
 | `extension(value)` | Attach your own value, read with `Registry::extension` |
@@ -243,6 +306,7 @@ Other settings in `initialize`:
 ```rust
 struct NotesDome;
 
+#[async_trait]
 impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 
@@ -252,7 +316,10 @@ impl Dome for NotesDome {
         e.created_column(customer_notes::Column::Created)
             .modified_column(customer_notes::Column::Modified)
             .default(customer_notes::Column::Body, json!("(empty)"))
-            .default_from(customer_notes::Column::CustomerId, CurrentUserId)
+    }
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<AppUser>().is_some())
     }
 }
 ```
@@ -275,37 +342,43 @@ fn full_name<'a>(_ctx: &'a Context, row: &'a users::Model) -> VirtualFuture<'a, 
 
 // in initialize
 e.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
-    .display_field(Self::FULL_NAME)
 ```
 
 - `to_json` outputs the readable virtual fields after the columns, also on contained rows and in
-  `_joinData`, and uses the display field for `_label`. Each one is computed once per row, one
-  after another. An error of the value function is returned, not replaced by `null`.
-- `ColumnAccess::hide(Self::FULL_NAME)` hides it like a column: it is not computed, and a hidden
-  display field gives the primary key as `_label`. Hiding the columns a value is computed from
-  does not hide the value: hide both.
-- The schema lists it with `read_only` and `is_virtual` set, without computing it, and `patch`
-  refuses it (`read_only`, or `unknown` when hidden). It is never written, and conditions and ordering take only columns.
+  `_joinData`. Each one is computed once per row, one after another. An error of the value function
+  is returned, not replaced by `null`.
+- `ColumnAccess::hide(Self::FULL_NAME)` hides it like a column, and it is not computed. Hiding the
+  columns a value is computed from does not hide the value: hide both.
+- The schema lists it with `is_virtual` set, without computing it, and `patch` refuses it
+  (`read_only`, or `unknown` when hidden). It is never written, and conditions and ordering take
+  only columns.
 - The value function is async and gets the `Context`, so it may read the DB. A row-by-row query is
   not batched: for a list, read what the rows need once, put it on the `Context` with
   `with_extension`, and read it in the function.
 
 ## 4. Permissions
 
-Three methods of `Dome` decide what an identity may do. Each takes `&Context` and is async, so it
-may read the DB.
+Three methods of `Dome` decide what the caller may do. Each takes `&Context` and is async, so it
+may read the DB. cakedome has no user, role or permission of its own: put your user type on the
+`Context` with `with_extension` and read it with `ctx.extension::<AppUser>()`, in these methods and
+in every hook.
 
 | Method | Default | Decides |
 |---|---|---|
-| `can(ctx, action)` | the permission string `entity.<name>.<action>` | whether the action is allowed at all |
+| `can(ctx, action)` | none: a Dome without it does not compile | whether the action is allowed at all |
 | `row_access(ctx, action)` | all rows | which existing rows can be seen, edited or deleted (a SQL condition) |
 | `column_access(ctx)` | all columns | readable and writable columns, and columns hidden per row |
 
 These methods go in the same `impl Dome for OrdersDome` as section 3:
 
 ```rust
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        let logged_in = ctx.extension::<AppUser>().is_some();
+        Ok(logged_in && (action != Action::Delete || is_admin(ctx)))
+    }
+
     async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
-        if action == Action::View || ctx.identity().can("entity.orders.all") {
+        if action == Action::View || is_admin(ctx) {
             return Ok(Condition::all());
         }
         Ok(Condition::all().add(orders::Column::Title.not_like("locked%")))
@@ -316,7 +389,7 @@ These methods go in the same `impl Dome for OrdersDome` as section 3:
         ctx: &Context,
     ) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         let access = ColumnAccess::all();
-        Ok(if ctx.identity().can("entity.orders.rename") {
+        Ok(if is_admin(ctx) {
             access
         } else {
             access.read_only(orders::Column::Title)
@@ -331,9 +404,12 @@ These methods go in the same `impl Dome for OrdersDome` as section 3:
     }
 ```
 
-- A denied `can` returns `Forbidden` for a logged-in identity and `Unauthenticated` otherwise; rows
-  outside `row_access` are `NotFound`. Overriding `can` replaces the default; combine it with
-  `ctx.identity().can(&entity_permission::<Self>(action))` to keep the permission string.
+- **Refusing a caller who is not logged in is up to `can`.** cakedome does not look for a user, so a
+  `can` that answers `Ok(true)` opens the table to everyone.
+- Refuse with `Ok(false)`, not with an `Err`. `can` is also asked whether an association may be
+  read, and there `Ok(false)` leaves the association out while an `Err` fails the whole read.
+- A denied `can` returns `Forbidden`, before any query; rows outside `row_access` are `NotFound`. To
+  answer an HTTP request with 401 instead of 403, look at your own user.
 - Lists, counts, gets, associations and aggregates share the View condition, so a row cannot be
   seen one way and hidden another. `Add` has no existing row, so `row_access` is not used for it.
 - A decision on one row goes in `before_save` or `before_delete`: return `Err(RepoError::Forbidden)`
@@ -344,24 +420,12 @@ These methods go in the same `impl Dome for OrdersDome` as section 3:
   transactions begun from it. An answer found inside a transaction or savepoint is dropped when that
   is rolled back. `with_extension` starts over. Hooks run for every row.
 - `ctx.repo::<D>().can(action)` and `.column_access()` read the answers without acting, for
-  example to show or hide buttons. They do not mark the request as authorized, and `can(Edit)`
-  does not say whether one particular row may be edited.
+  example to show or hide buttons. `can(Edit)` does not say whether one particular row may be
+  edited.
 
-Identities: implement `Identity` on your user type (`user_id`, `has_permission`), or use
-`BasicIdentity::user(id, role, PermissionSet::new(["entity.orders.*"]))`, `anonymous()` or
-`system()`. `identity.can(..)` is always true for the system and false for anonymous.
-
-`with_denied(patterns)` denies permissions that the patterns of `new` allow. A `*` is only valid as
-the last segment, and an invalid pattern such as `entity.*.delete` is dropped, so it denies
-nothing. If the patterns come from a database or a settings file, use `try_with_denied`, which
-returns the first invalid one as an error.
-
-Seeds, batches and lookups before login use a `Context` of their own with
-`BasicIdentity::system()`. Nothing skips the permission methods: the system passes the default
-`can`, but the Dome's own `can`, `row_access`, `column_access`, hooks and checks still apply. Its
-`user_id()` is `None`, so a rule on the user id must handle the system with `is_system()`. Do not
-switch to the system because of a value sent by a user, and do not pass what the system read
-straight to a user.
+Nothing skips these methods. If seeds, batches or lookups before login may do more, let your user
+type say so, such as a `batch` flag that `can` allows, and set it only from trusted code, never from a
+value a user sent. The other methods, hooks and checks still apply to it.
 
 ## 5. Registry and Context
 
@@ -399,11 +463,11 @@ let registry = Arc::new(registry);
 `verify()` panics on mistakes such as an association whose target is not registered or a foreign
 key whose type does not match.
 
-Create a `Context` per request:
+Create a `Context` per request, with the user who is asking:
 
 ```rust
-let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
-let ctx = Context::new(identity, db.clone(), registry.clone());
+let ctx = Context::new(db.clone(), registry.clone())
+    .with_extension(AppUser { id: 1, admin: true });
 ```
 
 Look up associations by registered Dome name with `registry.associations("orders")`, or
@@ -447,10 +511,9 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 
 - Soft-deleted rows are never read. Targets of associations go through their own Dome's
   permissions.
-- `to_json` returns only the columns `column_access` lets this identity read.
+- `to_json` returns only the columns `column_access` lets this user read.
 - `get_detail(id)` reads one row with the associations `Dome::default_contain` returns.
-  `find().contain_default()` and a schema without `contain` use the same paths; `get` and
-  `find().all()` read none.
+  `find().contain_default()` uses the same paths; `get` and `find().all()` read none.
 
 `default_contain` gets the `Context`, so a screen can choose its own associations. A path may be
 as deep as the application needs; cakedome checks each level against the registered associations
@@ -696,12 +759,35 @@ Deleting:
 | `delete(id)` | sets the active flag to false | `NotDeletable` | deletes the row |
 | `purge(id)` | deletes the row (also when already deactivated) | deletes the row | deletes the row |
 
-Both check `can(Delete)`, `row_access(Delete)` and `before_find`, run `before_delete`, then check
-the references, delete and run `after_delete`. They never change children or join rows: while a row of a registered hasMany, hasOne or
-many-to-many still refers to the parent, they fail with `RepoError::Restricted(name)`. A soft
-delete counts the rows that are not soft-deleted, deactivated `Activatable` rows included; a hard
-delete and `purge` count soft-deleted rows too. Rows the user cannot see and rows outside a
-`filter` or `finder` count as well.
+Both check `can(Delete)`, `row_access(Delete)` and `before_find`, lock the row, run
+`before_delete`, delete and run `after_delete`. They never change children or join rows, and **they
+do not check whether any are left**:
+
+| To | Do this |
+|---|---|
+| Keep a row that is in use from being removed | Add a foreign key constraint ([section 2](#2-table-settings)). The refused delete is `RepoError::Restricted` |
+| Keep a parent with children from being soft-deleted | Count them in `before_delete` and return an error. The row stays, so a constraint does not stop a soft delete |
+| Delete the children too | Release them first in the same transaction (below) |
+
+```rust
+async fn before_delete(&self, ctx: &Context, order: &orders::Model) -> Result<(), RepoError> {
+    let items = order_items::Entity::find()
+        .filter(order_items::Column::OrderId.eq(order.id))
+        .filter(order_items::Column::IsActive.eq(true))
+        .count(&ctx.conn())
+        .await?;
+    if items > 0 {
+        return Err(RepoError::Restricted);
+    }
+    Ok(())
+}
+```
+
+This counts the items the user cannot see too, which `ctx.repo` would leave out. The items here are
+soft-deleted, so the count skips the deleted ones: they would refuse the delete even after
+`delete_all`. The parent is locked before
+`before_delete` runs, and saving a child whose Dome has a belongsTo to the parent waits for that lock,
+so no child is added after the count.
 
 To delete a parent with its children, release them first in the same transaction:
 
@@ -724,52 +810,49 @@ kept.
 
 ## 8. Saving request data
 
-`patch` turns a JSON body into an ActiveModel with the first-stage validation; `save_patch`
-saves it in one transaction:
+`patch` turns the columns and values of one row, a `serde_json::Map`, into an ActiveModel with the
+first-stage validation; `save_patch` saves it in one transaction:
 
 ```rust
-let body = json!({"data": {"title": "Third"}});
-let patch = orders.patch(Some(order.id), &body).await?;
+let mut columns = Map::new();
+columns.insert("title".into(), json!("Third"));
+let patch = orders.patch(Some(order.id), &columns).await?;
 let saved = orders.save_patch(patch).await?;
 ```
 
-| Key | Meaning |
-|---|---|
-| `data` | Column values of the one row |
+`None` adds a row and `Some(id)` edits one. On an edit the key is not among the columns, an omitted
+column is kept and a `null` sets NULL.
 
 To save only if the row is unchanged, pass a condition to `save_patch_if`. It is checked like
 `save_if`, and a false one returns `Conflict` without reading the row again:
 
 ```rust
-let patch = orders.patch(Some(order.id), &body).await?;
+let patch = orders.patch(Some(order.id), &columns).await?;
 let saved = orders
     .save_patch_if(patch, orders::Column::Modified.eq(read_at))
     .await?;
 ```
 
-`patch` does not read a `modified` key at the top level of the body: a body with one is a
-`BadRequest`, so a client that still sends it does not silently lose its check. Take the value out
-of the body and pass it as the condition.
+**Every key is a column name.** Whatever a value looks like, `patch` never takes it as an
+association or an option. Take the request apart before the call: pass the columns of the row, turn a
+time of the last read into the condition of `save_patch_if`, and save associations with the operations
+of [section 7](#7-writing), after the row and in the same transaction if they belong together. The
+name of an association or of no column is an `unknown` field error, and `modified` is `read_only`, so
+nothing the client sends is dropped silently.
 
 Dates and times outside the years 1 to 9999 (in UTC) and strings or JSON with a NUL character are a
 `type` error, since not every database can store them. Values you set in Rust are not checked for
 this.
 
-`patch` converts one row. An association name in `data` is an `unknown` field error, and a body
-with `associated` is a `BadRequest`. Save the associations with the operations of
-[section 7](#7-writing), after the row and in the same transaction if they belong together. A
-JSON-specific change to the body is up to the application before `patch`; cakedome keeps the type
-conversion and the checks of the input.
-
-A column the identity may not write is refused even when the hook would overwrite it:
+A column the user may not write is refused even when the hook would overwrite it:
 `read_only` for a read-only column and `unknown` for a hidden one. On updates, `save_patch` checks
 permissions (and `save_patch_if` its condition), then drops input values equal to the current
 row. If the form sends only unchanged values, nothing more runs: no `before_save`, validation,
 UPDATE, change to `modified`, or observer notification. In code, `save` honors an explicit `Set`
 even when the value is unchanged.
 
-`PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict`, `BadRequest(..)` or
-`Repo(RepoError)`. `FieldErrors` serializes as
+`PatchError` tells what went wrong: `Invalid(FieldErrors)`, `Conflict` or `Repo(RepoError)`.
+`FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
@@ -831,7 +914,7 @@ a question.
 | `before_find` | Before rows are read: add conditions and ordering |
 | `before_save` | After the permission, row, column and condition checks, before validation: change the values to write, or refuse with `Err(RepoError::Forbidden)` |
 | `after_save` | After the write, inside the transaction, before the observers |
-| `before_delete` | After the row is found within `row_access(Delete)`, before the reference check: refuse with `Err(RepoError::Forbidden)` |
+| `before_delete` | After the row is found within `row_access(Delete)` and locked: refuse with `Err(RepoError::Forbidden)`, or `Restricted` when it is still in use |
 | `after_delete` | After a delete or purge, inside the transaction, before the observers |
 
 `validate` (business rules on every save) is not a hook but runs in the same order. A save runs:
@@ -847,7 +930,7 @@ a question.
 8. `after_save` and the observers.
 
 Values `before_save` sets are not checked against `column_access`, so it can fill a read-only
-column such as the user who made the change. Take such values from the authenticated identity,
+column such as the user who made the change. Take such values from the user on the `Context`,
 never from another input column. Changing the primary key of an update or the soft delete flag is
 a `ManagedColumn`. A `created` or `modified` value the hook sets is written as set.
 An update without a column to write runs none of steps 5 to 8. When a save is tried again after
@@ -909,49 +992,49 @@ default.
 
 ## 11. Values on the Context
 
-Give permission methods and hooks values that are not about who is asking:
+Besides the user, give permission methods and hooks any value of the request:
 
 ```rust
 struct RequestInfo {
     locale: String,
 }
 
-let ctx = Context::new(identity, db, registry)
+let ctx = Context::new(db, registry)
+    .with_extension(user)
     .with_extension(RequestInfo { locale: "ja".into() });
 let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 ```
 
-Values are inherited by transactions. Set them when you create the Context.
+Values are inherited by transactions. Set them when you create the Context. A value of a type that is
+already set replaces it.
 
-## 12. Building layers
+## 12. Schema
 
-`cakedome::layer` has the building blocks for a generic layer over all registered entities, such
-as a JSON API that finds Domes by name: `JsonFor`, contain trees, `load_related`, `read_in` and
-the value conversions. They may change during 0.x. Business code does not need them.
-
-### Schema
-
-`repo.schema().build().await?` and `repo.new_schema().build().await?` give you a
-`cakedome::schema::Schema` with the fields, associations and permissions for the current Identity.
-A generic layer can use `layer::schema_for_response` to build the same type. The schema types
-do not implement `Serialize`. The application chooses the JSON keys, type names and nesting.
+`repo.schema().await?` gives you a `cakedome::schema::Schema`: the fields, foreign keys, associations
+and permissions of one entity for the current user. A user with View, Add or Edit gets it, and anyone
+else `Forbidden`. It reads no rows and is the same for a list, a new row and an edit. The schema
+types do not implement `Serialize`: the application chooses the JSON keys, type names and labels.
 
 | Field | Content |
 |---|---|
-| `entity` | The name of the Dome, its `display_field` and the kind of its primary key |
-| `fields` | The readable columns and virtual fields. `column_type` is SeaORM's `ColumnType`, with the length of a string and the digits of a decimal |
-| `belongs_to` | Every usable belongsTo on a foreign key in `fields`, contained or not |
-| `relations` | The contained hasMany, hasOne and many-to-many associations, with the schema of the child or join table |
-| `permissions` | Whether the identity may view, add, edit and delete |
+| `entity` | The name of the Dome, the kind of its primary key, and the name of that column if it is in `fields` |
+| `fields` | The readable columns, then the virtual fields. `column_type` is SeaORM's `ColumnType`, with the length of a string and the digits of a decimal |
+| `foreign_keys` | The columns with a reference check, once each, with the Dome and column they refer to |
+| `relations` | Every usable association, in registration order, with its target and the columns it joins on. It does not depend on `default_contain` |
+| `permissions` | Whether the user may view, add, edit and delete |
 
-Hidden and unreadable columns and unusable associations are left out. A schema holds no display
-names: look them up by name in the application. When several belongsTo share a foreign key,
-`belongs_to` lists them all and the application decides which one offers the choices. One with a
-`binding_key` refers to its target by that column instead of the primary key.
+- `insertable` and `updatable` of a field tell whether `patch` takes the column on an add and on an
+  edit. A string primary key is only `insertable`; managed and read-only columns and virtual fields are
+  neither. They do not promise that a value or a save is accepted: `row_access(Edit)`, the reference
+  check and the validation run on the save.
+- Hidden and unreadable columns and unusable associations are left out. The `join` of a relation is
+  `None` when one of its column names may not be shown, and for associations of your own. Without View,
+  only the columns the user may enter are listed and `relations` is empty.
+- The schema of an association's target or join table is not included: take it from that Dome's own
+  `repo.schema()`.
 
-The schema types are `#[non_exhaustive]`. When matching `ColumnType` or `RelationSchema`, handle
-future variants with a wildcard arm, and include `..` in a pattern of `RelationSchema`, as in
-`RelationSchema::HasMany { target, .. }`.
+The schema types are `#[non_exhaustive]`. When matching `ColumnType` or `JoinKeys`, handle future
+variants with a wildcard arm, and include `..` in a pattern.
 
 This example uses `serde_json = "1"` to describe the input of each field.
 
@@ -977,17 +1060,18 @@ fn field_json(schema: &Schema, field: &FieldSchema) -> Result<Value, &'static st
         _ => return Err("unsupported column type"),
     };
     let choices = schema
-        .belongs_to
+        .foreign_keys
         .iter()
-        .find(|b| b.foreign_key == field.name && b.binding_key.is_none())
-        .map(|b| b.target.as_str());
+        .find(|k| k.column == field.name)
+        .map(|k| k.target.as_str());
     Ok(json!({
         "name": field.name,
         "label": label(&schema.entity.name, &field.name),
         "type": kind,
         "maxLength": max_length,
-        "readOnly": field.read_only,
-        "required": !field.nullable && !field.read_only,
+        "onAdd": field.insertable,
+        "onEdit": field.updatable,
+        "required": !field.nullable && field.insertable,
         "choices": choices,
     }))
 }

@@ -1,6 +1,7 @@
 //! Reading relations (contain, load).
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -8,19 +9,19 @@ use cakedome::Context;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf,
 };
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::registry::Registry;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, insert_customer, insert_tag, past, user};
 
-type Customers = DefaultDome<customers::Entity>;
-type Items = DefaultDome<order_items::Entity>;
-type OrderTags = DefaultDome<setting_order_tags::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Items = PlainDome<order_items::Entity>;
+type OrderTags = PlainDome<setting_order_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 struct OrdersDome;
 
@@ -37,6 +38,8 @@ impl OrdersDome {
 
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -134,7 +137,7 @@ async fn contain_reads_each_relation_with_one_query() {
     counted.set_metric_callback(move |info| {
         sink.lock().unwrap().push(info.statement.sql.clone());
     });
-    let ctx = context(&counted, identity(ALL), orders_registry());
+    let ctx = context(&counted, user(ALL), orders_registry());
 
     let rows = ctx
         .repo::<OrdersDome>()
@@ -227,7 +230,7 @@ async fn matching_condition_selects_parents_by_conditions_on_related_rows() {
     insert_item(&db, o2.id, "A", 1, false).await;
     let t1 = insert_tag(&db, "t1", true).await;
     insert_link(&db, o2.id, t1.id, 1).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
+    let ctx = context(&db, user(ALL), orders_registry());
 
     let by_customer = OrdersDome::CUSTOMER
         .matching_condition(
@@ -272,7 +275,7 @@ async fn load_groups_children_by_parent() {
     let o2 = insert_order(&db, c.id, "o2").await;
     insert_item(&db, o1.id, "b", 2, true).await;
     insert_item(&db, o1.id, "a", 1, true).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
+    let ctx = context(&db, user(ALL), orders_registry());
     let repo = ctx.repo::<OrdersDome>();
 
     let orders = repo.find().all().await.unwrap();

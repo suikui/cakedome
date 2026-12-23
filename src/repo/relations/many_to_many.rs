@@ -17,18 +17,20 @@ use crate::association::util::{
     ActiveModelOf, ColumnOf, IN_LIST_MAX, ModelOf, check_key, left_the_association, require_parent,
     row_id_of,
 };
-use crate::association::{Association, BelongsToOf, ManyToManyOf, primary_column, row_key};
+use crate::association::{
+    BelongsToOf, ManyToManyOf, ReferenceCheck, primary_column, reference_check, row_key,
+};
 use crate::context::Context;
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::{FieldError, FieldErrors};
 use crate::meta::soft_delete_column;
-use crate::repo::{IndexedFieldError, Repo, RepoEntity, RepoError, all_shared};
+use crate::repo::{IndexedFieldError, Repo, RepoError, all_shared};
 
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     /// Returns the many-to-many operations of `association` on the row `parent_id`.
     ///
@@ -81,7 +83,7 @@ pub struct ManyToManyHandle<'c, D: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey
 impl<'c, D, E, J, T, K, TK> ManyToManyHandle<'c, D, J, T, K, TK>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
     J: Dome,
     T: Dome,
     K: RowKey,
@@ -179,21 +181,24 @@ fn row_ids<K: RowKey>(ids: Vec<K>) -> Vec<RowId> {
     ids.into_iter().map(RowKey::into_row_id).collect()
 }
 
-// The first association registered on `foreign_key` of the join row, which is the one a save
-// checks, if it is cakedome's belongsTo to `binding` of `T`. An association of the application, or
-// to another Dome or column, has conditions of its own and is left to the save of each row.
+// The first belongsTo registered on `foreign_key` of the join row, which is the one a save checks,
+// if it is to `binding` of `T`. One to another Dome of the same table may let the caller view other
+// rows and is left to the save of each row.
 fn reference_to<J: Dome, T: Dome, K: RowKey>(
     ctx: &Context,
     foreign_key: ColumnOf<J>,
     binding: ColumnOf<T>,
-) -> Option<&dyn Association> {
+) -> Option<&dyn ReferenceCheck> {
     let relation = ctx
         .registry()
         .relations_of::<J::Entity>()?
         .iter()
-        .find(|relation| relation.owner_foreign_key() == Some(foreign_key.as_str()))?;
+        .find(|relation| {
+            reference_check(relation.as_ref())
+                .is_some_and(|check| check.foreign_key() == foreign_key.as_str())
+        })?;
     let belongs_to = relation.as_any().downcast_ref::<BelongsToOf<J, T, K>>()?;
-    (belongs_to.binding_column().as_str() == binding.as_str()).then_some(relation.as_ref())
+    (belongs_to.binding_column().as_str() == binding.as_str()).then_some(belongs_to)
 }
 
 // The registered declaration of a many-to-many, with the parent's value of its binding column.
@@ -209,8 +214,8 @@ struct Links<'a, J: Dome, T: Dome, TK: RowKey> {
     parent: Option<RowId>,
     // The belongsTo of the join row to the parent and to the target, if it is the same declaration
     // from the other side.
-    parent_ref: Option<&'a dyn Association>,
-    target_ref: Option<&'a dyn Association>,
+    parent_ref: Option<&'a dyn ReferenceCheck>,
+    target_ref: Option<&'a dyn ReferenceCheck>,
     _key: PhantomData<fn() -> TK>,
 }
 
@@ -654,16 +659,16 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         adding: &[(usize, RowId)],
     ) -> Result<HashSet<(&'static str, RowId)>, RepoError> {
         let mut checked = HashSet::new();
-        if let Some(relation) = self.parent_ref
-            && relation.check_exists(self.ctx, parent).await?
+        if let Some(check) = self.parent_ref
+            && check.check_exists(self.ctx, parent).await?
         {
-            checked.insert((relation.name(), parent.clone()));
+            checked.insert((check.name(), parent.clone()));
         }
-        if let Some(relation) = self.target_ref
+        if let Some(check) = self.target_ref
             && self.target_binding.as_str() == primary_column::<T>().as_str()
         {
             let targets = adding.iter().map(|(_, value)| value.clone());
-            checked.extend(targets.map(|value| (relation.name(), value)));
+            checked.extend(targets.map(|value| (check.name(), value)));
         }
         Ok(checked)
     }

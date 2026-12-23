@@ -2,9 +2,10 @@
 //! keep the positions, and do not number the rows from the order sent.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -16,10 +17,10 @@ use sea_orm::{
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders, setting_order_tags};
 use crate::relation_edit::{insert_order, item, rename};
-use crate::support::{context, db, identity, insert_tag, past};
+use crate::support::{context, db, insert_tag, past, user};
 
-type Items = DefaultDome<order_items::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
+type Items = PlainDome<order_items::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 /// Orders: items (soft delete, `seq` order column) and tags through join rows with `seq`.
 struct Orders;
@@ -36,6 +37,8 @@ impl Orders {
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::ITEMS)
@@ -48,6 +51,8 @@ struct OrderTags;
 #[async_trait]
 impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_save(
         &self,
@@ -77,7 +82,7 @@ fn order_context(db: &DatabaseConnection, patterns: &[&str]) -> Context {
     r.add(OrderTags).conventions();
     r.add(Tags::new()).conventions();
     r.verify();
-    context(db, identity(patterns), r)
+    context(db, user(patterns), r)
 }
 
 async fn insert_item(

@@ -1,8 +1,9 @@
 //! Conditions always applied on read (permission, soft delete, row_access), and `Find` order/count.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
-use cakedome::dome::{DefaultDome, Dome};
+use cakedome::dome::Dome;
 use cakedome::policy::Action;
 use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
@@ -10,10 +11,10 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags};
-use crate::support::{context, db, identity, insert_customer, insert_tag};
+use crate::support::{context, db, insert_customer, insert_tag, user};
 
-type Customers = DefaultDome<customers::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 fn customers_registry() -> cakedome::registry::Registry {
     let mut r = registry();
@@ -31,6 +32,8 @@ struct ScopedCustomers;
 impl Dome for ScopedCustomers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customers::Column::Name.starts_with("a")))
     }
@@ -39,11 +42,7 @@ impl Dome for ScopedCustomers {
 #[tokio::test]
 async fn find_requires_view_permission() {
     let db = db().await;
-    let ctx = context(
-        &db,
-        identity(&["entity.customers.edit"]),
-        customers_registry(),
-    );
+    let ctx = context(&db, user(&["entity.customers.edit"]), customers_registry());
 
     let all = ctx.repo::<Customers>().find().all().await;
     let count = ctx.repo::<Customers>().find().count().await;
@@ -67,11 +66,7 @@ async fn soft_deleted_rows_are_not_read() {
     insert_customer(&db, "b", true).await;
     insert_customer(&db, "a", true).await;
     let deleted = insert_customer(&db, "c", false).await;
-    let ctx = context(
-        &db,
-        identity(&["entity.customers.view"]),
-        customers_registry(),
-    );
+    let ctx = context(&db, user(&["entity.customers.view"]), customers_registry());
     let repo = ctx.repo::<Customers>();
 
     let rows = repo
@@ -93,7 +88,7 @@ async fn row_access_applies_to_find_count_and_get() {
     let banana = insert_customer(&db, "banana", true).await;
     let mut r = registry();
     r.add(ScopedCustomers).conventions();
-    let ctx = context(&db, identity(&["entity.customers.view"]), r);
+    let ctx = context(&db, user(&["entity.customers.view"]), r);
     let repo = ctx.repo::<ScopedCustomers>();
 
     assert_eq!(names(&repo.find().all().await.unwrap()), ["apple"]);
@@ -110,7 +105,7 @@ async fn caller_or_condition_cannot_escape_row_access() {
     insert_customer(&db, "banana", true).await;
     let mut r = registry();
     r.add(ScopedCustomers).conventions();
-    let ctx = context(&db, identity(&["entity.customers.view"]), r);
+    let ctx = context(&db, user(&["entity.customers.view"]), r);
 
     let rows = ctx
         .repo::<ScopedCustomers>()
@@ -136,7 +131,7 @@ async fn all_count_and_subquery_select_the_same_rows() {
     insert_customer(&db, "banana", true).await;
     let mut r = registry();
     r.add(ScopedCustomers).conventions();
-    let ctx = context(&db, identity(&["entity.customers.view"]), r);
+    let ctx = context(&db, user(&["entity.customers.view"]), r);
     let find = || {
         ctx.repo::<ScopedCustomers>()
             .find()
@@ -168,7 +163,7 @@ async fn inactive_rows_of_activatable_table_are_read() {
     let off = insert_tag(&db, "off", false).await;
     let mut r = registry();
     r.add(Tags::new()).conventions();
-    let ctx = context(&db, identity(&["entity.master_tags.view"]), r);
+    let ctx = context(&db, user(&["entity.master_tags.view"]), r);
     let repo = ctx.repo::<Tags>();
 
     assert_eq!(repo.find().count().await.unwrap(), 2);
@@ -181,11 +176,7 @@ async fn an_offset_without_a_limit_reads_all_the_rows_after_it() {
     for name in ["n1", "n2", "n3"] {
         insert_customer(&db, name, true).await;
     }
-    let ctx = context(
-        &db,
-        identity(&["entity.customers.view"]),
-        customers_registry(),
-    );
+    let ctx = context(&db, user(&["entity.customers.view"]), customers_registry());
     let find = || {
         let repo = ctx.repo::<Customers>();
         repo.find().order_by_asc(customers::Column::Name)
@@ -201,11 +192,7 @@ async fn count_ignores_limit_and_offset() {
     for name in ["n1", "n2", "n3", "n4", "n5"] {
         insert_customer(&db, name, true).await;
     }
-    let ctx = context(
-        &db,
-        identity(&["entity.customers.view"]),
-        customers_registry(),
-    );
+    let ctx = context(&db, user(&["entity.customers.view"]), customers_registry());
     let repo = ctx.repo::<Customers>();
 
     let rows = repo

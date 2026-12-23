@@ -5,17 +5,14 @@
 //! returns.
 //!
 //! Implement `Dome` for each entity, register the Domes in a `Registry`, and make a `Context` per
-//! request. `prelude` imports the common items; `layer` holds building blocks for layers on top of
-//! the ORM, such as a JSON API.
+//! request. `prelude` imports the common items.
 
 pub mod association;
 pub mod clock;
 pub mod context;
-pub mod defaults;
 pub mod dome;
 pub(crate) mod json;
 pub mod key;
-pub mod layer;
 pub mod marshal;
 pub mod messages;
 pub mod meta;
@@ -29,5 +26,5 @@ pub mod schema;
 pub mod validate;
 
 pub use context::{Context, Transaction};
-pub use dome::{DefaultDome, Dome};
+pub use dome::Dome;
 pub use repo::Repo;

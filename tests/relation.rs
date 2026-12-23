@@ -1,9 +1,9 @@
-//! belongsTo registration, default order, `seq` for `setting_*`, display field. No DB.
+//! belongsTo registration, default order, `seq` for `setting_*`. No DB.
 
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultDome;
+use crate::common::PlainDome;
 use cakedome::association::{
     BelongsToOf, HasManyOf, ManyToManyOf, RelationInfo, RelationKind, SortOrder,
 };
@@ -136,9 +136,9 @@ mod setting_tags {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Items = DefaultDome<items::Entity>;
-type Colors = DefaultDome<master_colors::Entity>;
-type ItemColors = DefaultDome<setting_item_colors::Entity>;
+type Items = PlainDome<items::Entity>;
+type Colors = PlainDome<master_colors::Entity>;
+type ItemColors = PlainDome<setting_item_colors::Entity>;
 
 const COLOR: BelongsToOf<Items, Colors> = BelongsToOf::new("color", items::Column::ColorId);
 const ALT_COLOR: BelongsToOf<Items, Colors> =
@@ -190,9 +190,9 @@ fn default_order_is_id_without_seq() {
 
 fn registry() -> Registry {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions();
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<items::Entity>::new())
         .conventions()
         .association(COLOR)
         .association(ALT_COLOR);
@@ -245,7 +245,7 @@ fn belongs_to_reads_column_and_target_from_relation() {
 #[should_panic(expected = "color")]
 fn duplicate_relation_name_panics() {
     let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<items::Entity>::new())
         .conventions()
         .association(COLOR)
         .association(BelongsToOf::<Items, Colors>::new(
@@ -258,7 +258,7 @@ fn duplicate_relation_name_panics() {
 #[should_panic(expected = "title")]
 fn relation_name_same_as_column_panics() {
     let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<items::Entity>::new())
         .conventions()
         .association(BelongsToOf::<Items, Colors>::new(
             "title",
@@ -270,34 +270,10 @@ fn relation_name_same_as_column_panics() {
 #[should_panic(expected = "master_colors")]
 fn verify_panics_when_target_is_not_registered() {
     let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<items::Entity>::new())
         .conventions()
         .association(COLOR);
     r.verify();
-}
-
-// ---- display field ----
-
-#[test]
-fn display_field_defaults_to_the_primary_key() {
-    let r = registry();
-    assert_eq!(
-        r.display_field_of::<master_colors::Entity>(),
-        Some("id"),
-        "default is the primary key even with a name column"
-    );
-    assert_eq!(r.display_field_of::<items::Entity>(), Some("id"));
-    assert_eq!(
-        r.display_field_of::<setting_tags::Entity>(),
-        None,
-        "unregistered"
-    );
-
-    let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
-        .conventions()
-        .display_field(items::Column::Title);
-    assert_eq!(r.display_field_of::<items::Entity>(), Some("title"));
 }
 
 // ---- Permissions ----
@@ -305,14 +281,14 @@ fn display_field_defaults_to_the_primary_key() {
 #[test]
 fn has_many_reads_child_column_and_table_from_child_relation() {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions()
         .association(ITEMS)
         .association(HasManyOf::<Colors, Items>::new(
             "alt_items",
             items::Column::AltColorId,
         ));
-    r.add(DefaultDome::<items::Entity>::new()).conventions();
+    r.add(PlainDome::<items::Entity>::new()).conventions();
 
     assert_eq!(
         infos::<master_colors::Entity>(&r),
@@ -351,7 +327,7 @@ fn has_many_reads_child_column_and_table_from_child_relation() {
 #[test]
 fn has_many_column_borrows_the_static_column_name() {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions()
         .association(ITEMS);
 
@@ -368,7 +344,7 @@ fn has_many_column_borrows_the_static_column_name() {
 #[should_panic(expected = "items")]
 fn has_many_name_conflicting_with_belongs_to_panics() {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions()
         .association(ITEMS)
         .association(HasManyOf::<Colors, Items>::new(
@@ -381,7 +357,7 @@ fn has_many_name_conflicting_with_belongs_to_panics() {
 #[should_panic(expected = "items")]
 fn verify_panics_when_has_many_child_is_not_registered() {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions()
         .association(ITEMS);
     r.verify();
@@ -390,12 +366,12 @@ fn verify_panics_when_has_many_child_is_not_registered() {
 #[test]
 fn many_to_many_reads_columns_and_tables_from_both_relations() {
     let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<items::Entity>::new())
         .conventions()
         .association(COLORS);
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions();
-    r.add(DefaultDome::<setting_item_colors::Entity>::new())
+    r.add(PlainDome::<setting_item_colors::Entity>::new())
         .conventions();
 
     assert_eq!(
@@ -421,10 +397,10 @@ fn many_to_many_reads_columns_and_tables_from_both_relations() {
 #[should_panic(expected = "setting_item_colors")]
 fn verify_panics_when_through_table_is_not_registered() {
     let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<items::Entity>::new())
         .conventions()
         .association(COLORS);
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions();
     r.verify();
 }
@@ -437,7 +413,7 @@ mod labelled {
     pub struct Model {
         #[sea_orm(primary_key)]
         pub id: i64,
-        #[sea_orm(column_name = "_label")]
+        #[sea_orm(column_name = "_label", column_type = "String(StringLen::N(50))")]
         pub extra: String,
     }
 
@@ -447,47 +423,31 @@ mod labelled {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+/// `_label` is a name like any other.
 #[test]
-#[should_panic(expected = "_label")]
-fn column_named_label_is_reserved() {
+fn a_column_and_an_association_may_be_named_label() {
+    const COLOR: BelongsToOf<Items, Colors> = BelongsToOf::new("_label", items::Column::ColorId);
+    const ITEMS: HasManyOf<Colors, Items> = HasManyOf::new("_label", items::Column::ColorId);
     let mut r = common::registry();
-    r.add(DefaultDome::<labelled::Entity>::new()).conventions();
+    r.add(PlainDome::<labelled::Entity>::new()).conventions();
+    r.add(Items::new()).conventions().association(COLOR);
+    r.add(Colors::new()).conventions().association(ITEMS);
+    r.verify();
+
+    assert!(r.association("items", "_label").is_some());
+    let fields = r.fields_of::<labelled::Entity>().unwrap();
+    assert!(fields.iter().any(|f| f.name == "_label"));
 }
 
 #[test]
-#[should_panic(expected = "_label")]
-fn belongs_to_named_label_is_reserved() {
+#[should_panic(expected = "association name _label is the same as a column name")]
+fn an_association_named_as_a_column_panics() {
     let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<labelled::Entity>::new())
         .conventions()
-        .association(BelongsToOf::<Items, Colors>::new(
+        .association(BelongsToOf::<PlainDome<labelled::Entity>, Colors>::new(
             "_label",
-            items::Column::ColorId,
-        ));
-}
-
-#[test]
-#[should_panic(expected = "_label")]
-fn has_many_named_label_is_reserved() {
-    let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
-        .conventions()
-        .association(HasManyOf::<Colors, Items>::new(
-            "_label",
-            items::Column::ColorId,
-        ));
-}
-
-#[test]
-#[should_panic(expected = "_label")]
-fn many_to_many_named_label_is_reserved() {
-    let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
-        .conventions()
-        .association(ManyToManyOf::<Items, ItemColors, Colors>::new(
-            "_label",
-            setting_item_colors::Column::ItemId,
-            setting_item_colors::Column::ColorId,
+            labelled::Column::Id,
         ));
 }
 
@@ -656,32 +616,38 @@ mod coded_refs {
 fn belongs_to_a_target_whose_primary_key_is_not_id_registers() {
     // The foreign key points at the target's primary key, whatever its name.
     const TARGET: cakedome::association::BelongsToOf<
-        DefaultDome<coded_refs::Entity>,
-        DefaultDome<coded_targets::Entity>,
+        PlainDome<coded_refs::Entity>,
+        PlainDome<coded_targets::Entity>,
     > = cakedome::association::BelongsToOf::new("target", coded_refs::Column::TargetKey);
     let mut r = common::registry();
-    r.add(DefaultDome::<coded_refs::Entity>::new())
+    r.add(PlainDome::<coded_refs::Entity>::new())
         .conventions()
         .association(TARGET);
-    r.add(DefaultDome::<coded_targets::Entity>::new())
+    r.add(PlainDome::<coded_targets::Entity>::new())
         .conventions();
     r.verify();
 }
 
-/// Items under a Dome type other than the registered `DefaultDome<items::Entity>`.
+/// Items under a Dome type other than the registered `PlainDome<items::Entity>`.
 struct OtherItems;
 impl Dome for OtherItems {
     type Entity = items::Entity;
+
+    crate::common::can_by_user!();
 }
 
 struct OtherColors;
 impl Dome for OtherColors {
     type Entity = master_colors::Entity;
+
+    crate::common::can_by_user!();
 }
 
 struct OtherItemColors;
 impl Dome for OtherItemColors {
     type Entity = setting_item_colors::Entity;
+
+    crate::common::can_by_user!();
 }
 
 #[test]

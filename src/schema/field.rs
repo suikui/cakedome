@@ -1,61 +1,46 @@
-//! The field part of a schema.
+//! The `fields` part of a schema.
 
-use super::FieldSchema;
-use crate::meta::{FieldKind, FieldMeta, VirtualFieldMeta};
+use sea_orm::EntityTrait;
 
-/// Builds the schemas of `fields`.
-///
-/// - Hidden, internal (the soft-delete flag) and unreadable (`readable` false) fields are left
-///   out.
-/// - The primary key, managed fields and unwritable fields (`writable` false) are `read_only`.
-pub fn field_schemas(
-    fields: &[FieldMeta],
-    readable: impl Fn(&FieldMeta) -> bool,
-    writable: impl Fn(&FieldMeta) -> bool,
+use super::{FieldSchema, Permissions};
+use crate::marshal::{WriteMode, takes_input};
+use crate::policy::{ColumnAccess, table_readable, table_writable};
+use crate::registry::EntityMeta;
+
+pub(super) fn field_schemas<E: EntityTrait>(
+    meta: &EntityMeta,
+    access: &ColumnAccess<E>,
+    permissions: Permissions,
 ) -> Vec<FieldSchema> {
-    field_schemas_for(false, fields, readable, writable)
-}
-
-/// `adding` (the schema of a new row) makes a string primary key enterable, as it is given by the
-/// client; it stays `read_only` on updates and in children.
-pub(crate) fn field_schemas_for(
-    adding: bool,
-    fields: &[FieldMeta],
-    readable: impl Fn(&FieldMeta) -> bool,
-    writable: impl Fn(&FieldMeta) -> bool,
-) -> Vec<FieldSchema> {
-    fields
+    let columns = meta
+        .fields
         .iter()
-        .filter(|f| !f.hidden && !f.internal && readable(f))
+        .filter(|f| !f.hidden && !f.internal && table_readable(access, f))
         .map(|f| {
-            let enterable_key =
-                adding && f.primary_key && matches!(f.kind, FieldKind::String { .. });
+            let taken = |mode| takes_input(f, mode, table_writable(access, f));
             FieldSchema {
                 name: f.name.to_string(),
                 column_type: f.column_type.clone(),
                 nullable: f.nullable,
-                read_only: (f.primary_key && !enterable_key) || f.managed || !writable(f),
                 is_virtual: false,
+                insertable: permissions.add && taken(WriteMode::Add),
+                updatable: permissions.edit && taken(WriteMode::Edit),
             }
-        })
-        .collect()
-}
-
-/// Builds the schemas of the virtual fields that are `readable`, in registration order. They are
-/// `read_only`; the values are not computed.
-pub(crate) fn virtual_field_schemas(
-    fields: &[VirtualFieldMeta],
-    readable: impl Fn(&str) -> bool,
-) -> Vec<FieldSchema> {
-    fields
+        });
+    let virtual_fields = meta
+        .virtual_fields
         .iter()
-        .filter(|v| readable(v.name))
+        .filter(|v| access.can_read_named(v.name))
         .map(|v| FieldSchema {
             name: v.name.to_string(),
             column_type: v.column_type.clone(),
             nullable: v.nullable,
-            read_only: true,
             is_virtual: true,
-        })
+            insertable: false,
+            updatable: false,
+        });
+    columns
+        .chain(virtual_fields)
+        .filter(|f| permissions.view || f.insertable || f.updatable)
         .collect()
 }

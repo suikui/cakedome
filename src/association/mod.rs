@@ -30,10 +30,23 @@
 //! #     pub enum Relation {}
 //! #     impl ActiveModelBehavior for ActiveModel {}
 //! # }
-//! # use cakedome::DefaultDome;
-//! # use cakedome::association::BelongsToOf;
-//! # type CustomersDome = DefaultDome<customers::Entity>;
-//! # type OrdersDome = DefaultDome<orders::Entity>;
+//! # use cakedome::prelude::*;
+//! # struct CustomersDome;
+//! # #[async_trait]
+//! # impl Dome for CustomersDome {
+//! #     type Entity = customers::Entity;
+//! #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+//! #         Ok(true)
+//! #     }
+//! # }
+//! # struct OrdersDome;
+//! # #[async_trait]
+//! # impl Dome for OrdersDome {
+//! #     type Entity = orders::Entity;
+//! #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+//! #         Ok(true)
+//! #     }
+//! # }
 //! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", orders::Column::CustomerId);
 //! ```
@@ -64,15 +77,29 @@
 //! #     pub enum Relation {}
 //! #     impl ActiveModelBehavior for ActiveModel {}
 //! # }
-//! # use cakedome::DefaultDome;
-//! # use cakedome::association::BelongsToOf;
-//! # type CustomersDome = DefaultDome<customers::Entity>;
-//! # type OrdersDome = DefaultDome<orders::Entity>;
+//! # use cakedome::prelude::*;
+//! # struct CustomersDome;
+//! # #[async_trait]
+//! # impl Dome for CustomersDome {
+//! #     type Entity = customers::Entity;
+//! #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+//! #         Ok(true)
+//! #     }
+//! # }
+//! # struct OrdersDome;
+//! # #[async_trait]
+//! # impl Dome for OrdersDome {
+//! #     type Entity = orders::Entity;
+//! #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+//! #         Ok(true)
+//! #     }
+//! # }
 //! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", customers::Column::Id);
 //! ```
 
 mod belongs_to;
+mod built_in;
 mod filter;
 mod has;
 mod load;
@@ -81,6 +108,7 @@ pub(crate) mod reference;
 mod typed;
 pub(crate) mod util;
 
+pub(crate) use built_in::{ReferenceCheck, WrittenKey, reference_check};
 pub use filter::{RelationCondition, SortOrder};
 pub use has::{Arity, Many, One};
 pub use load::{LoadQuery, Loadable};
@@ -95,14 +123,13 @@ pub(crate) use util::{primary_column, row_key};
 use std::any::Any;
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::Arc;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{Condition, Order};
 
+use self::built_in::BuiltIn;
 use crate::context::Context;
-use crate::json::TargetOps;
-use crate::key::{KeyKind, RowId, RowKey};
+use crate::key::{KeyKind, RowKey};
 use crate::meta::FieldKind;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::RepoError;
@@ -154,7 +181,7 @@ pub struct RelationInfo {
     pub sort: Vec<(&'static str, SortOrder)>,
 }
 
-/// How an association connects the two tables, so layers need not know the kind.
+/// How an association connects the two tables, whatever its kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssociationType {
     /// Own column points at the target (belongsTo).
@@ -182,6 +209,11 @@ pub enum Cardinality {
 /// implementing this trait with `Declaration`, `Related`, `Loadable` and `Containable`, and
 /// registering through `DomeConfig::add_association`; `target_subquery`, `repo::typed_contain` and
 /// `LoadQuery::into_parts` help with the pieces.
+///
+/// An association of the application only reads. `Registry::verify` calls its `verify` but does not
+/// compare it with the other associations on the same foreign key, and a save does not check the row
+/// it points at. Check that in `Dome::before_save` or `Dome::validate`, and write its rows through
+/// their own Dome.
 #[async_trait]
 pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Name used in `contain` and as the JSON key.
@@ -195,11 +227,6 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
 
     /// Whether a parent row has one value (null if absent) or many (an array).
     fn cardinality(&self) -> Cardinality;
-
-    /// Own foreign key column (belongsTo); `None` for other kinds.
-    fn owner_foreign_key(&self) -> Option<&'static str> {
-        None
-    }
 
     /// Target-side foreign key column (hasMany); `None` for other kinds.
     fn child_foreign_key(&self) -> Option<&'static str> {
@@ -252,34 +279,14 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Builds the typed contain, boxed as `Arc<dyn TypedDecl<S>>`; the caller downcasts it.
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync>;
 
-    /// Operations on the join table of a many-to-many; `None` for other kinds.
-    fn join_ops(&self) -> Option<Arc<dyn TargetOps>> {
-        None
-    }
-
-    /// Returns whether a save may point the foreign key at the row whose value is `id`: the row
-    /// exists and the target Dome lets the caller view it. The declaration's own conditions, such
-    /// as a `finder`, are not applied. A save checks each foreign key column once, with the first
-    /// association registered on it. Called only for kinds whose `owner_foreign_key` is `Some`.
-    async fn check_exists(&self, _ctx: &Context, _id: &RowId) -> Result<bool, RepoError> {
-        Ok(true)
-    }
-
-    /// Returns `Restricted` with the association name if a row still refers to the locked parent
-    /// whose binding value is `parent`, before the parent is deleted. Neither the association's
-    /// `filter` and `finder` nor any permission hides a row from it. Soft-deleted rows count only
-    /// with `physical`. The default finds no reference.
-    async fn check_parent_delete(
-        &self,
-        _ctx: &Context,
-        _parent: &RowId,
-        _physical: bool,
-    ) -> Result<(), RepoError> {
-        Ok(())
-    }
-
     /// Returns the declaration as `Any`, so it can be downcast to its concrete type.
     fn as_any(&self) -> &dyn Any;
+
+    /// What only the built-in declarations have.
+    #[doc(hidden)]
+    fn built_in(&self) -> Option<&dyn BuiltIn> {
+        None
+    }
 }
 
 pub(crate) fn require_target<'r>(

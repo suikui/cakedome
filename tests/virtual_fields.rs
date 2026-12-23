@@ -3,8 +3,8 @@
 mod common;
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
-use cakedome::DefaultDome;
 use cakedome::association::BelongsToOf;
 use cakedome::dome::{VirtualField, VirtualFieldConfig, VirtualFuture, VirtualType};
 use cakedome::meta::VirtualFieldMeta;
@@ -53,8 +53,8 @@ mod products {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Lines = DefaultDome<lines::Entity>;
-type Products = DefaultDome<products::Entity>;
+type Lines = PlainDome<lines::Entity>;
+type Products = PlainDome<products::Entity>;
 
 const CAPTION: VirtualField<lines::Entity, String> = VirtualField::new("caption");
 const DOUBLED: VirtualField<lines::Entity, i32> = VirtualField::new("doubled");
@@ -136,32 +136,6 @@ fn virtual_fields_are_registered_in_order_beside_the_columns() {
 }
 
 #[test]
-fn a_column_or_a_registered_virtual_field_is_the_display_field() {
-    let mut r = common::registry();
-    r.add(Lines::new())
-        .conventions()
-        .display_field(CAPTION)
-        .virtual_field(CAPTION, |f| f.value(caption));
-    r.add(Products::new())
-        .conventions()
-        .display_field(products::Column::Name);
-    r.verify();
-
-    assert_eq!(r.display_field_of::<lines::Entity>(), Some("caption"));
-    assert_eq!(r.display_field_of::<products::Entity>(), Some("name"));
-}
-
-#[test]
-#[should_panic(
-    expected = "lines: display field caption is not a column or a registered virtual field"
-)]
-fn an_unregistered_virtual_display_field_panics_on_verify() {
-    let mut r = common::registry();
-    r.add(Lines::new()).conventions().display_field(CAPTION);
-    r.verify();
-}
-
-#[test]
 fn column_access_hides_columns_and_virtual_fields_alike() {
     let access = ColumnAccess::<lines::Entity>::all()
         .hide(lines::Column::Name)
@@ -176,11 +150,14 @@ fn column_access_hides_columns_and_virtual_fields_alike() {
 }
 
 #[test]
-#[should_panic(expected = "lines: virtual field name _label is reserved")]
-fn a_virtual_field_named_label_panics() {
-    const BAD: VirtualField<lines::Entity, String> = VirtualField::new("_label");
+fn a_virtual_field_may_be_named_label() {
+    const LABEL: VirtualField<lines::Entity, String> = VirtualField::new("_label");
     let mut r = common::registry();
-    r.add(Lines::new()).virtual_field(BAD, |f| f.value(text));
+    r.add(Lines::new())
+        .conventions()
+        .virtual_field(LABEL, |f| f.value(text));
+    r.verify();
+    assert_eq!(meta(&r)[0].name, "_label");
 }
 
 #[test]

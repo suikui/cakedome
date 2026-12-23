@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 
+use super::built_in::{BuiltIn, WrittenKey};
 use super::load::narrowed;
 use super::typed::{order_names, require_single_key};
 use super::util::{can_view, first_by_key, target_subquery};
@@ -10,7 +11,7 @@ use super::{Association, AssociationType, Cardinality, HasOf, RelationInfo, Rela
 use super::{check_binding_key_type, check_key_type, require_target};
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::key::{RowId, RowKey};
+use crate::key::RowKey;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::{RepoError, typed_contain};
 use sea_orm::prelude::async_trait::async_trait;
@@ -231,13 +232,23 @@ where
         self
     }
 
-    async fn check_parent_delete(
-        &self,
-        ctx: &Context,
-        parent: &RowId,
-        physical: bool,
-    ) -> Result<(), RepoError> {
-        super::reference::restrict::<T>(ctx, self.name, self.foreign_key, parent, physical).await
+    fn built_in(&self) -> Option<&dyn BuiltIn> {
+        Some(self)
+    }
+}
+
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> BuiltIn for HasOf<S, T, K, C>
+where
+    <T::Entity as EntityTrait>::Column: Send + Sync,
+{
+    fn written_keys(&self) -> Vec<WrittenKey> {
+        if self.filter.is_some() || self.finder.is_some() {
+            return Vec::new();
+        }
+        vec![WrittenKey::new::<T, S>(
+            self.foreign_key,
+            self.binding_column(),
+        )]
     }
 }
 

@@ -1,6 +1,6 @@
 use std::any::Any;
-use std::sync::Arc;
 
+use super::built_in::{BuiltIn, WrittenKey};
 use super::load::narrowed;
 use super::typed::{order_names, require_single_key};
 use super::util::{can_view, target_subquery};
@@ -10,8 +10,7 @@ use super::{
 };
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::json::{TargetOps, ops_of};
-use crate::key::{RowId, RowKey};
+use crate::key::RowKey;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::{RepoError, typed_contain};
 use sea_orm::prelude::async_trait::async_trait;
@@ -130,21 +129,27 @@ where
         typed_contain::<S, _>(*self)
     }
 
-    fn join_ops(&self) -> Option<Arc<dyn TargetOps>> {
-        Some(ops_of::<J>())
-    }
-
     fn as_any(&self) -> &dyn Any {
         self
     }
 
-    async fn check_parent_delete(
-        &self,
-        ctx: &Context,
-        parent: &RowId,
-        physical: bool,
-    ) -> Result<(), RepoError> {
-        super::reference::restrict::<J>(ctx, self.name, self.foreign_key, parent, physical).await
+    fn built_in(&self) -> Option<&dyn BuiltIn> {
+        Some(self)
+    }
+}
+
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> BuiltIn for ManyToManyOf<S, J, T, K, TK>
+where
+    <J::Entity as EntityTrait>::Column: Send + Sync,
+{
+    fn written_keys(&self) -> Vec<WrittenKey> {
+        if self.filter.is_some() || self.finder.is_some() {
+            return Vec::new();
+        }
+        vec![
+            WrittenKey::new::<J, S>(self.foreign_key, self.binding_column()),
+            WrittenKey::new::<J, T>(self.target_foreign_key, self.target_binding_column()),
+        ]
     }
 }
 

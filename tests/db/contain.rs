@@ -1,5 +1,5 @@
 //! Typed `contain` (nested `with`, `contain_default`, `query`) and the JSON of loaded rows
-//! (`to_json`, `_label`, `_joinData`).
+//! (`to_json`, `_joinData`).
 
 use crate::common::Conventions;
 use cakedome::Context;
@@ -21,7 +21,7 @@ use crate::common::registry;
 use crate::entities::{
     customer_billings, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{context, db, identity, insert_customer, insert_tag, past, system_context};
+use crate::support::{context, db, insert_customer, insert_tag, past, system_context, user};
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
 
@@ -47,10 +47,6 @@ struct Setup {
     hide_note: bool,
     /// `master_tags.name` is unreadable for the tag whose code is "secret".
     tag_name_unless_secret: bool,
-    /// The display field of customers is `email` (nullable).
-    customer_label_email: bool,
-    /// The display field of order items is `seq` (a number).
-    item_label_seq: bool,
     /// `customers` has an association that is not a typed declaration, listed in `default_contain`.
     custom_default: bool,
 }
@@ -61,8 +57,10 @@ struct TagsDome(Setup);
 impl Dome for TagsDome {
     type Entity = master_tags::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
-        e.conventions().display_field(master_tags::Column::Name)
+        e.conventions()
     }
 
     async fn column_access(
@@ -86,6 +84,8 @@ struct JunctionDome(Setup);
 impl Dome for JunctionDome {
     type Entity = setting_order_tags::Entity;
 
+    crate::common::can_by_user!();
+
     async fn column_access(
         &self,
         _ctx: &Context,
@@ -107,10 +107,10 @@ impl ItemsDome {
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
-        e.conventions()
-            .association(Self::TAG)
-            .display_field(order_items::Column::Name)
+        e.conventions().association(Self::TAG)
     }
 }
 
@@ -119,11 +119,12 @@ struct BillingsDome;
 impl Dome for BillingsDome {
     type Entity = customer_billings::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(
         e: DomeConfig<'_, customer_billings::Entity>,
     ) -> DomeConfig<'_, customer_billings::Entity> {
         e.conventions()
-            .display_field(customer_billings::Column::BillingName)
     }
 }
 
@@ -140,11 +141,12 @@ impl CustomersDome {
 impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::ORDERS)
             .association(Self::BILLING)
-            .display_field(customers::Column::Name)
     }
 
     fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
@@ -250,12 +252,13 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
-            .display_field(orders::Column::Title)
     }
 
     fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
@@ -272,19 +275,11 @@ fn build_registry(s: Setup) -> Registry {
     let mut r: Registry = registry();
     r.add(TagsDome(s));
     r.add(JunctionDome(s)).conventions();
-    let items = r.add(ItemsDome);
-    if s.item_label_seq {
-        items.display_field(order_items::Column::Seq);
-    }
+    r.add(ItemsDome);
     r.add(BillingsDome);
     let c = r.add(CustomersDome(s));
     let c = if s.hidden_email_column {
         c.hidden(customers::Column::Email)
-    } else {
-        c
-    };
-    let c = if s.customer_label_email {
-        c.display_field(customers::Column::Email)
     } else {
         c
     };
@@ -297,7 +292,7 @@ fn build_registry(s: Setup) -> Registry {
 }
 
 fn ctx_with(db: &DatabaseConnection, patterns: &[&str], setup: Setup) -> Context {
-    context(db, identity(patterns), build_registry(setup))
+    context(db, user(patterns), build_registry(setup))
 }
 
 fn ctx(db: &DatabaseConnection) -> Context {
@@ -1139,14 +1134,13 @@ async fn json_of_a_row_with_nested_associations() {
     let tag = |t: &master_tags::Model| {
         json!({
             "id": t.id, "code": t.code, "name": t.name, "is_active": true,
-            "_label": t.name,
         })
     };
     let item_json = |i: &order_items::Model, tag_json: Value| {
         json!({
             "id": i.id, "name": i.name, "tag_id": i.tag_id, "seq": i.seq,
             "created": TS, "modified": TS,
-            "_label": i.name, "tag": tag_json,
+            "tag": tag_json,
         })
     };
     let mut joined = tag(&a);
@@ -1160,7 +1154,7 @@ async fn json_of_a_row_with_nested_associations() {
             "created": TS, "modified": TS,
             "customer": {
                 "id": c.id, "name": "顧客A", "email": null, "account_no": null,
-                "created": TS, "modified": TS, "_label": "顧客A",
+                "created": TS, "modified": TS,
             },
             "items": [
                 item_json(&i1, tag(&a)),
@@ -1192,7 +1186,6 @@ async fn json_of_has_one_leaves_out_the_foreign_key() {
     let json = ctx.repo::<Customers>().to_json(&rows).await.unwrap();
 
     assert_eq!(json[0]["billing"]["billing_name"], "請求先");
-    assert_eq!(json[0]["billing"]["_label"], "請求先");
     assert!(json[0]["billing"].get("customer_id").is_none(), "{json:?}");
     assert_eq!(json[1]["billing"], Value::Null);
 }
@@ -1207,8 +1200,7 @@ async fn json_of_get_detail_and_of_many_rows() {
     let detail = ctx.repo::<Orders>().get_detail(o1.id).await.unwrap();
     let json = ctx.repo::<Orders>().to_json_one(&detail).await.unwrap();
     assert_eq!(json["title"], "jd1_注文");
-    assert!(json.get("_label").is_none(), "{json}");
-    assert_eq!(json["customer"]["_label"], "jd1_顧客");
+    assert_eq!(json["customer"]["name"], "jd1_顧客");
     assert_eq!(json["items"][0]["tag"]["code"], "jd1_a");
     assert_eq!(json["items"][1]["tag"], Value::Null);
     assert_eq!(json["tags"][0]["code"], "jd1_b");
@@ -1270,7 +1262,7 @@ async fn unreadable_columns_are_left_out_also_for_the_system() {
 }
 
 #[tokio::test]
-async fn columns_readable_only_for_matching_rows_and_labels_that_fall_back_to_the_id() {
+async fn columns_readable_only_for_matching_rows() {
     let db = db().await;
     let open = customer_with_email(&db, "公開A", "a@example.com").await;
     let closed = customer_with_email(&db, "非公開B", "b@example.com").await;
@@ -1287,7 +1279,6 @@ async fn columns_readable_only_for_matching_rows_and_labels_that_fall_back_to_th
     assert!(jsons[1].get("email").is_none(), "{}", jsons[1]);
     assert_eq!(jsons[1]["name"], "非公開B");
 
-    // The display field of a tag is unreadable for the "secret" tag, so its label is the id.
     let c = insert_customer(&db, "顧客", true).await;
     let o = order(&db, c.id, "注文").await;
     let shown = insert_tag(&db, "shown", true).await;
@@ -1297,9 +1288,8 @@ async fn columns_readable_only_for_matching_rows_and_labels_that_fall_back_to_th
     let row = read_order(&ctx, o.id, OrdersDome::TAGS).await;
     let json = ctx.repo::<Orders>().to_json_one(&row).await.unwrap();
     assert_eq!(json["tags"][0]["name"], "shown の名前");
-    assert_eq!(json["tags"][0]["_label"], "shown の名前");
     assert!(json["tags"][1].get("name").is_none(), "{json}");
-    assert_eq!(json["tags"][1]["_label"], secret.id.to_string());
+    assert_eq!(json["tags"][1]["id"], secret.id);
 }
 
 #[tokio::test]
@@ -1326,35 +1316,6 @@ async fn hidden_columns_are_never_output() {
         .unwrap();
     assert!(json.get("email").is_none(), "{json}");
     assert_eq!(json["name"], "顧客");
-}
-
-#[tokio::test]
-async fn label_is_empty_for_null_and_the_text_of_a_number() {
-    let db = db().await;
-    let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
-    item(&db, o.id, "明細", 3, None, true).await;
-    let setup = Setup {
-        customer_label_email: true,
-        item_label_seq: true,
-        ..Setup::default()
-    };
-    let ctx = ctx_with(&db, ALL, setup);
-
-    let row = ctx
-        .repo::<Orders>()
-        .find()
-        .filter(orders::Column::Id.eq(o.id))
-        .contain(OrdersDome::CUSTOMER)
-        .contain(OrdersDome::ITEMS)
-        .all()
-        .await
-        .unwrap()
-        .remove(0);
-    let json = ctx.repo::<Orders>().to_json_one(&row).await.unwrap();
-
-    assert_eq!(json["customer"]["_label"], "");
-    assert_eq!(json["items"][0]["_label"], "3");
 }
 
 #[tokio::test]

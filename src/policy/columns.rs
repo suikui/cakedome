@@ -17,9 +17,9 @@ mod sealed {
 
 /// A field of the Entity `E` that can be read: one of its columns or one of its virtual fields.
 ///
-/// Accepted by `ColumnAccess::hide`, `ColumnAccess::can_read` and `DomeConfig::display_field`. `K`
-/// tells the two apart and is inferred. A field of another Entity fails to compile. Sealed:
-/// cannot be implemented outside cakedome.
+/// Accepted by `ColumnAccess::hide` and `ColumnAccess::can_read`. `K` tells the two apart and is
+/// inferred. A field of another Entity fails to compile. Sealed: cannot be implemented outside
+/// cakedome.
 pub trait ReadField<E: EntityTrait, K>: sealed::Sealed<E, K> {
     #[doc(hidden)]
     fn field_name(&self) -> &'static str;
@@ -113,8 +113,8 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self.rules.entry(name.to_string()).or_default()
     }
 
-    /// Makes a column or virtual field unreadable and unwritable (absent from output, schema and
-    /// search; `unknown` on input). A hidden virtual field is not computed.
+    /// Makes a column or virtual field unreadable and unwritable (absent from JSON output and the
+    /// schema; `unknown` on input). A hidden virtual field is not computed.
     pub fn hide<K>(mut self, field: impl ReadField<E, K>) -> Self {
         let rule = self.rule_named(field.field_name());
         rule.readable = false;
@@ -122,7 +122,8 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self
     }
 
-    /// Makes `column` readable but not writable (`read_only` in the schema and on input).
+    /// Makes `column` readable but not writable (neither `insertable` nor `updatable` in the schema,
+    /// `read_only` on input).
     pub fn read_only(mut self, column: E::Column) -> Self {
         self.rule_mut(column).writable = false;
         self
@@ -130,8 +131,8 @@ impl<E: EntityTrait> ColumnAccess<E> {
 
     /// Makes `column` readable only in rows matching `condition`.
     ///
-    /// The condition (SQL) applies to output, display names, search and the `q` of choices, not to
-    /// sorting. A column hidden at table level stays unreadable.
+    /// The condition (SQL) applies to JSON output, not to the filters and orders of a `Find`. A
+    /// column hidden at table level stays unreadable.
     pub fn read_where(mut self, column: E::Column, condition: Condition) -> Self {
         let rule = self.rule_mut(column);
         rule.read_where = Some(match rule.read_where.take() {
@@ -173,11 +174,11 @@ impl<E: EntityTrait> ColumnAccess<E> {
 }
 
 /// Returns whether the field is readable at table level, reading a resolved `ColumnAccess`.
-pub fn table_readable<E: EntityTrait>(access: &ColumnAccess<E>, f: &FieldMeta) -> bool {
+pub(crate) fn table_readable<E: EntityTrait>(access: &ColumnAccess<E>, f: &FieldMeta) -> bool {
     column_named::<E>(f.name).is_some() && access.can_read_named(f.name)
 }
 
 /// Returns whether the field is writable at table level, reading a resolved `ColumnAccess`.
-pub fn table_writable<E: EntityTrait>(access: &ColumnAccess<E>, f: &FieldMeta) -> bool {
+pub(crate) fn table_writable<E: EntityTrait>(access: &ColumnAccess<E>, f: &FieldMeta) -> bool {
     column_named::<E>(f.name).is_some() && access.can_write_named(f.name)
 }

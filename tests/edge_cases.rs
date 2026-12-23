@@ -4,19 +4,18 @@
 mod common;
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::any::Any;
 
-use cakedome::DefaultDome;
+use cakedome::Context;
 use cakedome::association::{
     Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
     ManyToManyOf, RelationCondition, RelationInfo, RelationKind,
 };
-use cakedome::key::RowId;
-use cakedome::messages::Messages;
-use cakedome::policy::{BasicIdentity, ColumnAccess, PermissionSet};
+use cakedome::marshal::{WriteMode, from_json};
+use cakedome::policy::ColumnAccess;
 use cakedome::registry::{EntityMeta, Registry};
 use cakedome::repo::RepoError;
-use cakedome::{Context, layer};
 use sea_orm::Condition;
 use sea_orm::prelude::async_trait::async_trait;
 use serde_json::json;
@@ -56,16 +55,8 @@ mod owners {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Wides = DefaultDome<wide::Entity>;
-type Owners = DefaultDome<owners::Entity>;
-
-fn context() -> Context {
-    common::context(BasicIdentity::user(
-        1,
-        None,
-        PermissionSet::new(["entity.*"]),
-    ))
-}
+type Wides = PlainDome<wide::Entity>;
+type Owners = PlainDome<owners::Entity>;
 
 #[test]
 fn debug_output_names_each_declaration() {
@@ -180,29 +171,24 @@ impl Association for Plain {
     }
 }
 
-#[tokio::test]
-async fn an_association_with_only_the_required_methods_gets_the_defaults() {
-    let ctx = context();
+#[test]
+fn an_association_with_only_the_required_methods_gets_the_defaults() {
     let plain = Plain;
 
-    assert_eq!(plain.owner_foreign_key(), None);
     assert_eq!(plain.child_foreign_key(), None);
     assert_eq!(plain.binding_key(), None);
-    assert!(plain.check_exists(&ctx, &RowId::Int(1)).await.unwrap());
-    plain
-        .check_parent_delete(&ctx, &RowId::Int(1), false)
-        .await
-        .unwrap();
 }
 
 #[test]
 fn a_decimal_that_the_type_cannot_hold_is_a_type_error() {
     let fields = common::fields::<wide::Entity>();
-    let amount = fields.iter().find(|f| f.name == "amount").unwrap();
-    let messages = Messages::default();
+    let amount_of = |amount: String| {
+        let row = common::columns(json!({"amount": amount}));
+        from_json::<wide::Entity>(&fields, &row, WriteMode::Edit, |_| true)
+    };
 
     // Within the column's precision (40) but beyond what `Decimal` can hold.
-    let (code, _, _) = layer::json_to_value(amount, &json!("1".repeat(35)), &messages).unwrap_err();
-    assert_eq!(code, "type");
-    assert!(layer::json_to_value(amount, &json!("12345"), &messages).is_ok());
+    let errors = amount_of("1".repeat(35)).unwrap_err();
+    assert_eq!(errors.0["amount"][0].code, "type");
+    assert!(amount_of("12345".to_string()).is_ok());
 }

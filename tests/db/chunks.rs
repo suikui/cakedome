@@ -1,9 +1,10 @@
 //! Reading rows page by page in primary key order: `chunk_by_id` and `Chunks::next_page`.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::{FindOptions, FindQuery, Loaded, RepoError};
@@ -14,7 +15,7 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{countries, documents, order_items, orders};
-use crate::support::{context, db, identity, insert_customer, past};
+use crate::support::{context, db, insert_customer, past, user};
 
 const ALL: &[&str] = &[
     "entity.orders.*",
@@ -23,13 +24,15 @@ const ALL: &[&str] = &[
     "entity.countries.*",
 ];
 
-type Documents = DefaultDome<documents::Entity>;
-type Countries = DefaultDome<countries::Entity>;
+type Documents = PlainDome<documents::Entity>;
+type Countries = PlainDome<countries::Entity>;
 
 struct ItemsDome;
 
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 }
 
 fn not_done() -> Condition {
@@ -49,6 +52,8 @@ impl OrdersDome {
 #[async_trait]
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -80,7 +85,7 @@ fn setup(db: &DatabaseConnection) -> Context {
     r.add(Documents::new()).conventions();
     r.add(Countries::new()).conventions();
     r.verify();
-    context(db, identity(ALL), r)
+    context(db, user(ALL), r)
 }
 
 /// Inserts orders with the given titles, each with the given item names, and returns their ids.

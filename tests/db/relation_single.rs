@@ -2,9 +2,10 @@
 //! points at.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, FinderFuture, HasOneOf, LoadQuery};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::FieldErrors;
 use cakedome::policy::Action;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
@@ -19,7 +20,7 @@ use sea_orm::{
 use crate::common::registry;
 use crate::entities::{customer_billings, customer_notes, customers, orders};
 use crate::relation_edit::{Changes, codes, insert_order, raw_order, record_sql, writes};
-use crate::support::{Log, context, db, identity, insert_customer, past, raw_customer};
+use crate::support::{Log, context, db, insert_customer, past, raw_customer, user};
 
 /// Billing addresses (hard delete, NOT NULL foreign key): `row_access(View)` hides "secret",
 /// `before_find` hides "other_tenant" and `validate` refuses "ng".
@@ -28,6 +29,8 @@ struct Billings;
 #[async_trait]
 impl Dome for Billings {
     type Entity = customer_billings::Entity;
+
+    crate::common::can_by_user!();
 
     fn validate(
         &self,
@@ -62,7 +65,7 @@ impl Dome for Billings {
     }
 }
 
-type Notes = DefaultDome<customer_notes::Entity>;
+type Notes = PlainDome<customer_notes::Entity>;
 
 /// Customers (soft delete): the billing address (hard delete, NOT NULL foreign key) and a note
 /// (hard delete, nullable foreign key).
@@ -76,6 +79,8 @@ impl Customers {
 
 impl Dome for Customers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
@@ -101,7 +106,7 @@ fn single_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log) 
     r.add(Notes::new()).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
-    (context(db, identity(patterns), r), changes)
+    (context(db, user(patterns), r), changes)
 }
 
 fn without<'a>(patterns: &[&'a str], entity: &str, granted: &[&'a str]) -> Vec<&'a str> {
@@ -406,6 +411,8 @@ struct People;
 impl Dome for People {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
             Action::View => Condition::all().add(customers::Column::Name.ne("secret")),
@@ -429,6 +436,8 @@ impl Orders {
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::CUSTOMER)
     }
@@ -445,6 +454,8 @@ impl OwnedNotes {
 impl Dome for OwnedNotes {
     type Entity = customer_notes::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(
         e: DomeConfig<'_, customer_notes::Entity>,
     ) -> DomeConfig<'_, customer_notes::Entity> {
@@ -460,7 +471,7 @@ fn belongs_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log)
     r.add(People).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
-    (context(db, identity(patterns), r), changes)
+    (context(db, user(patterns), r), changes)
 }
 
 #[tokio::test]

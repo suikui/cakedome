@@ -1,13 +1,13 @@
 //! Operations on more rows than a database takes as the values of one statement.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
-use cakedome::layer::read_in;
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::policy::ColumnAccess;
 use cakedome::repo::{IndexedFieldError, RepoError};
@@ -19,7 +19,7 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{db, insert_tag, past, system_context};
+use crate::support::{db, insert_customer, past, system_context};
 
 /// More than the 32,766 values SQLite takes. PostgreSQL and MySQL take 65,535; the tests check the
 /// number of values on them rather than insert that many rows.
@@ -38,25 +38,19 @@ impl Orders {
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
     );
-    // The join row stores the target order's customer id.
-    const BY_CUSTOMER: ManyToManyOf<Self, Links, Orders, i64, i64> = ManyToManyOf::new(
-        "by_customer",
-        setting_order_tags::Column::OrderId,
-        setting_order_tags::Column::TagId,
-    )
-    .target_binding_key::<i64>(orders::Column::CustomerId);
 }
 
 #[async_trait]
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
-            .association(Self::BY_CUSTOMER)
     }
 
     async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
@@ -67,9 +61,31 @@ impl Dome for Orders {
     }
 }
 
-type Customers = DefaultDome<customers::Entity>;
-type Items = DefaultDome<order_items::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
+/// Orders whose join rows store the target order's customer id.
+struct OrdersByCustomer;
+
+impl OrdersByCustomer {
+    const PEERS: ManyToManyOf<Self, Links, Self, i64, i64> = ManyToManyOf::new(
+        "peers",
+        setting_order_tags::Column::OrderId,
+        setting_order_tags::Column::TagId,
+    )
+    .target_binding_key::<i64>(orders::Column::CustomerId);
+}
+
+impl Dome for OrdersByCustomer {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::PEERS)
+    }
+}
+
+type Customers = PlainDome<customers::Entity>;
+type Items = PlainDome<order_items::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 /// A new pair gets the position 0.
 struct Links;
@@ -77,6 +93,8 @@ struct Links;
 #[async_trait]
 impl Dome for Links {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_save(
         &self,
@@ -278,8 +296,15 @@ async fn many_links_of_one_row_are_read_and_checked_in_parts() {
     assert_eq!(pairs().await, ROWS);
 
     assert!(all_invalid(tags.attach(missing.clone()).await));
-    let by_customer = repo.belongs_to_many(Orders::BY_CUSTOMER, 1);
-    assert!(all_invalid(by_customer.attach(missing.clone()).await));
+    let mut r = registry();
+    r.add(OrdersByCustomer);
+    r.add(Links);
+    r.verify();
+    let by_customer = system_context(&db, r);
+    let peers = by_customer
+        .repo::<OrdersByCustomer>()
+        .belongs_to_many(OrdersByCustomer::PEERS, 1);
+    assert!(all_invalid(peers.attach(missing.clone()).await));
     assert_eq!(pairs().await, ROWS);
 
     let mut detached = missing;
@@ -289,22 +314,56 @@ async fn many_links_of_one_row_are_read_and_checked_in_parts() {
     assert_split(&most);
 }
 
-/// The column is no key, so its collation may find values equal that differ in Rust, as "a" and "A"
-/// on MySQL here.
+/// The customers named like the code of a tag.
+struct CodedTags;
+
+impl CodedTags {
+    const NAMED: HasManyOf<Self, Customers, String> =
+        HasManyOf::<Self, Customers>::new("named", customers::Column::Name)
+            .binding_key::<String>(master_tags::Column::Code);
+}
+
+impl Dome for CodedTags {
+    type Entity = master_tags::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
+        e.conventions().association(Self::NAMED)
+    }
+}
+
+/// A collation may find keys equal that differ in Rust, as "a" and "A" on MySQL here, so that two
+/// of the statements return the same child.
 #[tokio::test]
-async fn read_in_returns_a_row_once_when_values_of_different_parts_match_it() {
+async fn a_child_is_read_once_when_keys_of_different_parts_match_it() {
     let db = db().await;
-    let tag = insert_tag(&db, "a", true).await;
-    let other = insert_tag(&db, "7", true).await;
-    let ctx = shop(&db);
+    let mut r = registry();
+    r.add(CodedTags);
+    r.add(Customers::new()).conventions();
+    r.verify();
+    let ctx = system_context(&db, r);
+    let child = insert_customer(&db, "a", true).await;
     let mut codes = vec!["a".to_string()];
     codes.extend((1..30_000).map(|n| n.to_string()));
-    codes.extend(["a".to_string(), "A".to_string()]);
+    codes.push("A".to_string());
+    let tags: Vec<master_tags::Model> = (1..)
+        .zip(codes)
+        .map(|(id, code)| master_tags::Model {
+            id,
+            name: code.clone(),
+            code,
+            is_active: true,
+        })
+        .collect();
 
-    let column = master_tags::Column::Code;
-    let rows = read_in::<Tags, String>(&ctx, column, &codes, None, Vec::new()).await;
+    let named = ctx
+        .repo::<CodedTags>()
+        .load(&tags, CodedTags::NAMED)
+        .await
+        .unwrap();
 
-    let mut ids: Vec<i64> = rows.unwrap().iter().map(|tag| tag.id).collect();
-    ids.sort();
-    assert_eq!(ids, [tag.id, other.id]);
+    let ids: Vec<i64> = named["a"].iter().map(|customer| customer.id).collect();
+    assert_eq!(ids, [child.id]);
+    assert!(named["A"].is_empty());
 }

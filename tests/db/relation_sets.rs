@@ -2,13 +2,14 @@
 //! `delete_all` and `nullify`. Children left out of an operation are kept.
 
 use crate::common::Conventions;
+use crate::common::{PlainDome, User};
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::HasManyOf;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::FieldErrors;
-use cakedome::policy::{Action, BasicIdentity};
+use cakedome::policy::Action;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
@@ -22,7 +23,7 @@ use crate::entities::{customer_notes, customers, order_items, orders};
 use crate::relation_edit::{
     Changes, codes, insert_item, insert_order, items_of, raw_order, rename,
 };
-use crate::support::{Log, context, db, identity, insert_customer, past};
+use crate::support::{Log, context, db, insert_customer, past, user};
 
 /// Orders and their items (soft delete, NOT NULL foreign key).
 struct Orders;
@@ -33,6 +34,8 @@ impl Orders {
 
 impl Dome for Orders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::ITEMS)
@@ -55,6 +58,8 @@ struct Items {
 #[async_trait]
 impl Dome for Items {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
         if matches!(&input.after.name, Set(name) if name == "ng") {
@@ -101,7 +106,7 @@ impl Dome for Items {
     }
 }
 
-type Notes = DefaultDome<customer_notes::Entity>;
+type Notes = PlainDome<customer_notes::Entity>;
 
 /// Customers and their notes (hard delete, nullable foreign key).
 struct Customers;
@@ -113,6 +118,8 @@ impl Customers {
 
 impl Dome for Customers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::NOTES)
@@ -132,10 +139,10 @@ struct Logs {
 }
 
 fn sets_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) {
-    sets_context_as(db, identity(patterns))
+    sets_context_as(db, user(patterns))
 }
 
-fn sets_context_as(db: &DatabaseConnection, identity: BasicIdentity) -> (Context, Logs) {
+fn sets_context_as(db: &DatabaseConnection, user: User) -> (Context, Logs) {
     let changes = Log::default();
     let hooks = Hooks::default();
     let mut r = registry();
@@ -148,7 +155,7 @@ fn sets_context_as(db: &DatabaseConnection, identity: BasicIdentity) -> (Context
     r.add(Notes::new()).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
-    (context(db, identity, r), Logs { changes, hooks })
+    (context(db, user, r), Logs { changes, hooks })
 }
 
 fn without<'a>(patterns: &[&'a str], entity: &str, granted: &[&'a str]) -> Vec<&'a str> {
@@ -394,7 +401,7 @@ async fn a_child_hidden_by_before_find_blocks_delete_all_also_for_the_system() {
     let a = insert_item(&db, order.id, "a", true).await;
     let hidden = insert_item(&db, order.id, "other_tenant", true).await;
     let (ctx, _) = sets_context(&db, ALL);
-    let (system, _) = sets_context_as(&db, BasicIdentity::system());
+    let (system, _) = sets_context_as(&db, User::system());
 
     for orders in [ctx.repo::<Orders>(), system.repo::<Orders>()] {
         let res = orders.has_many(Orders::ITEMS, order.id).delete_all().await;

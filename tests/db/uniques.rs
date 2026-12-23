@@ -2,19 +2,19 @@
 //! keys.
 
 use crate::common::Conventions;
-use cakedome::dome::DefaultDome;
+use crate::common::PlainDome;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::{ActiveModelTrait, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{countries, documents, master_tags, order_items};
-use crate::support::{context, db, identity, insert_tag, past, system_context};
+use crate::support::{context, db, insert_tag, past, system_context, user};
 
-type Tags = DefaultDome<master_tags::Entity>;
-type Items = DefaultDome<order_items::Entity>;
-type Documents = DefaultDome<documents::Entity>;
-type Countries = DefaultDome<countries::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
+type Items = PlainDome<order_items::Entity>;
+type Documents = PlainDome<documents::Entity>;
+type Countries = PlainDome<countries::Entity>;
 
 const ALL: &[&str] = &[
     "entity.master_tags.*",
@@ -74,7 +74,7 @@ async fn add_with_a_duplicate_code_is_a_unique_error() {
     let db = db().await;
     let mut r = registry();
     r.add(Tags::new()).conventions();
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     insert_tag(&db, "un_add", true).await;
 
     let res = ctx.repo::<Tags>().save(new_tag("un_add")).await;
@@ -90,7 +90,7 @@ async fn inactive_rows_count_and_the_system_also_checks() {
         r.add(Tags::new()).conventions();
         r
     };
-    let ctx = context(&db, identity(ALL), tags());
+    let ctx = context(&db, user(ALL), tags());
     insert_tag(&db, "un_inactive", false).await;
 
     let res = ctx.repo::<Tags>().save(new_tag("un_inactive")).await;
@@ -108,7 +108,7 @@ async fn edit_checks_only_when_the_code_changes_to_another_rows_value() {
     let db = db().await;
     let mut r = registry();
     r.add(Tags::new()).conventions();
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let a = insert_tag(&db, "un_edit_a", true).await;
     insert_tag(&db, "un_edit_b", true).await;
     let edit = |code: &str, name: &str| master_tags::ActiveModel {
@@ -136,7 +136,7 @@ async fn a_column_group_compares_the_unchanged_column_with_the_current_row() {
     r.add(Items::new())
         .conventions()
         .unique([order_items::Column::OrderId, order_items::Column::Name]);
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let repo = ctx.repo::<Items>();
     let a = insert_item(&db, 1, "a", true).await;
     let b = insert_item(&db, 1, "b", true).await;
@@ -197,7 +197,7 @@ async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others
     r.add(Countries::new())
         .conventions()
         .unique([countries::Column::Name]);
-    let ctx = context(&db, identity(ALL), r);
+    let ctx = context(&db, user(ALL), r);
     let docs = ctx.repo::<Documents>();
     let new_doc = |title: &str| documents::ActiveModel {
         title: Set(title.to_string()),

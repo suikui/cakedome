@@ -2,20 +2,21 @@
 //! task or in a handler of a multi-threaded server. Nothing is polled: the test is that this
 //! compiles.
 
+use crate::common::PlainDome;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome};
+use cakedome::dome::Dome;
 use sea_orm::ColumnTrait;
 
 use crate::common::context;
 use crate::entities::{
     customer_billings, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::identity;
+use crate::support::user;
 
-type Billings = DefaultDome<customer_billings::Entity>;
-type Items = DefaultDome<order_items::Entity>;
-type OrderTags = DefaultDome<setting_order_tags::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
+type Billings = PlainDome<customer_billings::Entity>;
+type Items = PlainDome<order_items::Entity>;
+type OrderTags = PlainDome<setting_order_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 struct Customers;
 
@@ -26,6 +27,8 @@ impl Customers {
 
 impl Dome for Customers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 }
 
 struct Orders;
@@ -43,13 +46,15 @@ impl Orders {
 
 impl Dome for Orders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 }
 
 fn assert_send<T: Send>(_: T) {}
 
 #[test]
 fn the_futures_of_repo_operations_are_send() {
-    let ctx = context(identity(&[]));
+    let ctx = context(user(&[]));
     let orders = ctx.repo::<Orders>();
     assert_send(orders.get(1));
     assert_send(orders.get_detail(1));

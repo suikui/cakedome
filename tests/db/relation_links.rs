@@ -1,13 +1,14 @@
 //! Many-to-many operations that remove or change pairs: `detach`, `sync` and `update_join`.
 
 use crate::common::Conventions;
+use crate::common::{PlainDome, User};
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::ManyToManyOf;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
-use cakedome::policy::{Action, BasicIdentity};
+use cakedome::policy::Action;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -22,7 +23,7 @@ use crate::entities::{customers, master_tags, order_tag_links, orders, setting_o
 use crate::relation_edit::{
     Changes, codes, indexed, insert_order, insert_pair, pairs_of, raw_order,
 };
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag};
+use crate::support::{Log, context, db, insert_customer, insert_tag, user};
 
 struct Orders;
 
@@ -32,22 +33,37 @@ impl Orders {
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
     );
-    // The join row stores the target order's customer id, not the order id.
-    const BY_CUSTOMER: ManyToManyOf<Self, OrderTags, Orders, i64, i64> = ManyToManyOf::new(
-        "by_customer",
+}
+
+impl Dome for Orders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::TAGS)
+    }
+}
+
+/// Orders whose join rows store the target order's customer id, not the order id.
+struct OrdersByCustomer;
+
+impl OrdersByCustomer {
+    const PEERS: ManyToManyOf<Self, OrderTags, Self, i64, i64> = ManyToManyOf::new(
+        "peers",
         setting_order_tags::Column::OrderId,
         setting_order_tags::Column::TagId,
     )
     .target_binding_key::<i64>(orders::Column::CustomerId);
 }
 
-impl Dome for Orders {
+impl Dome for OrdersByCustomer {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        e.conventions()
-            .association(Self::TAGS)
-            .association(Self::BY_CUSTOMER)
+        e.conventions().association(Self::PEERS)
     }
 }
 
@@ -67,6 +83,8 @@ struct OrderTags {
 #[async_trait]
 impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     fn validate(
         &self,
@@ -136,7 +154,7 @@ impl Dome for OrderTags {
     }
 }
 
-type Links = DefaultDome<order_tag_links::Entity>;
+type Links = PlainDome<order_tag_links::Entity>;
 
 /// Tags: `row_access(View)` hides the code "hidden".
 struct Tags;
@@ -144,6 +162,8 @@ struct Tags;
 #[async_trait]
 impl Dome for Tags {
     type Entity = master_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
@@ -166,10 +186,10 @@ struct Logs {
 }
 
 fn links_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) {
-    links_context_as(db, identity(patterns))
+    links_context_as(db, user(patterns))
 }
 
-fn links_context_as(db: &DatabaseConnection, identity: BasicIdentity) -> (Context, Logs) {
+fn links_context_as(db: &DatabaseConnection, user: User) -> (Context, Logs) {
     let changes = Log::default();
     let hooks = Hooks::default();
     let mut r = registry();
@@ -182,7 +202,7 @@ fn links_context_as(db: &DatabaseConnection, identity: BasicIdentity) -> (Contex
     r.add(Tags).conventions();
     r.observe(Changes(changes.clone()));
     r.verify();
-    (context(db, identity, r), Logs { changes, hooks })
+    (context(db, user, r), Logs { changes, hooks })
 }
 
 fn without<'a>(patterns: &[&'a str], entity: &str, granted: &[&'a str]) -> Vec<&'a str> {
@@ -509,7 +529,7 @@ async fn changing_pairs_needs_the_join_table_permissions() {
 
 // ---- targets that are gone ----
 
-type Buyers = DefaultDome<customers::Entity>;
+type Buyers = PlainDome<customers::Entity>;
 
 /// Orders linked to customers (soft delete) through `order_tag_links.tag_id`, so that a target
 /// can be soft-deleted.
@@ -525,6 +545,8 @@ impl BuyerOrders {
 
 impl Dome for BuyerOrders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::BUYERS)
@@ -573,7 +595,7 @@ async fn pairs_with_a_deleted_or_missing_target_are_not_pairs_of_the_association
         "entity.order_tag_links.*",
         "entity.customers.*",
     ];
-    let ctx = context(&db, identity(&patterns), r);
+    let ctx = context(&db, user(&patterns), r);
     let buyers = ctx
         .repo::<BuyerOrders>()
         .belongs_to_many(BuyerOrders::BUYERS, order.id);
@@ -624,7 +646,7 @@ async fn the_system_cannot_attach_a_tag_the_caller_could_not_choose() {
     let order = insert_order(&db, "注文").await;
     let off = insert_tag(&db, "off", false).await;
     let (ctx, _) = links_context(&db, ALL);
-    let (system, _) = links_context_as(&db, BasicIdentity::system());
+    let (system, _) = links_context_as(&db, User::system());
 
     for ctx in [&ctx, &system] {
         let res = ctx
@@ -643,22 +665,26 @@ async fn a_target_binding_key_stores_the_bound_column_in_the_join_row() {
     let order = insert_order(&db, "注文").await;
     let a = insert_order(&db, "a").await;
     let b = insert_order(&db, "b").await;
-    let (ctx, _) = links_context(&db, ALL);
-    let by_customer = ctx
-        .repo::<Orders>()
-        .belongs_to_many(Orders::BY_CUSTOMER, order.id);
+    let mut r = registry();
+    r.add(OrdersByCustomer);
+    r.add(OrderTags {
+        hooks: Hooks::default(),
+    })
+    .conventions();
+    r.verify();
+    let ctx = context(&db, user(ALL), r);
+    let peers = ctx
+        .repo::<OrdersByCustomer>()
+        .belongs_to_many(OrdersByCustomer::PEERS, order.id);
 
-    by_customer.attach(vec![a.id, b.id]).await.unwrap();
+    peers.attach(vec![a.id, b.id]).await.unwrap();
     assert_eq!(
         pairs_of(&db, order.id).await,
         [(a.customer_id, 0, None), (b.customer_id, 0, None)]
     );
-    let missing = by_customer.attach(vec![999_999_999]).await;
-    assert_eq!(
-        indexed(missing),
-        ("by_customer", vec![(0, None, "invalid_ref")])
-    );
+    let missing = peers.attach(vec![999_999_999]).await;
+    assert_eq!(indexed(missing), ("peers", vec![(0, None, "invalid_ref")]));
 
-    by_customer.detach(vec![a.id]).await.unwrap();
+    peers.detach(vec![a.id]).await.unwrap();
     assert_eq!(pairs_of(&db, order.id).await, [(b.customer_id, 0, None)]);
 }

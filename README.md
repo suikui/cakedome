@@ -21,16 +21,13 @@ Claude) under the maintainer's direction.
 
 - **Every read and write goes through the Dome's permissions.** `can` decides whether an action
   is allowed, `row_access` which rows can be seen or changed and `column_access` which columns can
-  be read or written. A Dome that overrides none of them still requires `entity.<name>.<action>`.
-  `before_save` and `before_delete` refuse single rows. Nothing skips these checks: seeds and
-  batches use a `Context` with `BasicIdentity::system()`, which holds every permission string but
-  still meets the Dome's own rules.
+  be read or written. `can` is always written: a Dome without it does not compile. `before_save`
+  and `before_delete` refuse single rows. Nothing skips these checks, not even a batch. cakedome has
+  no user, role or permission of its own: the methods read your user from the `Context`.
 - **Keys.** Each entity has one `i64`, `Uuid` or `String` primary key. Foreign keys and alternate
   binding keys use the same type as the column they reference. String keys match exactly, so
-  `Registry::verify_keys` checks on each connection that the key columns compare that way (on
-  MySQL, `VARCHAR` with the collation `utf8mb4_0900_bin`). For string keys on SQLite, enable
-  cakedome's `sqlite` feature and use the built-in `BINARY` collation for the columns and their
-  entries in primary keys and unique indexes.
+  their columns must compare that way in the database too (on MySQL, `VARCHAR` with the collation
+  `utf8mb4_0900_bin`). The guide lists the settings of each database.
 - **Typed associations.** `BelongsToOf`, `HasManyOf`, `HasOneOf` and `ManyToManyOf` are declared
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
   `IN` query per association (`load`, `contain`) and filter across associations. Saving a row
@@ -40,14 +37,13 @@ Claude) under the maintainer's direction.
 - **Table lifecycles.** Each Dome names its soft-delete or activatable flag and its timestamp
   columns, which cakedome then manages; nothing is guessed from column names.
 - **JSON in and out.** Request data becomes an ActiveModel with validation errors as codes and
-  parameters (`required`, `max_length {max}`, …); rows become JSON with only the columns the identity may read.
+  parameters (`required`, `max_length {max}`, …); rows become JSON with only the columns the user may read.
   Default messages are English; pass your own table to translate them.
 - **Hooks and observers.** `before_find`, `before_save`, `after_save`, `before_delete` and
   `after_delete`, and observers for every change. Values set in `before_save` are validated
   before they are written.
 - **Virtual fields.** Values computed per row, typed by their Rust type, such as a full name from
-  two columns. They are output in JSON, can be the `display_field` that stands for a row, and
-  follow `column_access` like columns. A hidden one is not computed, and none is ever written.
+  two columns. They are output in JSON and follow `column_access` like columns. A hidden one is not computed, and none is ever written.
 - **Conditional saves.** `save_if(am, Column::Version.eq(3))` locks the row and saves only while
   the condition holds, for optimistic locking or business rules such as "only drafts".
 - **SQLite, PostgreSQL and MySQL.** The test suite runs on all three.
@@ -61,8 +57,7 @@ cakedome does:
 - Reads and writes rows through SeaORM with soft delete, timestamps, conditional saves and
   transactions (savepoints when nested).
 - Loads and filters across associations, and runs the association operations the application
-  chooses, checking ownership and permissions. Deleting a parent that still has children or
-  links fails with `Restricted`; release them first in the same transaction.
+  chooses, checking ownership and permissions.
 - Turns request data into ActiveModels (type and length checks, unique and reference checks) and
   rows into JSON.
 - Checks the registrations at startup (column and Rust types, association keys), and each
@@ -73,30 +68,59 @@ You write:
 - SeaORM entities and the database schema (migrations). cakedome does not create tables. Values
   that must stay single need a unique index: cakedome's own checks cannot see what another
   transaction is about to write (see the [guide](docs/guide.md#2-table-settings)).
-- A Dome per entity (`impl Dome`), or `DefaultDome` when the defaults are enough: lifecycle,
-  managed columns, defaults, unique groups, associations, permissions, validation and
-  hooks. Share your conventions with a function each Dome calls.
-- Your user type (`impl Identity`), or `BasicIdentity` with permission strings.
+- A Dome per entity (`impl Dome`): lifecycle, managed columns, defaults, unique groups,
+  associations, permissions, validation and hooks. Share your conventions with a function each Dome
+  calls, or one generic Dome for the tables with the same rules.
+- Your user type, and in `can` what each user may do. Refusing a caller who is not logged in is up
+  to `can`.
 - Startup: build the `Registry`, optionally add translated messages (`set_messages`) and
   observers, then call `verify()`.
-- Per request: create a `Context` with the identity, the DB connection to use and any values your
-  permission checks need (`with_extension`).
+- Per request: create a `Context` with the DB connection to use, and add the user and any other
+  values your permission checks need (`with_extension`).
 - Transactions that group several operations: begin one, call the operations on its Repos and
   commit. Send notifications such as mail after the commit.
 - Everything around the ORM: HTTP, authentication and sessions, mapping `RepoError` to responses,
-  and a generic JSON API if you want one (`layer` has the building blocks).
+  and a generic JSON API if you want one.
+- Deciding whether a parent with children may be deleted: with a foreign key constraint, whose
+  refusal is `Restricted`, or in `before_delete`.
 
 ## Example
 
 ```rust
 use std::sync::Arc;
 
-use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-type CustomersDome = DefaultDome<customers::Entity>;
+/// The user of the request, a type of your own.
+struct User {
+    admin: bool,
+}
+
+/// Only admins delete, and nobody does anything without logging in.
+fn allowed(ctx: &Context, action: Action) -> bool {
+    ctx.extension::<User>()
+        .is_some_and(|user| user.admin || action != Action::Delete)
+}
+
+struct CustomersDome;
+
+#[async_trait]
+impl Dome for CustomersDome {
+    type Entity = customers::Entity;
+
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.soft_delete(customers::Column::IsActive)
+            .created_column(customers::Column::Created)
+            .modified_column(customers::Column::Modified)
+    }
+
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        Ok(allowed(ctx, action))
+    }
+}
 
 struct OrdersDome;
 
@@ -109,7 +133,6 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    // Each Dome names its lifecycle and managed columns.
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.soft_delete(orders::Column::IsActive)
             .created_column(orders::Column::Created)
@@ -117,26 +140,20 @@ impl Dome for OrdersDome {
             .association(Self::CUSTOMER)
     }
 
-    // Logged-in users may do anything but delete.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
-        Ok(action != Action::Delete && ctx.identity().is_authenticated())
+        Ok(allowed(ctx, action))
     }
 }
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let mut registry = Registry::new();
-    registry
-        .add(CustomersDome::new())
-        .soft_delete(customers::Column::IsActive)
-        .created_column(customers::Column::Created)
-        .modified_column(customers::Column::Modified);
+    registry.add(CustomersDome);
     registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
     // One Context per request: who is asking, and which connection to use.
-    let identity = BasicIdentity::user(1, None, PermissionSet::new(["entity.customers.*"]));
-    let ctx = Context::new(identity, db, registry);
+    let ctx = Context::new(db, registry).with_extension(User { admin: false });
 
     let customer = ctx
         .repo::<CustomersDome>()
@@ -174,9 +191,7 @@ writing, saving request data, hooks and messages.
 | `Dome` | Per-entity configuration, permissions (`can`, `row_access`, `column_access`), validation and hooks |
 | `Repo` | Reads and writes the rows of a Dome's entity through its permissions; returned by `ctx.repo::<D>()` |
 | `Registry` | All Domes, built once at startup and checked with `verify()` |
-| `Context` | The identity, connection and your values of one request; `ctx.repo::<D>()` returns a `Repo` |
-| `Identity` | Your user type; `BasicIdentity` checks permission strings like `entity.orders.edit` |
-| `layer` | Building blocks for layers on top of the ORM, such as a JSON API |
+| `Context` | The connection of one request and your values, such as the user; `ctx.repo::<D>()` returns a `Repo` |
 
 ## Database notes
 

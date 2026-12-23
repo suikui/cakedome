@@ -1,7 +1,8 @@
 //! Table settings come only from the Dome: nothing is guessed from table or column names, the last
 //! setting of a role wins, and an unregistered Dome cannot read or write.
 
-use cakedome::dome::{DefaultDome, DomeConfig};
+use crate::common::PlainDome;
+use cakedome::dome::DomeConfig;
 use cakedome::meta::Lifecycle;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -10,9 +11,9 @@ use sea_orm::{EntityTrait, PaginatorTrait};
 use serde_json::json;
 
 use crate::entities::{customers, master_tags};
-use crate::support::{context, db, identity, insert_customer, insert_tag, system_context};
+use crate::support::{context, db, insert_customer, insert_tag, system_context, user};
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 fn bare() -> Registry {
     Registry::new()
@@ -50,7 +51,7 @@ async fn a_dome_without_settings_manages_no_column_by_its_name() {
     let db = db().await;
     let mut r = bare();
     r.add(Tags::new());
-    r.add(DefaultDome::<customers::Entity>::new());
+    r.add(PlainDome::<customers::Entity>::new());
     r.verify();
     let tags = r.meta_of::<master_tags::Entity>().unwrap();
     assert_eq!(tags.lifecycle, Lifecycle::HardDelete);
@@ -60,11 +61,11 @@ async fn a_dome_without_settings_manages_no_column_by_its_name() {
         (meta.created_column, meta.modified_column, meta.order_column),
         (None, None, None)
     );
-    let ctx = context(&db, identity(&["*"]), r);
+    let ctx = context(&db, user(&["*"]), r);
 
     let customer = insert_customer(&db, "顧客", true).await;
     let saved = ctx
-        .repo::<DefaultDome<customers::Entity>>()
+        .repo::<PlainDome<customers::Entity>>()
         .save(customers::ActiveModel {
             id: Unchanged(customer.id),
             name: Set("改名".to_string()),
@@ -122,7 +123,7 @@ async fn hard_delete_after_soft_delete_leaves_no_flag_behind() {
     };
     let flag = field("is_active");
     assert!(!flag.managed && !flag.internal);
-    let ctx = context(&db, identity(&["*"]), r);
+    let ctx = context(&db, user(&["*"]), r);
     let inactive = insert_tag(&db, "old", false).await;
     let tags = ctx.repo::<Tags>();
 
@@ -184,11 +185,11 @@ async fn an_unregistered_dome_cannot_read_or_write_even_for_the_system() {
     let db = db().await;
     let customers_only = || {
         let mut r = bare();
-        r.add(DefaultDome::<customers::Entity>::new());
+        r.add(PlainDome::<customers::Entity>::new());
         r.verify();
         r
     };
-    let ctx = context(&db, identity(&["*"]), customers_only());
+    let ctx = context(&db, user(&["*"]), customers_only());
     let system = system_context(&db, customers_only());
     let tag = insert_tag(&db, "t", true).await;
     let tags = ctx.repo::<Tags>();

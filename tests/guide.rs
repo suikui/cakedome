@@ -10,23 +10,53 @@ mod entities;
 #[path = "db/support.rs"]
 mod support;
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use cakedome::defaults::CurrentUserId;
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::PatchError;
-use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use cakedome::schema::{FieldSchema, Schema};
 use sea_orm::entity::prelude::*;
 use sea_orm::{Condition, IntoActiveModel, Set};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use entities::{customer_notes, customers, master_tags, order_items, orders, setting_order_tags};
 
-type CustomersDome = DefaultDome<customers::Entity>;
-type OrderItemsDome = DefaultDome<order_items::Entity>;
-type TagsDome = DefaultDome<master_tags::Entity>;
+/// Who is asking. The application defines it and sets it on the `Context`.
+pub struct AppUser {
+    pub id: i64,
+    pub admin: bool,
+}
+
+fn is_admin(ctx: &Context) -> bool {
+    ctx.extension::<AppUser>().is_some_and(|user| user.admin)
+}
+
+/// The Dome of a table without rules of its own: users read it and admins write it.
+pub struct AppDome<E>(PhantomData<fn() -> E>);
+
+impl<E> AppDome<E> {
+    pub(crate) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+#[async_trait]
+impl<E: DomeEntity> Dome for AppDome<E> {
+    type Entity = E;
+
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        let Some(user) = ctx.extension::<AppUser>() else {
+            return Ok(false); // not logged in
+        };
+        Ok(user.admin || action == Action::View)
+    }
+}
+
+type CustomersDome = AppDome<customers::Entity>;
+type OrderItemsDome = AppDome<order_items::Entity>;
+type TagsDome = AppDome<master_tags::Entity>;
 
 /// The settings of the tables with a soft-delete flag and both timestamps.
 fn tracked<E: EntityTrait>(
@@ -61,7 +91,6 @@ impl Dome for OrdersDome {
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         use orders::Column::{Created, IsActive, Modified};
         tracked(e, IsActive, Created, Modified)
-            .display_field(orders::Column::Title)
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
@@ -95,8 +124,13 @@ impl Dome for OrdersDome {
         Ok(())
     }
 
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        let logged_in = ctx.extension::<AppUser>().is_some();
+        Ok(logged_in && (action != Action::Delete || is_admin(ctx)))
+    }
+
     async fn row_access(&self, ctx: &Context, action: Action) -> Result<Condition, RepoError> {
-        if action == Action::View || ctx.identity().can("entity.orders.all") {
+        if action == Action::View || is_admin(ctx) {
             return Ok(Condition::all());
         }
         Ok(Condition::all().add(orders::Column::Title.not_like("locked%")))
@@ -107,16 +141,21 @@ impl Dome for OrdersDome {
         ctx: &Context,
     ) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         let access = ColumnAccess::all();
-        Ok(if ctx.identity().can("entity.orders.rename") {
+        Ok(if is_admin(ctx) {
             access
         } else {
             access.read_only(orders::Column::Title)
         })
     }
 
-    async fn before_delete(&self, _ctx: &Context, model: &orders::Model) -> Result<(), RepoError> {
-        if model.customer_id == 0 {
-            return Err(RepoError::Forbidden);
+    async fn before_delete(&self, ctx: &Context, order: &orders::Model) -> Result<(), RepoError> {
+        let items = order_items::Entity::find()
+            .filter(order_items::Column::OrderId.eq(order.id))
+            .filter(order_items::Column::IsActive.eq(true))
+            .count(&ctx.conn())
+            .await?;
+        if items > 0 {
+            return Err(RepoError::Restricted);
         }
         Ok(())
     }
@@ -127,6 +166,10 @@ pub struct OrderTagsDome;
 #[async_trait]
 impl Dome for OrderTagsDome {
     type Entity = setting_order_tags::Entity;
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<AppUser>().is_some())
+    }
 
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
@@ -145,6 +188,7 @@ impl Dome for OrderTagsDome {
 
 struct NotesDome;
 
+#[async_trait]
 impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 
@@ -154,7 +198,10 @@ impl Dome for NotesDome {
         e.created_column(customer_notes::Column::Created)
             .modified_column(customer_notes::Column::Modified)
             .default(customer_notes::Column::Body, json!("(empty)"))
-            .default_from(customer_notes::Column::CustomerId, CurrentUserId)
+    }
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<AppUser>().is_some())
     }
 }
 
@@ -193,17 +240,18 @@ fn field_json(schema: &Schema, field: &FieldSchema) -> Result<Value, &'static st
         _ => return Err("unsupported column type"),
     };
     let choices = schema
-        .belongs_to
+        .foreign_keys
         .iter()
-        .find(|b| b.foreign_key == field.name && b.binding_key.is_none())
-        .map(|b| b.target.as_str());
+        .find(|k| k.column == field.name)
+        .map(|k| k.target.as_str());
     Ok(json!({
         "name": field.name,
         "label": label(&schema.entity.name, &field.name),
         "type": kind,
         "maxLength": max_length,
-        "readOnly": field.read_only,
-        "required": !field.nullable && !field.read_only,
+        "onAdd": field.insertable,
+        "onEdit": field.updatable,
+        "required": !field.nullable && field.insertable,
         "choices": choices,
     }))
 }
@@ -264,10 +312,11 @@ async fn insert_all(
 async fn guide_examples_run() {
     let db = support::db().await;
     let registry = build_registry();
-    let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
-    let ctx = Context::new(identity, db.clone(), registry.clone()).with_extension(RequestInfo {
-        locale: "ja".into(),
-    });
+    let ctx = Context::new(db.clone(), registry.clone())
+        .with_extension(AppUser { id: 1, admin: true })
+        .with_extension(RequestInfo {
+            locale: "ja".into(),
+        });
     let _locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 
     let customer = ctx
@@ -356,19 +405,21 @@ async fn guide_examples_run() {
     let can_delete = orders.can(Action::Delete).await.unwrap();
     assert!(can_delete);
 
-    let body = json!({"data": {"title": "Third"}});
-    let patch = orders.patch(Some(order.id), &body).await.unwrap();
+    let mut columns = Map::new();
+    columns.insert("title".into(), json!("Third"));
+    let patch = orders.patch(Some(order.id), &columns).await.unwrap();
     let saved = orders.save_patch(patch).await.unwrap();
     assert_eq!(saved.title, "Third");
     let read_at = orders.get(order.id).await.unwrap().modified;
-    let body = json!({"data": {"title": "Fourth"}});
-    let patch = orders.patch(Some(order.id), &body).await.unwrap();
+    columns.insert("title".into(), json!("Fourth"));
+    let patch = orders.patch(Some(order.id), &columns).await.unwrap();
     let saved = orders
         .save_patch_if(patch, orders::Column::Modified.eq(read_at))
         .await
         .unwrap();
     assert_eq!(saved.title, "Fourth");
-    match orders.patch(None, &json!({"data": {"title": ""}})).await {
+    columns.insert("title".into(), json!(""));
+    match orders.patch(None, &columns).await {
         Err(PatchError::Invalid(errors)) => {
             let _ = serde_json::to_value(&errors).unwrap();
         }
@@ -382,7 +433,7 @@ async fn guide_examples_run() {
     }
 
     let refused = orders.delete(order.id).await;
-    assert!(matches!(refused, Err(RepoError::Restricted(_))));
+    assert!(matches!(refused, Err(RepoError::Restricted)));
     let tx = ctx.begin().await.unwrap();
     let in_tx = tx.repo::<OrdersDome>();
     in_tx
@@ -411,9 +462,9 @@ async fn guide_examples_run() {
 #[tokio::test]
 async fn guide_schema_example_runs() {
     let db = support::db().await;
-    let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
-    let ctx = Context::new(identity, db.clone(), build_registry());
-    let schema = ctx.repo::<OrdersDome>().schema().build().await.unwrap();
+    let ctx =
+        Context::new(db.clone(), build_registry()).with_extension(AppUser { id: 1, admin: true });
+    let schema = ctx.repo::<OrdersDome>().schema().await.unwrap();
     let fields: Vec<Value> = schema
         .fields
         .iter()
@@ -422,8 +473,8 @@ async fn guide_schema_example_runs() {
         .unwrap();
     let read_only = |name: &str, kind: &str| {
         json!({
-            "name": name, "label": name, "type": kind, "maxLength": null, "readOnly": true,
-            "required": false, "choices": null,
+            "name": name, "label": name, "type": kind, "maxLength": null, "onAdd": false,
+            "onEdit": false, "required": false, "choices": null,
         })
     };
     assert_eq!(
@@ -432,11 +483,11 @@ async fn guide_schema_example_runs() {
             read_only("id", "integer"),
             json!({
                 "name": "customer_id", "label": "Customer", "type": "integer", "maxLength": null,
-                "readOnly": false, "required": true, "choices": "customers",
+                "onAdd": true, "onEdit": true, "required": true, "choices": "customers",
             }),
             json!({
                 "name": "title", "label": "Title", "type": "string", "maxLength": 50,
-                "readOnly": false, "required": true, "choices": null,
+                "onAdd": true, "onEdit": true, "required": true, "choices": null,
             }),
             read_only("created", "datetime"),
             read_only("modified", "datetime"),
@@ -476,8 +527,8 @@ async fn add_customer(
 #[tokio::test]
 async fn guide_confirmation_example_runs() {
     let db = support::db().await;
-    let identity = BasicIdentity::user(1, None, PermissionSet::new(["*"]));
-    let ctx = Context::new(identity, db.clone(), build_registry());
+    let ctx =
+        Context::new(db.clone(), build_registry()).with_extension(AppUser { id: 1, admin: true });
     let customer = || customers::ActiveModel {
         name: Set("Acme".into()),
         ..Default::default()

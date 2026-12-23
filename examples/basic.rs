@@ -4,12 +4,38 @@
 
 use std::sync::Arc;
 
-use cakedome::policy::{BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-type CustomersDome = DefaultDome<customers::Entity>;
+/// The user of the request, a type of your own.
+struct User {
+    admin: bool,
+}
+
+/// Only admins delete, and nobody does anything without logging in.
+fn allowed(ctx: &Context, action: Action) -> bool {
+    ctx.extension::<User>()
+        .is_some_and(|user| user.admin || action != Action::Delete)
+}
+
+struct CustomersDome;
+
+#[async_trait]
+impl Dome for CustomersDome {
+    type Entity = customers::Entity;
+
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.soft_delete(customers::Column::IsActive)
+            .created_column(customers::Column::Created)
+            .modified_column(customers::Column::Modified)
+    }
+
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        Ok(allowed(ctx, action))
+    }
+}
 
 struct OrdersDome;
 
@@ -22,7 +48,6 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    // Each Dome names its lifecycle and managed columns.
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.soft_delete(orders::Column::IsActive)
             .created_column(orders::Column::Created)
@@ -30,26 +55,20 @@ impl Dome for OrdersDome {
             .association(Self::CUSTOMER)
     }
 
-    // Logged-in users may do anything but delete.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
-        Ok(action != Action::Delete && ctx.identity().is_authenticated())
+        Ok(allowed(ctx, action))
     }
 }
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
     let mut registry = Registry::new();
-    registry
-        .add(CustomersDome::new())
-        .soft_delete(customers::Column::IsActive)
-        .created_column(customers::Column::Created)
-        .modified_column(customers::Column::Modified);
+    registry.add(CustomersDome);
     registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
     // One Context per request: who is asking, and which connection to use.
-    let identity = BasicIdentity::user(1, None, PermissionSet::new(["entity.customers.*"]));
-    let ctx = Context::new(identity, db, registry);
+    let ctx = Context::new(db, registry).with_extension(User { admin: false });
 
     let customer = ctx
         .repo::<CustomersDome>()

@@ -2,12 +2,12 @@
 //! `finder` of any association on the column. `belongs_to(..).select` also applies the `finder` of
 //! the association it was given, and only that one.
 
-use crate::common::Conventions;
+use crate::common::{Conventions, PlainDome};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cakedome::Context;
-use cakedome::association::{BelongsToOf, FinderFuture, LoadQuery};
+use cakedome::association::{BelongsToOf, FinderFuture, HasManyOf, LoadQuery};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::Action;
 use cakedome::repo::RepoError;
@@ -17,7 +17,7 @@ use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait};
 
 use crate::common::registry;
 use crate::entities::{customers, orders};
-use crate::support::{context, db, identity, insert_customer};
+use crate::support::{context, db, insert_customer, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -42,6 +42,8 @@ struct Customers;
 impl Dome for Customers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         t.conventions()
     }
@@ -65,6 +67,8 @@ impl CorporateOrders {
 impl Dome for CorporateOrders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions().association(Self::CORPORATE_CUSTOMER)
     }
@@ -83,6 +87,8 @@ impl Orders {
 impl Dome for Orders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions()
             .association(Self::CORPORATE_CUSTOMER)
@@ -96,7 +102,7 @@ fn counted_context<D: Dome>(db: &DatabaseConnection, dome: D) -> (Context, Finde
     r.add(Customers);
     r.add(dome);
     r.verify();
-    let ctx = context(db, identity(ALL), r).with_extension(calls.clone());
+    let ctx = context(db, user(ALL), r).with_extension(calls.clone());
     (ctx, calls)
 }
 
@@ -210,4 +216,41 @@ async fn select_applies_the_finder_of_the_given_association_only() {
         .unwrap();
     assert_eq!(chosen.customer_id, company.id);
     assert!(calls.0.load(Ordering::SeqCst) > 0);
+}
+
+/// Customers that declare their orders.
+struct Owners;
+
+impl Owners {
+    const ORDERS: HasManyOf<Self, PlainOrders> =
+        HasManyOf::new("orders", orders::Column::CustomerId);
+}
+
+impl Dome for Owners {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        t.conventions().association(Self::ORDERS)
+    }
+}
+
+type PlainOrders = PlainDome<orders::Entity>;
+
+#[tokio::test]
+async fn an_association_of_the_parent_adds_no_check_to_a_save_of_the_child() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Owners);
+    r.add(PlainOrders::new()).conventions();
+    r.verify();
+    let ctx = context(&db, user(ALL), r);
+
+    ctx.repo::<PlainOrders>()
+        .insert(order_for(999))
+        .await
+        .unwrap();
+
+    assert_eq!(customer_ids(&db).await, [999]);
 }

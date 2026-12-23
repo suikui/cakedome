@@ -2,13 +2,12 @@
 
 mod common;
 
+use crate::common::{PlainDome, User};
 use std::sync::Arc;
 
 use cakedome::Context;
 use cakedome::association::BelongsToOf;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig, FieldConfig};
-use cakedome::layer;
-use cakedome::policy::{Action, BasicIdentity, entity_permission};
+use cakedome::dome::{Dome, DomeConfig, FieldConfig};
 use cakedome::repo::Repo;
 use serde_json::json;
 
@@ -49,7 +48,7 @@ mod items {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Colors = DefaultDome<colors::Entity>;
+type Colors = PlainDome<colors::Entity>;
 
 struct ItemsDome {
     prefix: &'static str,
@@ -61,6 +60,8 @@ impl ItemsDome {
 
 impl Dome for ItemsDome {
     type Entity = items::Entity;
+
+    crate::common::can_by_user!();
 
     fn dome_name() -> &'static str {
         "tenant_items"
@@ -79,6 +80,8 @@ struct OtherColors;
 
 impl Dome for OtherColors {
     type Entity = colors::Entity;
+
+    crate::common::can_by_user!();
 }
 
 /// Takes the name `colors` for another Entity.
@@ -86,6 +89,8 @@ struct ItemsNamedColors;
 
 impl Dome for ItemsNamedColors {
     type Entity = items::Entity;
+
+    crate::common::can_by_user!();
 
     fn dome_name() -> &'static str {
         "colors"
@@ -98,17 +103,17 @@ fn entry<D: Dome>(ctx: &Context) -> Repo<'_, D> {
 
 #[test]
 fn the_entry_of_a_dome_is_a_repo() {
-    let ctx = common::context(BasicIdentity::system());
+    let ctx = common::context(User::system());
     let _: Repo<'_, ItemsDome> = entry::<ItemsDome>(&ctx);
     let _: cakedome::Repo<'_, Colors> = ctx.repo::<Colors>();
 }
 
 #[test]
-fn the_crate_root_names_dome_default_dome_and_repo() {
+fn the_crate_root_names_dome_and_repo() {
     fn bound<D: cakedome::Dome>() -> &'static str {
         D::dome_name()
     }
-    assert_eq!(bound::<cakedome::DefaultDome<colors::Entity>>(), "colors");
+    assert_eq!(bound::<PlainDome<colors::Entity>>(), "colors");
     let _ = std::any::type_name::<cakedome::Repo<'static, ItemsDome>>();
 }
 
@@ -116,10 +121,6 @@ fn the_crate_root_names_dome_default_dome_and_repo() {
 fn dome_name_defaults_to_the_table_name() {
     assert_eq!(Colors::dome_name(), "colors");
     assert_eq!(ItemsDome::dome_name(), "tenant_items");
-    assert_eq!(
-        entity_permission::<ItemsDome>(Action::View),
-        "entity.tenant_items.view"
-    );
 }
 
 #[test]
@@ -134,17 +135,9 @@ fn the_registry_returns_the_registered_dome() {
         "keeps the fields it was registered with"
     );
     assert!(
-        r.dome::<DefaultDome<items::Entity>>().is_none(),
+        r.dome::<PlainDome<items::Entity>>().is_none(),
         "None when looked up by a different type"
     );
-}
-
-#[test]
-fn layer_dome_of_returns_the_registered_instance() {
-    let mut r = common::registry();
-    let config: DomeConfig<'_, items::Entity> = r.add(ItemsDome { prefix: "tenant_" });
-    let dome: Arc<ItemsDome> = layer::dome_of::<ItemsDome>(&config);
-    assert_eq!(dome.prefix, "tenant_");
 }
 
 #[test]
@@ -169,11 +162,10 @@ fn registering_two_domes_with_the_same_name_panics() {
 #[test]
 #[should_panic(expected = "differs from the registered Dome type")]
 fn verify_panics_when_a_declared_dome_is_not_the_registered_one() {
-    const COLOR: BelongsToOf<DefaultDome<items::Entity>, OtherColors> =
+    const COLOR: BelongsToOf<PlainDome<items::Entity>, OtherColors> =
         BelongsToOf::new("color", items::Column::ColorId);
     let mut r = common::registry();
     r.add(Colors::new());
-    r.add(DefaultDome::<items::Entity>::new())
-        .association(COLOR);
+    r.add(PlainDome::<items::Entity>::new()).association(COLOR);
     r.verify();
 }

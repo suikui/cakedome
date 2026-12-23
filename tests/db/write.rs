@@ -1,7 +1,7 @@
 //! Save and delete: managed columns, soft vs hard delete, uniqueness, conditional saves.
 
 use crate::common::Conventions;
-use cakedome::dome::DefaultDome;
+use crate::common::PlainDome;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait};
@@ -9,12 +9,12 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait};
 use crate::common::registry;
 use crate::entities::{customers, logs, master_tags};
 use crate::support::{
-    assert_between, context, db, identity, insert_customer, insert_tag, past, raw_customer,
+    assert_between, context, db, insert_customer, insert_tag, past, raw_customer, user,
 };
 
-type Customers = DefaultDome<customers::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
-type Logs = DefaultDome<logs::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
+type Logs = PlainDome<logs::Entity>;
 
 fn full_registry() -> cakedome::registry::Registry {
     let mut r = registry();
@@ -52,7 +52,7 @@ fn codes(errors: &cakedome::marshal::FieldErrors, field: &str) -> Vec<&'static s
 #[tokio::test]
 async fn add_sets_created_and_modified_and_makes_the_row_active() {
     let db = db().await;
-    let ctx = context(&db, identity(&["entity.customers.add"]), full_registry());
+    let ctx = context(&db, user(&["entity.customers.add"]), full_registry());
 
     let from = cakedome::clock::now();
     let saved = ctx
@@ -73,7 +73,7 @@ async fn add_sets_created_and_modified_and_makes_the_row_active() {
 async fn edit_writes_set_columns_and_modified_only() {
     let db = db().await;
     let row = insert_customer(&db, "before", true).await;
-    let ctx = context(&db, identity(&["entity.customers.edit"]), full_registry());
+    let ctx = context(&db, user(&["entity.customers.edit"]), full_registry());
 
     let from = cakedome::clock::now();
     let saved = ctx
@@ -93,7 +93,7 @@ async fn edit_writes_set_columns_and_modified_only() {
 async fn update_uses_the_supplied_key_and_never_inserts() {
     let db = db().await;
     let row = insert_customer(&db, "before", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
     let repo = ctx.repo::<Customers>();
     let saved = repo.update(row.id, new_customer("after")).await.unwrap();
     assert_eq!(saved.id, row.id);
@@ -115,7 +115,7 @@ async fn update_rejects_a_different_key_even_when_unchanged() {
     let db = db().await;
     let first = insert_customer(&db, "first", true).await;
     let other = insert_customer(&db, "other", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
     for id in [Set(other.id), Unchanged(other.id)] {
         let changes = customers::ActiveModel {
             id,
@@ -132,7 +132,7 @@ async fn update_rejects_a_different_key_even_when_unchanged() {
 async fn managed_columns_cannot_be_set() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
     let repo = ctx.repo::<Customers>();
 
     let mut add = new_customer("added");
@@ -161,7 +161,7 @@ async fn managed_columns_cannot_be_set() {
 async fn delete_of_soft_delete_table_makes_the_row_inactive() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
     let repo = ctx.repo::<Customers>();
 
     repo.delete(row.id).await.unwrap();
@@ -182,7 +182,7 @@ async fn delete_of_hard_delete_table_removes_the_row() {
     .insert(&*db)
     .await
     .unwrap();
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     ctx.repo::<Logs>().delete(row.id).await.unwrap();
 
@@ -196,7 +196,7 @@ async fn delete_of_hard_delete_table_removes_the_row() {
 async fn rows_of_activatable_table_cannot_be_deleted() {
     let db = db().await;
     let tag = insert_tag(&db, "t1", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     let res = ctx.repo::<Tags>().delete(tag.id).await;
 
@@ -214,7 +214,7 @@ async fn rows_of_activatable_table_cannot_be_deleted() {
 async fn unique_columns_are_checked_before_writing() {
     let db = db().await;
     insert_tag(&db, "dup", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     let res = ctx
         .repo::<Tags>()
@@ -239,7 +239,7 @@ async fn unique_columns_are_checked_before_writing() {
 #[tokio::test]
 async fn db_unique_violation_is_duplicate() {
     let db = db().await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
     let repo = ctx.repo::<Customers>();
     let with_email = |name: &str| customers::ActiveModel {
         email: Set(Some("same@example.com".to_string())),
@@ -256,7 +256,7 @@ async fn db_unique_violation_is_duplicate() {
 async fn save_if_rejects_a_stale_modified() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     let tx = ctx.begin().await.unwrap();
     let savepoint = tx.begin().await.unwrap();
@@ -297,7 +297,7 @@ async fn insert_log(db: &sea_orm::DatabaseConnection, message: &str) -> logs::Mo
 #[tokio::test]
 async fn a_table_without_modified_is_added_and_updated() {
     let db = db().await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
     let repo = ctx.repo::<Logs>();
 
     let added = repo
@@ -326,7 +326,7 @@ async fn a_table_without_modified_is_added_and_updated() {
 async fn touch_of_a_table_without_modified_returns_the_row_unchanged() {
     let db = db().await;
     let row = insert_log(&db, "a").await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     let touched = ctx.repo::<Logs>().touch(row.id).await.unwrap();
 

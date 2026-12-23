@@ -1,11 +1,12 @@
-//! Hidden and unreadable columns stay out of the schema and of what associations reveal: a display
-//! field nobody may read, and a belongsTo whose foreign key is hidden.
+//! Hidden and unreadable columns stay out of the schema and of what associations reveal: a primary
+//! key nobody may read, and a belongsTo whose foreign key is hidden.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::BelongsToOf;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
-use cakedome::layer;
+use cakedome::dome::{Dome, DomeConfig};
+use cakedome::key::KeyKind;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -15,36 +16,30 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{context, db, insert_customer, insert_tag, past, user};
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
-/// Orders shown by a title that is hidden from everyone.
-struct HiddenTitleOrders;
+/// Orders with a column that is hidden from everyone.
+struct HiddenOrders;
 
-impl Dome for HiddenTitleOrders {
+impl Dome for HiddenOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        e.conventions()
-            .display_field(orders::Column::Title)
-            .hidden(orders::Column::Title)
-    }
+    crate::common::can_by_user!();
 }
 
-/// Orders shown by a title that `column_access` does not let anyone read.
-struct UnreadableTitleOrders;
+/// Orders with a column that `column_access` does not let anyone read.
+struct UnreadableOrders(orders::Column);
 
 #[async_trait]
-impl Dome for UnreadableTitleOrders {
+impl Dome for UnreadableOrders {
     type Entity = orders::Entity;
 
-    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        e.conventions().display_field(orders::Column::Title)
-    }
+    crate::common::can_by_user!();
 
     async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
-        Ok(ColumnAccess::all().hide(orders::Column::Title))
+        Ok(ColumnAccess::all().hide(self.0))
     }
 }
 
@@ -57,6 +52,8 @@ impl HiddenTagItems {
 
 impl Dome for HiddenTagItems {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions()
@@ -79,6 +76,8 @@ impl RowHiddenTagItems {
 #[async_trait]
 impl Dome for RowHiddenTagItems {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions().association(Self::TAG)
@@ -105,43 +104,36 @@ fn context_with(db: &DatabaseConnection, add: impl FnOnce(&mut Registry)) -> Con
     let mut r = registry();
     add(&mut r);
     r.verify();
-    context(db, identity(ALL), r)
+    context(db, user(ALL), r)
 }
 
 #[tokio::test]
-async fn a_hidden_display_field_is_replaced_by_the_primary_key() {
+async fn a_hidden_or_unreadable_column_is_not_in_the_schema() {
     let db = db().await;
-    let ctx = context_with(&db, |r| {
-        r.add(HiddenTitleOrders);
-    });
+    let schema_with = async |column: orders::Column, hidden: bool| {
+        if hidden {
+            let ctx = context_with(&db, |r| {
+                r.add(HiddenOrders).conventions().hidden(column);
+            });
+            ctx.repo::<HiddenOrders>().schema().await.unwrap()
+        } else {
+            let ctx = context_with(&db, |r| {
+                r.add(UnreadableOrders(column)).conventions();
+            });
+            ctx.repo::<UnreadableOrders>().schema().await.unwrap()
+        }
+    };
 
-    let schema = ctx
-        .repo::<HiddenTitleOrders>()
-        .schema()
-        .build()
-        .await
-        .unwrap();
+    for hidden in [true, false] {
+        let schema = schema_with(orders::Column::Title, hidden).await;
+        assert!(schema.fields.iter().all(|f| f.name != "title"));
+        assert_eq!(schema.entity.primary_key.as_deref(), Some("id"));
 
-    assert_eq!(schema.entity.display_field, "id");
-    assert!(schema.fields.iter().all(|f| f.name != "title"));
-}
-
-#[tokio::test]
-async fn an_unreadable_display_field_is_replaced_by_the_primary_key() {
-    let db = db().await;
-    let ctx = context_with(&db, |r| {
-        r.add(UnreadableTitleOrders);
-    });
-
-    let schema = ctx
-        .repo::<UnreadableTitleOrders>()
-        .schema()
-        .build()
-        .await
-        .unwrap();
-
-    assert_eq!(schema.entity.display_field, "id");
-    assert!(schema.fields.iter().all(|f| f.name != "title"));
+        let schema = schema_with(orders::Column::Id, hidden).await;
+        assert!(schema.fields.iter().all(|f| f.name != "id"));
+        assert_eq!(schema.entity.primary_key, None);
+        assert_eq!(schema.entity.key, KeyKind::BigInteger);
+    }
 }
 
 fn hidden_tag_context(db: &DatabaseConnection) -> Context {
@@ -186,19 +178,9 @@ async fn a_belongs_to_through_a_hidden_foreign_key_is_not_in_the_schema() {
     let ctx = hidden_tag_context(&db);
     let repo = ctx.repo::<HiddenTagItems>();
 
-    let schema = repo.schema().build().await.unwrap();
-    assert!(schema.belongs_to.is_empty(), "{:?}", schema.belongs_to);
+    let schema = repo.schema().await.unwrap();
+    assert!(schema.foreign_keys.is_empty() && schema.relations.is_empty());
     assert!(schema.fields.iter().all(|f| f.name != "tag_id"));
-
-    let explicit = repo.schema().contain(HiddenTagItems::TAG).build().await;
-    assert!(
-        matches!(explicit, Err(RepoError::Forbidden)),
-        "{explicit:?}"
-    );
-
-    let meta = ctx.registry().meta_of::<order_items::Entity>().unwrap();
-    let tree = layer::default_contain_tree(&ctx, meta).await.unwrap();
-    assert!(tree.nodes.is_empty());
 }
 
 #[tokio::test]
@@ -233,8 +215,8 @@ async fn a_belongs_to_through_a_foreign_key_hidden_on_some_rows_is_not_used() {
     });
     let repo = ctx.repo::<RowHiddenTagItems>();
 
-    let schema = repo.schema().build().await.unwrap();
-    assert!(schema.belongs_to.is_empty(), "{:?}", schema.belongs_to);
+    let schema = repo.schema().await.unwrap();
+    assert!(schema.foreign_keys.is_empty() && schema.relations.is_empty());
     assert!(schema.fields.iter().any(|f| f.name == "tag_id"));
 
     let rows = repo.find().contain_default().all().await.unwrap();

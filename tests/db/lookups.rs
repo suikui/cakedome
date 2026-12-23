@@ -1,35 +1,25 @@
-//! Default values looked up in another table (`RefBy`), the association trees of `cakedome::layer`,
-//! `load` with a declaration that does not match the registration, and anonymous identities.
+//! The default contain by permission, and `load` with a declaration that does not match the
+//! registration.
 
 use crate::common::Conventions;
-use std::sync::Arc;
+use crate::common::PlainDome;
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
-use cakedome::defaults::{DynamicDefault, RefBy};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
-use cakedome::layer::{self, ContainTree, JsonFor};
-use cakedome::patch::Patching;
-use cakedome::policy::{Action, BasicIdentity};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
-use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
-use serde_json::{Map, Value, json};
+use sea_orm::{ActiveModelTrait, DatabaseConnection};
+use serde_json::json;
 
 use crate::common::registry;
-use crate::entities::{
-    countries, customers, documents, master_tags, order_items, orders, setting_order_tags,
-};
-use crate::support::{context, db, identity, insert_customer, past};
+use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
+use crate::support::{context, db, insert_customer, past, user};
 
-type Tags = DefaultDome<master_tags::Entity>;
-type Customers = DefaultDome<customers::Entity>;
-type OrderTags = DefaultDome<setting_order_tags::Entity>;
-type Documents = DefaultDome<documents::Entity>;
-type Countries = DefaultDome<countries::Entity>;
-type PlainItems = DefaultDome<order_items::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type OrderTags = PlainDome<setting_order_tags::Entity>;
 
 async fn tag_named(
     db: &DatabaseConnection,
@@ -48,178 +38,6 @@ async fn tag_named(
     .unwrap()
 }
 
-// ---- RefBy ----
-
-fn defaults_registry(default: RefBy) -> Registry {
-    let mut r = registry();
-    r.add(Tags::new()).conventions();
-    r.add(PlainItems::new())
-        .conventions()
-        .default_from(order_items::Column::TagId, default);
-    r
-}
-
-#[tokio::test]
-async fn ref_by_fills_an_omitted_column_on_add_and_yields_the_id() {
-    let db = db().await;
-    let tag = tag_named(&db, "lk_red", "Red", true).await;
-    let by_code = || RefBy::new::<Tags>(master_tags::Column::Code, "lk_red");
-    let ctx = context(
-        &db,
-        identity(&["entity.master_tags.*", "entity.order_items.*"]),
-        defaults_registry(by_code()),
-    );
-
-    assert_eq!(by_code().value(&ctx).await.unwrap(), json!(tag.id));
-
-    let repo = ctx.repo::<PlainItems>();
-    let patch = repo
-        .patch(
-            None,
-            &json!({"data": {"order_id": 1, "name": "x", "seq": 0}}),
-        )
-        .await
-        .unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
-    assert_eq!(saved.tag_id, Some(tag.id));
-}
-
-#[tokio::test]
-async fn ref_by_takes_the_first_active_row_in_the_default_order() {
-    let db = db().await;
-    tag_named(&db, "lk_first_off", "Same", false).await;
-    let second = tag_named(&db, "lk_second", "Same", true).await;
-    tag_named(&db, "lk_third", "Same", true).await;
-    let ctx = context(
-        &db,
-        identity(&["entity.master_tags.*"]),
-        defaults_registry(RefBy::new::<Tags>(master_tags::Column::Name, "Same")),
-    );
-
-    let value = RefBy::new::<Tags>(master_tags::Column::Name, "Same")
-        .value(&ctx)
-        .await
-        .unwrap();
-
-    assert_eq!(value, json!(second.id));
-}
-
-/// Keeps only the tag `lk_visible` in view.
-struct ScopedTags;
-
-#[async_trait]
-impl Dome for ScopedTags {
-    type Entity = master_tags::Entity;
-
-    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
-        Ok(match action {
-            Action::View => Condition::all().add(master_tags::Column::Code.eq("lk_visible")),
-            _ => Condition::all(),
-        })
-    }
-}
-
-#[tokio::test]
-async fn ref_by_is_null_without_a_visible_active_match() {
-    let db = db().await;
-    tag_named(&db, "lk_inactive", "n", false).await;
-    tag_named(&db, "lk_hidden", "n", true).await;
-    let visible = tag_named(&db, "lk_visible", "n", true).await;
-    insert_customer(&db, "lk_gone", false).await;
-    let live = insert_customer(&db, "lk_live", true).await;
-    let all = identity(&[
-        "entity.master_tags.*",
-        "entity.customers.*",
-        "entity.documents.*",
-    ]);
-
-    let mut r = registry();
-    r.add(Tags::new()).conventions();
-    r.add(Customers::new()).conventions();
-    let ctx = context(&db, all, r);
-    for code in ["lk_missing", "lk_inactive"] {
-        let value = RefBy::new::<Tags>(master_tags::Column::Code, code)
-            .value(&ctx)
-            .await
-            .unwrap();
-        assert_eq!(value, Value::Null, "{code}");
-    }
-    let by_name = |name: &'static str| RefBy::new::<Customers>(customers::Column::Name, name);
-    assert_eq!(by_name("lk_gone").value(&ctx).await.unwrap(), Value::Null);
-    assert_eq!(
-        by_name("lk_live").value(&ctx).await.unwrap(),
-        json!(live.id)
-    );
-
-    let mut r = registry();
-    r.add(ScopedTags).conventions();
-    let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
-    let by_code = |code: &'static str| RefBy::new::<ScopedTags>(master_tags::Column::Code, code);
-    assert_eq!(by_code("lk_hidden").value(&ctx).await.unwrap(), Value::Null);
-    assert_eq!(
-        by_code("lk_visible").value(&ctx).await.unwrap(),
-        json!(visible.id)
-    );
-
-    let mut r = registry();
-    r.add(Tags::new()).conventions();
-    let ctx = context(&db, identity(&[]), r);
-    let value = RefBy::new::<Tags>(master_tags::Column::Code, "lk_visible")
-        .value(&ctx)
-        .await
-        .unwrap();
-    assert_eq!(value, Value::Null, "no permission to view");
-
-    let ctx = context(&db, identity(&["entity.master_tags.*"]), registry());
-    let value = RefBy::new::<Tags>(master_tags::Column::Code, "lk_visible")
-        .value(&ctx)
-        .await
-        .unwrap();
-    assert_eq!(value, Value::Null, "the target Dome is not registered");
-}
-
-#[tokio::test]
-async fn ref_by_yields_uuid_and_integer_ids_with_their_json_types() {
-    let db = db().await;
-    let mut r = registry();
-    r.add(Documents::new()).conventions();
-    r.add(Countries::new()).conventions();
-    let ctx = context(
-        &db,
-        identity(&["entity.documents.*", "entity.countries.*"]),
-        r,
-    );
-    let doc = ctx
-        .repo::<Documents>()
-        .save(documents::ActiveModel {
-            title: Set("lk_doc".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    ctx.repo::<Countries>()
-        .insert(countries::ActiveModel {
-            id: Set(81),
-            region_id: Set(None),
-            name: Set("lk_japan".to_string()),
-        })
-        .await
-        .unwrap();
-
-    let value = RefBy::new::<Documents>(documents::Column::Title, "lk_doc")
-        .value(&ctx)
-        .await
-        .unwrap();
-    assert_eq!(value, json!(doc.id.to_string()));
-    let value = RefBy::new::<Countries>(countries::Column::Name, "lk_japan")
-        .value(&ctx)
-        .await
-        .unwrap();
-    assert_eq!(value, json!(81));
-}
-
-// ---- trees, load and identities ----
-
 struct ItemsDome;
 
 impl ItemsDome {
@@ -228,6 +46,8 @@ impl ItemsDome {
 
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions().association(Self::TAG)
@@ -249,6 +69,8 @@ impl OrdersDome {
 
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -311,106 +133,10 @@ async fn order_with_tagged_item(db: &DatabaseConnection) -> (orders::Model, i64)
     (o, tag.id)
 }
 
-fn names(found: &[Arc<dyn cakedome::association::Association>]) -> Vec<&'static str> {
-    found.iter().map(|a| a.name()).collect()
-}
-
 #[tokio::test]
-async fn trace_returns_the_associations_found_and_whether_all_levels_were_usable() {
+async fn the_default_contain_stops_at_the_level_the_user_cannot_view() {
     let db = db().await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
-
-    let (found, ok) = layer::trace(&ctx, meta, "items.tag").await.unwrap();
-    assert_eq!((names(&found), ok), (vec!["items", "tag"], true));
-
-    let (found, ok) = layer::trace(&ctx, meta, "items.nope").await.unwrap();
-    assert_eq!((names(&found), ok), (vec!["items"], false));
-
-    let (found, ok) = layer::trace(&ctx, meta, "nope").await.unwrap();
-    assert_eq!((names(&found), ok), (Vec::<&str>::new(), false));
-
-    let ctx = context(
-        &db,
-        identity(&[
-            "entity.orders.*",
-            "entity.order_items.*",
-            "entity.customers.*",
-        ]),
-        orders_registry(),
-    );
-    let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
-    let (found, ok) = layer::trace(&ctx, meta, "items.tag").await.unwrap();
-    assert_eq!(
-        (names(&found), ok),
-        (vec!["items"], false),
-        "no permission to view the target of the second level"
-    );
-}
-
-#[tokio::test]
-async fn default_contain_tree_shares_nodes_and_stops_at_an_unusable_level() {
-    let db = db().await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
-
-    let tree = layer::default_contain_tree(&ctx, meta).await.unwrap();
-
-    assert_eq!(names(&tree.top_relations()), ["items", "customer"]);
-    assert_eq!(tree.nodes.len(), 2);
-    assert_eq!(names(&tree.nodes[0].children.top_relations()), ["tag"]);
-    assert!(tree.nodes[1].children.nodes.is_empty());
-
-    let limited = context(
-        &db,
-        identity(&[
-            "entity.orders.*",
-            "entity.order_items.*",
-            "entity.customers.*",
-        ]),
-        orders_registry(),
-    );
-    let meta = limited.registry().meta_of::<orders::Entity>().unwrap();
-    let tree = layer::default_contain_tree(&limited, meta).await.unwrap();
-    assert_eq!(names(&tree.top_relations()), ["items", "customer"]);
-    assert!(tree.nodes[0].children.nodes.is_empty());
-}
-
-#[tokio::test]
-async fn trace_stops_at_an_empty_segment() {
-    let db = db().await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
-
-    for (path, expected) in [
-        ("", vec![]),
-        (".items", vec![]),
-        ("items.", vec!["items"]),
-        ("items..tag", vec!["items"]),
-    ] {
-        let (found, ok) = layer::trace(&ctx, meta, path).await.unwrap();
-        assert_eq!((names(&found), ok), (expected, false), "{path:?}");
-    }
-}
-
-fn paths(tree: &ContainTree) -> Vec<String> {
-    let mut out = Vec::new();
-    for node in &tree.nodes {
-        let name = node.relation.name();
-        out.push(name.to_string());
-        out.extend(
-            paths(&node.children)
-                .into_iter()
-                .map(|p| format!("{name}.{p}")),
-        );
-    }
-    out
-}
-
-#[tokio::test]
-async fn the_typed_default_contain_stops_where_default_contain_tree_does() {
-    let db = db().await;
-    let (order, _) = order_with_tagged_item(&db).await;
+    let (order, tag_id) = order_with_tagged_item(&db).await;
     let no_tags: &[&str] = &[
         "entity.orders.*",
         "entity.order_items.*",
@@ -422,77 +148,30 @@ async fn the_typed_default_contain_stops_where_default_contain_tree_does() {
         "entity.master_tags.*",
     ];
 
-    for patterns in [ALL, no_tags, no_items] {
-        let ctx = context(&db, identity(patterns), orders_registry());
-        let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
-        let tree = layer::default_contain_tree(&ctx, meta).await.unwrap();
-        let detail = ctx.repo::<OrdersDome>().get_detail(order.id).await.unwrap();
+    for (patterns, items, tag) in [
+        (ALL, true, true),
+        (no_tags, true, false),
+        (no_items, false, false),
+    ] {
+        let ctx = context(&db, user(patterns), orders_registry());
+        let repo = ctx.repo::<OrdersDome>();
+        let detail = repo.get_detail(order.id).await.unwrap();
+        let row = repo.to_json_one(&detail).await.unwrap();
 
-        let mut typed = Vec::new();
-        if let Ok(items) = detail.related(OrdersDome::ITEMS) {
-            typed.push("items");
-            if items.iter().all(|i| i.related(ItemsDome::TAG).is_ok()) {
-                typed.push("items.tag");
-            }
+        assert_eq!(row["customer"]["id"], json!(order.customer_id));
+        assert_eq!(row.get("items").is_some(), items, "{patterns:?}");
+        assert_eq!(row["items"][0].get("tag").is_some(), tag, "{patterns:?}");
+        if tag {
+            assert_eq!(row["items"][0]["tag"]["id"], json!(tag_id));
         }
-        if detail.related(OrdersDome::CUSTOMER).is_ok() {
-            typed.push("customer");
-        }
-        assert_eq!(paths(&tree), typed, "{patterns:?}");
     }
-}
-
-#[tokio::test]
-async fn contain_tree_insert_shares_a_path_and_names_drive_a_typed_load() {
-    let db = db().await;
-    let (order, tag_id) = order_with_tagged_item(&db).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
-    let (path, _) = layer::trace(&ctx, meta, "items.tag").await.unwrap();
-
-    let mut tree = ContainTree::default();
-    tree.insert(&path);
-    tree.insert(&path);
-    tree.insert(&[]);
-    assert_eq!(tree.nodes.len(), 1);
-    assert_eq!(tree.nodes[0].children.nodes.len(), 1);
-
-    let mut datas = vec![Map::new()];
-    JsonFor::<OrdersDome>::attach_typed(&ctx, vec![order], &mut datas, &tree)
-        .await
-        .unwrap();
-    let items = datas[0]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["name"], json!("明細"));
-    assert_eq!(items[0]["tag"]["id"], json!(tag_id));
-    assert!(datas[0].get("customer").is_none());
-}
-
-#[tokio::test]
-async fn json_for_new_builds_the_same_row_json_as_to_json_one() {
-    let db = db().await;
-    let (order, _) = order_with_tagged_item(&db).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
-    let meta = ctx.registry().meta_of::<orders::Entity>().unwrap();
-    let json_for = JsonFor::new(ctx.registry().dome::<OrdersDome>().unwrap());
-
-    let readability = json_for
-        .row_readability(&ctx, meta, std::slice::from_ref(&order))
-        .await
-        .unwrap();
-    let data = json_for.data_json(meta, &order, &readability);
-
-    let repo = ctx.repo::<OrdersDome>();
-    let read = repo.get(order.id).await.unwrap();
-    let out = repo.to_json_one(&read.into()).await.unwrap();
-    assert_eq!(Value::Object(data), out);
 }
 
 #[tokio::test]
 async fn load_with_a_declaration_that_does_not_match_the_registration_is_a_db_error() {
     let db = db().await;
     let (order, _) = order_with_tagged_item(&db).await;
-    let ctx = context(&db, identity(ALL), orders_registry());
+    let ctx = context(&db, user(ALL), orders_registry());
     let repo = ctx.repo::<OrdersDome>();
     let rows = std::slice::from_ref(&order);
 
@@ -520,7 +199,7 @@ async fn load_with_a_declaration_that_does_not_match_the_registration_is_a_db_er
 #[tokio::test]
 async fn many_to_many_load_of_no_rows_is_empty() {
     let db = db().await;
-    let ctx = context(&db, identity(ALL), orders_registry());
+    let ctx = context(&db, user(ALL), orders_registry());
 
     let loaded = ctx
         .repo::<OrdersDome>()
@@ -529,20 +208,4 @@ async fn many_to_many_load_of_no_rows_is_empty() {
         .unwrap();
 
     assert!(loaded.is_empty());
-}
-
-#[tokio::test]
-async fn an_operation_can_refuses_is_unauthenticated_only_for_an_anonymous_identity() {
-    let db = db().await;
-    let anonymous = context(&db, BasicIdentity::anonymous(), orders_registry());
-    let res = anonymous.repo::<Customers>().find().all().await;
-    assert!(
-        matches!(res, Err(RepoError::Unauthenticated)),
-        "{:?}",
-        res.err()
-    );
-
-    let no_permission = context(&db, identity(&[]), orders_registry());
-    let res = no_permission.repo::<Customers>().find().all().await;
-    assert!(matches!(res, Err(RepoError::Forbidden)), "{:?}", res.err());
 }

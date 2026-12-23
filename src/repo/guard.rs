@@ -44,11 +44,7 @@ pub(super) async fn authorize<D: Dome>(
     let dome = registered::<D>(ctx)?;
     ctx.check_usable()?;
     if !resolve::can(ctx, &*dome, action).await? {
-        return Err(if ctx.identity().is_authenticated() {
-            RepoError::Forbidden
-        } else {
-            RepoError::Unauthenticated
-        });
+        return Err(RepoError::Forbidden);
     }
     Ok(Guard { dome })
 }

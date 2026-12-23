@@ -437,6 +437,6 @@ async fn read_target<T: Dome, K: RowKey>(
     if in_parts {
         read_in_parts::<T, _>(ctx, column, ids, Some(condition), orders).await
     } else {
-        read_in::<T, _>(ctx, column, ids, Some(condition), orders).await
+        read_in::<T, _>(ctx, column, ids, Some(condition), &orders).await
     }
 }

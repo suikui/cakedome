@@ -1,8 +1,9 @@
 //! Associations join on the primary key of each Entity, whatever its column name, without a
 //! `binding_key`.
 
+use crate::common::PlainDome;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
@@ -10,7 +11,7 @@ use sea_orm::{
 };
 
 use crate::common::registry;
-use crate::support::{context, create_table, db, identity};
+use crate::support::{context, create_table, db, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -87,8 +88,8 @@ mod numbered_order_tags {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Tags = DefaultDome<numbered_tags::Entity>;
-type OrderTags = DefaultDome<numbered_order_tags::Entity>;
+type Tags = PlainDome<numbered_tags::Entity>;
+type OrderTags = PlainDome<numbered_order_tags::Entity>;
 
 struct Orders;
 
@@ -103,6 +104,8 @@ impl Orders {
 
 impl Dome for Orders {
     type Entity = numbered_orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(
         t: DomeConfig<'_, numbered_orders::Entity>,
@@ -120,6 +123,8 @@ impl Items {
 
 impl Dome for Items {
     type Entity = numbered_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(
         t: DomeConfig<'_, numbered_items::Entity>,
@@ -157,7 +162,7 @@ async fn setup(db: &DatabaseConnection) -> cakedome::Context {
     r.add(Tags::new());
     r.add(OrderTags::new());
     r.verify();
-    context(db, identity(ALL), r)
+    context(db, user(ALL), r)
 }
 
 fn named(name: &str) -> numbered_items::ActiveModel {

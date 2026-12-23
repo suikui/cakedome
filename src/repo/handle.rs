@@ -10,11 +10,11 @@ use sea_orm::{ActiveModelTrait, ActiveValue, Condition, DbErr, QueryFilter, Valu
 
 use super::before_find::run_before_find;
 use super::guard::{Guard, authorize, registered, scoped_condition};
-use super::{Find, FindOptions, Loaded, RepoEntity, RepoError};
+use super::{Find, FindOptions, Loaded, RepoError};
 use crate::association::util::check_key;
 use crate::association::{LoadQuery, Loadable};
 use crate::context::Context;
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId};
 use crate::policy::resolve as policy_resolve;
 use crate::policy::{Action, ColumnAccess};
@@ -49,7 +49,7 @@ pub struct Repo<'c, D: Dome> {
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     pub(crate) fn new(ctx: &'c Context) -> Self {
         Self {
@@ -136,8 +136,8 @@ where
     /// Returns one row, checking `can(View)` and `row_access(View)` (and `is_active = TRUE` for
     /// soft delete).
     ///
-    /// Returns `Forbidden` (`Unauthenticated` if not logged in) without permission, and `NotFound`
-    /// for a missing or deleted row or one outside `row_access(View)`.
+    /// Returns `Forbidden` without permission, and `NotFound` for a missing or deleted row or one
+    /// outside `row_access(View)`.
     pub async fn get(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         let guard = authorize::<D>(self.ctx, Action::View).await?;
         let condition = self.row_condition(&guard, Action::View, true).await?;
@@ -364,11 +364,11 @@ where
         policy_resolve::column_access(self.ctx, &*dome).await
     }
 
-    /// Converts rows to JSON as the current Identity may see them.
+    /// Converts rows to JSON as the caller may see them.
     ///
     /// Always omits `hidden` columns and applies `can_read` and `read_scope`. Contained
-    /// associations are nested, with `_label` on target rows (not the top row). Wrap a bare Model
-    /// with `Loaded::from`. Returns one value per row, in order.
+    /// associations are nested. Wrap a bare Model with `Loaded::from`. Returns one value per row, in
+    /// order.
     ///
     /// The readable virtual fields of each row, also of contained rows and `_joinData`, are
     /// computed one after another and follow the columns; hidden ones are not computed. A `value`
@@ -411,18 +411,15 @@ where
     /// - `Activatable`: never deletes; returns `NotDeletable` before any check or read. Set
     ///   `is_active` to false with `save` instead.
     /// - `SoftDelete`: `can(Delete)`, reads under `row_access(Delete)` and `before_find`
-    ///   (`NotFound` if missing), `before_delete` (which may refuse the row with `Forbidden`),
-    ///   checks the references, then sets `is_active = FALSE` and `modified`.
+    ///   (`NotFound` if missing), `before_delete` (which may refuse the row), then sets
+    ///   `is_active = FALSE` and `modified`.
     /// - `HardDelete`: the same checks, then deletes the row.
     ///
-    /// `after_delete` and the observers run after the delete. Children and join rows are never
-    /// changed. If a row of a registered hasMany, hasOne or
-    /// many-to-many still refers to this one, it returns `Restricted` with the association name
-    /// and deletes nothing. A soft delete counts the rows that are not soft-deleted, inactive
-    /// `Activatable` rows included; a hard delete counts soft-deleted rows too. Associations that
-    /// share the binding column, the child or join table and its foreign key are checked once,
-    /// under the first registered name. Neither `filter`, `finder` nor any permission narrows the
-    /// check. To delete or detach those rows first, do it in the same transaction:
+    /// `after_delete` and the observers run after the delete. Children and join rows are neither
+    /// looked for nor changed. A foreign key constraint of the database that stops a hard delete
+    /// is `Restricted`. No constraint stops a soft delete, as the row stays: to refuse one, count
+    /// the children in `before_delete`. To delete or detach them first, do it in the same
+    /// transaction:
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
@@ -433,8 +430,8 @@ where
     /// tx.commit().await?;
     /// ```
     ///
-    /// The row is read with `SELECT … FOR UPDATE` before the references are checked, so an
-    /// association operation that adds a child to the row commits before they are read.
+    /// The row is read with `SELECT … FOR UPDATE` before `before_delete`, so an association
+    /// operation that adds a child to the row commits before the hook runs.
     ///
     /// Runs in one transaction, so an `Err` from `after_delete` or an observer leaves no change.
     /// Inside a transaction it joins it and fails it on an `Err`, `Restricted` included, like
@@ -453,10 +450,10 @@ where
     /// `Activatable` rows that `delete` refuses.
     ///
     /// Checks run as in `delete` (`can(Delete)`, `row_access(Delete)` and `before_find`, then
-    /// `before_delete`), but without the active-flag filter. Like a hard `delete`, it changes no
-    /// child or join row and returns `Restricted` while any row refers to this one, soft-deleted
-    /// rows included. Delete hooks and observers run with `ChangeKind::Delete`. Runs in one
-    /// transaction as `delete`; see `save` for its failures.
+    /// `before_delete`), but without the active-flag filter. Like a hard `delete`, it neither looks
+    /// for nor changes children and join rows, and returns `Restricted` if a foreign key constraint
+    /// of the database stops it. Delete hooks and observers run with `ChangeKind::Delete`. Runs in
+    /// one transaction as `delete`; see `save` for its failures.
     pub async fn purge(&self, id: Key<D>) -> Result<(), RepoError> {
         registered::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;

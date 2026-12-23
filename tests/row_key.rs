@@ -1,8 +1,10 @@
 //! Primary key types: `RowKey` for `i64` and the type-erased `RowId`. No DB.
 
+mod common;
+
+use crate::common::PlainDome;
 use std::collections::HashSet;
 
-use cakedome::dome::DefaultDome;
 use cakedome::key::{Key, KeyKind, RowId, RowKey};
 use serde_json::json;
 
@@ -30,7 +32,7 @@ fn i64_kind_is_big_integer() {
 
 #[test]
 fn dome_key_type_is_the_entity_primary_key_type() {
-    let id: Key<DefaultDome<widgets::Entity>> = 5_i64;
+    let id: Key<PlainDome<widgets::Entity>> = 5_i64;
     assert_eq!(id, 5);
 }
 

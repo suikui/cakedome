@@ -1,4 +1,5 @@
-//! The entry point of Repo operations: who (`Identity`) and which DB (a pool or a transaction).
+//! The entry point of Repo operations: which DB (a pool or a transaction) and the values of the
+//! request, such as its user.
 
 mod transaction;
 
@@ -6,7 +7,6 @@ pub use transaction::Transaction;
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,50 +18,9 @@ use sea_orm::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::dome::Dome;
-use crate::policy::Identity;
 use crate::policy::resolve::PolicyCache;
-use crate::registry::{Registry, StringKeys};
+use crate::registry::Registry;
 use crate::repo::{Repo, RepoError};
-
-/// The connection of a `Context`: a plain `DatabaseConnection`, or one that
-/// `Registry::verify_keys` has checked.
-///
-/// A registry with string keys refuses every read and write on a plain one
-/// (`RepoError::UnverifiedKeys`). Cheap to clone, like `DatabaseConnection`.
-#[derive(Clone)]
-pub struct Connection {
-    db: DatabaseConnection,
-    keys: Option<Arc<StringKeys>>,
-}
-
-impl Connection {
-    /// Returns the connection itself.
-    pub fn db(&self) -> &DatabaseConnection {
-        &self.db
-    }
-
-    pub(crate) fn verified(db: DatabaseConnection, keys: Arc<StringKeys>) -> Self {
-        Self {
-            db,
-            keys: Some(keys),
-        }
-    }
-}
-
-impl From<DatabaseConnection> for Connection {
-    fn from(db: DatabaseConnection) -> Self {
-        Self { db, keys: None }
-    }
-}
-
-impl fmt::Debug for Connection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Connection")
-            .field("db", &self.db)
-            .field("verified", &self.keys.is_some())
-            .finish()
-    }
-}
 
 enum Conn {
     Pool(DatabaseConnection),
@@ -198,14 +157,12 @@ impl ConnectionTrait for ContextConnection<'_> {
     }
 }
 
-/// Holds the identity, connection and registry that Repo operations need.
+/// Holds the connection and registry that Repo operations need, and the values of the request.
 ///
-/// Create one per request, then get a `Repo` with `repo::<D>()`.
+/// Create one per request, then get a `Repo` with `repo::<D>()`. cakedome has no user type: add the
+/// user of the request with `with_extension`, and read it in the Domes with `extension::<T>()`.
 pub struct Context {
-    identity: Arc<dyn Identity>,
     conn: Conn,
-    /// The string keys `Registry::verify_keys` checked on the connection.
-    verified_keys: Option<Arc<StringKeys>>,
     registry: Arc<Registry>,
     /// A Context made by `begin` has its own, on top of this one.
     policy_cache: Arc<PolicyCache>,
@@ -214,28 +171,9 @@ pub struct Context {
 
 impl Context {
     /// Creates a Context on a connection pool.
-    ///
-    /// `db` is a `DatabaseConnection`, or the `Connection` that `Registry::verify_keys` returned,
-    /// which a registry with string keys needs.
-    pub fn new(
-        identity: impl Identity,
-        db: impl Into<Connection>,
-        registry: Arc<Registry>,
-    ) -> Self {
-        Self::new_shared(Arc::new(identity), db, registry)
-    }
-
-    /// Like `new`, from an `Arc<dyn Identity>`.
-    pub fn new_shared(
-        identity: Arc<dyn Identity>,
-        db: impl Into<Connection>,
-        registry: Arc<Registry>,
-    ) -> Self {
-        let Connection { db, keys } = db.into();
+    pub fn new(db: DatabaseConnection, registry: Arc<Registry>) -> Self {
         Self {
-            identity,
             conn: Conn::Pool(db),
-            verified_keys: keys,
             registry,
             policy_cache: Arc::default(),
             extensions: Arc::default(),
@@ -258,16 +196,6 @@ impl Context {
         self.extensions
             .get(&TypeId::of::<T>())
             .and_then(|v| v.downcast_ref::<T>())
-    }
-
-    /// Returns the identity of the request.
-    pub fn identity(&self) -> &dyn Identity {
-        &*self.identity
-    }
-
-    /// Returns the identity as the application's type, or `None` if it is another type.
-    pub fn identity_as<T: Identity>(&self) -> Option<&T> {
-        self.identity().downcast_ref::<T>()
     }
 
     /// Returns the connection (pool or transaction) that Repo operations use, for SeaORM statements
@@ -315,20 +243,9 @@ impl Context {
         }
     }
 
-    /// Fails in a failed transaction, and when the registry has string keys that its `verify_keys`
-    /// has not checked on this connection. Call it before reading or writing any row.
+    /// Fails in a failed transaction. Call it before reading or writing any row.
     pub(crate) fn check_usable(&self) -> Result<(), RepoError> {
-        self.check_not_failed()?;
-        let keys = self.registry.string_keys();
-        let verified = self
-            .verified_keys
-            .as_ref()
-            .is_some_and(|verified| Arc::ptr_eq(verified, keys));
-        if keys.is_empty() || verified {
-            Ok(())
-        } else {
-            Err(RepoError::UnverifiedKeys)
-        }
+        Ok(self.check_not_failed()?)
     }
 
     pub(crate) fn policy_cache(&self) -> &PolicyCache {

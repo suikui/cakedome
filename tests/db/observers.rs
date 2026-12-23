@@ -2,6 +2,7 @@
 //! saves and deletes that come through associations.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
@@ -10,7 +11,7 @@ use cakedome::key::RowId;
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeKind, ChangeObserver};
 
-use cakedome::dome::{DefaultDome, Dome};
+use cakedome::dome::Dome;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -19,11 +20,11 @@ use serde_json::{Map, Value, json};
 
 use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, past, system_context};
+use crate::support::{Log, context, db, insert_customer, past, system_context, user};
 
-type Customers = DefaultDome<customers::Entity>;
-type Orders = DefaultDome<orders::Entity>;
-type Items = DefaultDome<order_items::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Orders = PlainDome<orders::Entity>;
+type Items = PlainDome<order_items::Entity>;
 
 const ITEMS: HasManyOf<Orders, Items> = HasManyOf::new("items", order_items::Column::OrderId);
 
@@ -96,6 +97,8 @@ struct Hooked {
 impl Dome for Hooked {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     async fn after_save(
         &self,
         _ctx: &Context,
@@ -154,7 +157,7 @@ async fn add_edit_delete_pass_the_rows_before_and_after() {
         .hidden(customers::Column::Email);
     r.observe(recorder);
     r.verify();
-    let ctx = context(&db, identity(CUSTOMERS), r);
+    let ctx = context(&db, user(CUSTOMERS), r);
 
     let mut am = new_customer("ob_rows");
     am.email = Set(Some("ob@example.com".to_string()));
@@ -217,7 +220,7 @@ async fn observers_run_after_the_dome_hook_in_registration_order() {
     r.observe(Recorder::new("a", &log));
     r.observe(Recorder::new("b", &log));
     r.verify();
-    let ctx = context(&db, identity(CUSTOMERS), r);
+    let ctx = context(&db, user(CUSTOMERS), r);
 
     let added = ctx
         .repo::<Hooked>()
@@ -251,7 +254,7 @@ async fn observer_error_rolls_back_the_save_and_skips_later_observers() {
     r.observe(failing);
     r.observe(Recorder::new("b", &log));
     r.verify();
-    let ctx = context(&db, identity(CUSTOMERS), r);
+    let ctx = context(&db, user(CUSTOMERS), r);
 
     let tx = ctx.begin().await.unwrap();
     let err = tx
@@ -283,7 +286,7 @@ async fn an_observer_error_outside_a_transaction_leaves_no_change() {
     r.add(Customers::new()).conventions();
     r.observe(failing);
     r.verify();
-    let ctx = context(&db, identity(CUSTOMERS), r);
+    let ctx = context(&db, user(CUSTOMERS), r);
     let existing = insert_customer(&db, "ob_fail", true).await;
     let repo = ctx.repo::<Customers>();
 
@@ -308,7 +311,7 @@ async fn unchanged_update_is_not_observed() {
     r.add(Customers::new()).conventions();
     r.observe(Recorder::new("a", &log));
     r.verify();
-    let ctx = context(&db, identity(CUSTOMERS), r);
+    let ctx = context(&db, user(CUSTOMERS), r);
 
     let added = ctx
         .repo::<Customers>()
@@ -355,7 +358,7 @@ async fn skip_observer_excludes_only_that_observer() {
     r.observe(Recorder::new("a", &log));
     r.observe(Recorder::new("b", &log));
     r.verify();
-    let ctx = context(&db, identity(CUSTOMERS), r);
+    let ctx = context(&db, user(CUSTOMERS), r);
 
     let added = ctx
         .repo::<Customers>()
@@ -378,7 +381,7 @@ async fn skipping_the_same_observer_twice_is_the_same_as_once() {
     r.observe(Recorder::new("a", &log));
     r.observe(Recorder::new("b", &log));
     r.verify();
-    let ctx = context(&db, identity(CUSTOMERS), r);
+    let ctx = context(&db, user(CUSTOMERS), r);
 
     let added = ctx
         .repo::<Customers>()
@@ -445,7 +448,7 @@ fn orders_context(db: &DatabaseConnection, log: &Log) -> Context {
     r.add(Orders::new()).conventions().association(ITEMS);
     r.observe(Recorder::new("t", log));
     r.verify();
-    context(db, identity(ORDERS_ALL), r)
+    context(db, user(ORDERS_ALL), r)
 }
 
 #[tokio::test]

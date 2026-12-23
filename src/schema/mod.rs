@@ -1,60 +1,47 @@
-//! The schema of an entity for the current Identity: the fields, associations and permissions it
-//! may use, as typed values.
+//! The schema of one entity for the caller, as typed values: the fields, the foreign keys, the
+//! associations and the actions the caller may use.
 //!
-//! A `Schema` holds the entity (`EntityInfo`), its fields (`FieldSchema`, with SeaORM's
-//! `ColumnType`), the belongsTo associations on its foreign keys (`BelongsToSchema`), the contained
-//! associations of the other kinds (`RelationSchema`, with the schema of a child or join table as
-//! `NestedSchema`) and the actions this Identity may do (`Permissions`). cakedome does not turn it
-//! into JSON: the application decides the keys, the display names, the names of the types and the
-//! shape of its response.
+//! `Repo::schema` builds it. What an insert and an update take are both in it (`insertable` and
+//! `updatable`), so a list, a form and the answer to a save use the same one. What a query contains
+//! does not change it, and it holds no schema of another entity: ask the Repo of that entity, which
+//! applies the permissions of its own Dome.
 //!
-//! `Repo::schema` and `new_schema` build it for typed code, `layer::schema_for_response`
-//! for a layer's response, and `field_schemas` builds the field part alone.
+//! cakedome does not turn a `Schema` into JSON: the application decides the keys, the display names,
+//! the names of the types and the shape of its response. Something left out of a `Schema` is left
+//! out for the caller's permissions, so do not fill it in from the `Registry`.
 
 mod field;
-mod permission;
 mod relation;
-
-pub use field::field_schemas;
-
-use std::marker::PhantomData;
-use std::sync::Arc;
 
 use sea_orm::ColumnType;
 
-use self::field::{field_schemas_for, virtual_field_schemas};
-use self::permission::permissions_of;
-use self::relation::{belongs_to_schemas, relation_schema};
-use crate::association::{Association, Loadable, registered};
-use crate::context::Context;
+use self::field::field_schemas;
+use self::relation::{foreign_key_schemas, relation_schemas};
+use crate::association::{AssociationType, RelationKind};
 use crate::dome::Dome;
-use crate::json::{default_contain_tree, ops_of};
 use crate::key::KeyKind;
+use crate::meta::Lifecycle;
 use crate::policy::Action;
-use crate::policy::columns::{table_readable, table_writable};
-use crate::registry::EntityMeta;
 use crate::repo::{Repo, RepoError};
-
-/// Whether this Identity may do each action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Permissions {
-    pub view: bool,
-    pub add: bool,
-    pub edit: bool,
-    pub delete: bool,
-}
 
 /// The schema of an entity.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Schema {
     pub entity: EntityInfo,
+    /// The columns in the order of the Entity, then the virtual fields in registration order.
+    ///
+    /// Fields the caller cannot read are left out. A caller without `can(View)` gets only those that
+    /// are `insertable` or `updatable`.
     pub fields: Vec<FieldSchema>,
-    /// The usable belongsTo associations on the foreign keys in `fields`, in registration order,
-    /// whether contained or not.
-    pub belongs_to: Vec<BelongsToSchema>,
-    /// The contained hasMany, hasOne and many-to-many associations.
+    /// What a save checks the foreign keys in `fields` against, in the order of `fields`; at most
+    /// one for each column.
+    ///
+    /// Left out, but still checked by a save: one whose own column is hidden from the caller in some
+    /// rows, whose target the caller cannot view or whose target column is hidden from the caller.
+    pub foreign_keys: Vec<ForeignKeySchema>,
+    /// Every association the caller can use (`Association::usable`), in registration order. Empty
+    /// without `can(View)`.
     pub relations: Vec<RelationSchema>,
     pub permissions: Permissions,
 }
@@ -62,229 +49,143 @@ pub struct Schema {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct EntityInfo {
+    /// The Dome name.
     pub name: String,
-    pub display_field: String,
     /// The kind of the primary key.
     pub key: KeyKind,
+    /// The primary key column; `None` when it is not in `fields`.
+    pub primary_key: Option<String>,
 }
 
 /// The schema of one field: a column, or a virtual field after the columns.
+///
+/// `insertable` and `updatable` tell whether `Patching::patch` takes the field from the caller, by
+/// the same rule. They do not promise that a value or a row can be saved.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct FieldSchema {
     pub name: String,
     /// The type in the Entity, or for a virtual field the type SeaORM gives its Rust value type.
     pub column_type: ColumnType,
+    /// Whether NULL is allowed. An insert may leave out a non-null column that has a default.
     pub nullable: bool,
-    pub read_only: bool,
     /// Computed per row: not a DB column, so it cannot be filtered or sorted by.
     pub is_virtual: bool,
+    /// Whether the caller may insert rows and enter this field in a new one.
+    pub insertable: bool,
+    /// Whether the caller may update rows and change this field.
+    pub updatable: bool,
 }
 
-/// The schema of a belongsTo association: `foreign_key`, a column of the row, points at one target
-/// row.
+/// A foreign key of the entity: a value written to `column` must be in `target_column` of a row of
+/// `target` that the caller may view.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-pub struct BelongsToSchema {
-    pub name: String,
-    pub foreign_key: String,
+pub struct ForeignKeySchema {
+    pub column: String,
     /// The Dome name of the target.
     pub target: String,
-    /// The target column the foreign key holds; `None` for the primary key.
-    pub binding_key: Option<String>,
+    pub target_column: String,
 }
 
-/// The schema of a hasMany, hasOne or many-to-many association. `target` is the Dome name of the
-/// target.
+/// An association of the entity, for reading.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-pub enum RelationSchema {
-    /// Any number of target rows per parent row; `schema` leaves out the foreign key.
-    #[non_exhaustive]
-    HasMany {
-        name: String,
-        foreign_key: String,
-        target: String,
-        schema: NestedSchema,
-    },
-    /// Zero or one target row per parent row; `schema` leaves out the foreign key.
-    #[non_exhaustive]
-    HasOne {
-        name: String,
-        foreign_key: String,
-        target: String,
-        schema: NestedSchema,
-    },
-    #[non_exhaustive]
-    ManyToMany {
-        name: String,
-        target: String,
-        /// The Dome name of the join table.
-        through: String,
-        /// The join table schema (the shape of `_joinData`), without the two foreign keys.
-        join_schema: NestedSchema,
-    },
-}
-
-/// The schema of a child or join table, without `display_field` and `relations`.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct NestedSchema {
-    pub entity: NestedEntityInfo,
-    pub fields: Vec<FieldSchema>,
-    /// As in `Schema`. `fields` has no foreign key to the parent, nor to the target in a join
-    /// table, so the belongsTo associations on them are left out.
-    pub belongs_to: Vec<BelongsToSchema>,
-    pub permissions: Permissions,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct NestedEntityInfo {
+pub struct RelationSchema {
     pub name: String,
+    pub kind: RelationKind,
+    pub association_type: AssociationType,
+    /// The Dome name of the target.
+    pub target: String,
+    /// The Dome name of the join table of a many-to-many.
+    pub through: Option<String>,
+    /// The columns the association joins on. `None` when the caller may not know the name of one of
+    /// them, and for an association kind of the application.
+    pub join: Option<JoinKeys>,
 }
 
-type Lookup = fn(&Context, &str) -> Result<Arc<dyn Association>, RepoError>;
-
-/// Builds the schema of `D`, returned by `Repo::schema` and `new_schema`.
-pub struct SchemaBuilder<'c, D: Dome> {
-    ctx: &'c Context,
-    adding: bool,
-    // `None` until `contain` is called; then the associations are looked up by `build`.
-    contains: Option<Vec<(&'static str, Lookup)>>,
-    _dome: PhantomData<fn() -> D>,
+/// The columns an association joins on. The source is the entity of the schema.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum JoinKeys {
+    /// belongsTo, hasOne and hasMany.
+    #[non_exhaustive]
+    Direct {
+        source_column: String,
+        target_column: String,
+    },
+    /// many-to-many. The two `through` columns are those of the join table.
+    #[non_exhaustive]
+    Through {
+        source_column: String,
+        through_source_column: String,
+        through_target_column: String,
+        target_column: String,
+    },
 }
 
-impl<'c, D: Dome> Repo<'c, D> {
-    /// Starts the schema of existing rows and lists; `build` checks `can(View)`.
+/// Whether the caller may do each action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Permissions {
+    pub view: bool,
+    pub add: bool,
+    pub edit: bool,
+    /// Always false for an `Activatable` table, which is deactivated instead.
+    pub delete: bool,
+}
+
+impl<D: Dome> Repo<'_, D> {
+    /// Returns the schema of the entity for the caller.
     ///
-    /// The fields, permissions and associations follow the Identity. Building a schema reads no
-    /// rows (a permission method may still read the DB).
-    pub fn schema(&self) -> SchemaBuilder<'c, D> {
-        self.schema_builder(false)
+    /// Needs `can` for one of View, Add and Edit, or fails with `Forbidden`. It follows the
+    /// permission methods of this Dome and of the Domes its associations point at, and gives no
+    /// right to read a row.
+    ///
+    /// It reads no rows, runs no `finder`, computes no virtual field and does not use
+    /// `Dome::default_contain` (a permission method may read the DB).
+    pub async fn schema(&self) -> Result<Schema, RepoError> {
+        let ctx = self.context();
+        let meta = ctx.registry().registered_meta::<D>()?;
+        ctx.check_usable()?;
+        let permissions = self.permissions(meta.lifecycle).await?;
+        let access = self.column_access().await?;
+        let fields = field_schemas(meta, &access, permissions);
+        let primary_key = meta
+            .fields
+            .iter()
+            .find(|f| f.primary_key && fields.iter().any(|shown| shown.name == f.name));
+        Ok(Schema {
+            entity: EntityInfo {
+                name: meta.name.clone(),
+                key: meta.key,
+                primary_key: primary_key.map(|f| f.name.to_string()),
+            },
+            foreign_keys: foreign_key_schemas(ctx, meta, &fields).await?,
+            relations: if permissions.view {
+                relation_schemas(ctx, meta).await?
+            } else {
+                Vec::new()
+            },
+            fields,
+            permissions,
+        })
     }
 
-    /// Starts the schema of a new row; `build` checks `can(Add)`, and a string primary key is
-    /// enterable.
-    ///
-    /// Follows the Identity like `schema`.
-    pub fn new_schema(&self) -> SchemaBuilder<'c, D> {
-        self.schema_builder(true)
-    }
-
-    fn schema_builder(&self, adding: bool) -> SchemaBuilder<'c, D> {
-        SchemaBuilder {
-            ctx: self.context(),
-            adding,
-            contains: None,
-            _dome: PhantomData,
+    async fn permissions(&self, lifecycle: Lifecycle) -> Result<Permissions, RepoError> {
+        let view = self.can(Action::View).await?;
+        let add = self.can(Action::Add).await?;
+        let edit = self.can(Action::Edit).await?;
+        if !(view || add || edit) {
+            return Err(RepoError::Forbidden);
         }
+        let delete =
+            !matches!(lifecycle, Lifecycle::Activatable(_)) && self.can(Action::Delete).await?;
+        Ok(Permissions {
+            view,
+            add,
+            edit,
+            delete,
+        })
     }
-}
-
-impl<'c, D: Dome> SchemaBuilder<'c, D> {
-    /// Adds a hasMany, hasOne or many-to-many association to `relations`, in call order; a repeated
-    /// name is dropped. A belongsTo is only checked and adds nothing: `belongs_to` always has the
-    /// usable ones.
-    ///
-    /// Without `contain`, the top level of `Dome::default_contain` is used, up to the levels the
-    /// Identity can use. `build` fails with `RepoError::Db` if the association is not the
-    /// registered one, and with `Forbidden` if it is not usable.
-    pub fn contain<A: Loadable<D> + Association>(mut self, association: A) -> Self {
-        let lookup: Lookup = registered::<D, A>;
-        self.contains
-            .get_or_insert_with(Vec::new)
-            .push((association.name(), lookup));
-        self
-    }
-
-    /// Checks the action and builds the schema.
-    ///
-    /// Fails with `NotRegistered`, or `Forbidden` (`Unauthenticated` when not logged in) without
-    /// the action.
-    pub async fn build(self) -> Result<Schema, RepoError> {
-        let ctx = self.ctx;
-        let action = if self.adding {
-            Action::Add
-        } else {
-            Action::View
-        };
-        ctx.repo::<D>().check(action).await?;
-        let relations = match self.contains {
-            None => {
-                let meta = ctx.registry().registered_meta::<D>()?;
-                default_contain_tree(ctx, meta).await?.top_relations()
-            }
-            Some(contains) => {
-                let mut relations: Vec<Arc<dyn Association>> = Vec::new();
-                for (name, lookup) in contains {
-                    let relation = lookup(ctx, name)?;
-                    if relations.iter().any(|r| r.name() == relation.name()) {
-                        continue;
-                    }
-                    if !relation.usable(ctx).await? {
-                        return Err(RepoError::Forbidden);
-                    }
-                    relations.push(relation);
-                }
-                relations
-            }
-        };
-        build_schema::<D>(ctx, self.adding, &relations).await
-    }
-}
-
-fn primary_key_name(meta: &EntityMeta) -> &'static str {
-    meta.fields
-        .iter()
-        .find(|f| f.primary_key)
-        .map_or("", |f| f.name)
-}
-
-/// Builds the schema of `D` with `relations` as its associations; no action is checked here.
-///
-/// Field access and `permissions` follow `Dome::can` and `Dome::column_access`; the readable virtual
-/// fields follow the columns. A belongsTo in `relations` adds nothing. `adding` makes a string
-/// primary key enterable.
-pub(crate) async fn build_schema<D: Dome>(
-    ctx: &Context,
-    adding: bool,
-    relations: &[Arc<dyn Association>],
-) -> Result<Schema, RepoError> {
-    let meta = ctx.registry().registered_meta::<D>()?;
-    let ops = ops_of::<D>();
-    let access = ctx.repo::<D>().column_access().await?;
-    let mut fields = field_schemas_for(
-        adding,
-        &meta.fields,
-        |f| table_readable::<D::Entity>(&access, f),
-        |f| table_writable::<D::Entity>(&access, f),
-    );
-    let belongs_to = belongs_to_schemas(ctx, meta, &fields).await?;
-    fields.extend(virtual_field_schemas(&meta.virtual_fields, |name| {
-        access.can_read_named(name)
-    }));
-    // A display field that is not output would reveal a hidden or unreadable field.
-    let display_field = if fields.iter().any(|f| f.name == meta.display_field) {
-        meta.display_field
-    } else {
-        primary_key_name(meta)
-    };
-    let mut schemas = Vec::new();
-    for a in relations {
-        if let Some(relation) = relation_schema::<D>(ctx, a.as_ref()).await? {
-            schemas.push(relation);
-        }
-    }
-    Ok(Schema {
-        entity: EntityInfo {
-            name: meta.name.clone(),
-            display_field: display_field.to_string(),
-            key: meta.key,
-        },
-        fields,
-        belongs_to,
-        relations: schemas,
-        permissions: permissions_of(ctx, &*ops, meta.lifecycle).await?,
-    })
 }

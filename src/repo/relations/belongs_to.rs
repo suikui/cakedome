@@ -9,16 +9,16 @@ use crate::association::reference::{binding_values, matching_by, selectable};
 use crate::association::util::{ColumnOf, ModelOf};
 use crate::association::{Association, BelongsToOf, RelationCondition, primary_column, resolve};
 use crate::context::Context;
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
 use crate::policy::Action;
 use crate::repo::guard::{authorize, registered};
-use crate::repo::{Repo, RepoEntity, RepoError};
+use crate::repo::{Repo, RepoError};
 
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     /// Returns the belongsTo operations of `association` on the row `id`, which holds the foreign
     /// key.
@@ -53,7 +53,7 @@ pub struct BelongsToHandle<'c, D: Dome, T: Dome, K: RowKey> {
 impl<'c, D, E, T, K> BelongsToHandle<'c, D, T, K>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
     T: Dome,
     K: RowKey,
 {

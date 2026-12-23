@@ -1,17 +1,17 @@
 //! Writing and reading UUID and integer primary keys through the DB.
 
 use crate::common::Conventions;
-use cakedome::dome::DefaultDome;
+use crate::common::PlainDome;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
 
 use crate::common::registry;
 use crate::entities::{countries, documents, notes};
-use crate::support::{context, db, identity};
+use crate::support::{context, db, user};
 
-type Documents = DefaultDome<documents::Entity>;
-type Countries = DefaultDome<countries::Entity>;
-type Notes = DefaultDome<notes::Entity>;
+type Documents = PlainDome<documents::Entity>;
+type Countries = PlainDome<countries::Entity>;
+type Notes = PlainDome<notes::Entity>;
 
 fn keys_registry() -> cakedome::registry::Registry {
     let mut r = registry();
@@ -27,7 +27,7 @@ const ALL: &[&str] = &["entity.documents.*", "entity.countries.*"];
 #[tokio::test]
 async fn uuid_key_is_made_as_v7_and_read_back() {
     let db = db().await;
-    let ctx = context(&db, identity(ALL), keys_registry());
+    let ctx = context(&db, user(ALL), keys_registry());
     let repo = ctx.repo::<Documents>();
 
     let saved = repo
@@ -45,7 +45,7 @@ async fn uuid_key_is_made_as_v7_and_read_back() {
 #[tokio::test]
 async fn update_finds_a_uuid_key_and_rejects_another() {
     let db = db().await;
-    let ctx = context(&db, identity(ALL), keys_registry());
+    let ctx = context(&db, user(ALL), keys_registry());
     let repo = ctx.repo::<Documents>();
     let title = |t: &str| documents::ActiveModel {
         title: Set(t.to_string()),
@@ -73,7 +73,7 @@ async fn update_finds_a_uuid_key_and_rejects_another() {
 #[tokio::test]
 async fn assigned_key_is_inserted_and_a_second_insert_is_unique_error() {
     let db = db().await;
-    let ctx = context(&db, identity(ALL), keys_registry());
+    let ctx = context(&db, user(ALL), keys_registry());
     let repo = ctx.repo::<Countries>();
     let japan = || countries::ActiveModel {
         id: Set(81),
@@ -114,7 +114,7 @@ fn note(code: Option<i64>) -> notes::ActiveModel {
 #[tokio::test]
 async fn an_assigned_key_not_named_id_is_registered_and_unique_on_its_own_column() {
     let db = db().await;
-    let ctx = context(&db, identity(NOTES), notes_registry());
+    let ctx = context(&db, user(NOTES), notes_registry());
     let repo = ctx.repo::<Notes>();
     assert_eq!(
         ctx.registry().meta_of::<notes::Entity>().unwrap().uniques,
@@ -138,7 +138,7 @@ async fn an_assigned_key_not_named_id_is_registered_and_unique_on_its_own_column
 #[tokio::test]
 async fn a_missing_assigned_key_is_required_on_its_own_column() {
     let db = db().await;
-    let ctx = context(&db, identity(NOTES), notes_registry());
+    let ctx = context(&db, user(NOTES), notes_registry());
 
     match ctx.repo::<Notes>().insert(note(None)).await {
         Err(RepoError::Validation(errors)) => {

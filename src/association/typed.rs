@@ -101,8 +101,8 @@ impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
     /// Points the foreign key at a non-primary-key column of the target. `K2` is the value type of
     /// both columns; `Registry::verify` checks it.
     ///
-    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. String columns also need
-    /// `Registry::verify_keys` to check how the DB compares them.
+    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. The DB must compare
+    /// string columns exactly; see [`RowKey`].
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <T::Entity as EntityTrait>::Column,
@@ -168,8 +168,8 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     /// Points the child foreign key at a non-primary-key column of the parent. `K2` is the value
     /// type of both columns; `Registry::verify` checks it.
     ///
-    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. String columns also need
-    /// `Registry::verify_keys` to check how the DB compares them.
+    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. The DB must compare
+    /// string columns exactly; see [`RowKey`].
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <S::Entity as EntityTrait>::Column,
@@ -268,8 +268,8 @@ impl<S: Dome, J: Dome, T: Dome> ManyToManyOf<S, J, T> {
 impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK> {
     /// Points the join table at a non-primary-key column of this entity.
     ///
-    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. String columns also need
-    /// `Registry::verify_keys` to check how the DB compares them.
+    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. The DB must compare
+    /// string columns exactly; see [`RowKey`].
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <S::Entity as EntityTrait>::Column,

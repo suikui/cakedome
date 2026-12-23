@@ -149,7 +149,7 @@ pub(crate) fn value_to_json(kind: FieldKind, value: Value) -> Json {
     }
 }
 
-pub(crate) fn decimal_text(value: &Json) -> Option<String> {
+fn decimal_text(value: &Json) -> Option<String> {
     let s = match value {
         Json::String(s) => s.clone(),
         Json::Number(n) => n.to_string(),
@@ -172,6 +172,17 @@ fn decimal_digits(s: &str) -> (usize, usize) {
         int.trim_start_matches('0').len(),
         frac.trim_end_matches('0').len(),
     )
+}
+
+/// Whether the caller, who may read the column `f`, may also enter it; `writable` is the answer of
+/// `column_access`. The conversion refuses other columns with `read_only`, and the schema tells
+/// which they are.
+pub(crate) fn takes_input(f: &FieldMeta, mode: WriteMode, writable: bool) -> bool {
+    // Only a string primary key comes from the caller, on an add; other types come from new_key or
+    // the DB.
+    let fixed_key =
+        f.primary_key && !(mode == WriteMode::Add && matches!(f.kind, FieldKind::String { .. }));
+    !fixed_key && !f.managed && writable
 }
 
 /// Converts JSON to an ActiveModel (first validation stage), checking every field before returning
@@ -230,10 +241,7 @@ pub fn try_from_json<E: EntityTrait>(
             errors.add_code(messages, key, "unknown");
             continue;
         };
-        // A primary key is writable only as a string on add; other types come from new_key or the
-        // DB.
-        let writable_key = mode == WriteMode::Add && matches!(f.kind, FieldKind::String { .. });
-        if (f.primary_key && !writable_key) || f.managed || !writable(f) {
+        if !takes_input(f, mode, writable(f)) {
             errors.add_code(messages, key, "read_only");
             continue;
         }
@@ -242,10 +250,10 @@ pub fn try_from_json<E: EntityTrait>(
 
     if mode == WriteMode::Add {
         for f in fields {
-            // A non-writable column cannot be fixed by the user, so it is neither filled nor
-            // `required`: `before_save` or the DB fills it.
-            if f.hidden || f.primary_key || f.managed || !writable(f) || input.contains_key(f.name)
-            {
+            // A column the user cannot enter is neither filled nor `required`: `before_save` or the
+            // DB fills it. Neither is a primary key, which may still come from new_key.
+            let entered = !f.hidden && !f.primary_key && takes_input(f, mode, writable(f));
+            if !entered || input.contains_key(f.name) {
                 continue;
             }
             match &f.default {
@@ -301,11 +309,7 @@ fn has_nul(value: &Json) -> bool {
 }
 
 /// Converts one value under the rules of `from_json`.
-pub(crate) fn json_to_value(
-    f: &FieldMeta,
-    value: &Json,
-    messages: &Messages,
-) -> Result<Value, Rejected> {
+fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Value, Rejected> {
     let invalid = || ("type", messages.text("type", &[]), Map::new());
     let required = || ("required", messages.text("required", &[]), Map::new());
 
@@ -489,24 +493,4 @@ fn null_value(kind: FieldKind) -> Value {
         FieldKind::Json => Value::from(None::<Json>),
         FieldKind::Decimal { .. } => Value::from(None::<Decimal>),
     }
-}
-
-/// Returns the initial values of a new row: defaults or null, without managed, hidden and
-/// unreadable columns.
-///
-/// A primary key is left out (it is generated), except a string one, which the input decides.
-pub fn defaults_json(
-    fields: &[FieldMeta],
-    readable: impl Fn(&FieldMeta) -> bool,
-) -> Map<String, Json> {
-    fields
-        .iter()
-        .filter(|f| {
-            (!f.primary_key || matches!(f.kind, FieldKind::String { .. }))
-                && !f.managed
-                && !f.hidden
-                && readable(f)
-        })
-        .map(|f| (f.name.to_string(), f.default.clone().unwrap_or(Json::Null)))
-        .collect()
 }

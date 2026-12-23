@@ -2,15 +2,16 @@
 //! passes another declaration of the same name and type (whose keys are not part of the type).
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::registry::Registry;
 use cakedome::repo::Loaded;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders, setting_order_tags};
-use crate::support::{context, db, identity, past};
+use crate::support::{context, db, past, user};
 
 const ALL: &[&str] = &[
     "entity.orders.*",
@@ -19,21 +20,24 @@ const ALL: &[&str] = &[
     "entity.setting_order_tags.*",
 ];
 
-type Tags = DefaultDome<master_tags::Entity>;
-type Links = DefaultDome<setting_order_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
+type Links = PlainDome<setting_order_tags::Entity>;
 
 struct ItemsDome;
 
 impl ItemsDome {
     const ORDER: BelongsToOf<Self, OrdersDome> =
-        BelongsToOf::new("order", order_items::Column::OrderId);
-    /// Not registered: `ORDER` with another foreign key.
+        BelongsToOf::new("order", order_items::Column::OrderId)
+            .binding_key(orders::Column::CustomerId);
+    /// Not registered: `ORDER` with another foreign key and bound to `id`.
     const ORDER_BY_TAG: BelongsToOf<Self, OrdersDome> =
         BelongsToOf::new("order", order_items::Column::TagId);
 }
 
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions().association(Self::ORDER)
@@ -68,6 +72,8 @@ impl OrdersDome {
 
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -133,7 +139,7 @@ async fn setup(db: &DatabaseConnection) -> cakedome::Context {
     r.add(ItemsDome);
     r.add(OrdersDome);
     r.verify();
-    context(db, identity(ALL), r)
+    context(db, user(ALL), r)
 }
 
 type Summary = (i64, Vec<String>, Option<String>, Vec<String>);
@@ -257,8 +263,8 @@ async fn a_belongs_to_target_and_its_nested_children_follow_the_registration() {
     let bare = read(ItemsDome::ORDER_BY_TAG, OrdersDome::TAGS_BARE).await;
 
     let expected = vec![
-        ("x".to_string(), 1, vec!["t2".to_string()]),
-        ("y".to_string(), 2, vec!["t1".to_string()]),
+        ("x".to_string(), 2, vec!["t1".to_string()]),
+        ("y".to_string(), 1, vec!["t2".to_string()]),
     ];
     assert_eq!(registered, expected);
     assert_eq!(bare, expected);

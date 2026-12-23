@@ -8,11 +8,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use sea_orm::{EntityTrait, IdenStatic, Iterable, PrimaryKeyToColumn};
+use sea_orm::EntityTrait;
 use serde_json::Value;
 
 use crate::association::Association;
-use crate::json::LABEL_KEY;
 use crate::key::KeyKind;
 use crate::meta::{
     FieldKind, FieldMeta, Lifecycle, VirtualFieldMeta, check_value_types, fields_of,
@@ -27,7 +26,7 @@ impl fmt::Debug for Extensions {
     }
 }
 
-/// Static information of an entity, built at registration and independent of Identity.
+/// Static information of an entity, built at registration and the same for every caller.
 ///
 /// `DomeConfig` sets it during registration (`Dome::initialize`); it is read-only afterwards.
 /// Applications attach per-entity data by type (`DomeConfig::extension`,
@@ -58,9 +57,6 @@ pub struct EntityMeta {
     /// The virtual fields (`DomeConfig::virtual_field`), in registration order. They are not in
     /// `fields`.
     pub virtual_fields: Vec<VirtualFieldMeta>,
-    /// The column or virtual field whose value is the `_label` of a contained row in the JSON
-    /// output; defaults to the primary key. `DomeConfig::display_field` sets it.
-    pub display_field: &'static str,
     /// Writable during registration only.
     extensions: Extensions,
 }
@@ -68,14 +64,10 @@ pub struct EntityMeta {
 impl EntityMeta {
     /// Builds the meta from the column definitions, with no managed column.
     ///
-    /// Panics if a column type is unsupported or does not fit the Rust type, or a column is named
-    /// `_label`.
+    /// Panics if a column type is unsupported or does not fit the Rust type.
     pub(crate) fn new<E: EntityTrait>(name: &str, key: KeyKind) -> Self {
         let name = name.to_string();
         let fields = fields_of::<E>();
-        if fields.iter().any(|f| f.name == LABEL_KEY) {
-            panic!("{name}: column name {LABEL_KEY} is reserved");
-        }
         check_value_types::<E>(&name, &fields);
         EntityMeta {
             name,
@@ -88,7 +80,6 @@ impl EntityMeta {
             fields,
             relations: Vec::new(),
             virtual_fields: Vec::new(),
-            display_field: primary_key_of::<E>(),
             extensions: Extensions::default(),
         }
     }
@@ -181,10 +172,6 @@ impl EntityMeta {
         self.field_mut(column).default = Some(value);
     }
 
-    pub(crate) fn set_display_field(&mut self, column: &'static str) {
-        self.display_field = column;
-    }
-
     pub(crate) fn field_mut(&mut self, column: &'static str) -> &mut FieldMeta {
         self.fields
             .iter_mut()
@@ -196,12 +183,4 @@ impl EntityMeta {
     pub(crate) fn replace_field(&mut self, column: &'static str, field: FieldMeta) {
         *self.field_mut(column) = field;
     }
-}
-
-fn primary_key_of<E: EntityTrait>() -> &'static str {
-    E::PrimaryKey::iter()
-        .next()
-        .expect("the entity has a primary key")
-        .into_column()
-        .as_str()
 }

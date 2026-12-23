@@ -18,7 +18,7 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{order_items, orders};
-use crate::support::{Log, context, db, identity, insert_customer, past};
+use crate::support::{Log, context, db, insert_customer, past, user};
 
 /// The item to mark "done" from another connection, and that connection.
 type Interrupt = Arc<Mutex<Option<(DatabaseConnection, i64)>>>;
@@ -33,6 +33,8 @@ struct ItemsDome {
 #[async_trait]
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -67,6 +69,8 @@ impl OrdersDome {
 
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::PENDING)
@@ -108,11 +112,7 @@ async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
     .conventions();
     r.add(OrdersDome);
     r.verify();
-    let ctx = context(
-        &db,
-        identity(&["entity.orders.*", "entity.order_items.*"]),
-        r,
-    );
+    let ctx = context(&db, user(&["entity.orders.*", "entity.order_items.*"]), r);
 
     let tx = ctx.begin_with(level).await.unwrap();
     let rows = tx

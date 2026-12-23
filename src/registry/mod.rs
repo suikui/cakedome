@@ -8,23 +8,22 @@ mod string_keys;
 use crate::messages::Messages;
 pub use entity_meta::EntityMeta;
 pub(crate) use string_keys::StringKeys;
-pub use string_keys::{KeyColumnProblem, VerifyKeysError};
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use sea_orm::{DatabaseConnection, EntityName, EntityTrait, PrimaryKeyTrait};
+use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::{EntityName, EntityTrait, PrimaryKeyTrait};
 
-use crate::association::Association;
-use crate::context::Connection;
-use crate::defaults::DynamicDefault;
+use crate::association::{Association, WrittenKey};
+use crate::context::Context;
 use crate::dome::{Dome, DomeConfig, TypedVirtual};
-use crate::json::{TargetOps, ops_of};
 use crate::key::{Key, KeyKind, RowKey};
 use crate::meta::{FieldKind, FieldMeta};
 use crate::observer::ChangeObserver;
-use crate::repo::{RepoError, TypedDecl, typed_decl_of};
+use crate::policy::{self, resolve};
+use crate::repo::RepoError;
 
 /// The Dome type used by a typed declaration, compared by `verify` with the registered Dome type.
 #[derive(Clone, Copy)]
@@ -44,21 +43,41 @@ impl DomeType {
     }
 }
 
+/// What is asked of a registered Dome by its name (`Registry::ops`).
+#[async_trait]
+pub(crate) trait DomeOps: Send + Sync {
+    /// Whether the field is readable at table level.
+    async fn table_readable(&self, ctx: &Context, field: &FieldMeta) -> Result<bool, RepoError>;
+
+    /// The paths of `Dome::default_contain`, unchecked.
+    fn default_contain(&self, ctx: &Context) -> Vec<&'static str>;
+}
+
+#[async_trait]
+impl<D: Dome> DomeOps for D {
+    async fn table_readable(&self, ctx: &Context, field: &FieldMeta) -> Result<bool, RepoError> {
+        let access = resolve::column_access(ctx, self).await?;
+        Ok(policy::table_readable(&access, field))
+    }
+
+    fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
+        Dome::default_contain(self, ctx)
+    }
+}
+
 /// The registration of one entity; the Dome is held type-erased.
 pub(crate) struct Entry {
     pub(crate) meta: EntityMeta,
     /// An `Arc<D>` boxed as `dyn Any`.
     dome: Box<dyn Any + Send + Sync>,
-    /// The operations of the Dome, for callers that know only the name.
-    ops: Arc<dyn TargetOps>,
-    pub(crate) dynamic_defaults: Vec<(&'static str, Arc<dyn DynamicDefault>)>,
+    /// The Dome again, for callers that know only its name.
+    ops: Arc<dyn DomeOps>,
     /// The virtual fields as a `Vec<TypedVirtual<E>>` boxed as `dyn Any`, in registration order.
     pub(crate) virtual_values: Box<dyn Any + Send + Sync>,
     /// The registered Dome type, compared by `verify` with the types of typed declarations.
     dome_type: DomeType,
     pub(crate) skipped_observers: Vec<&'static str>,
     /// The DB table of the entity; the Dome name may differ.
-    schema_name: Option<String>,
     table_name: &'static str,
 }
 
@@ -71,7 +90,7 @@ pub struct Registry {
     observers: Vec<Arc<dyn ChangeObserver>>,
     messages: Messages,
     /// Built on first use and reset by `add`.
-    string_keys: OnceLock<Arc<StringKeys>>,
+    string_keys: OnceLock<StringKeys>,
 }
 
 impl Registry {
@@ -110,7 +129,7 @@ impl Registry {
     /// ```text
     /// registry.add(OrdersDome);
     /// registry.add(CustomersDome { credit_cap: config.credit_cap });
-    /// registry.add(DefaultDome::<master_colors::Entity>::new());
+    /// registry.add(AppDome::<master_colors::Entity>::new()); // a Dome shared by several entities
     /// ```
     pub fn add<D: Dome>(&mut self, dome: D) -> DomeConfig<'_, D::Entity> {
         self.string_keys = OnceLock::new();
@@ -149,17 +168,14 @@ impl Registry {
         {
             meta.add_unique(vec![primary]);
         }
-        let table = <D::Entity as Default>::default();
         let entry = Entry {
             meta,
             dome: Box::new(dome.clone()),
-            ops: ops_of::<D>(),
-            dynamic_defaults: Vec::new(),
+            ops: dome,
             virtual_values: Box::new(Vec::<TypedVirtual<D::Entity>>::new()),
             dome_type: DomeType::of::<D>(),
             skipped_observers: Vec::new(),
-            schema_name: table.schema_name().map(str::to_string),
-            table_name: table.table_name(),
+            table_name: <D::Entity as Default>::default().table_name(),
         };
         if self
             .entries
@@ -215,11 +231,11 @@ impl Registry {
     }
 
     /// Returns the operations of the Dome with this name, or `None`.
-    pub(crate) fn ops(&self, name: &str) -> Option<Arc<dyn TargetOps>> {
+    pub(crate) fn ops(&self, name: &str) -> Option<&dyn DomeOps> {
         self.entries
             .values()
             .find(|e| e.meta.name == name)
-            .map(|e| Arc::clone(&e.ops))
+            .map(|e| e.ops.as_ref())
     }
 
     /// Returns the static information of every entity, in registration order.
@@ -288,94 +304,86 @@ impl Registry {
             .filter(move |(_, a)| a.target() == target)
     }
 
-    /// Returns the display field column of `E`, or `None` if unregistered.
-    pub fn display_field_of<E: EntityTrait>(&self) -> Option<&'static str> {
-        self.meta_of::<E>().map(|m| m.display_field)
-    }
-
     /// Checks the whole registration, to be called once after every entity is added; panics on a
     /// mistake.
     ///
-    /// It checks that the display field is a column or a registered virtual field, that
-    /// association targets are registered (with the table name in the message), that hasMany
-    /// children have the foreign key column, dynamic defaults (`DynamicDefault::verify`),
-    /// `skip_observer` names, and that the Dome types of typed declarations (including those added
-    /// with `DomeConfig::add_association`) match the registered Dome types.
+    /// It checks that association targets are registered (with the table name in the message), that
+    /// hasMany children have the foreign key column, `skip_observer` names, and that the Dome types
+    /// of typed declarations (including those added with `DomeConfig::add_association`) match the
+    /// registered Dome types.
     ///
-    /// It does not use the DB. With string keys, call `verify_keys` on the connection as well.
+    /// Built-in associations that can write the same foreign key must refer to the same column of
+    /// the same table, and the belongsTo of one Dome also to the same Dome. A hasMany, hasOne or
+    /// many-to-many with a `filter` or `finder` only reads and is not compared, nor is an
+    /// association of the application.
+    ///
+    /// It does not use the DB.
     pub fn verify(&self) {
         for full in self.entries.values() {
             let entry = &full.meta;
-            let display = entry.display_field;
-            if !entry.fields.iter().any(|f| f.name == display)
-                && !entry.virtual_fields.iter().any(|v| v.name == display)
-            {
-                panic!(
-                    "{}: display field {display} is not a column or a registered virtual field",
-                    entry.name
-                );
-            }
             for name in &full.skipped_observers {
                 if !self.observers.iter().any(|o| o.name() == *name) {
                     panic!("{}: skip_observer {name} is not registered", entry.name);
                 }
             }
-            for (column, default) in &full.dynamic_defaults {
-                default.verify(self, &entry.name, column);
-            }
             for relation in &entry.relations {
                 relation.verify(entry, self);
             }
         }
+        self.check_written_keys();
     }
 
-    /// Checks that the DB compares and stores the string keys as Rust does, and returns the
-    /// connection to pass to `Context::new`.
-    ///
-    /// Call it once per connection pool, after `verify`, and keep the result. While a registry has
-    /// string keys, every read and write on any other connection fails with
-    /// `RepoError::UnverifiedKeys`. Without string keys it runs no query.
-    ///
-    /// ```text
-    /// registry.verify();
-    /// let db = registry.verify_keys(&db).await?;
-    /// // For each request; `registry` is the same one, in an `Arc`.
-    /// let ctx = Context::new(identity, db.clone(), registry.clone());
-    /// ```
-    ///
-    /// The string keys are the `String` primary keys and the string columns that associations join
-    /// on (foreign keys, also those of join tables, and the columns they point at). Accepted
-    /// columns:
-    ///
-    /// - MySQL: `VARCHAR` with the collation `utf8mb4_0900_bin`.
-    /// - PostgreSQL: `varchar` or `text` with a deterministic collation, in a UTF-8 database. A
-    ///   foreign key and the column it points at have the same collation, or one of them has the
-    ///   default one.
-    /// - SQLite: enable cakedome's `sqlite` feature. Use a type with TEXT affinity (such as
-    ///   `VARCHAR` or `TEXT`) and the built-in `BINARY` collation on both the column and its
-    ///   entries in primary keys and unique indexes. Do not override `BINARY` on the connection.
-    ///
-    /// On MySQL and PostgreSQL the column must also hold as many characters as the entity allows;
-    /// SQLite does not limit the length. All columns that are missing or not accepted are returned
-    /// together in `VerifyKeysError::Columns`.
-    ///
-    /// Check again after changing the columns or indexes.
-    pub async fn verify_keys(
-        &self,
-        db: &DatabaseConnection,
-    ) -> Result<Connection, VerifyKeysError> {
-        let keys = self.string_keys();
-        let problems = keys.problems(db).await?;
-        if problems.is_empty() {
-            Ok(Connection::verified(db.clone(), Arc::clone(keys)))
-        } else {
-            Err(VerifyKeysError::Columns(problems))
+    fn check_written_keys(&self) {
+        struct Written<'r> {
+            source: &'r str,
+            association: &'static str,
+            belongs_to: bool,
+            key: WrittenKey,
+        }
+        let mut written: Vec<Written<'_>> = Vec::new();
+        for source in self.metas_in_order() {
+            for relation in &source.relations {
+                let Some(built_in) = relation.built_in() else {
+                    continue;
+                };
+                for key in built_in.written_keys() {
+                    let new = Written {
+                        source: &source.name,
+                        association: relation.name(),
+                        belongs_to: built_in.reference_check().is_some(),
+                        key,
+                    };
+                    let conflict = written.iter().find(|old| {
+                        // A save checks the target once, and another Dome of the same table may
+                        // let the caller view other rows.
+                        let one_check =
+                            old.belongs_to && new.belongs_to && old.source == new.source;
+                        old.key.foreign_key == new.key.foreign_key
+                            && (old.key.target != new.key.target
+                                || one_check && old.key.target_dome != new.key.target_dome)
+                    });
+                    if let Some(old) = conflict {
+                        panic!(
+                            "{}: associations {}.{} and {}.{} can both write this foreign key but refer to different targets: {}.{} and {}.{}",
+                            new.key.foreign_key,
+                            old.source,
+                            old.association,
+                            new.source,
+                            new.association,
+                            old.key.target_dome,
+                            old.key.target.column,
+                            new.key.target_dome,
+                            new.key.target.column
+                        );
+                    }
+                    written.push(new);
+                }
+            }
         }
     }
 
-    pub(crate) fn string_keys(&self) -> &Arc<StringKeys> {
-        self.string_keys
-            .get_or_init(|| Arc::new(StringKeys::of(self)))
+    pub(crate) fn string_keys(&self) -> &StringKeys {
+        self.string_keys.get_or_init(|| StringKeys::of(self))
     }
 
     /// Panics if the Dome type `D` declared by an association differs from the one registered for
@@ -411,10 +419,6 @@ impl Registry {
         self.meta(name)?.extension::<T>()
     }
 
-    pub(crate) fn meta_of_entity(&self, entity: TypeId) -> Option<&EntityMeta> {
-        self.entries.get(&entity).map(|e| &e.meta)
-    }
-
     /// Returns whether `E` is registered.
     pub fn contains<E: EntityTrait>(&self) -> bool {
         self.entries.contains_key(&TypeId::of::<E>())
@@ -440,29 +444,11 @@ impl Registry {
             .expect("registered by add()")
     }
 
-    pub(crate) fn typed_decl<D: Dome>(&self, name: &str) -> Option<Arc<dyn TypedDecl<D>>> {
-        let relation = self
-            .meta_of::<D::Entity>()?
-            .relations
-            .iter()
-            .find(|a| a.name() == name)?;
-        typed_decl_of::<D>(relation.as_ref())
-    }
-
     /// Returns the virtual fields of `E` in registration order; empty if unregistered.
     pub(crate) fn virtual_values<E: EntityTrait>(&self) -> &[TypedVirtual<E>] {
         self.entries
             .get(&TypeId::of::<E>())
             .and_then(|e| e.virtual_values.downcast_ref::<Vec<TypedVirtual<E>>>())
             .map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn dynamic_defaults<E: EntityTrait>(
-        &self,
-    ) -> Vec<(&'static str, Arc<dyn DynamicDefault>)> {
-        self.entries
-            .get(&TypeId::of::<E>())
-            .map(|e| e.dynamic_defaults.clone())
-            .unwrap_or_default()
     }
 }

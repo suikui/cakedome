@@ -8,9 +8,6 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
-- `PermissionSet::try_with_denied` returns `InvalidPattern` for a deny pattern that is not valid,
-  such as `entity.*.delete`. `with_denied` still drops such a pattern, and then what it was meant
-  to deny stays allowed.
 - `Context::begin_immediate` begins a transaction that takes the write lock of SQLite at once
   (`BEGIN IMMEDIATE`), for transactions that read before they write. On the other databases it is
   the same as `begin`.
@@ -74,35 +71,74 @@ All notable changes to this project are documented in this file. The format is b
   `ColumnType` and replaces `kind`, and `is_virtual` tells a virtual field from a column. The type of
   a virtual field follows from its Rust type, such as `String(StringLen::None)` for `String`.
   `FieldMeta` has a `column_type` too, and the one of `VirtualFieldMeta` replaces its `kind`.
-- **Breaking**. `Schema::belongs_to` and `NestedSchema::belongs_to` list every usable belongsTo on a
-  foreign key in `fields`, contained or not, with its target and `binding_key`. They replace
-  `RelationSchema::BelongsTo`, `FieldSchema::reference` and the choice made by `Dome::schema_refs`.
-  With several associations on one foreign key, the application picks one.
-- **Breaking**. `Registry::new` takes no arguments, and `Context::new` and `Context::new_shared` take
-  no `AuthzMark`.
+- **Breaking**. **`delete` and `purge` no longer check for children or join rows.** An application that
+  relied on the check still compiles, and its parents are now deleted while they are in use. Add a
+  foreign key constraint for hard deletes, without `ON DELETE`, and count the children in
+  `before_delete` where a soft delete has to be refused, as shown in the guide.
+- **Breaking**. `RepoError::Restricted` has no name of an association. A hard delete that a foreign key
+  constraint refuses returns it; the error of the database does not tell which association it was.
+- **Breaking**. `repo.schema().await` replaces `schema().build()` and `new_schema().build()`. One schema
+  describes an add and an edit, is there for a user with View, Add or Edit, and does not depend on
+  `default_contain`. `FieldSchema::insertable` and `updatable` replace `read_only`.
+  `Schema::foreign_keys` replaces `belongs_to` with one entry per column, and `relations` lists every
+  usable association with the columns it joins on. The schema of a child or join table is no longer
+  nested: take it from its own Dome.
+- **Breaking**. `Registry::verify` panics when two declarations that can write one foreign key refer to
+  different columns, also when they are the hasMany of two parents. Before, the first belongsTo was
+  the one a save checked. An association with a `filter` or `finder` only reads and is not compared.
+- **Breaking**. `patch` takes the columns and values of the row (`&Map<String, Value>`) instead of a body
+  with `data`. Every key is a column name: anything else is an `unknown` or `read_only` field error,
+  and `PatchError::BadRequest` is gone.
+- **Breaking**. `Registry::new` takes no arguments, and `Context::new` takes the connection and the
+  registry only. Set your user with `with_extension` and read it with `ctx.extension::<AppUser>()`.
+- **Breaking**. `Dome::can` has no default, so a Dome without it does not compile. **Refuse callers who
+  are not logged in there**: cakedome no longer looks for a user, and a `can` that answers `Ok(true)`
+  opens the table to everyone. A denied `can` is always `Forbidden`.
+- **Breaking**. `ValidationInput` has the `Context` as `ctx` instead of `identity`.
+- **Breaking**. `repo::RepoEntity` is now `dome::DomeEntity`, also in `prelude`, for a Dome that is
+  generic over its entity: `impl<E: DomeEntity> Dome for AppDome<E>`.
 
 ### Removed
 
-cakedome answers which rows, columns, associations and actions an identity may use. Names to display,
+cakedome answers which rows, columns, associations and actions a user may use. Names to display,
 questions to ask and checks on an HTTP response are up to the application.
 
 - **Breaking**. Labels: `label` and `labels` of `DomeConfig`, `FieldConfig`, `VirtualFieldConfig`, the
   associations, `Association`, `RelationInfo`, `EntityMeta`, `FieldMeta`, `VirtualFieldMeta` and the
   schema types, the two dictionaries of `Registry::new` and `Registry::label_of`. Look a label up by
-  the name of the Dome, field or association. The `_label` of a row in JSON stays: it is the value
-  of the `display_field`.
+  the name of the Dome, field or association.
+- **Breaking**. The display name of a row: `DomeConfig::display_field`, `Registry::display_field_of`,
+  `EntityMeta::display_field` and the `_label` of associated rows in JSON. Use the column itself, or a
+  virtual field. `_label` is no longer a reserved name.
 - **Breaking**. Warnings before a save: `Dome::warnings`, `DomeConfig::warn_duplicate`,
   `EntityMeta::warn_duplicates`, `validate::Warning`, `RepoError::Warnings`, `PatchError::Warnings`,
-  the message `warning.duplicate` and `acceptWarnings` in the body of `patch`, which is now ignored.
+  the message `warning.duplicate` and `acceptWarnings` in the body of `patch`.
   Save in a transaction, look at the result and roll back if a person has to confirm, as shown in the
   guide.
 - **Breaking**. `policy::AuthzMark` and `Context::authz`. Every operation of a `Repo` still checks the
   permissions; to find handlers that use no `Context`, set a mark of your own where they obtain it.
-- **Breaking**. From the schema: `FieldSchema::required` (`!nullable && !read_only`),
-  `FieldSchemaKind`, `FieldRef`, `order_by` of `RelationSchema::HasMany` (`Association::read_order`
-  tells the order an association sets), `meta::VirtualKind`, `Dome::schema_refs` and `SchemaRefs`.
+- **Breaking**. From the schema: `FieldSchema::required` and `reference`, `FieldSchemaKind`, `FieldRef`,
+  `NestedSchema`, `SchemaBuilder`, `meta::VirtualKind`, `Dome::schema_refs` and `SchemaRefs`.
+  `Association::read_order` tells the order an association sets.
+- **Breaking**. The module `layer` and `marshal::defaults_json`. Use the operations of `Repo`,
+  `to_json`, `patch` and the schema. `Association::join_ops`, `owner_foreign_key`, `check_exists` and
+  `check_parent_delete` are gone too: an association of your own is only read.
 - **Breaking**. `DomeConfig::api` and `EntityMeta::api`, which cakedome only stored. Keep the list of
   entities a generic API leaves out in the application.
+- **Breaking**. The check of the string key columns: `Registry::verify_keys`, `KeyColumnProblem`,
+  `VerifyKeysError`, `RepoError::UnverifiedKeys`, `context::Connection` and the `sqlite` feature.
+  Pass the `DatabaseConnection` itself to `Context::new`. The columns still have to compare strings
+  exactly, and the guide lists the settings. An empty string key and one longer than its column are
+  refused before the write, as before.
+- **Breaking**. Defaults computed per request: `DomeConfig::default_from` and the `defaults` module
+  (`DynamicDefault`, `RefBy`, `CurrentUserId`). For a value the caller may change, add the column to
+  the data given to `patch` when it was not sent. For one the caller must not choose, such as the
+  author, make the column read-only in `column_access` and set it in `before_save`. Fixed defaults
+  (`DomeConfig::default`) stay.
+- **Breaking**. The user and the permission strings: `Identity`, `BasicIdentity`, `PermissionSet`,
+  `is_valid_pattern`, `entity_permission`, `Context::identity`, `identity_as` and `new_shared`,
+  `DefaultDome` and `RepoError::Unauthenticated`. To keep the strings `entity.<name>.<action>`, match
+  them in your own `can`. Tables with the same rule can share one generic Dome, as shown in the guide.
 
 ## [0.3.0] - 2026-12-20
 
@@ -640,7 +676,7 @@ Migrating from 0.2.0:
   `RepoError::IndexedValidation` and build those names from `index` and `field`. The errors of a
   hasOne row keyed `billing.billing_name` are now keyed `billing_name`.
 - Build the JSON for your application from the typed schema. The guide includes a
-  [field example](docs/guide.md#schema). The table maps the 0.2.0 keys to their sources.
+  [field example](docs/guide.md#12-schema). The table maps the 0.2.0 keys to their sources.
 
   | 0.2.0 | Now |
   |---|---|

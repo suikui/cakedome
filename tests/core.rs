@@ -1,12 +1,13 @@
-//! Column lookup, permission defaults, Registry and clock. No DB.
+//! Column lookup, defaults of the permission methods, Registry and clock. No DB.
 
 mod common;
 
 use crate::common::Conventions;
-use cakedome::dome::{DefaultDome, Dome};
+use crate::common::{PlainDome, User};
+use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
 use cakedome::meta::column_named;
-use cakedome::policy::{Action, BasicIdentity, PermissionSet, entity_permission};
+use cakedome::policy::Action;
 
 mod widgets {
     use sea_orm::entity::prelude::*;
@@ -48,8 +49,8 @@ mod links {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-fn identity(patterns: &[&str]) -> BasicIdentity {
-    BasicIdentity::user(1, None, PermissionSet::new(patterns.iter().copied()))
+fn user(permissions: &[&str]) -> User {
+    User::new(permissions)
 }
 
 /// Name of the found column (`Column` has no `==`, so compare by name).
@@ -72,43 +73,17 @@ fn column_named_finds_common_columns() {
 }
 
 #[test]
-fn action_names_and_permission_strings() {
+fn action_names() {
     assert_eq!(Action::View.as_str(), "view");
     assert_eq!(Action::Add.as_str(), "add");
     assert_eq!(Action::Edit.as_str(), "edit");
     assert_eq!(Action::Delete.as_str(), "delete");
-    assert_eq!(
-        entity_permission::<DefaultDome<widgets::Entity>>(Action::View),
-        "entity.widgets.view"
-    );
-    assert_eq!(
-        entity_permission::<DefaultDome<links::Entity>>(Action::Delete),
-        "entity.setting_links.delete"
-    );
-}
-
-#[tokio::test]
-async fn default_can_checks_the_entity_permission() {
-    let p = DefaultDome::<widgets::Entity>::new();
-    let viewer = common::context(identity(&["entity.widgets.view"]));
-
-    assert!(p.can(&viewer, Action::View).await.unwrap());
-    assert!(!p.can(&viewer, Action::Edit).await.unwrap());
-    let links_dome = DefaultDome::<links::Entity>::new();
-    assert!(!links_dome.can(&viewer, Action::View).await.unwrap());
-
-    let all = common::context(identity(&["entity.widgets.*"]));
-    for a in [Action::View, Action::Add, Action::Edit, Action::Delete] {
-        assert!(p.can(&all, a).await.unwrap(), "{a:?}");
-    }
-    let anonymous = common::context(BasicIdentity::anonymous());
-    assert!(!p.can(&anonymous, Action::View).await.unwrap());
 }
 
 #[tokio::test]
 async fn default_row_access_and_column_access_allow_everything() {
-    let p = DefaultDome::<widgets::Entity>::new();
-    let ctx = common::context(identity(&[]));
+    let p = PlainDome::<widgets::Entity>::new();
+    let ctx = common::context(user(&[]));
     let rows = p.row_access(&ctx, Action::View).await.unwrap();
     assert!(rows.is_empty(), "default row_access adds no condition");
     let access = p.column_access(&ctx).await.unwrap();
@@ -120,8 +95,8 @@ async fn default_row_access_and_column_access_allow_everything() {
 #[tokio::test]
 async fn default_hooks_allow_every_row() {
     use sea_orm::ActiveValue::NotSet;
-    let p = DefaultDome::<widgets::Entity>::new();
-    let ctx = common::context(identity(&[]));
+    let p = PlainDome::<widgets::Entity>::new();
+    let ctx = common::context(user(&[]));
     let now = cakedome::clock::now();
     let model = widgets::Model {
         id: 1,
@@ -149,7 +124,7 @@ async fn default_hooks_allow_every_row() {
 #[test]
 fn registry_knows_registered_entities_by_table_name() {
     let mut r = common::registry();
-    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
+    r.add(PlainDome::<widgets::Entity>::new()).conventions();
 
     assert!(r.contains::<widgets::Entity>());
     assert!(!r.contains::<links::Entity>());
@@ -161,8 +136,8 @@ fn registry_knows_registered_entities_by_table_name() {
 #[should_panic(expected = "widgets")]
 fn registering_the_same_entity_twice_panics() {
     let mut r = common::registry();
-    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
-    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
+    r.add(PlainDome::<widgets::Entity>::new()).conventions();
+    r.add(PlainDome::<widgets::Entity>::new()).conventions();
 }
 
 #[test]
@@ -177,6 +152,8 @@ struct WidgetsDome;
 
 impl cakedome::dome::Dome for WidgetsDome {
     type Entity = widgets::Entity;
+
+    crate::common::can_by_user!();
 }
 
 #[test]
@@ -184,7 +161,6 @@ impl cakedome::dome::Dome for WidgetsDome {
 fn registering_two_domes_for_the_same_entity_panics() {
     // Registering the same Entity twice panics even with a different Dome type.
     let mut r = common::registry();
-    r.add(cakedome::dome::DefaultDome::<widgets::Entity>::new())
-        .conventions();
+    r.add(PlainDome::<widgets::Entity>::new()).conventions();
     r.add(WidgetsDome).conventions();
 }

@@ -10,7 +10,7 @@ use sea_orm::prelude::async_trait::async_trait;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{context, db, identity};
+use crate::support::{context, db, user};
 
 #[derive(Debug, PartialEq)]
 struct ReadOnly(bool);
@@ -43,7 +43,7 @@ async fn policies_read_application_values_from_the_context() {
     let db = db().await;
     let mut r = registry();
     r.add(Customers).conventions();
-    let ctx = context(&db, identity(&[]), r).with_extension(ReadOnly(true));
+    let ctx = context(&db, user(&[]), r).with_extension(ReadOnly(true));
     let repo = ctx.repo::<Customers>();
 
     assert!(repo.can(Action::View).await.unwrap());
@@ -57,7 +57,7 @@ async fn transactions_see_the_values() {
     let db = db().await;
     let mut r = registry();
     r.add(Customers).conventions();
-    let ctx = context(&db, identity(&[]), r).with_extension(Locale("ja"));
+    let ctx = context(&db, user(&[]), r).with_extension(Locale("ja"));
 
     let tx = ctx.begin().await.unwrap();
     assert_eq!(tx.extension::<Locale>(), Some(&Locale("ja")));
@@ -71,7 +71,7 @@ async fn transactions_see_the_values() {
 #[tokio::test]
 async fn a_missing_value_is_none_and_a_second_value_replaces_the_first() {
     let db = db().await;
-    let ctx = context(&db, identity(&[]), registry())
+    let ctx = context(&db, user(&[]), registry())
         .with_extension(Locale("ja"))
         .with_extension(Locale("en"));
 
@@ -84,7 +84,7 @@ async fn adding_a_value_starts_a_fresh_permission_cache() {
     let db = db().await;
     let mut r = registry();
     r.add(Customers).conventions();
-    let ctx = context(&db, identity(&[]), r);
+    let ctx = context(&db, user(&[]), r);
     assert!(ctx.repo::<Customers>().can(Action::Add).await.unwrap());
 
     let ctx = ctx.with_extension(ReadOnly(true));

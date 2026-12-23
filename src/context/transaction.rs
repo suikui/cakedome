@@ -32,8 +32,8 @@ async fn sqlite_transaction_ended(tx: &DatabaseTransaction) -> bool {
 impl Context {
     /// Begins a transaction (a savepoint when already inside one).
     ///
-    /// Identity and registry are inherited. Dropping the `Transaction` without `commit` rolls back,
-    /// including an early return through `?`.
+    /// The registry and the values of `with_extension` are inherited. Dropping the `Transaction`
+    /// without `commit` rolls back, including an early return through `?`.
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
@@ -196,9 +196,7 @@ impl Context {
 
     fn on(&self, conn: Conn, policy_cache: Arc<PolicyCache>) -> Context {
         Context {
-            identity: Arc::clone(&self.identity),
             conn,
-            verified_keys: self.verified_keys.clone(),
             registry: self.registry.clone(),
             policy_cache,
             extensions: Arc::clone(&self.extensions),

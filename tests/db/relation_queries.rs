@@ -1,6 +1,7 @@
 //! Filtering parents by their associations: `has`, `has_where` and `doesnt_have`.
 
 use crate::common::Conventions;
+use crate::common::User;
 use std::any::Any;
 
 use cakedome::association::{
@@ -8,7 +9,7 @@ use cakedome::association::{
     Loadable, ManyToManyOf, RelationInfo,
 };
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::policy::{Action, BasicIdentity};
+use cakedome::policy::Action;
 use cakedome::registry::{EntityMeta, Registry};
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::{Context, Repo};
@@ -19,7 +20,7 @@ use crate::common::registry;
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -43,6 +44,8 @@ impl ItemsDome {
 #[async_trait]
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
         e.conventions().association(Self::TAG)
@@ -72,6 +75,8 @@ struct TagsDome;
 impl Dome for TagsDome {
     type Entity = master_tags::Entity;
 
+    crate::common::can_by_user!();
+
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(master_tags::Column::Code.ne("hidden")))
     }
@@ -85,6 +90,8 @@ struct LinksDome {
 #[async_trait]
 impl Dome for LinksDome {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -109,6 +116,8 @@ struct NotesDome;
 impl Dome for NotesDome {
     type Entity = customer_notes::Entity;
 
+    crate::common::can_by_user!();
+
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
         Ok(Condition::all().add(customer_notes::Column::Body.ne("secret")))
     }
@@ -119,19 +128,34 @@ struct CustomersDome;
 impl CustomersDome {
     const NOTES: HasManyOf<Self, NotesDome> =
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
-    // Joined on a nullable, non-key column: notes with the customer's account number.
-    const ACCOUNT_NOTES: HasManyOf<Self, NotesDome> =
-        HasManyOf::new("account_notes", customer_notes::Column::CustomerId)
-            .binding_key(customers::Column::AccountNo);
 }
 
 impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
-        e.conventions()
-            .association(Self::NOTES)
-            .association(Self::ACCOUNT_NOTES)
+        e.conventions().association(Self::NOTES)
+    }
+}
+
+/// Customers whose notes hold the account number, a nullable column that is no key.
+struct NumberedCustomers;
+
+impl NumberedCustomers {
+    const NOTES: HasManyOf<Self, NotesDome> =
+        HasManyOf::new("notes", customer_notes::Column::CustomerId)
+            .binding_key(customers::Column::AccountNo);
+}
+
+impl Dome for NumberedCustomers {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.conventions().association(Self::NOTES)
     }
 }
 
@@ -169,6 +193,8 @@ impl OrdersDome {
 
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -251,10 +277,10 @@ struct Setup {
 }
 
 fn setup(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
-    setup_as(db, identity(patterns))
+    setup_as(db, user(patterns))
 }
 
-fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
+fn setup_as(db: &DatabaseConnection, user: User) -> Setup {
     let log = Log::default();
     let mut r: Registry = registry();
     r.add(TagsDome).conventions();
@@ -265,7 +291,7 @@ fn setup_as(db: &DatabaseConnection, identity: BasicIdentity) -> Setup {
     r.add(OrdersDome);
     r.verify();
     Setup {
-        ctx: context(db, identity, r),
+        ctx: context(db, user, r),
         log,
     }
 }
@@ -624,19 +650,22 @@ async fn doesnt_have_keeps_parents_whose_own_column_is_null() {
         .all()
         .await
         .unwrap();
-    let with_account_note = s
-        .ctx
-        .repo::<CustomersDome>()
+    let mut r = registry();
+    r.add(NotesDome).conventions();
+    r.add(NumberedCustomers);
+    r.verify();
+    let numbered = context(&db, user(ALL), r);
+    let with_account_note = numbered
+        .repo::<NumberedCustomers>()
         .find()
-        .has(CustomersDome::ACCOUNT_NOTES)
+        .has(NumberedCustomers::NOTES)
         .all()
         .await
         .unwrap();
-    let without_account_note = s
-        .ctx
-        .repo::<CustomersDome>()
+    let without_account_note = numbered
+        .repo::<NumberedCustomers>()
         .find()
-        .doesnt_have(CustomersDome::ACCOUNT_NOTES)
+        .doesnt_have(NumberedCustomers::NOTES)
         .all()
         .await
         .unwrap();
@@ -735,7 +764,7 @@ async fn the_system_reads_children_within_row_access_and_the_other_conditions() 
     insert_item(&db, hooked.id, "bf_hidden", true, None).await;
     let done = insert_order(&db, c.id, "done_only").await;
     insert_item(&db, done.id, "done", true, None).await;
-    let s = setup_as(&db, BasicIdentity::system());
+    let s = setup_as(&db, User::system());
     let repo = || s.ctx.repo::<OrdersDome>();
 
     let has = orders_matching(repo(), |f| f.has(OrdersDome::PENDING))
@@ -764,7 +793,7 @@ async fn the_system_gets_the_users_result_with_every_default_permission() {
     let empty = insert_order(&db, gone.id, "empty").await;
     insert_item(&db, empty.id, "gone", false, None).await;
     let s = setup(&db, ALL);
-    let sys = setup_as(&db, BasicIdentity::system());
+    let sys = setup_as(&db, User::system());
     let user = || s.ctx.repo::<OrdersDome>();
     let system = || sys.ctx.repo::<OrdersDome>();
 
@@ -826,7 +855,7 @@ async fn an_association_kind_of_the_app_matches_for_the_system_too() {
     let db = db().await;
     insert_table(&db).await;
     let s = setup(&db, ALL);
-    let sys = setup_as(&db, BasicIdentity::system());
+    let sys = setup_as(&db, User::system());
 
     let user = orders_matching(s.ctx.repo(), |f| f.has(CustomItems(OrdersDome::ITEMS)))
         .await

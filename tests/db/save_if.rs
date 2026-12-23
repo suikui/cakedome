@@ -1,6 +1,8 @@
 //! Conditional saves: `save_if` and `save_patch_if` check the condition on the locked row, after
 //! the permission and row_access checks, and change nothing when it is false.
 
+use crate::common::User;
+use crate::common::columns;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -10,7 +12,7 @@ use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{Patch, PatchError, Patching};
-use cakedome::policy::{Action, BasicIdentity};
+use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
@@ -21,7 +23,7 @@ use sea_orm::{
 };
 use serde_json::json;
 
-use crate::support::{Log, context, create_table, db, identity, past};
+use crate::support::{Log, context, create_table, db, past, user};
 
 mod products {
     use sea_orm::entity::prelude::*;
@@ -63,6 +65,8 @@ struct Products {
 #[async_trait]
 impl Dome for Products {
     type Entity = products::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, products::Entity>) -> DomeConfig<'_, products::Entity> {
         e.soft_delete(IsActive).modified_column(Modified)
@@ -158,7 +162,7 @@ async fn setup(
     let products = Products::default();
     let log = products.log.clone();
     (
-        context(db, identity(patterns), product_registry(products)),
+        context(db, user(patterns), product_registry(products)),
         log,
         row,
     )
@@ -187,8 +191,9 @@ async fn stored(db: &DatabaseConnection, id: i64) -> products::Model {
         .unwrap()
 }
 
-async fn patch_of(ctx: &Context, id: Option<i64>, body: serde_json::Value) -> Patch<Products> {
-    ctx.repo::<Products>().patch(id, &body).await.unwrap()
+async fn patch_of(ctx: &Context, id: Option<i64>, input: serde_json::Value) -> Patch<Products> {
+    let input = columns(input);
+    ctx.repo::<Products>().patch(id, &input).await.unwrap()
 }
 
 fn sorted(mut entries: Vec<String>) -> Vec<String> {
@@ -368,11 +373,7 @@ async fn permission_errors_come_before_the_condition_and_before_save_after_it() 
 async fn the_system_keeps_the_condition() {
     let db = db().await;
     let (_ctx, _log, row) = setup(&db, "draft", &[]).await;
-    let ctx = context(
-        &db,
-        BasicIdentity::system(),
-        product_registry(Products::default()),
-    );
+    let ctx = context(&db, User::system(), product_registry(Products::default()));
 
     let res = ctx
         .repo::<Products>()
@@ -414,7 +415,7 @@ async fn racing_saves_of_one_version_do_not_both_succeed() {
             log: log.clone(),
             arrived: Some(arrived.clone()),
         };
-        let ctx = context(&db, identity(ALL), product_registry(products));
+        let ctx = context(&db, user(ALL), product_registry(products));
         async move {
             ctx.repo::<Products>()
                 .save_if(bumped(id, price, 4), Version.eq(3))
@@ -449,13 +450,13 @@ async fn save_patch_needs_no_modified_time_and_writes_it_only_on_a_change() {
     let repo = ctx.repo::<Products>();
 
     let p = repo
-        .patch(Some(row.id), &json!({"data": {"price": 100}}))
+        .patch(Some(row.id), &columns(json!({"price": 100})))
         .await
         .unwrap();
     assert_eq!(repo.save_patch(p).await.unwrap(), row);
 
     let p = repo
-        .patch(Some(row.id), &json!({"data": {"price": 200}}))
+        .patch(Some(row.id), &columns(json!({"price": 200})))
         .await
         .unwrap();
     let saved = repo.save_patch(p).await.unwrap();
@@ -464,18 +465,20 @@ async fn save_patch_needs_no_modified_time_and_writes_it_only_on_a_change() {
 }
 
 #[tokio::test]
-async fn a_top_level_modified_time_is_refused() {
+async fn the_modified_time_is_no_input() {
     let db = db().await;
     let (ctx, _log, row) = setup(&db, "draft", ALL).await;
-    let body = json!({"data": {"price": 200}, "modified": row.modified.to_rfc3339()});
+    let input = columns(json!({"price": 200, "modified": row.modified.to_rfc3339()}));
 
-    let err = ctx
-        .repo::<Products>()
-        .patch(Some(row.id), &body)
-        .await
-        .err();
+    let res = ctx.repo::<Products>().patch(Some(row.id), &input).await;
 
-    assert!(matches!(err, Some(PatchError::BadRequest(_))), "{err:?}");
+    match res.err() {
+        Some(PatchError::Invalid(errors)) => {
+            assert_eq!(errors.0.len(), 1);
+            assert_eq!(errors.0["modified"][0].code, "read_only");
+        }
+        other => panic!("expected Invalid: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -484,7 +487,7 @@ async fn save_patch_if_returns_a_conflict_on_a_false_condition() {
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let repo = ctx.repo::<Products>();
     let p = repo
-        .patch(Some(row.id), &json!({"data": {"price": 200}}))
+        .patch(Some(row.id), &columns(json!({"price": 200})))
         .await
         .unwrap();
 
@@ -516,7 +519,7 @@ async fn save_patch_updates_the_row_the_app_set_in_the_patch() {
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let other = insert_product(&db, 5, "draft").await;
     let repo = ctx.repo::<Products>();
-    let mut p = patch_of(&ctx, Some(row.id), json!({"data": {"price": 200}})).await;
+    let mut p = patch_of(&ctx, Some(row.id), json!({"price": 200})).await;
     p.am.id = Set(other.id);
 
     let saved = repo.save_patch(p).await.unwrap();
@@ -535,7 +538,7 @@ async fn save_patch_if_checks_the_condition_on_the_row_the_app_set() {
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let other = insert_product(&db, 5, "draft").await;
     let repo = ctx.repo::<Products>();
-    let mut p = patch_of(&ctx, Some(row.id), json!({"data": {"price": 200}})).await;
+    let mut p = patch_of(&ctx, Some(row.id), json!({"price": 200})).await;
     p.am.id = Set(other.id);
 
     let res = repo.save_patch_if(p, Version.eq(3)).await;
@@ -552,7 +555,7 @@ async fn save_patch_cannot_reach_a_row_outside_the_edit_scope_by_changing_the_pa
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let archived = insert_product(&db, 5, "archived").await;
     let repo = ctx.repo::<Products>();
-    let mut p = patch_of(&ctx, Some(row.id), json!({"data": {"price": 200}})).await;
+    let mut p = patch_of(&ctx, Some(row.id), json!({"price": 200})).await;
     p.am.id = Set(archived.id);
 
     let res = repo.save_patch(p).await;

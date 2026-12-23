@@ -1,10 +1,10 @@
 //! MySQL DB (a fresh DB per test).
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cakedome::dome::DefaultDome;
 use cakedome::patch::{PatchError, Patching};
 use sea_orm::sqlx::Executor as _;
 use sea_orm::{
@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::master_tags;
-use crate::support::{TestDb, connect, context, identity, is_stale_test_db};
+use crate::support::{TestDb, connect, context, is_stale_test_db, user};
 
 static SWEPT: AtomicBool = AtomicBool::new(false);
 
@@ -119,7 +119,7 @@ pub async fn drop_test_db(name: &str) {
         .await;
 }
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 async fn tag(db: &DatabaseConnection, code: &str, name: &str) -> master_tags::Model {
     master_tags::ActiveModel {
@@ -136,13 +136,13 @@ async fn tag(db: &DatabaseConnection, code: &str, name: &str) -> master_tags::Mo
 async fn edit(
     db: &DatabaseConnection,
     id: i64,
-    body: serde_json::Value,
+    input: serde_json::Value,
 ) -> Result<master_tags::Model, PatchError> {
     let mut r = registry();
     r.add(Tags::new()).conventions();
-    let ctx = context(db, identity(&["entity.master_tags.*"]), r);
+    let ctx = context(db, user(&["entity.master_tags.*"]), r);
     let repo = ctx.repo::<Tags>();
-    let patch = repo.patch(Some(id), &body).await?;
+    let patch = repo.patch(Some(id), &crate::common::columns(input)).await?;
     repo.save_patch(patch).await
 }
 
@@ -152,12 +152,10 @@ async fn unique_does_not_compare_a_row_with_itself_when_only_the_case_changes() 
     let own = tag(&db, "abc", "own").await;
     let other = tag(&db, "xyz", "other").await;
 
-    let saved = edit(&db, own.id, json!({"data": {"code": "ABC"}}))
-        .await
-        .unwrap();
+    let saved = edit(&db, own.id, json!({"code": "ABC"})).await.unwrap();
     assert_eq!(saved.code, "ABC");
 
-    match edit(&db, other.id, json!({"data": {"code": "abc"}})).await {
+    match edit(&db, other.id, json!({"code": "abc"})).await {
         Err(PatchError::Invalid(errors)) => assert_eq!(errors.0["code"][0].code, "unique"),
         other => panic!("expected Invalid: {other:?}"),
     }
@@ -180,7 +178,7 @@ async fn transactions_are_read_committed_with_the_pool_setting_of_the_guide() {
     });
     let db = Database::connect(options).await.unwrap();
 
-    let ctx = context(&db, identity(&[]), registry());
+    let ctx = context(&db, user(&[]), registry());
     let tx = ctx.begin().await.unwrap();
     let level = Statement::from_string(db.get_database_backend(), "SELECT @@transaction_isolation");
     let row = tx.conn().query_one_raw(level).await.unwrap().unwrap();

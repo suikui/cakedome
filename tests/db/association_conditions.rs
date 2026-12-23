@@ -3,13 +3,14 @@
 //! check. A hasMany, hasOne or many-to-many declaration with either one only reads.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::collections::HashMap;
 
 use cakedome::Context;
 use cakedome::association::{
     Association, BelongsToOf, FinderFuture, HasManyOf, HasOneOf, LoadQuery, ManyToManyOf, SortOrder,
 };
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::patch::{PatchError, Patching};
 use cakedome::registry::Registry;
@@ -19,16 +20,18 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::common::registry;
-use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{context, db, identity, insert_customer, insert_tag, past, system_context};
+use crate::common::{columns, registry};
+use crate::entities::{
+    customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
+};
+use crate::support::{context, db, insert_customer, insert_tag, past, system_context, user};
 
-type Customers = DefaultDome<customers::Entity>;
-type Items = DefaultDome<order_items::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
-type Links = DefaultDome<setting_order_tags::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Items = PlainDome<order_items::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
+type Links = PlainDome<setting_order_tags::Entity>;
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -54,7 +57,7 @@ fn not_blocked() -> Condition {
 /// seq first. The conditions use `name` because a replace renumbers `seq`.
 fn finder_items(ctx: &Context, q: LoadQuery<Items>) -> FinderFuture<'_, Items> {
     Box::pin(async move {
-        let q = if ctx.identity().can("finder.all_items") {
+        let q = if crate::common::user_can(ctx, "finder.all_items") {
             q
         } else {
             q.filter(order_items::Column::Name.ne("one"))
@@ -140,6 +143,8 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
@@ -169,7 +174,7 @@ fn build_registry() -> Registry {
 }
 
 fn ctx_with(db: &DatabaseConnection, patterns: &[&str]) -> Context {
-    context(db, identity(patterns), build_registry())
+    context(db, user(patterns), build_registry())
 }
 
 fn ctx(db: &DatabaseConnection) -> Context {
@@ -305,17 +310,13 @@ async fn linked_codes(db: &DatabaseConnection, order_id: i64) -> Vec<String> {
     codes
 }
 
-fn edit(data: Value) -> Value {
-    json!({"data": data})
-}
-
 async fn run<D: Dome>(
     ctx: &Context,
     id: Option<Key<D>>,
-    body: &Value,
+    input: &Map<String, Value>,
 ) -> Result<<D::Entity as EntityTrait>::Model, PatchError> {
     let repo = ctx.repo::<D>();
-    let patch = repo.patch(id, body).await?;
+    let patch = repo.patch(id, input).await?;
     repo.save_patch(patch).await
 }
 
@@ -735,7 +736,7 @@ async fn a_save_does_not_apply_the_finder_of_a_belongs_to() {
     let ng = insert_customer(&db, "ng", true).await;
     let ctx = ctx(&db);
 
-    let res = run::<OrdersDome>(&ctx, Some(o.id), &edit(json!({"customer_id": ng.id}))).await;
+    let res = run::<OrdersDome>(&ctx, Some(o.id), &columns(json!({"customer_id": ng.id}))).await;
 
     assert_eq!(res.map(|order| order.customer_id).ok(), Some(ng.id));
 }
@@ -765,4 +766,147 @@ async fn a_filter_and_a_finder_both_narrow_reads() {
         loaded_item_names(rows[0].related(OrdersDome::BOTH_ITEMS).unwrap()),
         ["a", "b"]
     );
+}
+
+// ---- one foreign key read by two parents ----
+
+type Notes = PlainDome<customer_notes::Entity>;
+
+fn of_customers() -> Condition {
+    Condition::all().add(customer_notes::Column::Body.like("customer:%"))
+}
+
+fn of_orders() -> Condition {
+    Condition::all().add(customer_notes::Column::Body.like("order:%"))
+}
+
+/// `customer_notes.customer_id` holds the id of a customer or of an order; the body tells which.
+struct NotedCustomers;
+
+impl NotedCustomers {
+    const NOTES: HasManyOf<Self, Notes> =
+        HasManyOf::new("notes", customer_notes::Column::CustomerId).filter(of_customers);
+    const ALL_NOTES: HasManyOf<Self, Notes> =
+        HasManyOf::new("all_notes", customer_notes::Column::CustomerId);
+}
+
+impl Dome for NotedCustomers {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.conventions()
+            .association(Self::NOTES)
+            .association(Self::ALL_NOTES)
+    }
+}
+
+struct NotedOrders;
+
+impl NotedOrders {
+    const NOTES: HasManyOf<Self, Notes> =
+        HasManyOf::new("notes", customer_notes::Column::CustomerId).filter(of_orders);
+}
+
+impl Dome for NotedOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::NOTES)
+    }
+}
+
+async fn bodies(db: &DatabaseConnection) -> Vec<String> {
+    let notes = customer_notes::Entity::find()
+        .order_by_asc(customer_notes::Column::Body)
+        .all(db)
+        .await
+        .unwrap();
+    notes.into_iter().map(|note| note.body).collect()
+}
+
+#[tokio::test]
+async fn two_parents_read_their_own_children_of_one_foreign_key() {
+    let db = db().await;
+    let customer = insert_customer(&db, "顧客", true).await;
+    orders::ActiveModel {
+        id: Set(customer.id),
+        customer_id: Set(customer.id),
+        title: Set("注文".to_string()),
+        is_active: Set(true),
+        created: Set(past()),
+        modified: Set(past()),
+    }
+    .insert(&*db)
+    .await
+    .unwrap();
+    for body in ["customer:a", "order:a", "order:b"] {
+        customer_notes::ActiveModel {
+            customer_id: Set(Some(customer.id)),
+            body: Set(body.to_string()),
+            created: Set(past()),
+            modified: Set(past()),
+            ..Default::default()
+        }
+        .insert(&*db)
+        .await
+        .unwrap();
+    }
+    let mut r = registry();
+    r.add(NotedCustomers);
+    r.add(NotedOrders);
+    r.add(Notes::new()).conventions();
+    r.verify();
+    let ctx = system_context(&db, r);
+    let (customers, orders) = (ctx.repo::<NotedCustomers>(), ctx.repo::<NotedOrders>());
+    let texts = |notes: &[Loaded<customer_notes::Model>]| {
+        let mut texts: Vec<String> = notes.iter().map(|note| note.body.clone()).collect();
+        texts.sort();
+        texts
+    };
+
+    let read = customers
+        .find()
+        .contain(NotedCustomers::NOTES)
+        .contain(NotedCustomers::ALL_NOTES)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        texts(read[0].related(NotedCustomers::NOTES).unwrap()),
+        ["customer:a"]
+    );
+    assert_eq!(
+        texts(read[0].related(NotedCustomers::ALL_NOTES).unwrap()).len(),
+        3
+    );
+    let read = orders
+        .find()
+        .contain(NotedOrders::NOTES)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        texts(read[0].related(NotedOrders::NOTES).unwrap()),
+        ["order:a", "order:b"]
+    );
+
+    let refused = orders
+        .has_many(NotedOrders::NOTES, customer.id)
+        .delete_all()
+        .await;
+    assert!(is_read_only(&refused), "{refused:?}");
+    orders.purge(customer.id).await.unwrap();
+    assert_eq!(bodies(&db).await, ["customer:a", "order:a", "order:b"]);
+
+    // The declaration without a condition does not know the kinds.
+    customers
+        .has_many(NotedCustomers::ALL_NOTES, customer.id)
+        .delete_all()
+        .await
+        .unwrap();
+    assert!(bodies(&db).await.is_empty());
 }

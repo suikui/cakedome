@@ -1,11 +1,12 @@
 //! Where `before_find` (adds conditions before reading) applies, and the re-entry error.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::patch::{PatchError, Patching};
 use cakedome::policy::Action;
 use cakedome::registry::Registry;
@@ -19,11 +20,9 @@ use sea_orm::{
 };
 use serde_json::json;
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{
-    Log, context, db, identity, insert_customer, insert_tag, past, system_context,
-};
+use crate::support::{Log, context, db, insert_customer, insert_tag, past, system_context, user};
 
 /// Hides customers named `hidden_*`, recording each operation. `OnlyName` narrows to that name.
 struct Hiding {
@@ -35,6 +34,8 @@ struct OnlyName(&'static str);
 #[async_trait]
 impl Dome for Hiding {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -63,6 +64,8 @@ struct Looping;
 impl Dome for Looping {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     async fn before_find(
         &self,
         ctx: &Context,
@@ -84,7 +87,7 @@ fn hiding_registry(log: &Log) -> Registry {
 fn hiding(db: &DatabaseConnection) -> (Context, Log) {
     let log = Log::default();
     let r = hiding_registry(&log);
-    (context(db, identity(&["entity.customers.*"]), r), log)
+    (context(db, user(&["entity.customers.*"]), r), log)
 }
 
 fn names(rows: &[customers::Model]) -> Vec<&str> {
@@ -155,7 +158,7 @@ async fn reading_the_same_entity_inside_before_find_is_an_error() {
     let db = db().await;
     let mut r = registry();
     r.add(Looping).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
 
     let res = ctx.repo::<Looping>().find().all().await;
 
@@ -183,6 +186,8 @@ struct BfCustomers {
 impl Dome for BfCustomers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     async fn before_find(
         &self,
         ctx: &Context,
@@ -192,7 +197,7 @@ impl Dome for BfCustomers {
     ) -> Result<(), RepoError> {
         self.calls.lock().unwrap().push((query.action(), primary));
         let off = ctx
-            .repo::<DefaultDome<master_tags::Entity>>()
+            .repo::<PlainDome<master_tags::Entity>>()
             .find()
             .filter(master_tags::Column::Code.eq("off"))
             .count()
@@ -213,6 +218,8 @@ struct BfItems;
 #[async_trait]
 impl Dome for BfItems {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -237,6 +244,8 @@ impl BfOrders {
 impl Dome for BfOrders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
             .association(Self::CUSTOMER)
@@ -250,6 +259,8 @@ struct BfTags;
 #[async_trait]
 impl Dome for BfTags {
     type Entity = master_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -269,6 +280,8 @@ struct FieldOrdered;
 #[async_trait]
 impl Dome for FieldOrdered {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_find(
         &self,
@@ -298,10 +311,9 @@ fn bf_context(db: &DatabaseConnection) -> (Context, Calls) {
     .conventions();
     r.add(BfOrders);
     r.add(BfItems).conventions();
-    r.add(DefaultDome::<master_tags::Entity>::new())
-        .conventions();
+    r.add(PlainDome::<master_tags::Entity>::new()).conventions();
     r.verify();
-    (context(db, identity(BF_ALL), r), calls)
+    (context(db, user(BF_ALL), r), calls)
 }
 
 fn taken(calls: &Calls) -> Vec<(Action, bool)> {
@@ -390,7 +402,7 @@ async fn before_find_orders_other_than_desc_are_ascending() {
     }
     let mut r = registry();
     r.add(FieldOrdered).conventions();
-    let ctx = context(&db, identity(&["entity.customers.*"]), r);
+    let ctx = context(&db, user(&["entity.customers.*"]), r);
 
     let rows = ctx.repo::<FieldOrdered>().find().all().await.unwrap();
 
@@ -546,7 +558,7 @@ async fn the_unique_check_ignores_before_find() {
     insert_tag(&db, "dup_hidden", true).await;
     let mut r = registry();
     r.add(BfTags).conventions();
-    let ctx = context(&db, identity(&["entity.master_tags.*"]), r);
+    let ctx = context(&db, user(&["entity.master_tags.*"]), r);
 
     let saved = ctx
         .repo::<BfTags>()
@@ -569,7 +581,7 @@ async fn the_unique_check_ignores_before_find() {
 struct OnlyTitle(&'static str);
 
 type OptLinks = crate::relation_edit::OrderTags;
-type OptTags = DefaultDome<master_tags::Entity>;
+type OptTags = PlainDome<master_tags::Entity>;
 
 struct OptOrders;
 
@@ -585,6 +597,8 @@ impl OptOrders {
 #[async_trait]
 impl Dome for OptOrders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -613,6 +627,8 @@ struct OptItems;
 impl Dome for OptItems {
     type Entity = order_items::Entity;
 
+    crate::common::can_by_user!();
+
     async fn before_find(
         &self,
         _ctx: &Context,
@@ -636,7 +652,7 @@ fn opt_context(db: &DatabaseConnection) -> Context {
     r.verify();
     context(
         db,
-        identity(&[
+        user(&[
             "entity.orders.*",
             "entity.order_items.*",
             "entity.setting_order_tags.*",
@@ -689,7 +705,7 @@ async fn save_patch_reads_the_row_with_the_handle_options() {
     let c = insert_customer(&db, "c", true).await;
     let o = bf_order(&db, c.id, "mine").await;
     let ctx = opt_context(&db);
-    let body = json!({"data": {"title": "x"}});
+    let body = columns(json!({"title": "x"}));
     let other = ctx.repo::<OptOrders>().option(OnlyTitle("other"));
     let mine = ctx.repo::<OptOrders>().option(OnlyTitle("mine"));
 
@@ -709,7 +725,7 @@ async fn save_patch_reads_the_row_with_the_handle_options() {
 }
 
 #[tokio::test]
-async fn a_direct_delete_is_restricted_and_deleting_the_children_stops_at_a_hidden_one() {
+async fn deleting_the_children_stops_at_a_hidden_one() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
     let o = bf_order(&db, c.id, "1").await;
@@ -728,13 +744,8 @@ async fn a_direct_delete_is_restricted_and_deleting_the_children_stops_at_a_hidd
     };
     let orders = ctx.repo::<BfOrders>();
 
-    let deleted = orders.delete(o.id).await;
     let cleared = orders.has_many(BfOrders::ITEMS, o.id).delete_all().await;
 
-    assert!(
-        matches!(&deleted, Err(RepoError::Restricted(name)) if name == "items"),
-        "{deleted:?}"
-    );
     assert!(matches!(cleared, Err(RepoError::Forbidden)), "{cleared:?}");
     for id in [shown.id, hidden.id] {
         assert!(is_active(id).await, "item {id} is kept");

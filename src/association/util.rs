@@ -10,7 +10,6 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic,
     Iterable, ModelTrait, Order, PrimaryKeyToColumn,
 };
-use serde_json::Value as Json;
 
 use crate::context::Context;
 use crate::dome::Dome;
@@ -18,16 +17,14 @@ use crate::key::{Key, RowId, RowKey};
 use crate::marshal::FieldErrors;
 use crate::meta::column_named;
 use crate::policy::{Action, resolve};
-use crate::repo::{RepoError, typed_decl_of};
-
-use super::Association;
+use crate::repo::RepoError;
 
 pub(crate) type ModelOf<D> = <<D as Dome>::Entity as EntityTrait>::Model;
 pub(crate) type ColumnOf<D> = <<D as Dome>::Entity as EntityTrait>::Column;
 pub(crate) type ActiveModelOf<D> = <<D as Dome>::Entity as EntityTrait>::ActiveModel;
 
 /// Returns the primary key column of `D`.
-pub fn primary_column<D: Dome>() -> ColumnOf<D> {
+pub(crate) fn primary_column<D: Dome>() -> ColumnOf<D> {
     <<D::Entity as EntityTrait>::PrimaryKey as Iterable>::iter()
         .next()
         .expect("the entity has a primary key")
@@ -61,7 +58,7 @@ pub(crate) fn row_id_of_value(value: Value) -> Option<RowId> {
 }
 
 /// Returns the primary key of `model`.
-pub fn row_key<D: Dome>(model: &ModelOf<D>) -> Option<Key<D>> {
+pub(crate) fn row_key<D: Dome>(model: &ModelOf<D>) -> Option<Key<D>> {
     key_value(model, primary_column::<D>())
 }
 
@@ -76,29 +73,9 @@ pub(crate) fn left_the_association(dome: &str, name: &str) -> RepoError {
 /// PostgreSQL and MySQL; the rest is left for the values of the other conditions.
 pub(crate) const IN_LIST_MAX: usize = 30_000;
 
-/// Reads the rows of `D` with `column IN ids AND condition`, in `orders` order.
-///
-/// `D`'s `can(View)`, `row_access` and soft delete apply. Reads nothing for empty `ids`. The
-/// caller supplies the complete order; no default order is added. Each row is returned once.
-///
-/// With `orders` it is one query, which fails if `ids` holds more values than the database takes
-/// in a statement. Without, it is one query for every 30,000 ids.
-pub async fn read_in<D: Dome, K: RowKey>(
-    ctx: &Context,
-    column: ColumnOf<D>,
-    ids: &[K],
-    condition: Option<Condition>,
-    orders: Vec<(ColumnOf<D>, Order)>,
-) -> Result<Vec<ModelOf<D>>, RepoError> {
-    if orders.is_empty() || ids.is_empty() {
-        return read_in_parts::<D, K>(ctx, column, ids, condition, orders).await;
-    }
-    read_part::<D, K>(ctx, column, ids, condition, &orders).await
-}
-
-/// Like `read_in`, but with one query for every `IN_LIST_MAX` ids also with `orders`. The rows of
-/// one id come from one query, so they are in `orders` order; the order between rows of different
-/// ids is undefined when there are several queries.
+/// Like `read_in`, but with one query for every `IN_LIST_MAX` ids. The rows of one id come from one
+/// query, so they are in `orders` order; the order between rows of different ids is undefined when
+/// there are several queries.
 pub(crate) async fn read_in_parts<D: Dome, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<D>,
@@ -108,7 +85,7 @@ pub(crate) async fn read_in_parts<D: Dome, K: RowKey>(
 ) -> Result<Vec<ModelOf<D>>, RepoError> {
     let mut rows = Vec::new();
     for ids in ids.chunks(IN_LIST_MAX) {
-        rows.extend(read_part::<D, K>(ctx, column, ids, condition.clone(), &orders).await?);
+        rows.extend(read_in::<D, K>(ctx, column, ids, condition.clone(), &orders).await?);
     }
     if ids.len() > IN_LIST_MAX {
         // Two queries can return one row: the database may find ids equal that differ in Rust, such
@@ -119,13 +96,21 @@ pub(crate) async fn read_in_parts<D: Dome, K: RowKey>(
     Ok(rows)
 }
 
-async fn read_part<D: Dome, K: RowKey>(
+/// Reads the rows of `D` with `column IN ids AND condition`, in `orders` order, with one query. It
+/// fails if `ids` holds more values than the database takes in a statement.
+///
+/// `D`'s `can(View)`, `row_access` and soft delete apply. Reads nothing for empty `ids`. The
+/// caller supplies the complete order; no default order is added.
+pub(crate) async fn read_in<D: Dome, K: RowKey>(
     ctx: &Context,
     column: ColumnOf<D>,
     ids: &[K],
     condition: Option<Condition>,
     orders: &[(ColumnOf<D>, Order)],
 ) -> Result<Vec<ModelOf<D>>, RepoError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut find = ctx
         .repo::<D>()
         .find()
@@ -251,10 +236,4 @@ pub(crate) fn check_key<D: Dome>(am: &ActiveModelOf<D>, key: &Value) -> Result<(
         return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
     }
     Ok(())
-}
-
-/// Reads a JSON value as the target primary key of the association `relation` of `S`.
-/// `None` if the association is not typed or the value cannot be read.
-pub fn target_id_from_json<S: Dome>(relation: &dyn Association, value: &Json) -> Option<RowId> {
-    typed_decl_of::<S>(relation)?.target_id_from_json(value)
 }

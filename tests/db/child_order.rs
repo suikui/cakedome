@@ -2,18 +2,19 @@
 //! the columns the association orders by, empty for the default order of the target.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::{Association, FinderFuture, HasManyOf, LoadQuery, SortOrder};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::repo::Containable;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait};
 
 use crate::common::registry;
 use crate::entities::{order_items, orders};
-use crate::support::{context, db, identity, insert_customer, past};
+use crate::support::{context, db, insert_customer, past, user};
 
-type Items = DefaultDome<order_items::Entity>;
+type Items = PlainDome<order_items::Entity>;
 
 macro_rules! orders_with_items_sorted_by {
     ($name:ident, $sort:expr $(, finder: $finder:expr)?) => {
@@ -28,6 +29,8 @@ macro_rules! orders_with_items_sorted_by {
 
         impl Dome for $name {
             type Entity = orders::Entity;
+
+            crate::common::can_by_user!();
 
             fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
                 e.conventions().association(Self::ITEMS)
@@ -65,7 +68,7 @@ async fn check<D: Dome<Entity = orders::Entity>, A: Containable<D> + Association
     r.add(dome);
     r.add(Items::new()).conventions();
     r.verify();
-    let ctx = context(&db, identity(&["*"]), r);
+    let ctx = context(&db, user(&["*"]), r);
     let handle = ctx.repo::<D>();
     let saved = orders::ActiveModel {
         customer_id: Set(customer.id),

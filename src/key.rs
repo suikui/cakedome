@@ -27,8 +27,9 @@ mod sealed {
 
 /// A primary or association key. Sealed to `i64`, `Uuid` and `String`.
 ///
-/// A `String` is compared exactly, as Rust compares it, so its columns must do the same; see
-/// `Registry::verify_keys`.
+/// A `String` is compared exactly, as Rust compares it. cakedome does not check the settings of the
+/// DB, so set up the key columns to compare and store strings the same way; the guide lists the
+/// settings each DB needs.
 ///
 /// ```compile_fail
 /// use cakedome::key::RowKey;

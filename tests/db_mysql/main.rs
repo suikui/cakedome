@@ -10,6 +10,8 @@ mod entities;
 #[path = "../db/support.rs"]
 mod support;
 
+#[path = "../db/app_user.rs"]
+mod app_user;
 #[path = "../db/association_conditions.rs"]
 mod association_conditions;
 #[path = "../db/association_hooks.rs"]
@@ -56,6 +58,8 @@ mod lookups;
 mod observers;
 #[path = "../db/order_columns.rs"]
 mod order_columns;
+#[path = "../db/own_association.rs"]
+mod own_association;
 #[path = "../db/patch.rs"]
 mod patch;
 #[path = "../db/patch_associations.rs"]
@@ -112,10 +116,6 @@ mod schema_view;
 mod send;
 #[path = "../db/string_keys.rs"]
 mod string_keys;
-#[path = "../db/system.rs"]
-mod system;
-#[path = "../db/target_ops.rs"]
-mod target_ops;
 #[path = "../db/transactions.rs"]
 mod transactions;
 #[path = "../db/uniques.rs"]

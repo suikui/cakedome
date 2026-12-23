@@ -1,19 +1,18 @@
-//! String primary and association keys. A row belongs to a key only when the two are equal in Rust,
-//! so `Registry::verify_keys` refuses a DB whose key columns compare or store strings another way.
+//! String primary and association keys, on columns that compare and store strings as Rust does. A
+//! row belongs to a key only when the two are equal in Rust.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use cakedome::Context;
-use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
-use cakedome::context::Connection;
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
-use cakedome::key::{KeyKind, RowId};
-use cakedome::layer::{ContainTree, SchemaUsage, schema_for_response};
+use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
+use cakedome::dome::{Dome, DomeConfig};
+use cakedome::key::KeyKind;
 use cakedome::patch::{PatchError, Patching};
-use cakedome::policy::{BasicIdentity, ColumnAccess};
-use cakedome::registry::{Registry, VerifyKeysError};
+use cakedome::policy::ColumnAccess;
+use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -23,10 +22,10 @@ use sea_orm::{
 };
 use serde_json::{Value, json};
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::customers;
-use crate::schema_view::{Field, field, nested, string};
-use crate::support::{Log, TestDb, context, db, identity, insert_customer, system_context};
+use crate::schema_view::{Field, field, string};
+use crate::support::{Log, TestDb, context, db, system_context, user};
 
 mod regions {
     use sea_orm::entity::prelude::*;
@@ -192,9 +191,9 @@ mod qualified {
 
 static OTHER_SCHEMA: OnceLock<String> = OnceLock::new();
 
-type Languages = DefaultDome<languages::Entity>;
-type Links = DefaultDome<region_languages::Entity>;
-type Customers = DefaultDome<customers::Entity>;
+type Languages = PlainDome<languages::Entity>;
+type Links = PlainDome<region_languages::Entity>;
+type Customers = PlainDome<customers::Entity>;
 
 struct Regions;
 
@@ -210,6 +209,8 @@ impl Regions {
 
 impl Dome for Regions {
     type Entity = regions::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, regions::Entity>) -> DomeConfig<'_, regions::Entity> {
         e.conventions()
@@ -231,6 +232,8 @@ impl Shops {
 impl Dome for Shops {
     type Entity = shops::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, shops::Entity>) -> DomeConfig<'_, shops::Entity> {
         e.conventions()
             .association(Self::REGION)
@@ -247,6 +250,8 @@ static SEAL_NUMBER: AtomicU32 = AtomicU32::new(1);
 impl Dome for Seals {
     type Entity = seals::Entity;
 
+    crate::common::can_by_user!();
+
     fn new_key(&self) -> Option<String> {
         Some(format!(
             "new-{}",
@@ -261,6 +266,8 @@ struct NumberedRegions(&'static str);
 #[async_trait]
 impl Dome for NumberedRegions {
     type Entity = regions::Entity;
+
+    crate::common::can_by_user!();
 
     fn new_key(&self) -> Option<String> {
         Some(self.0.to_string())
@@ -300,13 +307,6 @@ async fn create<E: EntityTrait>(db: &DatabaseConnection, entity: E, definition: 
     db.execute_unprepared(&sql).await.unwrap();
 }
 
-async fn recreate<E: EntityTrait>(db: &DatabaseConnection, entity: E, definition: &str) {
-    db.execute_unprepared(&format!("DROP TABLE {}", entity.table_name()))
-        .await
-        .unwrap();
-    create(db, entity, definition).await;
-}
-
 async fn string_key_db() -> TestDb {
     let db = db().await;
     let definition = exact(db.get_database_backend());
@@ -330,26 +330,9 @@ fn string_registry() -> Registry {
     r
 }
 
-async fn verified(db: &DatabaseConnection, registry: Registry) -> Context {
-    verified_as(db, registry, identity(&["*"])).await
-}
-
-async fn verified_as(
-    db: &DatabaseConnection,
-    registry: Registry,
-    identity: BasicIdentity,
-) -> Context {
-    let connection = registry.verify_keys(db).await.unwrap();
-    Context::new(identity, connection, Arc::new(registry))
-}
-
-async fn verified_system(db: &DatabaseConnection) -> Context {
-    verified_as(db, string_registry(), BasicIdentity::system()).await
-}
-
 async fn setup() -> (TestDb, Context) {
     let db = string_key_db().await;
-    let ctx = verified(&db, string_registry()).await;
+    let ctx = context(&db, user(&["*"]), string_registry());
     (db, ctx)
 }
 
@@ -492,9 +475,7 @@ async fn patch_region(
     data: Value,
 ) -> Result<regions::Model, PatchError> {
     let repo = ctx.repo::<Regions>();
-    let patch = repo
-        .patch(id.map(str::to_string), &json!({"data": data}))
-        .await?;
+    let patch = repo.patch(id.map(str::to_string), &columns(data)).await?;
     repo.save_patch(patch).await
 }
 
@@ -519,7 +500,7 @@ fn record_writes(db: &mut DatabaseConnection) -> Log {
 #[tokio::test]
 async fn update_matches_the_exact_string_key_and_rolls_back_with_its_parent() {
     let db = string_key_db().await;
-    let ctx = verified(&db, string_registry()).await;
+    let ctx = context(&db, user(&["*"]), string_registry());
     let original = insert_region(&db, "JP").await;
     let other = insert_region(&db, "jp").await;
     let changes = || regions::ActiveModel {
@@ -664,7 +645,7 @@ async fn an_empty_string_is_not_a_key_even_on_a_typed_write() {
         validation(shops.save(shop.clone()).await),
         one("region_id", "required")
     );
-    let system = verified_system(&db).await;
+    let system = system_context(&db, string_registry());
     assert_eq!(
         validation(system.repo::<Shops>().save(shop.clone()).await),
         one("region_id", "required")
@@ -720,7 +701,7 @@ async fn a_key_longer_than_its_column_is_refused_before_writing() {
         validation(ctx.repo::<Shops>().save(moved.clone()).await),
         one("region_id", "max_length")
     );
-    let system = verified_system(&db).await;
+    let system = system_context(&db, string_registry());
     assert_eq!(
         validation(system.repo::<Shops>().save(moved).await),
         one("region_id", "max_length")
@@ -803,7 +784,7 @@ async fn a_binding_key_column_follows_the_exact_key() {
     let lower = insert_language(&db, "ja").await;
     insert_language(&db, "JA").await;
     let shop = insert_shop(&db, "JP", "shop").await;
-    let system = verified_system(&db).await;
+    let system = system_context(&db, string_registry());
     let repo = system.repo::<Shops>();
     let speaking = |code: &str| shops::ActiveModel {
         id: Unchanged(shop.id),
@@ -832,7 +813,7 @@ async fn unchanged_children_are_not_written_and_delete_all_removes_only_the_own_
     let b = insert_shop(&db, "JP", "b").await;
     let other = insert_shop(&db, "jp", "other").await;
     let writes = record_writes(&mut db);
-    let ctx = verified(&db, string_registry()).await;
+    let ctx = context(&db, user(&["*"]), string_registry());
     let before = all_shops(&db).await;
     let shops_of = ctx
         .repo::<Regions>()
@@ -898,11 +879,6 @@ async fn many_to_many_rows_follow_the_exact_keys_on_both_sides() {
             .any(|l| l.region_id == "JP" && l.language_code == "JA")
     );
 
-    let res = repo.delete("JP".to_string()).await;
-    assert!(
-        matches!(&res, Err(RepoError::Restricted(name)) if name == "languages"),
-        "{res:?}"
-    );
     let tx = ctx.begin().await.unwrap();
     let in_tx = tx.repo::<Regions>();
     in_tx
@@ -916,21 +892,13 @@ async fn many_to_many_rows_follow_the_exact_keys_on_both_sides() {
 }
 
 #[tokio::test]
-async fn deleting_a_parent_is_restricted_and_deletes_only_the_children_of_its_exact_key() {
+async fn deleting_the_children_of_a_parent_deletes_only_those_of_its_exact_key() {
     let (db, ctx) = setup().await;
     for key in KEYS {
         insert_region(&db, key).await;
         insert_shop(&db, key, key).await;
     }
-    insert_region(&db, "Jp").await;
-    let regions = ctx.repo::<Regions>();
 
-    let res = regions.delete("JP".to_string()).await;
-    assert!(
-        matches!(&res, Err(RepoError::Restricted(name)) if name == "shops"),
-        "{res:?}"
-    );
-    regions.delete("Jp".to_string()).await.unwrap();
     let tx = ctx.begin().await.unwrap();
     let in_tx = tx.repo::<Regions>();
     in_tx
@@ -1040,7 +1008,7 @@ async fn generated_string_keys_are_checked_before_the_insert() {
         let mut r = registry();
         r.add(NumberedRegions(key)).conventions();
         r.verify();
-        let ctx = verified(&db, r).await;
+        let ctx = context(&db, user(&["*"]), r);
         let row = regions::ActiveModel {
             id: NotSet,
             name: Set("region".to_string()),
@@ -1059,21 +1027,21 @@ async fn a_dome_that_assigns_its_keys_can_refuse_them_from_the_body() {
     let mut r = registry();
     r.add(NumberedRegions("R-1")).conventions();
     r.verify();
-    let ctx = verified(&db, r).await;
+    let ctx = context(&db, user(&["*"]), r);
     let repo = ctx.repo::<NumberedRegions>();
 
-    let sent = json!({"data": {"id": "JP", "name": "n"}});
+    let sent = columns(json!({"id": "JP", "name": "n"}));
     assert_eq!(
         invalid(repo.patch(None, &sent).await),
         one("id", "read_only")
     );
     let patch = repo
-        .patch(None, &json!({"data": {"name": "n"}}))
+        .patch(None, &columns(json!({"name": "n"})))
         .await
         .unwrap();
     assert_eq!(repo.save_patch(patch).await.unwrap().id, "R-1");
     let duplicate = repo
-        .patch(None, &json!({"data": {"name": "another"}}))
+        .patch(None, &columns(json!({"name": "another"})))
         .await
         .unwrap();
     assert_eq!(
@@ -1082,350 +1050,28 @@ async fn a_dome_that_assigns_its_keys_can_refuse_them_from_the_body() {
     );
     assert_eq!(region_ids(&db).await, ["R-1"]);
 
-    let schema = repo.new_schema().build().await.unwrap();
-    assert!(field(&schema.fields, "id").read_only);
-}
-
-#[tokio::test]
-async fn the_key_can_be_entered_only_in_the_schema_of_a_new_row() {
-    let (_db, ctx) = setup().await;
-    let repo = ctx.repo::<Regions>();
-    let existing = repo.schema().build().await.unwrap();
-    let adding = repo.new_schema().build().await.unwrap();
-    assert_eq!(existing.entity.key, KeyKind::String);
+    let schema = repo.schema().await.unwrap();
     assert_eq!(
-        field(&existing.fields, "id"),
+        field(&schema.fields, "id"),
         Field::new("id", string(10)).read_only()
     );
-    assert_eq!(field(&adding.fields, "id"), Field::new("id", string(10)));
-
-    let shops = ctx.repo::<Shops>();
-    let schema = shops
-        .new_schema()
-        .contain(Shops::SEALS)
-        .build()
-        .await
-        .unwrap();
-    let code = field(&nested(&schema, "seals").fields, "code");
-    assert!(code.read_only);
 }
 
 #[tokio::test]
-async fn the_response_schema_makes_a_string_key_read_only_after_saving() {
+async fn a_string_key_is_an_input_of_an_insert_only() {
     let (_db, ctx) = setup().await;
-    let tree = ContainTree::default();
-    let enterable = Field::new("id", string(10));
-    let read_only = Field::new("id", string(10)).read_only();
 
-    for (usage, expected) in [
-        (SchemaUsage::New, &enterable),
-        (SchemaUsage::AfterAdd, &read_only),
-        (SchemaUsage::AfterEdit, &read_only),
-        (SchemaUsage::Read, &read_only),
-    ] {
-        let schema = schema_for_response::<Regions>(&ctx, usage, &tree)
-            .await
-            .unwrap();
-        assert_eq!(schema.entity.key, KeyKind::String, "{usage:?}");
-        assert_eq!(&field(&schema.fields, "id"), expected, "{usage:?}");
-    }
-}
+    let schema = ctx.repo::<Regions>().schema().await.unwrap();
 
-// ---- verified connections ----
-
-#[tokio::test]
-async fn a_verified_connection_is_kept_by_transactions() {
-    let db = string_key_db().await;
-    let ctx = verified(&db, string_registry()).await;
-
-    let tx = ctx.begin().await.unwrap();
-    tx.repo::<Regions>().insert(region("JP")).await.unwrap();
-    tx.commit().await.unwrap();
-
-    assert!(ctx.repo::<Regions>().get("JP".into()).await.is_ok());
-}
-
-#[tokio::test]
-async fn an_unverified_connection_refuses_every_read_and_write() {
-    let db = string_key_db().await;
-    let parent = insert_region(&db, "JP").await;
-    let shop = insert_shop(&db, "JP", "shop").await;
-    let language = insert_language(&db, "ja").await;
-    let customer = insert_customer(&db, "c", true).await;
-    let ctx = context(&db, identity(&["*"]), string_registry());
-    let system = system_context(&db, string_registry());
-    let repo = ctx.repo::<Regions>();
-    let id = || "JP".to_string();
-
-    let mut results: Vec<(&str, Result<(), RepoError>)> = vec![
-        ("get", repo.get(id()).await.map(drop)),
-        ("get_detail", repo.get_detail(id()).await.map(drop)),
-        ("find", repo.find().all().await.map(drop)),
-        ("count", repo.find().count().await.map(drop)),
-        ("insert", repo.insert(region("KR")).await.map(drop)),
-        ("save", repo.save(region("JP")).await.map(drop)),
-        ("update", repo.update(id(), region("JP")).await.map(drop)),
-        ("touch", repo.touch(id()).await.map(drop)),
-        ("delete", repo.delete(id()).await),
-        ("purge", repo.purge(id()).await),
-        ("system", system.repo::<Regions>().get(id()).await.map(drop)),
-    ];
-    let repo = ctx.repo::<Regions>();
-    results.push((
-        "load",
-        repo.load(std::slice::from_ref(&parent), Regions::SHOPS)
-            .await
-            .map(drop),
-    ));
-    results.push((
-        "has_many",
-        repo.has_many(Regions::SHOPS, id()).delete_all().await,
-    ));
-    results.push((
-        "attach",
-        repo.belongs_to_many(Regions::LANGUAGES, id())
-            .attach(vec![language.id])
-            .await,
-    ));
-    results.push((
-        "detach",
-        repo.belongs_to_many(Regions::LANGUAGES, id())
-            .detach(vec![language.id])
-            .await,
-    ));
-    results.push((
-        "sync",
-        repo.belongs_to_many(Regions::LANGUAGES, id())
-            .sync(vec![])
-            .await,
-    ));
-    results.push((
-        "detach_all",
-        repo.belongs_to_many(Regions::LANGUAGES, id())
-            .detach_all()
-            .await,
-    ));
-    results.push((
-        "an integer key of the same registry",
-        ctx.repo::<Customers>().get(customer.id).await.map(drop),
-    ));
-    let key = RowId::from(id());
-    results.push((
-        "check_parent_delete of a hasMany",
-        Regions::SHOPS.check_parent_delete(&ctx, &key, false).await,
-    ));
-    results.push((
-        "check_parent_delete of a manyToMany",
-        Regions::LANGUAGES
-            .check_parent_delete(&ctx, &key, false)
-            .await,
-    ));
-    let body = json!({"data": {"shops": []}});
-    let patched = match repo.patch(Some(id()), &body).await {
-        Err(PatchError::Repo(error)) => Err(error),
-        Err(other) => panic!("patch: {other:?}"),
-        Ok(_) => Ok(()),
-    };
-    results.push(("patch", patched));
-
-    for (operation, result) in results {
-        assert!(
-            matches!(result, Err(RepoError::UnverifiedKeys)),
-            "{operation}: {result:?}"
-        );
-    }
-    assert_eq!(region_ids(&db).await, ["JP"]);
-    assert_eq!(all_shops(&db).await, [shop]);
-}
-
-#[tokio::test]
-async fn a_connection_verified_by_another_registry_is_unverified() {
-    let db = string_key_db().await;
-    insert_region(&db, "JP").await;
-    let connection = string_registry().verify_keys(&db).await.unwrap();
-    let ctx = Context::new(identity(&["*"]), connection, Arc::new(string_registry()));
-
-    assert!(matches!(
-        ctx.repo::<Regions>().get("JP".to_string()).await,
-        Err(RepoError::UnverifiedKeys)
-    ));
-}
-
-#[tokio::test]
-async fn a_registry_without_string_keys_is_verified_without_a_query() {
-    let mut db = db().await;
-    let customer = insert_customer(&db, "c", true).await;
-    let queries = Log::default();
-    let seen = queries.clone();
-    db.set_metric_callback(move |info| seen.push(info.statement.sql.clone()));
-    let mut r = registry();
-    r.add(Customers::new()).conventions();
-    r.verify();
-
-    let connection: Connection = r.verify_keys(&db).await.unwrap();
-
-    assert_eq!(queries.take(), Vec::<String>::new());
+    assert_eq!(schema.entity.key, KeyKind::String);
     assert_eq!(
-        connection.db().get_database_backend(),
-        db.get_database_backend()
-    );
-    // A plain connection works as well.
-    let ctx = context(&db, identity(&["*"]), r);
-    ctx.repo::<Customers>().get(customer.id).await.unwrap();
-}
-
-// ---- column definitions ----
-
-/// Definitions of a key column that do not compare or store strings as Rust does, with a part of
-/// the reason reported.
-fn inexact(backend: DbBackend) -> &'static [(&'static str, &'static str)] {
-    match backend {
-        DbBackend::MySql => &[
-            (
-                "varchar(10) COLLATE utf8mb4_0900_ai_ci",
-                "utf8mb4_0900_ai_ci",
-            ),
-            (
-                "varchar(10) COLLATE utf8mb4_0900_as_cs",
-                "utf8mb4_0900_as_cs",
-            ),
-            ("varchar(10) COLLATE utf8mb4_bin", "utf8mb4_bin"),
-            (
-                "varchar(10) CHARACTER SET latin1 COLLATE latin1_bin",
-                "latin1_bin",
-            ),
-            ("char(10) COLLATE utf8mb4_0900_bin", "type char"),
-            ("varchar(9) COLLATE utf8mb4_0900_bin", "9 characters"),
-        ],
-        DbBackend::Postgres => &[
-            ("varchar(10) COLLATE sk_ignore_case", "sk_ignore_case"),
-            ("char(10)", "type bpchar"),
-            ("varchar(9)", "9 characters"),
-        ],
-        _ => &[
-            ("varchar(10) COLLATE NOCASE", "BINARY"),
-            ("varchar(10) COLLATE RTRIM", "BINARY"),
-            ("string", "type string"),
-            ("integer", "type integer"),
-        ],
-    }
-}
-
-async fn create_collations(db: &DatabaseConnection) {
-    if db.get_database_backend() == DbBackend::Postgres {
-        db.execute_unprepared(
-            "CREATE COLLATION sk_ignore_case \
-             (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
-        )
-        .await
-        .unwrap();
-    }
-}
-
-/// The refused columns as `table.column`, sorted, with their reasons.
-async fn refused(db: &DatabaseConnection) -> Vec<(String, String)> {
-    match string_registry().verify_keys(db).await {
-        Ok(_) => Vec::new(),
-        Err(VerifyKeysError::Columns(problems)) => {
-            let mut out: Vec<(String, String)> = problems
-                .into_iter()
-                .map(|p| (format!("{}.{}", p.table, p.column), p.reason))
-                .collect();
-            out.sort();
-            out
-        }
-        Err(other) => panic!("expected Columns: {other:?}"),
-    }
-}
-
-fn names(problems: &[(String, String)]) -> Vec<&str> {
-    problems.iter().map(|(name, _)| name.as_str()).collect()
-}
-
-#[tokio::test]
-async fn a_column_that_does_not_compare_as_rust_does_is_refused_with_its_reason() {
-    let db = string_key_db().await;
-    create_collations(&db).await;
-    assert!(refused(&db).await.is_empty());
-
-    for (definition, reason) in inexact(db.get_database_backend()) {
-        recreate(&db, regions::Entity, definition).await;
-        let problems = refused(&db).await;
-        assert_eq!(names(&problems), ["sk_regions.id"], "{definition}");
-        assert!(
-            problems[0].1.contains(reason),
-            "{definition}: {}",
-            problems[0].1
-        );
-    }
-}
-
-#[tokio::test]
-async fn every_column_that_takes_part_in_a_string_key_is_checked() {
-    let db = string_key_db().await;
-    create_collations(&db).await;
-    let backend = db.get_database_backend();
-    let (bad, good) = (inexact(backend)[0].0, exact(backend));
-
-    recreate(&db, shops::Entity, bad).await;
-    assert_eq!(
-        names(&refused(&db).await),
-        ["sk_shops.language_code", "sk_shops.region_id"]
-    );
-    recreate(&db, shops::Entity, good).await;
-
-    recreate(&db, seals::Entity, bad).await;
-    assert_eq!(names(&refused(&db).await), ["sk_seals.code"]);
-    recreate(&db, seals::Entity, good).await;
-
-    recreate(&db, languages::Entity, bad).await;
-    assert_eq!(names(&refused(&db).await), ["sk_languages.code"]);
-    recreate(&db, languages::Entity, good).await;
-
-    recreate(&db, region_languages::Entity, bad).await;
-    assert_eq!(
-        names(&refused(&db).await),
-        [
-            "sk_region_languages.language_code",
-            "sk_region_languages.region_id"
-        ]
-    );
-
-    // All problems are reported together, also for a table that does not exist.
-    recreate(&db, languages::Entity, bad).await;
-    db.execute_unprepared("DROP TABLE sk_seals").await.unwrap();
-    assert_eq!(
-        names(&refused(&db).await),
-        [
-            "sk_languages.code",
-            "sk_region_languages.language_code",
-            "sk_region_languages.region_id",
-            "sk_seals.code"
-        ]
+        field(&schema.fields, "id"),
+        Field::new("id", string(10)).taken_by(true, false)
     );
 }
 
 #[tokio::test]
-async fn joined_columns_must_be_comparable_with_each_other() {
-    let db = string_key_db().await;
-    if db.get_database_backend() != DbBackend::Postgres {
-        return;
-    }
-    recreate(&db, regions::Entity, "varchar(10) COLLATE \"C\"").await;
-    assert!(
-        refused(&db).await.is_empty(),
-        "the default collation compares with any"
-    );
-
-    recreate(&db, shops::Entity, "varchar(10) COLLATE \"en-x-icu\"").await;
-
-    let problems = refused(&db).await;
-    assert_eq!(names(&problems), ["sk_shops.region_id"]);
-    assert!(problems[0].1.contains("sk_regions.id"), "{}", problems[0].1);
-}
-
-#[tokio::test]
-async fn a_table_in_another_schema_is_checked_there() {
+async fn a_string_key_works_in_another_schema() {
     let db = db().await;
     let backend = db.get_database_backend();
     let schema = format!("cakedome_test_{}", uuid::Uuid::now_v7().simple());
@@ -1440,11 +1086,11 @@ async fn a_table_in_another_schema_is_checked_there() {
     OTHER_SCHEMA.set(schema).unwrap();
     create(&db, qualified::Entity, exact(backend)).await;
 
-    type Qualified = DefaultDome<qualified::Entity>;
+    type Qualified = PlainDome<qualified::Entity>;
     let mut r = registry();
     r.add(Qualified::new()).conventions();
     r.verify();
-    let ctx = verified(&db, r).await;
+    let ctx = context(&db, user(&["*"]), r);
     let row = qualified::ActiveModel {
         id: Set("JP".to_string()),
     };
@@ -1458,20 +1104,4 @@ async fn a_table_in_another_schema_is_checked_there() {
             .id,
         "JP"
     );
-    if backend == DbBackend::Sqlite {
-        let schema = OTHER_SCHEMA.get().unwrap();
-        db.execute_unprepared(&format!(
-            "CREATE UNIQUE INDEX {schema}.folded ON sk_qualified(id COLLATE NOCASE)"
-        ))
-        .await
-        .unwrap();
-        let mut r = registry();
-        r.add(Qualified::new()).conventions();
-        r.verify();
-        let Err(VerifyKeysError::Columns(problems)) = r.verify_keys(&db).await else {
-            panic!("expected the unique index in the attached database to be refused");
-        };
-        assert_eq!(problems[0].table, format!("{schema}.sk_qualified"));
-        assert!(problems[0].reason.contains("NOCASE"));
-    }
 }

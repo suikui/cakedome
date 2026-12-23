@@ -1,7 +1,6 @@
 //! The checks before a save: `validate`, belongsTo references and uniqueness.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use sea_orm::sea_query::sea_value_to_json_value;
 use sea_orm::{
@@ -11,12 +10,12 @@ use sea_orm::{
 
 use super::Repo;
 use super::save::is_written;
-use crate::association::{Association, primary_column, row_id_of_value};
-use crate::dome::Dome;
+use crate::association::{ReferenceCheck, primary_column, reference_check, row_id_of_value};
+use crate::dome::{Dome, DomeEntity};
 use crate::key::RowId;
 use crate::marshal::{FieldErrors, WriteMode, too_long};
 use crate::meta::column_named;
-use crate::repo::{RepoEntity, RepoError, typed_decl_of};
+use crate::repo::{RepoError, typed_decl_of};
 use crate::validate::ValidationInput;
 
 pub(super) enum KeyCheck {
@@ -24,12 +23,12 @@ pub(super) enum KeyCheck {
     Write(WriteMode),
 }
 
-type BelongsToRef = (Arc<dyn Association>, RowId);
+type BelongsToRef<'c> = (&'c dyn ReferenceCheck, RowId);
 
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     // Check the lookup key before reading an update target. On writes, check only the
     // values SeaORM will send. Some databases silently truncate excess trailing spaces.
@@ -82,12 +81,12 @@ where
         before: Option<&E::Model>,
         after: &E::ActiveModel,
         invalid_keys: &FieldErrors,
-    ) -> (FieldErrors, Vec<BelongsToRef>) {
+    ) -> (FieldErrors, Vec<BelongsToRef<'c>>) {
         let registry = self.ctx.registry();
         let mut errors = FieldErrors::default();
         dome.validate(
             &ValidationInput {
-                identity: self.ctx.identity(),
+                ctx: self.ctx,
                 mode,
                 before,
                 after,
@@ -95,12 +94,13 @@ where
             &mut errors,
         );
         let mut refs = Vec::new();
-        // A foreign key column is checked once, through the first association registered on it.
+        // A foreign key column is checked once, through the first belongsTo registered on it.
         let mut seen = HashSet::new();
         for relation in registry.relations_of::<E>().unwrap_or_default() {
-            let Some(foreign_key) = relation.owner_foreign_key() else {
+            let Some(check) = reference_check(relation.as_ref()) else {
                 continue;
             };
+            let foreign_key = check.foreign_key();
             if !seen.insert(foreign_key) || invalid_keys.0.contains_key(foreign_key) {
                 continue;
             }
@@ -134,7 +134,7 @@ where
             {
                 continue;
             }
-            refs.push((relation.clone(), id));
+            refs.push((check, id));
         }
         (errors, refs)
     }
@@ -142,18 +142,17 @@ where
     async fn finish_validate(
         &self,
         errors: &mut FieldErrors,
-        refs: Vec<BelongsToRef>,
+        refs: Vec<BelongsToRef<'c>>,
     ) -> Result<(), RepoError> {
-        for (a, id) in refs {
-            let reference = (a.name(), id);
+        for (check, id) in refs {
+            let reference = (check.name(), id);
             let known = self.known_refs.as_ref();
             if known.is_some_and(|known| known.contains(&reference)) {
                 continue;
             }
-            if !a.check_exists(self.ctx, &reference.1).await?
-                && let Some(column) = a.owner_foreign_key()
-            {
-                errors.add_code(self.ctx.registry().messages(), column, "invalid_ref");
+            if !check.check_exists(self.ctx, &reference.1).await? {
+                let messages = self.ctx.registry().messages();
+                errors.add_code(messages, check.foreign_key(), "invalid_ref");
             }
         }
         Ok(())

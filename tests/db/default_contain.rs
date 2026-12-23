@@ -3,18 +3,19 @@
 //! is checked against the registered associations when it is resolved.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, FinderFuture, LoadQuery};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection};
 
 use crate::common::registry;
-use crate::entities::{customers, master_tags};
-use crate::schema_view::{BelongsTo, belongs_to};
-use crate::support::{context, create_table, db, identity, insert_customer};
+use crate::entities::customers;
+use crate::schema_view::{foreign_keys, relation_names};
+use crate::support::{context, create_table, db, insert_customer, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -69,7 +70,7 @@ struct ChainA;
 struct ChainB;
 struct ChainC;
 struct ChainD;
-type ChainE = DefaultDome<chain_e::Entity>;
+type ChainE = PlainDome<chain_e::Entity>;
 
 impl ChainA {
     const B: BelongsToOf<Self, ChainB> = BelongsToOf::new("b", chain_a::Column::BId);
@@ -87,6 +88,8 @@ impl ChainD {
 impl Dome for ChainA {
     type Entity = chain_a::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, chain_a::Entity>) -> DomeConfig<'_, chain_a::Entity> {
         t.association(Self::B)
     }
@@ -99,6 +102,8 @@ impl Dome for ChainA {
 impl Dome for ChainB {
     type Entity = chain_b::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, chain_b::Entity>) -> DomeConfig<'_, chain_b::Entity> {
         t.association(Self::C)
     }
@@ -107,6 +112,8 @@ impl Dome for ChainB {
 impl Dome for ChainC {
     type Entity = chain_c::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, chain_c::Entity>) -> DomeConfig<'_, chain_c::Entity> {
         t.association(Self::D)
     }
@@ -114,6 +121,8 @@ impl Dome for ChainC {
 
 impl Dome for ChainD {
     type Entity = chain_d::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, chain_d::Entity>) -> DomeConfig<'_, chain_d::Entity> {
         t.association(Self::E)
@@ -173,7 +182,7 @@ fn chain_context(db: &DatabaseConnection, patterns: &[&str]) -> Context {
     r.add(ChainD);
     r.add(ChainE::new());
     r.verify();
-    context(db, identity(patterns), r)
+    context(db, user(patterns), r)
 }
 
 #[tokio::test]
@@ -253,8 +262,8 @@ mod tickets {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Customers = DefaultDome<customers::Entity>;
-type Statuses = DefaultDome<statuses::Entity>;
+type Customers = PlainDome<customers::Entity>;
+type Statuses = PlainDome<statuses::Entity>;
 
 /// Set by the app on the Context of the corporate screen.
 struct CorporateScreen;
@@ -308,6 +317,8 @@ impl ReversedTickets {
 impl Dome for Tickets {
     type Entity = tickets::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
         t.association(Self::CUSTOMER)
             .association(Self::CORPORATE_CUSTOMER)
@@ -321,6 +332,8 @@ impl Dome for Tickets {
 
 impl Dome for ReversedTickets {
     type Entity = tickets::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
         t.association(Self::CORPORATE_CUSTOMER)
@@ -363,7 +376,7 @@ fn tickets_context<D: Dome>(db: &DatabaseConnection, dome: D, corporate: bool) -
     r.add(Customers::new()).conventions();
     r.add(Statuses::new());
     r.verify();
-    let ctx = context(db, identity(ALL), r);
+    let ctx = context(db, user(ALL), r);
     if corporate {
         ctx.with_extension(CorporateScreen)
     } else {
@@ -401,87 +414,33 @@ async fn the_default_contain_follows_the_screen_of_the_context() {
 }
 
 #[tokio::test]
-async fn the_schema_lists_every_belongs_to_whatever_the_screen_contains() {
+async fn the_schema_lists_every_association_whatever_the_screen_contains() {
     let db = db().await;
     insert_ticket(&db).await;
-    let customer = || BelongsTo::new("customer", "customer_id", "customers");
-    let corporate_customer = || BelongsTo::new("corporate_customer", "customer_id", "customers");
-    let status = || BelongsTo::new("status", "status_id", "statuses");
 
     for corporate in [false, true] {
         let ctx = tickets_context(&db, Tickets, corporate);
-        let schema = ctx.repo::<Tickets>().schema().build().await.unwrap();
+        let schema = ctx.repo::<Tickets>().schema().await.unwrap();
         assert_eq!(
-            belongs_to(&schema.belongs_to),
-            [customer(), corporate_customer(), status()],
+            relation_names(&schema),
+            ["customer", "corporate_customer", "status"],
             "{corporate}"
         );
-        assert!(schema.relations.is_empty(), "{:?}", schema.relations);
+        let keys = [
+            ("customer_id", "customers", "id"),
+            ("status_id", "statuses", "id"),
+        ];
+        assert_eq!(foreign_keys(&schema), keys, "one per column, {corporate}");
 
         let ctx = tickets_context(&db, ReversedTickets, corporate);
-        let schema = ctx
-            .repo::<ReversedTickets>()
-            .schema()
-            .build()
-            .await
-            .unwrap();
+        let schema = ctx.repo::<ReversedTickets>().schema().await.unwrap();
         assert_eq!(
-            belongs_to(&schema.belongs_to),
-            [corporate_customer(), customer(), status()],
+            relation_names(&schema),
+            ["corporate_customer", "customer", "status"],
             "in registration order, {corporate}"
         );
+        assert_eq!(foreign_keys(&schema), keys);
     }
-}
-
-type Tags = DefaultDome<master_tags::Entity>;
-
-/// `customer_id` refers to a customer, or (in old data) to a tag.
-struct MixedTickets;
-
-impl MixedTickets {
-    const CUSTOMER: BelongsToOf<Self, Customers> =
-        BelongsToOf::new("customer", tickets::Column::CustomerId);
-    const LEGACY_CUSTOMER: BelongsToOf<Self, Tags> =
-        BelongsToOf::new("legacy_customer", tickets::Column::CustomerId);
-}
-
-impl Dome for MixedTickets {
-    type Entity = tickets::Entity;
-
-    fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
-        t.association(Self::CUSTOMER)
-            .association(Self::LEGACY_CUSTOMER)
-    }
-}
-
-#[tokio::test]
-async fn only_the_usable_belongs_to_of_a_shared_foreign_key_is_listed() {
-    let db = db().await;
-    insert_ticket(&db).await;
-    let mut r = registry();
-    r.add(MixedTickets);
-    r.add(Customers::new()).conventions();
-    r.add(Tags::new()).conventions();
-    r.verify();
-    let r = std::sync::Arc::new(r);
-    let names = |patterns: &'static [&'static str]| {
-        let ctx = Context::new(identity(patterns), db.clone(), r.clone());
-        async move {
-            let schema = ctx.repo::<MixedTickets>().schema().build().await.unwrap();
-            let names: Vec<String> = schema.belongs_to.iter().map(|b| b.name.clone()).collect();
-            names
-        }
-    };
-
-    assert_eq!(names(ALL).await, ["customer", "legacy_customer"]);
-    assert_eq!(
-        names(&["entity.tickets.*", "entity.customers.*"]).await,
-        ["customer"]
-    );
-    assert_eq!(
-        names(&["entity.tickets.*", "entity.master_tags.*"]).await,
-        ["legacy_customer"]
-    );
 }
 
 /// `customer_id` refers to a customer through `customer_by_id`, joined on a `binding_key`, and
@@ -499,6 +458,8 @@ impl BoundTickets {
 impl Dome for BoundTickets {
     type Entity = tickets::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
         t.association(Self::CUSTOMER_BY_ID)
             .association(Self::CUSTOMER)
@@ -506,20 +467,15 @@ impl Dome for BoundTickets {
 }
 
 #[tokio::test]
-async fn a_belongs_to_with_a_binding_key_names_the_column_it_is_joined_on() {
+async fn two_belongs_to_that_name_the_primary_key_or_not_are_one_foreign_key() {
     let db = db().await;
     insert_ticket(&db).await;
     let ctx = tickets_context(&db, BoundTickets, false);
 
-    let schema = ctx.repo::<BoundTickets>().schema().build().await.unwrap();
+    let schema = ctx.repo::<BoundTickets>().schema().await.unwrap();
 
-    assert_eq!(
-        belongs_to(&schema.belongs_to),
-        [
-            BelongsTo::new("customer_by_id", "customer_id", "customers").binding_key("id"),
-            BelongsTo::new("customer", "customer_id", "customers"),
-        ]
-    );
+    assert_eq!(foreign_keys(&schema), [("customer_id", "customers", "id")]);
+    assert_eq!(relation_names(&schema), ["customer_by_id", "customer"]);
 }
 
 /// Returns the default paths it is given.
@@ -527,6 +483,8 @@ struct Misconfigured(Vec<&'static str>);
 
 impl Dome for Misconfigured {
     type Entity = tickets::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, tickets::Entity>) -> DomeConfig<'_, tickets::Entity> {
         t.association(BelongsToOf::<Self, Customers>::new(
@@ -541,13 +499,16 @@ impl Dome for Misconfigured {
 }
 
 #[tokio::test]
-async fn an_empty_or_unregistered_level_of_a_default_path_is_an_error() {
+async fn an_empty_or_unregistered_level_of_a_default_path_is_an_error_only_when_read() {
     let db = db().await;
     let id = insert_ticket(&db).await;
 
     for path in ["nope", "customer.nope", "customer..x", ""] {
         let ctx = tickets_context(&db, Misconfigured(vec![path]), false);
-        let res = ctx.repo::<Misconfigured>().get_detail(id).await;
+        let repo = ctx.repo::<Misconfigured>();
+        let res = repo.get_detail(id).await;
         assert!(matches!(res, Err(RepoError::Db(_))), "{path}: {res:?}");
+        let schema = repo.schema().await.unwrap();
+        assert_eq!(relation_names(&schema), ["customer"]);
     }
 }

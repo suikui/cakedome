@@ -2,15 +2,15 @@
 
 use super::Repo;
 use crate::context::Context;
-use crate::dome::Dome;
+use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowKey};
 use crate::observer::{Change, ChangeKind};
-use crate::repo::{RepoEntity, RepoError};
+use crate::repo::RepoError;
 
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
-    E: RepoEntity,
+    E: DomeEntity,
 {
     pub(super) async fn notify(
         &self,

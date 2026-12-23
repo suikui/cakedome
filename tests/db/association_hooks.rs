@@ -2,9 +2,10 @@
 //! the explicit association operations.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::patch::{PatchError, Patching};
@@ -21,12 +22,12 @@ use sea_orm::{
 };
 use serde_json::json;
 
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
 use crate::relation_edit::OrderTags;
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 type Stamps = Arc<Mutex<Vec<DateTime<Utc>>>>;
 
 const ALL: &[&str] = &[
@@ -48,6 +49,8 @@ impl Customers {
 #[async_trait]
 impl Dome for Customers {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::ORDERS)
@@ -97,6 +100,8 @@ impl Orders {
 #[async_trait]
 impl Dome for Orders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -158,6 +163,8 @@ struct Items {
 #[async_trait]
 impl Dome for Items {
     type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
 
     fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
         if matches!(&input.after.name, Set(name) if name == "bad") {
@@ -235,7 +242,7 @@ fn hooked_context(db: &DatabaseConnection, setup: Setup) -> (Context, Log, Stamp
     });
     r.observe(Observed { log: log.clone() });
     r.verify();
-    (context(db, identity(ALL), r), log, stamps)
+    (context(db, user(ALL), r), log, stamps)
 }
 
 /// Records the SQL of every statement run from now on, by contexts made after this call.
@@ -357,7 +364,7 @@ async fn unchanged_patch_ignores_values_added_by_before_save() {
         },
     );
     let repo = ctx.repo::<Orders>();
-    let body = json!({"data": {"title": o.title, "customer_id": c.id}});
+    let body = columns(json!({"title": o.title, "customer_id": c.id}));
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
     let saved = repo.save_patch(patch).await.unwrap();
     assert_eq!(saved, o);
@@ -372,7 +379,7 @@ async fn unchanged_patch_checks_the_condition_before_comparing_values() {
     let (_, o, _) = order_with_items(&db, &[]).await;
     let (ctx, log, _) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
-    let body = json!({"data": {"title": o.title}});
+    let body = columns(json!({"title": o.title}));
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
     let stale = o.modified - chrono::Duration::seconds(1);
     let result = repo
@@ -389,7 +396,7 @@ async fn unchanged_patch_columns_are_omitted_from_a_partial_update() {
     let sql = record_sql(&mut db);
     let (ctx, log, _) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
-    let body = json!({"data": {"title": "changed", "customer_id": c.id}});
+    let body = columns(json!({"title": "changed", "customer_id": c.id}));
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
     let saved = repo.save_patch(patch).await.unwrap();
     let statements = sql.take();
@@ -425,7 +432,7 @@ async fn saving_only_the_order_keeps_its_items_and_runs_no_item_hooks() {
     )
     .await
     .unwrap();
-    let body = json!({"data": {"title": "patched"}});
+    let body = columns(json!({"title": "patched"}));
     let patch = repo.patch(Some(o.id), &body).await.unwrap();
     repo.save_patch(patch).await.unwrap();
 

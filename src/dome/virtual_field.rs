@@ -10,9 +10,10 @@ use sea_orm::prelude::Decimal;
 use sea_orm::sea_query::StringLen;
 use sea_orm::{ColumnType, EntityTrait};
 
+use super::DomeEntity;
 use crate::context::Context;
 use crate::meta::{FieldKind, VirtualFieldMeta, kind_of};
-use crate::repo::{RepoEntity, RepoError};
+use crate::repo::RepoError;
 
 /// Future returned by the value function of a virtual field (`VirtualFn`).
 pub type VirtualFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, RepoError>> + Send + 'a>>;
@@ -29,12 +30,11 @@ pub type VirtualFn<E, T> =
     for<'a> fn(&'a Context, &'a <E as EntityTrait>::Model) -> VirtualFuture<'a, T>;
 
 /// A virtual field of the Entity `E` whose value has the Rust type `T`: computed per row for the
-/// JSON output and the display name of a target, typed in the schema and never written.
+/// JSON output, typed in the schema and never written.
 ///
 /// Declare it as a const of the Dome and register it with `DomeConfig::virtual_field`. It can be
-/// passed to `ColumnAccess::hide`, `ColumnAccess::can_read` and `DomeConfig::display_field` like a
-/// column of `E`. It is always read-only and cannot be used in conditions, ordering, association
-/// keys or unique groups.
+/// passed to `ColumnAccess::hide` and `ColumnAccess::can_read` like a column of `E`. It is always
+/// read-only and cannot be used in conditions, ordering, association keys or unique groups.
 ///
 /// ```rust
 /// # mod customers {
@@ -55,6 +55,10 @@ pub type VirtualFn<E, T> =
 /// # }
 /// use cakedome::prelude::*;
 ///
+/// struct AppUser {
+///     sees_names: bool,
+/// }
+///
 /// struct CustomersDome;
 ///
 /// impl CustomersDome {
@@ -71,7 +75,10 @@ pub type VirtualFn<E, T> =
 ///
 ///     fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
 ///         t.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
-///             .display_field(Self::FULL_NAME)
+///     }
+///
+///     async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+///         Ok(ctx.extension::<AppUser>().is_some())
 ///     }
 ///
 ///     async fn column_access(
@@ -79,7 +86,7 @@ pub type VirtualFn<E, T> =
 ///         ctx: &Context,
 ///     ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
 ///         let access = ColumnAccess::all();
-///         if ctx.identity().can("customers.view_name") {
+///         if ctx.extension::<AppUser>().is_some_and(|user| user.sees_names) {
 ///             return Ok(access);
 ///         }
 ///         Ok(access
@@ -92,7 +99,8 @@ pub type VirtualFn<E, T> =
 /// let mut registry = Registry::new();
 /// registry.add(CustomersDome);
 /// registry.verify();
-/// assert_eq!(registry.display_field_of::<customers::Entity>(), Some("full_name"));
+/// let meta = registry.meta_of::<customers::Entity>().unwrap();
+/// assert_eq!(meta.virtual_fields[0].name, "full_name");
 /// ```
 ///
 /// A virtual field of another Entity fails to compile:
@@ -144,9 +152,15 @@ pub type VirtualFn<E, T> =
 /// #     pub enum Relation {}
 /// #     impl ActiveModelBehavior for ActiveModel {}
 /// # }
-/// # use cakedome::{Context, DefaultDome};
-/// # use cakedome::dome::{VirtualField, VirtualFuture};
-/// # use cakedome::registry::Registry;
+/// # use cakedome::prelude::*;
+/// # struct CustomersDome;
+/// # #[async_trait]
+/// # impl Dome for CustomersDome {
+/// #     type Entity = customers::Entity;
+/// #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+/// #         Ok(true)
+/// #     }
+/// # }
 /// const CAPTION: VirtualField<customers::Entity, String> = VirtualField::new("caption");
 ///
 /// fn number<'a>(_ctx: &'a Context, _row: &'a customers::Model) -> VirtualFuture<'a, i32> {
@@ -155,7 +169,7 @@ pub type VirtualFn<E, T> =
 ///
 /// let mut registry = Registry::new();
 /// registry
-///     .add(DefaultDome::<customers::Entity>::new())
+///     .add(CustomersDome)
 ///     .virtual_field(CAPTION, |f| f.value(number));
 /// ```
 ///
@@ -287,7 +301,7 @@ impl<E: EntityTrait> VirtualFieldConfig<E, Option<Decimal>> {
     }
 }
 
-impl<E: RepoEntity, T: VirtualType> VirtualFieldConfig<E, T> {
+impl<E: DomeEntity, T: VirtualType> VirtualFieldConfig<E, T> {
     /// Checks the settings and builds the meta and the value with its type erased.
     pub(super) fn build(
         self,
@@ -335,9 +349,9 @@ mod erased {
 
     use super::{VirtualFn, VirtualFuture, VirtualType};
     use crate::context::Context;
+    use crate::dome::DomeEntity;
     use crate::marshal::value_to_json;
     use crate::meta::FieldKind;
-    use crate::repo::RepoEntity;
 
     /// A registered virtual field of `E` with its value type erased. The registry holds them in
     /// registration order.
@@ -346,7 +360,7 @@ mod erased {
         value: Arc<dyn ErasedValue<E>>,
     }
 
-    impl<E: RepoEntity> TypedVirtual<E> {
+    impl<E: DomeEntity> TypedVirtual<E> {
         pub(crate) fn new<T: VirtualType>(
             name: &'static str,
             value: VirtualFn<E, T>,
@@ -380,7 +394,7 @@ mod erased {
         kind: FieldKind,
     }
 
-    impl<E: RepoEntity, T: VirtualType> ErasedValue<E> for Typed<E, T> {
+    impl<E: DomeEntity, T: VirtualType> ErasedValue<E> for Typed<E, T> {
         fn json<'a>(&self, ctx: &'a Context, row: &'a E::Model) -> VirtualFuture<'a, Json> {
             let (value, kind) = (self.value, self.kind);
             Box::pin(async move { Ok(value_to_json(kind, value(ctx, row).await?.into())) })

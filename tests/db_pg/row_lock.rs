@@ -1,12 +1,13 @@
 //! Tests that need row locks (PostgreSQL, MySQL); the SQLite counterpart is `db/sqlite_only.rs`.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::patch::Patching;
 use cakedome::policy::Action;
@@ -16,7 +17,7 @@ use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
-    IsolationLevel, QueryFilter, QueryOrder,
+    IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder,
 };
 use serde_json::json;
 use tokio::sync::Barrier;
@@ -24,16 +25,16 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::backend::db;
-use crate::common::registry;
+use crate::common::{columns, registry};
 use crate::entities::{
     customer_billings, customer_notes, customers, master_tags, orders, setting_order_tags,
 };
 use crate::relation_edit::{insert_order, raw_order};
 use crate::support::{
-    context, identity, insert_customer, insert_tag, past, raw_customer, system_context,
+    context, insert_customer, insert_tag, past, raw_customer, system_context, user,
 };
 
-type Customers = DefaultDome<customers::Entity>;
+type Customers = PlainDome<customers::Entity>;
 
 const ALL: &[&str] = &["entity.customers.*"];
 
@@ -57,7 +58,7 @@ fn rename(id: i64, name: &str) -> customers::ActiveModel {
 async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     let first = ctx.begin().await.unwrap();
     first
@@ -69,7 +70,7 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
         .await
         .unwrap();
     // Run the second save on another connection to the same DB.
-    let racing = context(&db, identity(ALL), full_registry());
+    let racing = context(&db, user(ALL), full_registry());
     let second = tokio::spawn(async move {
         let tx = racing.begin().await.unwrap();
         let res = tx
@@ -97,7 +98,7 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
 async fn a_row_read_with_lock_exclusive_holds_back_a_save_until_commit() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     let tx = ctx.begin().await.unwrap();
     let locked = tx
@@ -109,7 +110,7 @@ async fn a_row_read_with_lock_exclusive_holds_back_a_save_until_commit() {
         .await
         .unwrap();
     assert_eq!(locked.len(), 1);
-    let racing = context(&db, identity(ALL), full_registry());
+    let racing = context(&db, user(ALL), full_registry());
     let second = tokio::spawn(async move {
         racing
             .repo::<Customers>()
@@ -135,6 +136,8 @@ struct Racing(Arc<AtomicUsize>);
 #[async_trait]
 impl Dome for Racing {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_save(
         &self,
@@ -163,7 +166,7 @@ async fn race(
     let save = |name: &'static str| {
         let mut r = registry();
         r.add(Racing(arrived.clone())).conventions();
-        let ctx = context(db, identity(ALL), r);
+        let ctx = context(db, user(ALL), r);
         let (id, modified) = (row.id, row.modified);
         async move {
             ctx.repo::<Racing>()
@@ -194,8 +197,9 @@ async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
 
 // ---- association operations ----
 
-type Notes = DefaultDome<customer_notes::Entity>;
+type Notes = PlainDome<customer_notes::Entity>;
 
+/// Refuses to delete a customer that has a note.
 struct NotedCustomers;
 
 impl NotedCustomers {
@@ -203,11 +207,29 @@ impl NotedCustomers {
         HasManyOf::new("notes", customer_notes::Column::CustomerId);
 }
 
+#[async_trait]
 impl Dome for NotedCustomers {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions().association(Self::NOTES)
+    }
+
+    async fn before_delete(
+        &self,
+        ctx: &Context,
+        customer: &customers::Model,
+    ) -> Result<(), RepoError> {
+        let notes = customer_notes::Entity::find()
+            .filter(customer_notes::Column::CustomerId.eq(customer.id))
+            .count(&ctx.conn())
+            .await?;
+        if notes > 0 {
+            return Err(RepoError::Restricted);
+        }
+        Ok(())
     }
 }
 
@@ -218,7 +240,7 @@ fn noted_context(db: &sea_orm::DatabaseConnection) -> Context {
     r.add(NotedCustomers);
     r.add(Notes::new()).conventions();
     r.verify();
-    context(db, identity(NOTED), r)
+    context(db, user(NOTED), r)
 }
 
 fn note(body: &str) -> customer_notes::ActiveModel {
@@ -283,13 +305,15 @@ async fn operations_on_one_parent_run_one_after_the_other() {
     assert_eq!(raw_customer(&db, row.id).await.unwrap(), row);
 }
 
-type Tags = DefaultDome<master_tags::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 /// A new pair gets the position 0 unless one is sent.
 struct OrderTags;
 
 #[async_trait]
 impl Dome for OrderTags {
     type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
 
     async fn before_save(
         &self,
@@ -318,6 +342,8 @@ impl TagOrders {
 impl Dome for TagOrders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::TAGS)
     }
@@ -331,7 +357,7 @@ fn tag_context(db: &sea_orm::DatabaseConnection) -> Context {
     r.verify();
     context(
         db,
-        identity(&[
+        user(&[
             "entity.orders.*",
             "entity.setting_order_tags.*",
             "entity.master_tags.*",
@@ -382,12 +408,12 @@ async fn sync_in_a_read_committed_transaction_sees_pairs_committed_after_its_fir
 }
 
 #[tokio::test]
-async fn a_parent_delete_in_an_older_transaction_sees_a_child_committed_after_its_first_read() {
+async fn before_delete_sees_a_child_committed_after_the_first_read_of_the_transaction() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
 
-    let tx = ctx.begin().await.unwrap();
+    let tx = ctx.begin_with(IsolationLevel::ReadCommitted).await.unwrap();
     tx.repo::<NotedCustomers>().get(row.id).await.unwrap();
     noted_context(&db)
         .repo::<NotedCustomers>()
@@ -397,19 +423,16 @@ async fn a_parent_delete_in_an_older_transaction_sees_a_child_committed_after_it
         .unwrap();
 
     let res = tx.repo::<NotedCustomers>().delete(row.id).await;
-    assert!(
-        matches!(&res, Err(RepoError::Restricted(name)) if name == "notes"),
-        "{res:?}"
-    );
+    assert!(matches!(res, Err(RepoError::Restricted)), "{res:?}");
     tx.rollback().await.unwrap();
     assert!(raw_customer(&db, row.id).await.unwrap().is_active);
     assert_eq!(note_bodies(&db).await, ["late"]);
 }
 
-/// A parent delete locks the parent before it reads the rows it manages, so it waits for an
-/// operation that adds a child and then sees the child.
+/// A parent delete locks the parent before `before_delete`, so it waits for an operation that adds
+/// a child, and the hook then sees the child.
 #[tokio::test]
-async fn a_parent_delete_racing_an_operation_that_adds_a_child_waits_and_then_is_restricted() {
+async fn a_parent_delete_racing_an_operation_that_adds_a_child_waits_and_then_sees_it() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
@@ -429,10 +452,7 @@ async fn a_parent_delete_racing_an_operation_that_adds_a_child_waits_and_then_is
     first.commit().await.unwrap();
 
     let res = second.await.unwrap();
-    assert!(
-        matches!(&res, Err(RepoError::Restricted(name)) if name == "notes"),
-        "{res:?}"
-    );
+    assert!(matches!(res, Err(RepoError::Restricted)), "{res:?}");
     assert!(raw_customer(&db, row.id).await.unwrap().is_active);
     assert_eq!(note_bodies(&db).await, ["first"]);
 }
@@ -486,6 +506,8 @@ impl OwnedOrders {
 impl Dome for OwnedOrders {
     type Entity = orders::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions().association(Self::CUSTOMER)
     }
@@ -495,7 +517,7 @@ fn owned_context(db: &sea_orm::DatabaseConnection) -> Context {
     let mut r = full_registry();
     r.add(OwnedOrders);
     r.verify();
-    context(db, identity(&["entity.orders.*", "entity.customers.*"]), r)
+    context(db, user(&["entity.orders.*", "entity.customers.*"]), r)
 }
 
 /// Values equal to the current row are left out of an update, so the row they are compared with
@@ -535,11 +557,11 @@ async fn select_in_an_older_transaction_writes_over_a_key_committed_after_its_fi
 async fn save_patch_in_an_older_transaction_writes_over_a_value_committed_after_its_first_read() {
     let db = db().await;
     let row = insert_customer(&db, "first", true).await;
-    let ctx = context(&db, identity(ALL), full_registry());
+    let ctx = context(&db, user(ALL), full_registry());
 
     let tx = ctx.begin().await.unwrap();
     tx.repo::<Customers>().get(row.id).await.unwrap();
-    context(&db, identity(ALL), full_registry())
+    context(&db, user(ALL), full_registry())
         .repo::<Customers>()
         .save(rename(row.id, "between"))
         .await
@@ -547,7 +569,7 @@ async fn save_patch_in_an_older_transaction_writes_over_a_value_committed_after_
 
     let repo = tx.repo::<Customers>();
     let patch = repo
-        .patch(Some(row.id), &json!({"data": {"name": "first"}}))
+        .patch(Some(row.id), &columns(json!({"name": "first"})))
         .await
         .unwrap();
     let saved = repo.save_patch(patch).await.unwrap();
@@ -574,6 +596,8 @@ struct Guarded(Option<Interference>);
 #[async_trait]
 impl Dome for Guarded {
     type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
 
     async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
         Ok(match action {
@@ -608,7 +632,7 @@ impl Dome for Guarded {
 fn guarded_context(db: &DatabaseConnection, interference: Option<Interference>) -> Context {
     let mut r = registry();
     r.add(Guarded(interference)).conventions();
-    context(db, identity(ALL), r)
+    context(db, user(ALL), r)
 }
 
 fn numbered() -> customers::ActiveModel {
@@ -799,7 +823,7 @@ async fn a_commit_after_an_ignored_deadlock_succeeds_only_if_the_earlier_rows_ar
         let db = db().await;
         let x = insert_customer(&db, "x", true).await;
         let y = insert_customer(&db, "y", true).await;
-        let ctx = context(&db, identity(ALL), full_registry());
+        let ctx = context(&db, user(ALL), full_registry());
         let (a, b) = (ctx.begin().await.unwrap(), ctx.begin().await.unwrap());
         for (tx, name, held) in [(&a, "a", x.id), (&b, "b", y.id)] {
             let repo = tx.repo::<Customers>();
@@ -846,6 +870,8 @@ impl Accounts {
 impl Dome for Accounts {
     type Entity = customers::Entity;
 
+    crate::common::can_by_user!();
+
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
         e.conventions()
             .association(Self::NOTES)
@@ -857,6 +883,8 @@ struct AccountOrders;
 
 impl Dome for AccountOrders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         e.conventions()
@@ -877,6 +905,8 @@ struct Billings {
 #[async_trait]
 impl Dome for Billings {
     type Entity = customer_billings::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(
         e: DomeConfig<'_, customer_billings::Entity>,

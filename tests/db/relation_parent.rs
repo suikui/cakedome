@@ -2,10 +2,11 @@
 //! its Edit, its save hooks or a touch; and releasing the children before the parent is deleted.
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 
 use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
-use cakedome::dome::{DefaultDome, Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::policy::Action;
 use cakedome::repo::RepoError;
@@ -18,11 +19,11 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, order_tag_links, orders};
-use crate::support::{Log, context, db, identity, insert_customer, insert_tag, past};
+use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
 
-type Items = DefaultDome<order_items::Entity>;
-type OrderTags = DefaultDome<order_tag_links::Entity>;
-type Tags = DefaultDome<master_tags::Entity>;
+type Items = PlainDome<order_items::Entity>;
+type OrderTags = PlainDome<order_tag_links::Entity>;
+type Tags = PlainDome<master_tags::Entity>;
 
 /// Leaves out orders titled "hidden" from View and refuses to delete one titled "locked". The
 /// save and delete hooks are logged.
@@ -43,6 +44,8 @@ impl Orders {
 #[async_trait]
 impl Dome for Orders {
     type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
 
     fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
         t.conventions()
@@ -198,7 +201,7 @@ async fn children_are_written_with_only_the_parents_view() {
     let log = Log::default();
     let ctx = context(
         &db,
-        identity(&with_children(&["entity.orders.view"])),
+        user(&with_children(&["entity.orders.view"])),
         orders_registry(&log),
     );
     let items = ctx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
@@ -221,7 +224,7 @@ async fn pairs_are_written_with_only_the_parents_view() {
     let log = Log::default();
     let ctx = context(
         &db,
-        identity(&with_children(&["entity.orders.view"])),
+        user(&with_children(&["entity.orders.view"])),
         orders_registry(&log),
     );
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
@@ -241,10 +244,10 @@ async fn the_parent_must_be_viewable() {
     let hidden = insert_order(&db, "hidden", true).await;
     let deleted = insert_order(&db, "注文", false).await;
     let log = Log::default();
-    let without_view = context(&db, identity(CHILDREN), orders_registry(&log));
+    let without_view = context(&db, user(CHILDREN), orders_registry(&log));
     let viewer = context(
         &db,
-        identity(&with_children(&["entity.orders.view"])),
+        user(&with_children(&["entity.orders.view"])),
         orders_registry(&log),
     );
 
@@ -274,7 +277,7 @@ async fn a_child_of_another_parent_is_not_found() {
     let item = insert_item(&db, other.id, "明細").await;
     let ctx = context(
         &db,
-        identity(&with_children(&["entity.orders.view"])),
+        user(&with_children(&["entity.orders.view"])),
         orders_registry(&Log::default()),
     );
     let items = ctx.repo::<Orders>().has_many(Orders::ITEMS, mine.id);
@@ -302,7 +305,7 @@ async fn detach_all_removes_every_pair_of_the_parent() {
         .unwrap();
     let ctx = context(
         &db,
-        identity(&with_children(&["entity.orders.view"])),
+        user(&with_children(&["entity.orders.view"])),
         orders_registry(&Log::default()),
     );
 
@@ -326,7 +329,7 @@ async fn a_refused_parent_delete_rolls_back_the_released_children() {
     let log = Log::default();
     let ctx = context(
         &db,
-        identity(&with_children(&["entity.orders.*"])),
+        user(&with_children(&["entity.orders.*"])),
         orders_registry(&log),
     );
 
