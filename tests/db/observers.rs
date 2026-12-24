@@ -148,6 +148,7 @@ fn change_kind_names() {
     assert_eq!(ChangeKind::Add.as_str(), "add");
     assert_eq!(ChangeKind::Edit.as_str(), "edit");
     assert_eq!(ChangeKind::Delete.as_str(), "delete");
+    assert_eq!(ChangeKind::Restore.as_str(), "restore");
 }
 
 #[tokio::test]

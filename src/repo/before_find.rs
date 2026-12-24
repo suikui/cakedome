@@ -31,7 +31,7 @@ impl<E: EntityTrait> FindQuery<E> {
 
     /// Returns why the rows are read: `View` for lists, counts, single rows, subqueries and the
     /// parent of an association operation, `Edit` before an update or touch, `Delete` before a
-    /// delete.
+    /// delete or restore.
     pub fn action(&self) -> Action {
         self.action
     }

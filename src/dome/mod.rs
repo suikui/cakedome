@@ -35,12 +35,14 @@ use crate::validate::ValidationInput;
 /// Within one `Context` (and the transactions begun from it), `can`, `row_access` and
 /// `column_access` are called once per Dome type and argument and the result is reused, even if
 /// the permission table changes in between. A result found inside a transaction or savepoint is
-/// dropped when that is rolled back. The save and delete hooks run for every row.
+/// dropped when that is rolled back. The save, delete and restore hooks run for every row.
 ///
-/// The hooks are `before_find`, `before_save`, `after_save`, `before_delete` and `after_delete`.
-/// A save checks `can`, reads the current row on update and checks the caller's columns, then
-/// runs `before_save`, `validate`, the write and `after_save`. A delete checks `can` and reads the
-/// row, then runs `before_delete`, the delete and `after_delete`.
+/// The hooks are `before_find`, `before_save`, `after_save`, `before_delete`, `after_delete`,
+/// `before_restore` and `after_restore`. A save checks `can`, reads the current row on update and
+/// checks the caller's columns, then runs `before_save`, `validate`, the write and `after_save`. A
+/// delete checks `can` and reads the row, then runs `before_delete`, the delete and `after_delete`.
+/// A restore checks `can` and reads the deleted row, then runs `before_restore`, the check of the
+/// unique groups, the write and `after_restore`.
 ///
 /// The permission methods and hooks are async, so an impl needs `#[async_trait]`
 /// (`sea_orm::prelude::async_trait`).
@@ -174,9 +176,9 @@ pub trait Dome: Send + Sync + 'static {
     ///
     /// `Repo` adds it to the WHERE clause. Rows outside it are left out of lists and counts
     /// and `get` returns `NotFound` (404). `View` covers find and get; `Edit` and `Delete` apply
-    /// when the current row is fetched before the write; `Add` is not used, as the row is not in
-    /// the DB yet (refuse an add in `before_save`). This is the only place to restrict visible
-    /// rows, so lists, counts and gets share one SQL condition.
+    /// when the current row is fetched before the write (`Delete` also before a restore); `Add` is
+    /// not used, as the row is not in the DB yet (refuse an add in `before_save`). This is the only
+    /// place to restrict visible rows, so lists, counts and gets share one SQL condition.
     ///
     /// If `can` allows callers without a user, handle them here as well.
     ///
@@ -207,9 +209,10 @@ pub trait Dome: Send + Sync + 'static {
     /// Adds conditions and ordering before rows are read. Does nothing by default.
     ///
     /// Called by `Find::all`, `count` and `subquery`, `Repo::get`, and before the current row
-    /// is read for an update, touch or delete (`query.action()` is `Edit` or `Delete`). Conditions
-    /// are ANDed and cannot remove `row_access`, soft delete or caller conditions; ordering is
-    /// appended after the caller's and used by `all` only. It cannot change columns or joins.
+    /// is read for an update or touch (`query.action()` is `Edit`) and for a delete or restore
+    /// (`Delete`). Conditions are ANDed and cannot remove `row_access`, soft delete or caller
+    /// conditions; ordering is appended after the caller's and used by `all` only. It cannot change
+    /// columns or joins.
     ///
     /// `primary` is false when the ORM itself reads an association target (contain, filters across
     /// associations, belongsTo checks, the current children and join rows of an association
@@ -341,6 +344,33 @@ pub trait Dome: Send + Sync + 'static {
     /// caller and undoes the delete, with the whole association operation or transaction it is
     /// part of.
     async fn after_delete(
+        &self,
+        _ctx: &Context,
+        _model: &<Self::Entity as EntityTrait>::Model,
+    ) -> Result<(), RepoError> {
+        Ok(())
+    }
+
+    /// Runs just before `Repo::restore` puts a soft-deleted row back, after the row is read under
+    /// `can(Delete)`, `row_access(Delete)` and `before_find`. Does nothing by default.
+    ///
+    /// `model` is the row before the restore. `Err` aborts the restore; return
+    /// `RepoError::Forbidden` to refuse a row the caller may not restore. The unique groups are
+    /// checked after this, with the values of `model`.
+    async fn before_restore(
+        &self,
+        _ctx: &Context,
+        _model: &<Self::Entity as EntityTrait>::Model,
+    ) -> Result<(), RepoError> {
+        Ok(())
+    }
+
+    /// Runs right after a restore, before the Registry observers. Does nothing by default.
+    ///
+    /// `model` is the row after the restore. `Err` is returned to the caller and undoes the
+    /// restore, with the transaction it is part of. A restore leaves the children as they are: if
+    /// `before_delete` or `after_delete` changes other rows, undo that here.
+    async fn after_restore(
         &self,
         _ctx: &Context,
         _model: &<Self::Entity as EntityTrait>::Model,

@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
 use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use chrono::{DateTime, TimeZone, Utc};
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-    EntityTrait, Schema, Set,
+    DbErr, EntityTrait, Schema, Set,
 };
 
 use crate::entities::{
@@ -217,6 +218,11 @@ pub async fn insert_tag(db: &DatabaseConnection, code: &str, active: bool) -> ma
     .insert(db)
     .await
     .unwrap()
+}
+
+/// The error of a call that cannot work whatever the rows are.
+pub fn is_usage_error<T>(res: &Result<T, RepoError>) -> bool {
+    matches!(res, Err(RepoError::Db(DbErr::Custom(_))))
 }
 
 pub async fn raw_customer(db: &DatabaseConnection, id: i64) -> Option<customers::Model> {

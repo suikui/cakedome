@@ -74,8 +74,9 @@ pub(crate) fn resolve_uniques<E: EntityTrait>(
 pub enum Lifecycle {
     /// No flag; delete is physical. The default.
     HardDelete,
-    /// The flag column is a soft-delete flag managed by the Repo: set to true on an add and to
-    /// false on a delete. Reads and lists target active rows only.
+    /// The flag column is a soft-delete flag managed by the Repo: set to true on an add or a
+    /// restore and to false on a delete. Reads leave out the deleted rows, unless `Find::with_deleted`
+    /// or `only_deleted` asks for them.
     SoftDelete(&'static str),
 }
 

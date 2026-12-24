@@ -42,7 +42,7 @@ impl Context {
     /// tx.commit().await?;
     /// ```
     ///
-    /// Operations that write (a save, delete, `touch` or association operation) join the
+    /// Operations that write (a save, delete, restore, `touch` or association operation) join the
     /// transaction they are called in. Once one of them returns an `Err`, such as a validation
     /// error or a `Conflict`, or any statement in the transaction fails, or either is cancelled,
     /// the transaction can only be rolled back: every later read, write, `begin` and `commit` in

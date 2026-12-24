@@ -19,7 +19,7 @@ use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
 use crate::repo::RepoError;
-use crate::repo::guard::{Guard, authorize};
+use crate::repo::guard::{DeletedRows, Guard, authorize};
 use crate::row::{ActiveModelOf, ColumnOf, changes_from, primary_column, row_key};
 
 // References the caller has already checked, which an insert does not check again: the name of a
@@ -152,7 +152,11 @@ where
     }
 
     // Runs before any authorization, Hook or DB access.
-    fn save_setup(&self, am: &E::ActiveModel, mode: WriteMode) -> Result<SaveSetup<E>, RepoError> {
+    pub(super) fn save_setup(
+        &self,
+        am: &E::ActiveModel,
+        mode: WriteMode,
+    ) -> Result<SaveSetup<E>, RepoError> {
         let meta = self.ctx.registry().registered_meta::<D>()?;
         let soft_delete_column = soft_delete_column::<E>(meta)?;
         let uniques = resolve_uniques::<E>(&meta.uniques)?;
@@ -171,7 +175,9 @@ where
     }
 
     async fn row_to_edit(&self, guard: &Guard<D>, id: Key<D>) -> Result<E::Model, RepoError> {
-        let condition = self.row_condition(guard, Action::Edit, true).await?;
+        let condition = self
+            .row_condition(guard, Action::Edit, DeletedRows::Without)
+            .await?;
         self.read_row(id, condition)
             .await?
             .ok_or(RepoError::NotFound)

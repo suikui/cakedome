@@ -9,7 +9,7 @@ use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, Condition, QueryFilter
 use serde_json::Value as Json;
 
 use super::before_find::run_before_find;
-use super::guard::{Guard, authorize, registered_dome, scoped_condition};
+use super::guard::{DeletedRows, Guard, authorize, registered_dome, scoped_condition};
 use super::{Find, FindOptions, Loaded, RepoError};
 use crate::association::{LoadQuery, Loadable};
 use crate::context::Context;
@@ -24,6 +24,7 @@ mod checks;
 mod delete;
 mod notify;
 mod patch;
+mod restore;
 mod save;
 
 pub(crate) use delete::Removal;
@@ -34,7 +35,8 @@ pub(crate) use save::KnownRefs;
 ///
 /// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`.
 /// - Input: `patch` converts JSON to the columns to save.
-/// - Write: `save`, `insert`, `update`, `save_if`, `touch`, `delete`, `purge`.
+/// - Write: `save`, `insert`, `update`, `save_if`, `touch`, `delete`, `purge`,
+///   `restore`.
 /// - Associations, each operation chosen by the caller: `has_many`, `has_one`, `belongs_to`,
 ///   `belongs_to_many`. Run several in one transaction begun with `Context::begin`.
 /// - Authorization: `can`, `column_access`.
@@ -60,7 +62,7 @@ where
     }
 
     /// Passes a value to `before_find`, looked up by type. It reaches `get`, the reads before
-    /// updates and deletes, and any `find` made from this `Repo`.
+    /// updates, deletes and restores, and any `find` made from this `Repo`.
     ///
     /// The reads before updates include the parent row read by the association operations.
     /// Associated rows (children, belongsTo targets, join rows and many-to-many targets) are read
@@ -90,15 +92,15 @@ where
         tx.finish(result).await
     }
 
-    // The conditions a row must meet to be read for `action`: `row_access`, soft delete unless
-    // `only_active` is false, and `before_find`.
+    // The conditions a row must meet to be read for `action`: `row_access`, the soft delete flag
+    // that `deleted` asks for, and `before_find`.
     async fn row_condition(
         &self,
         guard: &Guard<D>,
         action: Action,
-        only_active: bool,
+        deleted: DeletedRows,
     ) -> Result<Condition, RepoError> {
-        let scope = scoped_condition(self.ctx, guard, action, only_active).await?;
+        let scope = scoped_condition(self.ctx, guard, action, deleted).await?;
         let found = run_before_find::<D>(self.ctx, &guard.dome, action, &self.options, true)
             .await?
             .condition;
@@ -125,6 +127,7 @@ where
             relation_error: None,
             drop_found_orders: false,
             lock: false,
+            deleted: DeletedRows::Without,
         }
     }
 
@@ -135,7 +138,9 @@ where
     /// outside `row_access(View)`.
     pub async fn get(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         let guard = authorize::<D>(self.ctx, Action::View).await?;
-        let condition = self.row_condition(&guard, Action::View, true).await?;
+        let condition = self
+            .row_condition(&guard, Action::View, DeletedRows::Without)
+            .await?;
         self.read_row(id, condition)
             .await?
             .ok_or(RepoError::NotFound)
@@ -442,5 +447,27 @@ where
     pub async fn purge(&self, id: Key<D>) -> Result<(), RepoError> {
         self.write(async |repo| repo.remove_row(id, Removal::Purge).await)
             .await
+    }
+
+    /// Puts a soft-deleted row back and returns it. `Find::only_deleted` lists the deleted rows.
+    ///
+    /// Needs `can(Delete)`, as `delete` does. Reads the row under `row_access(Delete)` and
+    /// `before_find` (`NotFound` if missing, and also if it is not deleted), then runs
+    /// `before_restore`, which may refuse the row, and checks the unique groups: values another row
+    /// has taken since are a `Validation` with the code `unique`. Then it sets `is_active = TRUE`
+    /// and `modified`, and runs `after_restore` and the observers. On a Dome without soft delete it
+    /// is a `Db` error, before anything is read.
+    ///
+    /// No other column changes, so the save hooks, `validate` and the check of the belongsTo
+    /// targets do not run. Children are neither looked for nor changed, as in `delete`: to restore
+    /// those a delete hook deleted, do it in `after_restore`.
+    ///
+    /// Runs in one transaction as `delete`; see `save` for its failures.
+    ///
+    /// ```text
+    /// let order = ctx.repo::<OrdersDome>().restore(42).await?;
+    /// ```
+    pub async fn restore(&self, id: Key<D>) -> Result<E::Model, RepoError> {
+        self.write(async |repo| repo.restore_row(id).await).await
     }
 }

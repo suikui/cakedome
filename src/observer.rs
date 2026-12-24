@@ -1,4 +1,4 @@
-//! Observers called on every save and delete, registered with `Registry::observe`.
+//! Observers called on every save, delete and restore, registered with `Registry::observe`.
 
 use sea_orm::prelude::async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -13,6 +13,8 @@ pub enum ChangeKind {
     Add,
     Edit,
     Delete,
+    /// A soft-deleted row was put back (`Repo::restore`).
+    Restore,
 }
 
 impl ChangeKind {
@@ -21,6 +23,7 @@ impl ChangeKind {
             ChangeKind::Add => "add",
             ChangeKind::Edit => "edit",
             ChangeKind::Delete => "delete",
+            ChangeKind::Restore => "restore",
         }
     }
 }
@@ -33,19 +36,19 @@ pub struct Change<'a> {
     pub table: &'a str,
     pub id: RowId,
     pub kind: ChangeKind,
-    /// The row before the change; `None` for an add.
+    /// The row before the change; `None` for an add and a restore.
     pub before: Option<&'a Map<String, Value>>,
     /// The row after the change; `None` for a delete (also a soft delete).
     pub after: Option<&'a Map<String, Value>>,
 }
 
-/// An observer called right after a save or delete.
+/// An observer called right after a save, delete or restore.
 ///
-/// It runs after `Dome::after_save` / `Dome::after_delete`, in the same transaction, in
-/// registration order. An `Err` is returned to the caller, rolling back the save or delete, and
-/// later observers are skipped. Not called for no-op updates, `touch`, or writes that bypass the
-/// Repo (`update_many`, raw SQL, unregistered entities). Writing through a Repo from an observer
-/// triggers observers again, so write with SeaORM directly.
+/// It runs after `Dome::after_save` / `Dome::after_delete` / `Dome::after_restore`, in the same
+/// transaction, in registration order. An `Err` is returned to the caller, rolling back the change,
+/// and later observers are skipped. Not called for no-op updates, `touch`, or writes that bypass
+/// the Repo (`update_many`, raw SQL, unregistered entities). Writing through a Repo from an
+/// observer triggers observers again, so write with SeaORM directly.
 #[async_trait]
 pub trait ChangeObserver: Send + Sync + 'static {
     /// The observer's name, unique among the registered observers.
@@ -54,7 +57,7 @@ pub trait ChangeObserver: Send + Sync + 'static {
     /// Receives the change of one row, of every registered entity. To leave some out, look at
     /// `change.table` and return `Ok(())`.
     ///
-    /// It always runs in a transaction, so ignoring the error of a statement does not let the save
-    /// or delete succeed. To go on after one, run it in a savepoint from `Context::begin`.
+    /// It always runs in a transaction, so ignoring the error of a statement does not let the
+    /// change succeed. To go on after one, run it in a savepoint from `Context::begin`.
     async fn on_change(&self, ctx: &Context, change: &Change<'_>) -> Result<(), RepoError>;
 }

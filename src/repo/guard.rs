@@ -1,16 +1,26 @@
-//! The registered Dome of an authorized operation, plus `authorize` and `base_condition`.
+//! The registered Dome of an authorized operation, plus `authorize` and `scoped_condition`.
 //!
 //! The permission methods are called only from here and `policy::resolve`.
 
 use std::sync::Arc;
 
-use sea_orm::Condition;
+use sea_orm::{ColumnTrait, Condition};
 
 use super::RepoError;
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::meta::not_deleted;
+use crate::meta::{not_deleted, soft_delete_column};
 use crate::policy::{Action, ColumnAccess, resolve};
+use crate::row::ColumnOf;
+
+/// Which rows of a soft-delete table a read takes, by its flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DeletedRows {
+    #[default]
+    Without,
+    With,
+    Only,
+}
 
 pub(super) struct Guard<D: Dome> {
     pub(super) dome: Arc<D>,
@@ -49,26 +59,28 @@ pub(super) async fn authorize<D: Dome>(
     Ok(Guard { dome })
 }
 
-pub(super) async fn base_condition<D: Dome>(
-    ctx: &Context,
-    guard: &Guard<D>,
-    action: Action,
-) -> Result<Condition, RepoError> {
-    scoped_condition(ctx, guard, action, true).await
+// The soft-delete flag of `D`, for an operation that makes no sense without one.
+pub(super) fn deleted_flag<D: Dome>(ctx: &Context) -> Result<ColumnOf<D>, RepoError> {
+    let meta = ctx.registry().registered_meta::<D>()?;
+    soft_delete_column::<D::Entity>(meta)?.ok_or_else(|| {
+        RepoError::custom(format!(
+            "{}: only a table with soft delete has deleted rows",
+            <D as Dome>::dome_name()
+        ))
+    })
 }
 
-// `only_active` false keeps soft-deleted rows.
 pub(super) async fn scoped_condition<D: Dome>(
     ctx: &Context,
     guard: &Guard<D>,
     action: Action,
-    only_active: bool,
+    deleted: DeletedRows,
 ) -> Result<Condition, RepoError> {
     let meta = ctx.registry().registered_meta::<D>()?;
-    let kept = if only_active {
-        not_deleted::<D::Entity>(meta)?
-    } else {
-        None
+    let kept = match deleted {
+        DeletedRows::Without => not_deleted::<D::Entity>(meta)?,
+        DeletedRows::With => None,
+        DeletedRows::Only => Some(deleted_flag::<D>(ctx)?.eq(false)),
     };
     let mut cond = Condition::all().add(guard.row_access(ctx, action).await?);
     if let Some(kept) = kept {

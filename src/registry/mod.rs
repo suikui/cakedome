@@ -179,7 +179,7 @@ impl Registry {
         D::initialize(DomeConfig::new(self))
     }
 
-    /// Registers an observer for saves and deletes, called in registration order.
+    /// Registers an observer for saves, deletes and restores, called in registration order.
     ///
     /// Panics if the same `name()` is registered twice. May be called before or after `add` and
     /// `verify`.

@@ -55,6 +55,7 @@ mod relation_queries;
 mod relation_sets;
 mod relation_single;
 mod relations;
+mod restore;
 mod same_values;
 mod save_if;
 mod save_order;

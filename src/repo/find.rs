@@ -10,7 +10,7 @@ use sea_orm::{
 };
 
 use super::before_find::run_before_find;
-use super::guard::{authorize, base_condition};
+use super::guard::{DeletedRows, authorize, deleted_flag, scoped_condition};
 use super::{FindOptions, RepoError};
 use crate::association::{Arity, Association, HasManyOf, HasOf, Loadable, registered_association};
 use crate::context::Context;
@@ -21,8 +21,9 @@ use crate::row::{ColumnOf, primary_column};
 
 /// A query over a Dome's rows, created by `Repo::find`.
 ///
-/// Nothing is read until `all` or `count`, which check `can(View)` and add `row_access(View)` (and
-/// `is_active = TRUE` for soft delete). Callers cannot remove those conditions.
+/// Nothing is read until `all` or `count`, which check `can(View)` and add `row_access(View)`.
+/// Callers cannot remove that condition. For soft delete they also leave out the deleted rows,
+/// unless `with_deleted` or `only_deleted` asks for them.
 ///
 /// ```text
 /// let rows = ctx.repo::<CustomersDome>()
@@ -80,6 +81,7 @@ pub struct Find<'c, D: Dome> {
     /// Set by `Chunks`, whose pages follow the primary key only.
     pub(super) drop_found_orders: bool,
     pub(super) lock: bool,
+    pub(super) deleted: DeletedRows,
 }
 
 #[derive(Clone)]
@@ -164,6 +166,32 @@ where
     /// ```
     pub fn lock_exclusive(mut self) -> Self {
         self.lock = true;
+        self
+    }
+
+    /// Reads the soft-deleted rows as well.
+    ///
+    /// Only the soft delete condition is left out: `can(View)`, `row_access(View)` and
+    /// `before_find` apply as in any read. It is left out for this table only: contained rows,
+    /// counted children and the rows `has` looks for are still those that are not deleted.
+    ///
+    /// Of `with_deleted` and `only_deleted`, the last call wins. On a Dome without soft delete, the
+    /// query fails with `Db` when it runs, before anything is read.
+    ///
+    /// ```text
+    /// let orders = ctx.repo::<OrdersDome>();
+    /// let all = orders.find().with_deleted().all().await?;
+    /// let trash = orders.find().only_deleted().all().await?;
+    /// ```
+    pub fn with_deleted(mut self) -> Self {
+        self.deleted = DeletedRows::With;
+        self
+    }
+
+    /// Reads only the soft-deleted rows, which `Repo::restore` can put back. The rest is as in
+    /// `with_deleted`.
+    pub fn only_deleted(mut self) -> Self {
+        self.deleted = DeletedRows::Only;
         self
     }
 
@@ -282,6 +310,7 @@ where
             relation_error: None,
             drop_found_orders: self.drop_found_orders,
             lock: self.lock,
+            deleted: self.deleted,
         }
     }
 
@@ -322,7 +351,8 @@ where
     /// Builds `SELECT column FROM E WHERE row_access AND soft delete AND filter` without running
     /// it.
     ///
-    /// Checks `can(View)` like `all`. Ordering, limit and offset are ignored. Used for
+    /// Checks `can(View)` like `all`, and `with_deleted` and `only_deleted` change the soft delete
+    /// condition as they do there. Ordering, limit and offset are ignored. Used for
     /// `column IN (subquery)` filters across associations.
     pub async fn subquery(self, column: E::Column) -> Result<SelectStatement, RepoError> {
         let (select, _) = self.select().await?;
@@ -335,13 +365,16 @@ where
         if let Some(error) = self.relation_error {
             return Err(error);
         }
+        if self.deleted != DeletedRows::Without {
+            deleted_flag::<D>(self.ctx)?;
+        }
         let guard = authorize::<D>(self.ctx, Action::View).await?;
         for association in &self.aggregated {
             if !association.usable(self.ctx).await? {
                 return Err(RepoError::Forbidden);
             }
         }
-        let base = base_condition(self.ctx, &guard, Action::View).await?;
+        let base = scoped_condition(self.ctx, &guard, Action::View, self.deleted).await?;
         let found = run_before_find::<D>(
             self.ctx,
             &guard.dome,

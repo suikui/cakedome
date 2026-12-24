@@ -12,7 +12,7 @@ use crate::meta::{modified_column, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::RepoError;
-use crate::repo::guard::authorize;
+use crate::repo::guard::{DeletedRows, authorize};
 use crate::row::{row_id_of, row_key};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,7 +61,12 @@ where
         let meta = ctx.registry().registered_meta::<D>()?;
         let purge = removal == Removal::Purge;
         let guard = authorize::<D>(ctx, Action::Delete).await?;
-        let condition = self.row_condition(&guard, Action::Delete, !purge).await?;
+        let deleted = if purge {
+            DeletedRows::With
+        } else {
+            DeletedRows::Without
+        };
+        let condition = self.row_condition(&guard, Action::Delete, deleted).await?;
         let model = self
             .read_row(id, condition)
             .await?

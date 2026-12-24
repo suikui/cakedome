@@ -1,4 +1,4 @@
-//! Notifying the change observers of a saved or deleted row.
+//! Notifying the change observers of a saved, deleted or restored row.
 
 use super::Repo;
 use crate::context::Context;

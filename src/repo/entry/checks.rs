@@ -1,15 +1,17 @@
-//! The checks before a save: `Dome::validate`, belongsTo references and uniqueness.
+//! The checks before a save: `Dome::validate`, belongsTo references and uniqueness. A restore
+//! checks only the last.
 
 use std::collections::HashSet;
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, IdenStatic, ModelTrait, QueryFilter,
+    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, IdenStatic, IntoActiveModel, ModelTrait,
+    QueryFilter,
 };
 
 use super::Repo;
 use super::save::{KnownRefs, SaveSetup, is_written, write_mode};
 use crate::dome::{Dome, DomeEntity};
-use crate::marshal::FieldErrors;
+use crate::marshal::{FieldErrors, WriteMode};
 use crate::meta::column_named;
 use crate::repo::RepoError;
 use crate::row::{primary_column, row_id_of_value};
@@ -132,6 +134,18 @@ where
             }
         }
         Ok(())
+    }
+
+    // Whether `model`, a deleted row, can count in its unique groups again.
+    pub(super) async fn check_restorable(&self, model: &E::Model) -> Result<(), RepoError> {
+        let am = model.clone().into_active_model();
+        let setup = self.save_setup(&am, WriteMode::Edit)?;
+        // Given `model` as the row before, every group would be left out as unchanged.
+        let conditions = Self::unique_conditions(&setup, None, &am);
+        let mut errors = FieldErrors::default();
+        self.check_unique(Some(model), conditions, &mut errors)
+            .await?;
+        errors.into_result()
     }
 
     pub(super) async fn validate(

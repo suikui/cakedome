@@ -106,6 +106,8 @@ mod relation_sets;
 mod relation_single;
 #[path = "../db/relations.rs"]
 mod relations;
+#[path = "../db/restore.rs"]
+mod restore;
 #[path = "../db_pg/row_lock.rs"]
 mod row_lock;
 #[path = "../db/same_values.rs"]
