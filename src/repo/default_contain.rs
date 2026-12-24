@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use super::RepoError;
-use super::contain::{Containable, ErasedContain, With};
+use super::contain::{Containable, ErasedContain, With, contained_twice};
 use crate::association::Association;
 use crate::context::Context;
 use crate::dome::Dome;
@@ -52,11 +52,42 @@ impl ContainTree {
     }
 }
 
-pub(super) async fn default_contains<D: Dome>(
+/// Returns the paths of `Dome::default_contain`, checked without the permission methods.
+///
+/// Whatever the permissions, an empty or unregistered name on any level is `RepoError::Usage`, and
+/// so is a path that starts with one of `contains`. A level whose owner is not registered is not
+/// checked.
+pub(super) fn default_paths<D: Dome>(
     ctx: &Context,
+    contains: &[Arc<dyn ErasedContain<D>>],
+) -> Result<Vec<&'static str>, RepoError> {
+    let meta = ctx.registry().registered_meta::<D>()?;
+    let ops = ctx
+        .registry()
+        .ops(&meta.name)
+        .ok_or_else(|| RepoError::NotRegistered(meta.name.clone()))?;
+    let paths = ops.default_contain(ctx);
+    for path in &paths {
+        check_default_path(ctx, meta, path)?;
+        let first = path.split('.').next();
+        if let Some(contained) = contains.iter().find(|c| Some(c.name()) == first) {
+            return Err(contained_twice(contained.name()));
+        }
+    }
+    Ok(paths)
+}
+
+/// Builds the contains of `paths`, following each until a level is unusable.
+pub(super) async fn usable_contains<D: Dome>(
+    ctx: &Context,
+    paths: &[&str],
 ) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
     let meta = ctx.registry().registered_meta::<D>()?;
-    build_contains::<D>(&default_contain_tree(ctx, meta).await?)
+    let mut tree = ContainTree::default();
+    for path in paths {
+        tree.insert(&trace(ctx, meta, path).await?);
+    }
+    build_contains::<D>(&tree)
 }
 
 fn build_contains<D: Dome>(
@@ -112,25 +143,6 @@ async fn trace(
         }
     }
     Ok(found)
-}
-
-/// Builds a tree from each path of the entity's `Dome::default_contain`, following it until a level
-/// is unusable.
-///
-/// Every level is first checked against the registered associations, whatever the permissions:
-/// an empty or unregistered name is `RepoError::Usage`. A level whose owner is not registered is
-/// not checked.
-async fn default_contain_tree(ctx: &Context, meta: &EntityMeta) -> Result<ContainTree, RepoError> {
-    let ops = ctx
-        .registry()
-        .ops(&meta.name)
-        .ok_or_else(|| RepoError::NotRegistered(meta.name.clone()))?;
-    let mut tree = ContainTree::default();
-    for path in ops.default_contain(ctx) {
-        check_default_path(ctx, meta, path)?;
-        tree.insert(&trace(ctx, meta, path).await?);
-    }
-    Ok(tree)
 }
 
 fn check_default_path(ctx: &Context, meta: &EntityMeta, path: &str) -> Result<(), RepoError> {

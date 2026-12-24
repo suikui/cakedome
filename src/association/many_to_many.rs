@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use super::declaration::{Marker, sort_names};
 use super::keys::WrittenKey;
 use super::load::{Linked, Targets, read_in_parts, read_target};
-use super::lookup::{check_association, registered_declaration};
+use super::lookup::{registered_declaration, require_usable};
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
 use super::sealed::Sealed;
@@ -320,8 +320,12 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Loadable<S>
     type Target = T;
     type Key = K;
 
-    async fn check(&self, ctx: &Context) -> Result<(), RepoError> {
-        check_association::<S, Self>(ctx, self.name).await
+    fn declared(&self, ctx: &Context) -> Result<(), RepoError> {
+        registered_declaration::<S, Self>(ctx, self.name).map(drop)
+    }
+
+    async fn require_usable(&self, ctx: &Context) -> Result<(), RepoError> {
+        require_usable(ctx, registered_declaration::<S, Self>(ctx, self.name)?).await
     }
 
     async fn read(

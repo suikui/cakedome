@@ -29,12 +29,18 @@ pub trait Loadable<S: Dome>: Sealed + Send + Sync {
     #[doc(hidden)]
     type Key: RowKey;
 
-    /// Fails with `Usage` if the declaration does not match the registration, and with `Forbidden`
-    /// if the viewer may not use the association. Called before any row is read.
+    /// Fails with `Usage` if the declaration does not match the registration. Calls no permission
+    /// method.
     #[doc(hidden)]
-    async fn check(&self, ctx: &Context) -> Result<(), RepoError>;
+    fn declared(&self, ctx: &Context) -> Result<(), RepoError>;
 
-    /// Reads the targets of `rows`, after `check`. `query` adds conditions and order on the target.
+    /// Fails with `Forbidden` if the viewer may not use the association. Called after `declared`,
+    /// before any row is read.
+    #[doc(hidden)]
+    async fn require_usable(&self, ctx: &Context) -> Result<(), RepoError>;
+
+    /// Reads the targets of `rows`, after both checks. `query` adds conditions and order on the
+    /// target.
     #[doc(hidden)]
     async fn read(
         &self,

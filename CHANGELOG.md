@@ -93,6 +93,11 @@ All notable changes to this project are documented in this file. The format is b
   `Forbidden` before any row is read, also for nested ones, and `Usage` for one that is not registered.
   Before, that depended on the data: without rows, links or foreign key values they succeeded.
   `contain` and `get_detail` check `can(View)` of the Dome they read before that of an association.
+- **Breaking**. Every read makes its checks in one order: mistakes in the code (`Usage`), a failed
+  transaction (`Db`), `can(View)`, whether the associations it uses are usable, then `row_access` and
+  `before_find`. When two of them fail, the error can be another one than before: a wrong declaration in
+  `contain` comes before `can(View)`, and an association of `has` that the caller cannot use before an
+  error of `row_access` or `before_find`.
 - **Breaking, and it still compiles**. `load` and `load_where` of a declaration with nested ones
   (`ITEMS.with(PRODUCT)`) are a `Usage` error. They return plain Models and ignored what was nested: use
   `contain` to read it, or leave out the `with`.

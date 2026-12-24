@@ -206,7 +206,9 @@ where
         A: Loadable<D>,
         F: FnOnce(LoadQuery<A::Target>) -> LoadQuery<A::Target>,
     {
-        association.check(self.ctx).await?;
+        association.declared(self.ctx)?;
+        self.ctx.check_usable()?;
+        association.require_usable(self.ctx).await?;
         let targets = association
             .read(self.ctx, rows, query(LoadQuery::new()))
             .await?;

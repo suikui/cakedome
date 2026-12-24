@@ -5,8 +5,7 @@ use std::any::TypeId;
 use std::sync::Arc;
 
 use super::aggregate::Aggregate;
-use super::contain::{Containable, ErasedContain, check_all, load_all, validate_all};
-use super::default_contain::default_contains;
+use super::contain::{Containable, ErasedContain, load_all};
 use super::{Chunks, Find, Loaded, Plain, RepoError};
 use crate::association::sealed::Sealed;
 use crate::association::{Arity, HasManyOf, HasOf, registered_association};
@@ -79,8 +78,9 @@ where
     /// before or after this.
     ///
     /// Before reading any row, `all` fails with `Usage` if the declaration does not match the
-    /// registry, and with `Forbidden` if the association is not usable (see `Dome::column_access`).
-    /// The same goes for every association nested in it. `can(View)` of this Dome comes first.
+    /// registry or the name is contained twice, and with `Forbidden` if the association is not
+    /// usable (see `Dome::column_access`). The same goes for every association nested in it.
+    /// `Usage` comes before `can(View)` of this Dome, and `Forbidden` for an association after it.
     pub fn contain<A: Containable<D>>(self, association: A) -> FindWith<'c, D> {
         let mut find = self.contained();
         find.read.contains.push(association.into_contain());
@@ -89,7 +89,8 @@ where
 
     /// Reads with the associations of `Dome::default_contain` contained, silently dropping levels
     /// the caller cannot view; `contain` can add more.
-    /// `all` fails with `RepoError::Usage` if a name is also contained explicitly.
+    /// `all` fails with `RepoError::Usage` if a name is also contained explicitly, even one the
+    /// caller cannot view.
     pub fn contain_default(self) -> FindWith<'c, D> {
         let mut find = self.contained();
         find.read.defaults = true;
@@ -169,7 +170,7 @@ where
             Some(index) => index,
             None => {
                 match registered_association::<D, HasOf<D, T, K, C>>(self.query.ctx, name) {
-                    Ok(association) => self.query.aggregated.push(association),
+                    Ok(association) => self.query.used.push(association),
                     Err(error) => {
                         self.error.get_or_insert(error);
                     }
@@ -198,25 +199,13 @@ where
     pub async fn all(self) -> Result<Vec<Loaded<E::Model>>, RepoError> {
         let Find { query, error, read } = self;
         let ctx = query.ctx;
-        let mut find: Find<'c, D> = Find {
-            query,
-            error,
-            read: Plain,
-        };
-        // Before the permission methods of the associated Domes run.
-        find.authorize().await?;
-        let mut contains = read.contains;
-        if read.defaults {
-            contains.extend(default_contains::<D>(ctx).await?);
-        }
-        validate_all(&contains)?;
-        check_all(ctx, &contains).await?;
-        let rows = find.all().await?;
+        let cleared = query.clear(error, read.contains, read.defaults).await?;
+        let rows = query.rows(&cleared).await?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
         let rows = rows.into_iter().map(Loaded::new).collect();
-        let mut rows = load_all(ctx, &contains, rows).await?;
+        let mut rows = load_all(ctx, cleared.contains(), rows).await?;
         for aggregate in &read.aggregates {
             let counts = aggregate.aggregate.counts(ctx, &rows).await?;
             for (row, count) in rows.iter_mut().zip(counts) {

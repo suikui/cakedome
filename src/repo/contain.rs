@@ -58,38 +58,41 @@ pub trait ErasedContain<S: Dome>: Send + Sync {
     /// `Related::declaration`.
     fn declaration(&self) -> TypeId;
 
-    /// Checks for duplicate child names before any read.
-    fn validate(&self) -> Result<(), RepoError>;
+    /// `Loadable::declared` of the association and of its children on every level, none of which
+    /// may be there twice.
+    fn declared(&self, ctx: &Context) -> Result<(), RepoError>;
 
-    /// `Loadable::check` of the association and of its children on every level.
-    async fn check(&self, ctx: &Context) -> Result<(), RepoError>;
+    /// `Loadable::require_usable` of the association and of its children on every level.
+    async fn require_usable(&self, ctx: &Context) -> Result<(), RepoError>;
 
     /// Returns the boxed `Related::Value` per row, in the order of `rows`.
     async fn values(&self, ctx: &Context, rows: &[ModelOf<S>]) -> Result<Vec<Value>, RepoError>;
 }
 
-pub(super) fn validate_all<D: Dome>(
+pub(super) fn contained_twice(name: &str) -> RepoError {
+    RepoError::usage(format!("association {name} is contained twice"))
+}
+
+pub(super) fn all_declared<D: Dome>(
+    ctx: &Context,
     contains: &[Arc<dyn ErasedContain<D>>],
 ) -> Result<(), RepoError> {
     let mut seen = HashSet::new();
     for c in contains {
         if !seen.insert(c.name()) {
-            return Err(RepoError::usage(format!(
-                "association {} is contained twice",
-                c.name()
-            )));
+            return Err(contained_twice(c.name()));
         }
-        c.validate()?;
+        c.declared(ctx)?;
     }
     Ok(())
 }
 
-pub(super) async fn check_all<D: Dome>(
+pub(super) async fn require_all_usable<D: Dome>(
     ctx: &Context,
     contains: &[Arc<dyn ErasedContain<D>>],
 ) -> Result<(), RepoError> {
     for c in contains {
-        c.check(ctx).await?;
+        c.require_usable(ctx).await?;
     }
     Ok(())
 }
@@ -222,14 +225,18 @@ impl<S: Dome, T: Dome, A: Loadable<S, Target = T>> Loadable<S> for With<A, T> {
     type Target = T;
     type Key = A::Key;
 
-    async fn check(&self, ctx: &Context) -> Result<(), RepoError> {
+    fn declared(&self, ctx: &Context) -> Result<(), RepoError> {
         if !self.children.is_empty() {
             return Err(RepoError::usage(format!(
                 "{}: load does not read nested associations; use contain",
                 <S as Dome>::dome_name()
             )));
         }
-        self.inner.check(ctx).await
+        self.inner.declared(ctx)
+    }
+
+    async fn require_usable(&self, ctx: &Context) -> Result<(), RepoError> {
+        self.inner.require_usable(ctx).await
     }
 
     async fn read(
@@ -267,13 +274,14 @@ impl<S: Dome, T: Dome, A: Containable<S, Target = T>> ErasedContain<S> for With<
         self.inner.declaration()
     }
 
-    fn validate(&self) -> Result<(), RepoError> {
-        validate_all(&self.children)
+    fn declared(&self, ctx: &Context) -> Result<(), RepoError> {
+        self.inner.declared(ctx)?;
+        all_declared(ctx, &self.children)
     }
 
-    async fn check(&self, ctx: &Context) -> Result<(), RepoError> {
-        self.inner.check(ctx).await?;
-        check_all(ctx, &self.children).await
+    async fn require_usable(&self, ctx: &Context) -> Result<(), RepoError> {
+        self.inner.require_usable(ctx).await?;
+        require_all_usable(ctx, &self.children).await
     }
 
     async fn values(&self, ctx: &Context, rows: &[ModelOf<S>]) -> Result<Vec<Value>, RepoError> {
