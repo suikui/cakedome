@@ -198,7 +198,8 @@ pub trait Dome: Send + Sync + 'static {
     /// Models cannot hide columns, so `get` and `find` return them all.
     ///
     /// An association is usable when the target's `can(View)` (and the join table's, for
-    /// many-to-many) is true and, for belongsTo, the foreign key column is readable here.
+    /// many-to-many) is true and, for belongsTo, the foreign key column is readable here in every
+    /// row.
     async fn column_access(&self, _ctx: &Context) -> Result<ColumnAccess<Self::Entity>, RepoError> {
         Ok(ColumnAccess::all())
     }
@@ -234,7 +235,9 @@ pub trait Dome: Send + Sync + 'static {
     /// the hook set. belongsTo references and unique groups are checked at the same time. Add field
     /// errors with `errors.add(field, code, message)`; any error makes the save fail with
     /// `RepoError::Validation`, together with the errors of those checks, and nothing is written.
-    /// Not called by an update that writes no column.
+    /// Not called by an update that changes no value. In one that does, `input.after` is the whole
+    /// row: a column that keeps its value is `Unchanged`. A rule that reads values with
+    /// `try_as_ref` also refuses an old value that breaks it; match `Set` to check new ones only.
     ///
     /// The belongsTo check only makes sure that the target exists and that the caller may view
     /// it; no association `finder` applies to a save. A rule on which targets a row may point at,
@@ -257,8 +260,12 @@ pub trait Dome: Send + Sync + 'static {
     /// Runs before a save is validated. Does nothing by default.
     ///
     /// Called after `can`, the read of the current row on update, the check of the columns the
-    /// caller writes and the condition of `save_if`. Not called by an update that writes no
-    /// column.
+    /// caller writes and the condition of `save_if`. Not called by an update that changes no value.
+    ///
+    /// On an update `am` is the whole row. A column whose value differs from `before` is `Set`, and
+    /// every other one is `Unchanged` with its current value, also when the caller left it out.
+    /// Read a value with `try_as_ref`, which takes both, and match `Set` only to ask whether the
+    /// column changes.
     ///
     /// It may change `am`, for example to fill in columns from the user. The values it sets are
     /// validated with the caller's (`validate`, belongsTo references, unique groups), but

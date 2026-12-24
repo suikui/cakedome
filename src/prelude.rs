@@ -10,7 +10,6 @@ pub use crate::dome::{Dome, DomeConfig, DomeEntity, VirtualField, VirtualFuture}
 pub use crate::key::{Key, RowId};
 pub use crate::marshal::{FieldErrors, WriteMode};
 pub use crate::meta::Lifecycle;
-pub use crate::patch::Patching;
 pub use crate::policy::{Action, ColumnAccess};
 pub use crate::registry::Registry;
 pub use crate::repo::{Find, Loaded, Repo, RepoError};

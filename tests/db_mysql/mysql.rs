@@ -5,7 +5,6 @@ use crate::common::PlainDome;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cakedome::patch::Patching;
 use cakedome::repo::RepoError;
 use sea_orm::sqlx::Executor as _;
 use sea_orm::{
@@ -143,8 +142,8 @@ async fn edit(
     r.add(Tags::new()).conventions();
     let ctx = context(db, user(&["entity.master_tags.*"]), r);
     let repo = ctx.repo::<Tags>();
-    let patch = repo.patch(Some(id), &crate::common::columns(input)).await?;
-    repo.save_patch(patch).await
+    let am = repo.patch(Some(id), &crate::common::columns(input)).await?;
+    repo.update(id, am).await
 }
 
 #[tokio::test]

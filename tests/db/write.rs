@@ -3,6 +3,7 @@
 use crate::common::Conventions;
 use crate::common::PlainDome;
 use cakedome::repo::RepoError;
+use chrono::{SubsecRound, Utc};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait};
 
@@ -54,13 +55,13 @@ async fn add_sets_created_and_modified_and_makes_the_row_active() {
     let db = db().await;
     let ctx = context(&db, user(&["entity.customers.add"]), full_registry());
 
-    let from = cakedome::clock::now();
+    let from = Utc::now().trunc_subsecs(6);
     let saved = ctx
         .repo::<Customers>()
         .save(new_customer("added"))
         .await
         .unwrap();
-    let to = cakedome::clock::now();
+    let to = Utc::now();
 
     assert!(saved.id > 0);
     assert_eq!(saved.created, saved.modified);
@@ -75,13 +76,13 @@ async fn edit_writes_set_columns_and_modified_only() {
     let row = insert_customer(&db, "before", true).await;
     let ctx = context(&db, user(&["entity.customers.edit"]), full_registry());
 
-    let from = cakedome::clock::now();
+    let from = Utc::now().trunc_subsecs(6);
     let saved = ctx
         .repo::<Customers>()
         .save(rename(row.id, "after"))
         .await
         .unwrap();
-    let to = cakedome::clock::now();
+    let to = Utc::now();
 
     assert_eq!(saved.name, "after");
     assert_eq!(saved.created, past(), "created is unchanged");

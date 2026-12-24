@@ -98,14 +98,15 @@ impl Registry {
         Self::default()
     }
 
-    /// Sets the message table for errors; keys not in it keep the default. A second call replaces
-    /// it.
+    /// Sets the message templates for errors, by the keys of `messages::DEFAULTS`; keys left out
+    /// keep the default. `{name}` in a template is replaced by the error's value of that name. A
+    /// second call replaces all of them.
     pub fn set_messages(&mut self, entries: &[(&'static str, &'static str)]) {
         self.messages = Messages::new(entries);
     }
 
     /// Returns the message table.
-    pub fn messages(&self) -> &Messages {
+    pub(crate) fn messages(&self) -> &Messages {
         &self.messages
     }
 
@@ -117,7 +118,7 @@ impl Registry {
     ///
     /// The returned config can be chained further (for example in tests that need a different
     /// setup). Panics if the entity or the Dome name is registered twice, a column type is
-    /// unsupported or `auto_increment` is set on a non-integer key.
+    /// unsupported (see `FieldKind`) or `auto_increment` is set on a non-integer key.
     ///
     /// ```text
     /// registry.add(OrdersDome);
@@ -256,13 +257,12 @@ impl Registry {
     /// Checks the whole registration, to be called once after every entity is added; panics on a
     /// mistake.
     ///
-    /// It checks that the Dome types of the targets and join tables of the built-in associations are
+    /// It checks that the Dome types of the targets and join tables of the associations are
     /// registered, and that hasMany children have the foreign key column.
     ///
-    /// Built-in associations that can write the same foreign key must refer to the same column of
-    /// the same table, and the belongsTo of one Dome also to the same Dome. A hasMany, hasOne or
-    /// many-to-many with a `filter` or `finder` only reads and is not compared, nor is an
-    /// association of the application.
+    /// Associations that can write the same foreign key must refer to the same column of the same
+    /// table, and the belongsTo of one Dome also to the same Dome. A hasMany, hasOne or
+    /// many-to-many with a `filter` or `finder` only reads and is not compared.
     ///
     /// It does not use the DB.
     pub fn verify(&self) {
@@ -284,14 +284,11 @@ impl Registry {
         let mut written: Vec<Written<'_>> = Vec::new();
         for source in self.metas_in_order() {
             for relation in &source.relations {
-                let Some(built_in) = relation.built_in() else {
-                    continue;
-                };
-                for key in built_in.written_keys() {
+                for key in relation.written_keys() {
                     let new = Written {
                         source: &source.name,
                         association: relation.name(),
-                        belongs_to: built_in.reference_check().is_some(),
+                        belongs_to: relation.reference_check().is_some(),
                         key,
                     };
                     let conflict = written.iter().find(|old| {

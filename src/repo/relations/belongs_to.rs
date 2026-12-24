@@ -10,7 +10,7 @@ use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
 use crate::policy::Action;
 use crate::repo::guard::authorize;
-use crate::repo::{Repo, RepoError, UpdateOptions};
+use crate::repo::{Repo, RepoError};
 use crate::row::{ColumnOf, ModelOf, check_key, primary_column, row_id_of};
 
 impl<'c, D, E> Repo<'c, D>
@@ -37,7 +37,7 @@ where
 /// only set the row's foreign key; add or change the target row through its own Dome first.
 ///
 /// The declaration must match the registered one (`Db` error), and the association must be
-/// `usable` (`Forbidden`). The row is updated like `Repo::update`, in its own transaction or the
+/// usable (`Forbidden`). The row is updated like `Repo::update`, in its own transaction or the
 /// one it is called in, which an `Err` fails: its `can(Edit)`, `row_access(Edit)` and `before_find`
 /// (`NotFound` if missing), the column permission of the foreign key, validation (the reference
 /// check of a save included, which applies no `finder`), hooks and observers apply. The target row
@@ -93,8 +93,7 @@ where
             .await
     }
 
-    // Updates the foreign key like `Repo::update`, but writes nothing if it already has
-    // `value`.
+    // Updates the foreign key like `Repo::update`.
     async fn set_key(
         &self,
         repo: &Repo<'_, D>,
@@ -107,8 +106,7 @@ where
         let key: Value = self.id.clone().into();
         check_key::<D>(&changes, &key)?;
         changes.try_set(primary_column::<D>(), key)?;
-        repo.update_row(changes, UpdateOptions::skip_unchanged())
-            .await
+        repo.update_row(changes, None).await
     }
 }
 

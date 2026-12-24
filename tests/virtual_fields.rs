@@ -145,8 +145,6 @@ fn column_access_hides_columns_and_virtual_fields_alike() {
     assert!(!access.can_read(CAPTION));
     assert!(access.can_read(DOUBLED));
     assert!(access.can_read(lines::Column::Quantity));
-    assert!(!access.can_read_named("caption"));
-    assert!(access.can_read_named("doubled"));
 }
 
 #[test]

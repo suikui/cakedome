@@ -11,7 +11,7 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 use serde_json::{Map, Value as Json};
 
-use crate::association::{Association, Cardinality};
+use crate::association::Association;
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
@@ -29,7 +29,7 @@ pub(crate) trait JsonTarget: Send + Sync {
     /// Converts typed target rows to JSON. `values` holds, per parent row, an
     /// `Option<Loaded<Model>>` (belongsTo) or `Vec<Loaded<Model>>` (hasMany, many-to-many),
     /// type-erased. Returns, per parent row, an object or null (belongsTo) or an array; rows are
-    /// `data_json` and the readable virtual fields (without the foreign key column for hasMany).
+    /// `data_json` and the readable virtual fields.
     async fn related_json(
         &self,
         ctx: &Context,
@@ -170,7 +170,7 @@ where
                 relation.name()
             ))
         };
-        let belongs = relation.cardinality() == Cardinality::One;
+        let belongs = relation.info().kind.is_single();
         let mut flat: Vec<&Loaded<E::Model>> = Vec::new();
         let mut sizes: Vec<usize> = Vec::new();
         for value in values {
@@ -208,21 +208,15 @@ where
         Ok(datas)
     }
 
-    /// `rows_json` without `drop_column`, with the associations read by `contain` nested.
+    /// `rows_json` with the associations read by `contain` nested.
     async fn loaded_rows(
         &self,
         ctx: &Context,
         rows: &[&Loaded<E::Model>],
-        drop_column: Option<&str>,
     ) -> Result<Vec<Map<String, Json>>, RepoError> {
         let meta = self.meta(ctx)?;
         let models: Vec<&E::Model> = rows.iter().map(|r| r.model()).collect();
         let mut datas = self.rows_json(ctx, meta, &models).await?;
-        if let Some(column) = drop_column {
-            for data in &mut datas {
-                data.remove(column);
-            }
-        }
         Self::attach_loaded(ctx, meta, rows, &mut datas).await?;
         Ok(datas)
     }
@@ -319,10 +313,9 @@ where
         relation: &dyn Association,
         values: &[&(dyn Any + Send + Sync)],
     ) -> Result<Vec<Json>, RepoError> {
-        let belongs = relation.cardinality() == Cardinality::One;
-        let drop_column = relation.child_foreign_key();
+        let belongs = relation.info().kind.is_single();
         let (flat, sizes) = self.flatten(relation, values)?;
-        let mut datas = self.loaded_rows(ctx, &flat, drop_column).await?;
+        let mut datas = self.loaded_rows(ctx, &flat).await?;
         Self::attach_join_data(ctx, &flat, &mut datas).await?;
         let mut datas = datas.into_iter();
         Ok(sizes
@@ -349,7 +342,7 @@ pub(crate) async fn loaded_to_json<D: Dome>(
     rows: &[Loaded<<D::Entity as EntityTrait>::Model>],
 ) -> Result<Vec<Json>, RepoError> {
     let rows: Vec<_> = rows.iter().collect();
-    let datas = JsonFor::<D>::of(ctx)?.loaded_rows(ctx, &rows, None).await?;
+    let datas = JsonFor::<D>::of(ctx)?.loaded_rows(ctx, &rows).await?;
     Ok(datas.into_iter().map(Json::Object).collect())
 }
 

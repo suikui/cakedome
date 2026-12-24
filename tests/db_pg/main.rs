@@ -42,6 +42,8 @@ mod extensions;
 mod hidden_columns;
 #[path = "../db/hook_integrity.rs"]
 mod hook_integrity;
+#[path = "../db/hook_values.rs"]
+mod hook_values;
 #[path = "../db/hooks.rs"]
 mod hooks;
 #[path = "../db/indexed_errors.rs"]
@@ -62,8 +64,6 @@ mod no_row_locks;
 mod observers;
 #[path = "../db/order_columns.rs"]
 mod order_columns;
-#[path = "../db/own_association.rs"]
-mod own_association;
 #[path = "../db/patch.rs"]
 mod patch;
 #[path = "../db/patch_associations.rs"]

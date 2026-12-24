@@ -5,9 +5,8 @@ mod common;
 
 use crate::common::PlainDome;
 use cakedome::dome::DomeConfig;
-use cakedome::meta::{FieldMeta, Lifecycle, default_order, fields_of};
+use cakedome::meta::{FieldMeta, Lifecycle};
 use cakedome::registry::{EntityMeta, Registry};
-use sea_orm::{IdenStatic, Order};
 use serde_json::json;
 
 mod widgets {
@@ -89,30 +88,15 @@ fn fields_follow_the_settings() {
 
 #[test]
 fn a_dome_without_settings_has_no_managed_fields() {
-    let fs = fields_of::<widgets::Entity>();
-
-    assert!(
-        fs.iter()
-            .all(|f| !f.managed && !f.internal && f.default.is_none())
-    );
     let meta = meta_with(|t| t);
-    assert_eq!(meta.fields, fs);
+
+    assert_eq!(meta.fields.len(), 6);
+    assert!(
+        meta.fields
+            .iter()
+            .all(|f| !f.managed && !f.internal && !f.hidden && f.default.is_none())
+    );
     assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
-}
-
-#[test]
-fn default_order_uses_the_order_column() {
-    let order: Vec<(&str, bool)> = default_order::<widgets::Entity>(&meta_with(odd))
-        .into_iter()
-        .map(|(c, o)| (c.as_str(), matches!(o, Order::Asc)))
-        .collect();
-    assert_eq!(order, [("position", true), ("id", true)]);
-
-    let plain: Vec<&str> = default_order::<widgets::Entity>(&meta_with(|t| t))
-        .into_iter()
-        .map(|(c, _)| c.as_str())
-        .collect();
-    assert_eq!(plain, ["id"]);
 }
 
 #[test]

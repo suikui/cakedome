@@ -12,7 +12,6 @@ use cakedome::association::{
 };
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
-use cakedome::patch::Patching;
 use cakedome::registry::Registry;
 use cakedome::repo::{Loaded, RepoError};
 use sea_orm::ActiveValue::Set;
@@ -316,8 +315,11 @@ async fn run<D: Dome>(
     input: &Map<String, Value>,
 ) -> Result<<D::Entity as EntityTrait>::Model, RepoError> {
     let repo = ctx.repo::<D>();
-    let patch = repo.patch(id, input).await?;
-    repo.save_patch(patch).await
+    let am = repo.patch(id.clone(), input).await?;
+    match id {
+        Some(id) => repo.update(id, am).await,
+        None => repo.insert(am).await,
+    }
 }
 
 async fn order_ids(ctx: &Context, condition: Condition) -> Vec<i64> {

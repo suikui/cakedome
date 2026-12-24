@@ -55,7 +55,7 @@ where
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
 /// declaration is read-only, and every operation returns a `Db` error before writing. The
-/// association must be `usable` (`Forbidden`). Join rows are read and written through the join
+/// association must be usable (`Forbidden`). Join rows are read and written through the join
 /// table's Dome, so its permissions, validation, hooks and observers apply; target rows are never
 /// changed.
 ///
@@ -78,14 +78,14 @@ where
     TK: RowKey,
 {
     /// Links the parent to the targets `ids` it is not linked to yet. Pairs that exist are left as
-    /// they are, attributes and order included.
+    /// they are, attributes and order included. A repeated id counts once, at its first position.
     ///
     /// Before writing: a NULL parent `binding_key` value is a `Validation` error `invalid` under
-    /// `name`. A repeated id is `duplicate` and a new target that is not `selectable` is
-    /// `invalid_ref`, both in a `RepoError::IndexedValidation` with the position of the id in
-    /// `ids` (counting the ids already linked) and no `field`. A new join row gets only the two key
-    /// columns before its Dome's hooks run; its validation errors are in an `IndexedValidation`
-    /// with the position of the id and the column as `field`, one per error.
+    /// `name`, and a new target that is not `selectable` is `invalid_ref` in a
+    /// `RepoError::IndexedValidation` with the position of the id in `ids` (counting the ids
+    /// already linked) and no `field`. A new join row gets only the two key columns before its
+    /// Dome's hooks run; its validation errors are in an `IndexedValidation` with the position of
+    /// the id and the column as `field`, one per error.
     ///
     /// A pair hidden by the join Dome's `row_access(View)` or `before_find` is not a current pair,
     /// nor is one that another transaction is adding, so its target gets a second pair. A unique
@@ -95,13 +95,13 @@ where
     }
 
     /// Unlinks the parent from the targets `ids` by deleting their current pairs in order,
-    /// through the join Dome's `Repo::delete`. A target without a current pair is left as it is.
+    /// through the join Dome's `Repo::delete`. A target without a current pair is left as it is,
+    /// and a repeated id counts once.
     ///
-    /// Before writing: a NULL parent `binding_key` value is a `Validation` error `invalid` under
-    /// `name`, and a repeated id is `duplicate` in a `RepoError::IndexedValidation` with its
-    /// position in `ids`. The pairs are those of the start: if a hook of an earlier pair or another
-    /// transaction moves a later one away from the parent or its target, it is a `Db` error, and if
-    /// it deletes one, it is `NotFound`. Pairs a hook adds are kept.
+    /// A NULL parent `binding_key` value is a `Validation` error `invalid` under `name`. The pairs
+    /// are those of the start: if a hook of an earlier pair or another transaction moves a later
+    /// one away from the parent or its target, it is a `Db` error, and if it deletes one, it is
+    /// `NotFound`. Pairs a hook adds are kept.
     pub async fn detach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         self.run(async |links| links.detach(ids).await).await
     }

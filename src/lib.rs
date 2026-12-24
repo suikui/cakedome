@@ -8,7 +8,7 @@
 //! request. `prelude` imports the common items.
 
 pub mod association;
-pub mod clock;
+mod clock;
 pub mod context;
 pub mod dome;
 mod field_kind;
@@ -18,7 +18,6 @@ pub mod marshal;
 pub mod messages;
 pub mod meta;
 pub mod observer;
-pub mod patch;
 pub mod policy;
 pub mod prelude;
 pub mod registry;

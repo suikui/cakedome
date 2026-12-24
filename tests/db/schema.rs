@@ -8,7 +8,6 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::KeyKind;
-use cakedome::patch::Patching;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -421,8 +420,8 @@ async fn a_caller_who_may_only_add_saves_without_seeing_the_row() {
     let repo = ctx.repo::<OrdersDome>();
     let input = columns(json!({"customer_id": customer.id, "title": "注文"}));
 
-    let patch = repo.patch(None, &input).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
+    let am = repo.patch(None, &input).await.unwrap();
+    let saved = repo.insert(am).await.unwrap();
 
     assert_eq!(saved.title, "注文");
     let read = repo.get(saved.id).await;
@@ -459,8 +458,8 @@ async fn an_unusable_target_is_left_out_but_still_checked() {
         Field::new("customer_id", ColumnType::BigInteger)
     );
     let input = columns(json!({"customer_id": customer.id, "title": "注文"}));
-    let patch = repo.patch(None, &input).await.unwrap();
-    match repo.save_patch(patch).await {
+    let am = repo.patch(None, &input).await.unwrap();
+    match repo.insert(am).await {
         Err(RepoError::Validation(errors)) => {
             assert_eq!(errors.0["customer_id"][0].code, "invalid_ref");
         }

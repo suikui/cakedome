@@ -29,7 +29,7 @@ pub(crate) fn typed_decl_of<S: Dome>(relation: &dyn Association) -> Option<Arc<d
 struct Decl<A, T>(A, PhantomData<fn() -> T>);
 
 /// Boxes a typed declaration for `Association::typed_contain`.
-pub fn typed_contain<S: Dome, A>(declaration: A) -> Box<dyn Any + Send + Sync>
+pub(crate) fn typed_contain<S: Dome, A>(declaration: A) -> Box<dyn Any + Send + Sync>
 where
     A: Containable<S> + Loadable<S>,
 {

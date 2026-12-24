@@ -2,15 +2,12 @@
 
 use crate::common::Conventions;
 use crate::common::User;
-use std::any::Any;
-
 use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, Declaration, HasManyOf, HasOneOf,
-    LoadQuery, Loadable, ManyToManyOf, RelationInfo,
+    Association, BelongsToOf, HasManyOf, HasOneOf, Loadable, ManyToManyOf,
 };
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::Action;
-use cakedome::registry::{EntityMeta, Registry};
+use cakedome::registry::Registry;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::{Context, Repo};
 use sea_orm::prelude::async_trait::async_trait;
@@ -203,73 +200,6 @@ impl Dome for OrdersDome {
             .association(Self::FIRST_ITEM)
             .association(Self::CUSTOMER)
             .association(Self::TAGS)
-            .association(CustomItems(Self::ITEMS))
-    }
-}
-
-/// An association kind of the application's own: it delegates to a hasMany.
-#[derive(Clone, Copy, Debug)]
-struct CustomItems(HasManyOf<OrdersDome, ItemsDome>);
-
-#[async_trait]
-impl Association for CustomItems {
-    fn name(&self) -> &'static str {
-        "custom_items"
-    }
-
-    fn target(&self) -> &'static str {
-        self.0.target()
-    }
-
-    fn info(&self) -> RelationInfo {
-        self.0.info()
-    }
-
-    fn cardinality(&self) -> Cardinality {
-        self.0.cardinality()
-    }
-
-    fn verify(&self, _owner: &EntityMeta, _registry: &Registry) {}
-
-    async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
-        self.0.usable(ctx).await
-    }
-
-    fn association_type(&self) -> AssociationType {
-        self.0.association_type()
-    }
-
-    async fn matching_condition(
-        &self,
-        ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        self.0.matching_condition(ctx, target).await
-    }
-
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        Box::new(())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl Declaration<orders::Entity> for CustomItems {}
-
-#[async_trait]
-impl Loadable<OrdersDome> for CustomItems {
-    type Output = ();
-    type Target = ItemsDome;
-
-    async fn load(
-        self,
-        _handle: &Repo<'_, OrdersDome>,
-        _rows: &[orders::Model],
-        _query: LoadQuery<ItemsDome>,
-    ) -> Result<(), RepoError> {
-        Ok(())
     }
 }
 
@@ -592,7 +522,6 @@ async fn every_kind_splits_the_parents_into_has_and_doesnt_have() {
     assert_eq!(split(&s, OrdersDome::FIRST_ITEM).await.0, ["full"]);
     assert_eq!(split(&s, OrdersDome::CUSTOMER).await.1, ["gone_customer"]);
     assert_eq!(split(&s, OrdersDome::TAGS).await.0, ["full"]);
-    assert_eq!(split(&s, CustomItems(OrdersDome::ITEMS)).await.0, ["full"]);
 }
 
 #[tokio::test]
@@ -850,28 +779,4 @@ async fn the_system_gets_the_users_result_with_every_default_permission() {
     );
     system().find().has(OrdersDome::ITEMS).all().await.unwrap();
     assert_eq!(sys.log.take(), ["items:false"]);
-}
-
-#[tokio::test]
-async fn an_association_kind_of_the_app_matches_for_the_system_too() {
-    let db = db().await;
-    insert_table(&db).await;
-    let s = setup(&db, ALL);
-    let sys = setup_as(&db, User::system());
-
-    let user = orders_matching(s.ctx.repo(), |f| f.has(CustomItems(OrdersDome::ITEMS)))
-        .await
-        .unwrap();
-    let system = orders_matching(sys.ctx.repo(), |f| f.has(CustomItems(OrdersDome::ITEMS)))
-        .await
-        .unwrap();
-    let missing = orders_matching(sys.ctx.repo(), |f| {
-        f.doesnt_have(CustomItems(OrdersDome::ITEMS))
-    })
-    .await
-    .unwrap();
-
-    assert_eq!(user, ["done_only", "two_visible"]);
-    assert_eq!(system, user);
-    assert_eq!(missing, ["deleted_only", "none", "secret_only"]);
 }

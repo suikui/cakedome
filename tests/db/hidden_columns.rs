@@ -1,6 +1,6 @@
 //! Hidden and unreadable columns stay out of the schema and of what associations reveal: a primary
 //! key nobody may read, and a belongsTo whose foreign key is hidden. The JSON leaves out the primary
-//! key and `modified` like any other column.
+//! key, `modified` and the foreign key of a child like any other column.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -316,4 +316,68 @@ async fn an_unreadable_primary_key_and_modified_are_not_in_the_json() {
 
     assert_eq!(keys(false).await, [[false, false], [false, false]]);
     assert_eq!(keys(true).await, [[false, false], [true, true]]);
+}
+
+/// Items whose foreign key to the order nobody may read: hidden, or by `column_access`.
+struct ParentlessItems {
+    hidden: bool,
+}
+
+#[async_trait]
+impl Dome for ParentlessItems {
+    type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
+
+    async fn column_access(
+        &self,
+        _: &Context,
+    ) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
+        Ok(if self.hidden {
+            ColumnAccess::all()
+        } else {
+            ColumnAccess::all().hide(order_items::Column::OrderId)
+        })
+    }
+}
+
+struct ParentlessOrders;
+
+impl ParentlessOrders {
+    const ITEMS: HasManyOf<Self, ParentlessItems> =
+        HasManyOf::new("items", order_items::Column::OrderId);
+}
+
+impl Dome for ParentlessOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::ITEMS)
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_foreign_key_of_a_child_is_not_in_the_json() {
+    let db = db().await;
+    item_with_tag(&db).await;
+
+    for hidden in [true, false] {
+        let ctx = context_with(&db, |r| {
+            r.add(ParentlessOrders);
+            let items = r.add(ParentlessItems { hidden }).conventions();
+            if hidden {
+                items.hidden(order_items::Column::OrderId);
+            }
+        });
+        let repo = ctx.repo::<ParentlessOrders>();
+        let find = repo.find().contain(ParentlessOrders::ITEMS);
+        let rows = find.all().await.unwrap();
+        let json = repo.to_json(&rows).await.unwrap();
+
+        let item = json[0]["items"][0].as_object().unwrap();
+        assert!(item.contains_key("name"), "{json:?}");
+        assert!(!item.contains_key("order_id"), "{json:?}");
+    }
 }

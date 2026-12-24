@@ -13,36 +13,18 @@ use super::Repo;
 use crate::clock;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId};
-use crate::marshal::WriteMode;
+use crate::marshal::{WriteMode, fill_defaults};
 use crate::meta::{Lifecycle, column_named, modified_column, resolve_uniques, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::{Action, ColumnAccess};
 use crate::registry::EntityMeta;
 use crate::repo::RepoError;
 use crate::repo::guard::{Guard, authorize};
-use crate::row::{ActiveModelOf, ColumnOf, primary_column, row_key, strip_same_values};
+use crate::row::{ActiveModelOf, ColumnOf, changes_from, primary_column, row_key};
 
 // References the caller has already checked, which an insert does not check again: the name of a
 // belongsTo and the value of its foreign key.
 pub(crate) type KnownRefs = HashSet<(&'static str, RowId)>;
-
-#[derive(Default)]
-pub(crate) struct UpdateOptions {
-    // `Conflict` if the row does not meet it.
-    pub(crate) condition: Option<Condition>,
-    // Leaves out values equal to the current row, after the column permissions are checked on the
-    // full input.
-    pub(crate) skip_unchanged: bool,
-}
-
-impl UpdateOptions {
-    pub(crate) fn skip_unchanged() -> Self {
-        Self {
-            condition: None,
-            skip_unchanged: true,
-        }
-    }
-}
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -60,6 +42,14 @@ where
         let guard = authorize::<D>(self.ctx, Action::Add).await?;
         let access = guard.column_access(self.ctx).await?;
         check_writable::<E>(&access, &am, pk, WriteMode::Add)?;
+        let registry = self.ctx.registry();
+        fill_defaults::<E>(
+            &registry.registered_meta::<D>()?.fields,
+            &mut am,
+            |f| access.can_write_named(f.name),
+            registry.messages(),
+        )?
+        .into_result()?;
         guard
             .dome
             .before_save(self.ctx, &mut am, WriteMode::Add, None)
@@ -67,32 +57,28 @@ where
         check_hook_changes::<E>(&setup, &am, WriteMode::Add)?;
         // Before the validation, as the key can be unique or a foreign key.
         self.fill_key(&guard.dome, &mut am, pk)?;
-        self.validate(&guard.dome, &setup.uniques, None, &am, known)
-            .await?;
+        self.validate(&guard.dome, &setup, None, &am, known).await?;
         fill_managed::<E>(&setup, &mut am)?;
         let model = am.insert(&self.ctx.repo_conn().await?).await?;
         self.finish_save(&guard.dome, &model, None).await?;
         Ok(model)
     }
 
-    // Returns the current row, without calling the hooks or the validation, if there is no column
-    // to write.
+    // `Conflict` if the row does not meet `condition`. Returns the current row, without calling the
+    // hooks or the validation, if no value differs from it.
     pub(crate) async fn update_row(
         &self,
-        mut am: E::ActiveModel,
-        options: UpdateOptions,
+        am: E::ActiveModel,
+        condition: Option<Condition>,
     ) -> Result<E::Model, RepoError> {
-        let UpdateOptions {
-            condition,
-            skip_unchanged,
-        } = options;
         let setup = self.save_setup(&am, WriteMode::Edit)?;
         let pk = setup.pk;
         let guard = authorize::<D>(self.ctx, Action::Edit).await?;
         let id = primary_key_value::<D>(&am, pk)?;
         let before = self.row_to_edit(&guard, id.clone()).await?;
         let access = guard.column_access(self.ctx).await?;
-        let mut changed = check_writable::<E>(&access, &am, pk, WriteMode::Edit)?;
+        // On the full input: an unwritable column is refused even with its current value.
+        check_writable::<E>(&access, &am, pk, WriteMode::Edit)?;
         // Checked again by the UPDATE; here, a conflict that is already known is returned before
         // the hooks and the validation run.
         if let Some(condition) = &condition
@@ -100,12 +86,9 @@ where
         {
             return Err(RepoError::Conflict);
         }
-        if skip_unchanged && changed {
-            changed = strip_same_values::<D>(&mut am, &before);
-        }
-        if !changed {
+        let Some(mut am) = changes_from::<D>(&before, &am) else {
             return Ok(before);
-        }
+        };
         guard
             .dome
             .before_save(self.ctx, &mut am, WriteMode::Edit, Some(&before))
@@ -117,7 +100,7 @@ where
         check_hook_changes::<E>(&setup, &am, WriteMode::Edit)?;
         self.validate(
             &guard.dome,
-            &setup.uniques,
+            &setup,
             Some(&before),
             &am,
             &KnownRefs::default(),
@@ -228,10 +211,10 @@ where
 }
 
 /// What a save resolves first: the registered settings and the columns they name.
-struct SaveSetup<E: EntityTrait> {
-    pk: E::Column,
-    soft_delete_column: Option<E::Column>,
-    uniques: Vec<Vec<E::Column>>,
+pub(super) struct SaveSetup<E: EntityTrait> {
+    pub(super) pk: E::Column,
+    pub(super) soft_delete_column: Option<E::Column>,
+    pub(super) uniques: Vec<Vec<E::Column>>,
     created_column: Option<E::Column>,
     modified_column: Option<E::Column>,
 }
@@ -317,22 +300,19 @@ pub(super) fn is_written(value: &ActiveValue<Value>, mode: WriteMode) -> bool {
     }
 }
 
-// Returns whether any column but the primary key is written.
 fn check_writable<E: EntityTrait>(
     access: &ColumnAccess<E>,
     am: &E::ActiveModel,
     pk: E::Column,
     mode: WriteMode,
-) -> Result<bool, RepoError> {
-    let mut any = false;
+) -> Result<(), RepoError> {
     for column in E::Column::iter() {
         if column.as_str() == pk.as_str() || !is_written(&am.get(column), mode) {
             continue;
         }
-        any = true;
         if !access.can_write(column) {
             return Err(RepoError::Forbidden);
         }
     }
-    Ok(any)
+    Ok(())
 }

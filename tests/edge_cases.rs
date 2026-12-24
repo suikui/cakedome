@@ -1,23 +1,14 @@
-//! Branches and public functions that no other test reaches, without a DB: `Debug` output,
-//! defaults of the `Association` trait and a decimal that does not parse.
+//! Branches and public functions that no other test reaches, without a DB: `Debug` output and a
+//! decimal that does not parse.
 
 mod common;
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
-use std::any::Any;
 
-use cakedome::Context;
-use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
-    ManyToManyOf, RelationInfo, RelationKind,
-};
-use cakedome::marshal::{WriteMode, from_json};
+use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::policy::ColumnAccess;
-use cakedome::registry::{EntityMeta, Registry};
-use cakedome::repo::RepoError;
-use sea_orm::Condition;
-use sea_orm::prelude::async_trait::async_trait;
+use cakedome::registry::EntityMeta;
 use serde_json::json;
 
 mod wide {
@@ -99,92 +90,10 @@ fn column_access_and_entity_meta_can_be_printed_and_cloned() {
 }
 
 #[test]
-fn default_constructors_are_empty() {
-    let (condition, orders) = LoadQuery::<Wides>::default().into_parts();
-    assert_eq!(condition, Condition::all());
-    assert!(orders.is_empty());
-    let _ = Wides::default();
-}
-
-/// Implements only the required methods of `Association`.
-#[derive(Debug)]
-struct Plain(AssociationType);
-
-#[async_trait]
-impl Association for Plain {
-    fn name(&self) -> &'static str {
-        "plain"
-    }
-
-    fn target(&self) -> &'static str {
-        "owners"
-    }
-
-    fn info(&self) -> RelationInfo {
-        RelationInfo {
-            name: "plain",
-            kind: RelationKind::Custom("plain"),
-            target: "owners",
-            through: None,
-            foreign_key: "id",
-            target_foreign_key: None,
-            binding_key: None,
-            target_binding_key: None,
-            filtered: false,
-            finder: false,
-            sort: Vec::new(),
-        }
-    }
-
-    fn verify(&self, _owner: &EntityMeta, _registry: &Registry) {}
-
-    async fn usable(&self, _ctx: &Context) -> Result<bool, RepoError> {
-        Ok(true)
-    }
-
-    fn association_type(&self) -> AssociationType {
-        self.0
-    }
-
-    async fn matching_condition(
-        &self,
-        _ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        Ok(target)
-    }
-
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        Box::new(())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-#[test]
-fn an_association_with_only_the_required_methods_gets_the_defaults() {
-    let plain = Plain(AssociationType::ManyToOne);
-
-    assert_eq!(plain.child_foreign_key(), None);
-    assert_eq!(plain.binding_key(), None);
-    for (association_type, cardinality) in [
-        (AssociationType::ManyToOne, Cardinality::One),
-        (AssociationType::OneToOne, Cardinality::One),
-        (AssociationType::OneToMany, Cardinality::Many),
-        (AssociationType::ManyToMany, Cardinality::Many),
-    ] {
-        assert_eq!(Plain(association_type).cardinality(), cardinality);
-    }
-}
-
-#[test]
 fn a_decimal_that_the_type_cannot_hold_is_a_type_error() {
-    let fields = common::fields::<wide::Entity>();
     let amount_of = |amount: String| {
-        let row = common::columns(json!({"amount": amount}));
-        from_json::<wide::Entity>(&fields, &row, WriteMode::Edit, |_| true)
+        let registry = common::registry_of::<wide::Entity>();
+        common::patch::<Wides>(registry, Some(1), json!({"amount": amount}))
     };
 
     // Within the column's precision (40) but beyond what `Decimal` can hold.

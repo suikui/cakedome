@@ -4,14 +4,18 @@ mod common;
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
-use cakedome::marshal::{FieldErrors, WriteMode, from_json, to_json};
-use cakedome::messages::Messages;
+use cakedome::Context;
+use cakedome::dome::{Dome, DomeConfig};
+use cakedome::marshal::FieldErrors;
 use cakedome::meta::{FieldKind, FieldMeta};
+use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
 use chrono::{NaiveDate, TimeZone, Utc};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::Decimal;
-use serde_json::{Map, Value, json};
+use sea_orm::prelude::async_trait::async_trait;
+use serde_json::{Value, json};
 
 mod samples {
     use sea_orm::entity::prelude::*;
@@ -135,21 +139,40 @@ mod configs {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-fn registry() -> Registry {
+type Samples = PlainDome<samples::Entity>;
+type Amounts = PlainDome<amounts::Entity>;
+type Measures = PlainDome<measures::Entity>;
+type Configs = PlainDome<configs::Entity>;
+
+/// `samples` with the column access that the function returns.
+struct Limited(fn() -> ColumnAccess<samples::Entity>);
+
+#[async_trait]
+impl Dome for Limited {
+    type Entity = samples::Entity;
+
+    crate::common::can_by_user!();
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<samples::Entity>, RepoError> {
+        Ok((self.0)())
+    }
+}
+
+fn registry_with(dome: impl Dome<Entity = samples::Entity>) -> Registry {
     let mut r = common::registry();
-    r.add(PlainDome::<samples::Entity>::new())
-        .conventions()
+    let t: DomeConfig<'_, samples::Entity> = r.add(dome);
+    t.conventions()
         .default(samples::Column::Active, json!(true))
         .default(samples::Column::Points, json!(0))
         .hidden(samples::Column::Secret);
     r
 }
 
-fn fields() -> Vec<FieldMeta> {
-    registry()
-        .fields_of::<samples::Entity>()
-        .expect("registered")
-        .to_vec()
+fn registry() -> Registry {
+    registry_with(Samples::new())
 }
 
 fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
@@ -157,17 +180,6 @@ fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
         .iter()
         .find(|f| f.name == name)
         .unwrap_or_else(|| panic!("{name} exists"))
-}
-
-fn obj(v: Value) -> Map<String, Value> {
-    match v {
-        Value::Object(m) => m,
-        other => panic!("not an object: {other}"),
-    }
-}
-
-fn all(_: &FieldMeta) -> bool {
-    true
 }
 
 fn sample() -> samples::Model {
@@ -198,11 +210,11 @@ fn codes(errors: &FieldErrors) -> Vec<(String, Vec<&'static str>)> {
 }
 
 fn add(input: Value) -> Result<samples::ActiveModel, FieldErrors> {
-    from_json::<samples::Entity>(&fields(), &obj(input), WriteMode::Add, all)
+    common::patch::<Samples>(registry(), None, input)
 }
 
 fn edit(input: Value) -> Result<samples::ActiveModel, FieldErrors> {
-    from_json::<samples::Entity>(&fields(), &obj(input), WriteMode::Edit, all)
+    common::patch::<Samples>(registry(), Some(7), input)
 }
 
 fn add_err(input: Value) -> Vec<(String, Vec<&'static str>)> {
@@ -313,10 +325,10 @@ fn fields_of_an_unregistered_entity_are_none() {
 
 #[test]
 fn to_json_formats_each_type_and_skips_hidden_and_is_active() {
-    let json = to_json::<samples::Entity>(&fields(), &sample(), all);
+    let json = common::row_json::<Samples>(registry(), sample());
 
     assert_eq!(
-        Value::Object(json),
+        json,
         json!({
             "id": 7,
             "name": "田中",
@@ -342,7 +354,7 @@ fn to_json_writes_null_for_null_values() {
     m.started_on = None;
     m.happened_at = None;
 
-    let json = to_json::<samples::Entity>(&fields(), &m, all);
+    let json = common::row_json::<Samples>(registry(), m);
 
     for name in ["email", "note", "credit_limit", "started_on", "happened_at"] {
         assert_eq!(json.get(name), Some(&Value::Null), "{name}");
@@ -351,13 +363,16 @@ fn to_json_writes_null_for_null_values() {
 
 #[test]
 fn to_json_skips_unreadable_fields() {
-    let json = to_json::<samples::Entity>(&fields(), &sample(), |f| {
-        !matches!(f.name, "email" | "credit_limit")
+    let limited = Limited(|| {
+        ColumnAccess::all()
+            .hide(samples::Column::Email)
+            .hide(samples::Column::CreditLimit)
     });
+    let json = common::row_json::<Limited>(registry_with(limited), sample());
 
-    assert!(!json.contains_key("email"));
-    assert!(!json.contains_key("credit_limit"));
-    assert!(json.contains_key("name"));
+    assert_eq!(json.get("email"), None);
+    assert_eq!(json.get("credit_limit"), None);
+    assert_eq!(json["name"], json!("田中"));
 }
 
 #[test]
@@ -424,10 +439,12 @@ fn add_fills_defaults_and_requires_not_null_fields() {
 #[test]
 fn add_leaves_unwritable_fields_unset() {
     // The app or the DB fills them; they are never `required`.
-    let am = from_json::<samples::Entity>(&fields(), &obj(json!({})), WriteMode::Add, |f| {
-        !matches!(f.name, "active" | "name")
-    })
-    .unwrap();
+    let limited = Limited(|| {
+        ColumnAccess::all()
+            .read_only(samples::Column::Active)
+            .read_only(samples::Column::Name)
+    });
+    let am = common::patch::<Limited>(registry_with(limited), None, json!({})).unwrap();
 
     assert_eq!(am.active, NotSet);
     assert_eq!(am.name, NotSet);
@@ -438,12 +455,13 @@ fn edit_leaves_missing_keys_unset() {
     let am = edit(json!({"name": "鈴木"})).unwrap();
 
     assert_eq!(am.name, Set("鈴木".to_string()));
-    assert_eq!(am.id, NotSet, "id comes from the URL, not from JSON");
+    assert_eq!(am.id, Set(7), "the id given to patch, not one in the JSON");
     assert_eq!(am.active, NotSet, "no defaults on update");
     assert_eq!(am.email, NotSet);
     assert_eq!(
         edit(json!({})).unwrap(),
         samples::ActiveModel {
+            id: Set(7),
             ..Default::default()
         }
     );
@@ -591,13 +609,9 @@ fn unknown_hidden_and_read_only_keys_are_rejected() {
         );
     }
 
-    let errors = from_json::<samples::Entity>(
-        &fields(),
-        &obj(json!({"email": "a@example.com"})),
-        WriteMode::Edit,
-        |f| f.name != "email",
-    )
-    .unwrap_err();
+    let limited = Limited(|| ColumnAccess::all().read_only(samples::Column::Email));
+    let input = json!({"email": "a@example.com"});
+    let errors = common::patch::<Limited>(registry_with(limited), Some(7), input).unwrap_err();
     assert_eq!(
         codes(&errors),
         one("email", "read_only"),
@@ -716,37 +730,10 @@ fn merge_appends_errors_of_the_same_key() {
     );
 }
 
-#[test]
-fn merge_prefixed_puts_the_prefix_before_each_key() {
-    let mut errors = FieldErrors::default();
-    errors.add("items.0.quantity", "required", "入力してください");
-    let mut row = FieldErrors::default();
-    row.add("quantity", "min", "小さすぎます");
-    row.add("product_id", "invalid_ref", "選択できない値です");
-
-    errors.merge_prefixed("items.0", row);
-
-    assert_eq!(
-        codes(&errors),
-        [
-            ("items.0.product_id".to_string(), vec!["invalid_ref"]),
-            ("items.0.quantity".to_string(), vec!["required", "min"]),
-        ]
-    );
-}
-
 // ---- decimal ----
 
-fn amount_fields() -> Vec<FieldMeta> {
-    let mut r = common::registry();
-    r.add(PlainDome::<amounts::Entity>::new()).conventions();
-    r.fields_of::<amounts::Entity>()
-        .expect("registered")
-        .to_vec()
-}
-
 fn amount_edit(input: Value) -> Result<amounts::ActiveModel, FieldErrors> {
-    from_json::<amounts::Entity>(&amount_fields(), &obj(input), WriteMode::Edit, all)
+    common::patch::<Amounts>(common::registry_of::<amounts::Entity>(), Some(1), input)
 }
 
 fn amount_err(input: Value) -> Vec<(String, Vec<&'static str>)> {
@@ -755,7 +742,7 @@ fn amount_err(input: Value) -> Vec<(String, Vec<&'static str>)> {
 
 #[test]
 fn decimal_column_has_its_precision_and_scale() {
-    let fields = amount_fields();
+    let fields = common::fields::<amounts::Entity>();
 
     assert_eq!(
         field(&fields, "price").kind,
@@ -783,12 +770,9 @@ fn decimal_is_written_as_a_string_padded_to_its_scale() {
         count: Some(Decimal::new(42, 0)),
     };
 
-    let json = to_json::<amounts::Entity>(&amount_fields(), &row, all);
+    let json = common::row_json::<Amounts>(common::registry_of::<amounts::Entity>(), row);
 
-    assert_eq!(
-        Value::Object(json),
-        json!({"id": 1, "price": "1234.50", "count": "42"})
-    );
+    assert_eq!(json, json!({"id": 1, "price": "1234.50", "count": "42"}));
 }
 
 #[test]
@@ -835,21 +819,13 @@ fn decimal_rejects_other_forms_and_too_many_digits() {
 
 // ---- double ----
 
-fn measure_fields() -> Vec<FieldMeta> {
-    let mut r = common::registry();
-    r.add(PlainDome::<measures::Entity>::new()).conventions();
-    r.fields_of::<measures::Entity>()
-        .expect("registered")
-        .to_vec()
-}
-
 fn measure_edit(input: Value) -> Result<measures::ActiveModel, FieldErrors> {
-    from_json::<measures::Entity>(&measure_fields(), &obj(input), WriteMode::Edit, all)
+    common::patch::<Measures>(common::registry_of::<measures::Entity>(), Some(1), input)
 }
 
 #[test]
 fn double_column_is_read_as_double() {
-    let fields = measure_fields();
+    let fields = common::fields::<measures::Entity>();
 
     assert_eq!(field(&fields, "ratio").kind, FieldKind::Double);
     assert_eq!(FieldKind::Double.as_str(), "double");
@@ -863,12 +839,9 @@ fn double_is_written_as_a_json_number() {
         weight: None,
     };
 
-    let json = to_json::<measures::Entity>(&measure_fields(), &row, all);
+    let json = common::row_json::<Measures>(common::registry_of::<measures::Entity>(), row);
 
-    assert_eq!(
-        Value::Object(json),
-        json!({"id": 1, "ratio": 1.5, "weight": null})
-    );
+    assert_eq!(json, json!({"id": 1, "ratio": 1.5, "weight": null}));
 }
 
 #[test]
@@ -889,21 +862,13 @@ fn double_reads_json_numbers_only() {
 
 // ---- json ----
 
-fn config_fields() -> Vec<FieldMeta> {
-    let mut r = common::registry();
-    r.add(PlainDome::<configs::Entity>::new()).conventions();
-    r.fields_of::<configs::Entity>()
-        .expect("registered")
-        .to_vec()
-}
-
 fn config_edit(input: Value) -> Result<configs::ActiveModel, FieldErrors> {
-    from_json::<configs::Entity>(&config_fields(), &obj(input), WriteMode::Edit, all)
+    common::patch::<Configs>(common::registry_of::<configs::Entity>(), Some(1), input)
 }
 
 #[test]
 fn json_column_is_read_as_json() {
-    let fields = config_fields();
+    let fields = common::fields::<configs::Entity>();
 
     assert_eq!(field(&fields, "data").kind, FieldKind::Json);
     assert_eq!(FieldKind::Json.as_str(), "json");
@@ -917,10 +882,10 @@ fn json_is_written_as_it_is() {
         extra: None,
     };
 
-    let json = to_json::<configs::Entity>(&config_fields(), &row, all);
+    let json = common::row_json::<Configs>(common::registry_of::<configs::Entity>(), row);
 
     assert_eq!(
-        Value::Object(json),
+        json,
         json!({"id": 1, "data": {"tags": ["a", "b"], "limit": 3}, "extra": null})
     );
 }
@@ -944,21 +909,16 @@ fn json_reads_objects_and_arrays_only() {
 
 #[test]
 fn messages_render_the_template_with_its_values_and_fall_back_to_the_default() {
-    let m = Messages::new(&[("max_length", "{max} chars max")]);
-    let max = [("max", "5".to_string())];
+    let mut r = registry();
+    r.set_messages(&[("max_length", "{max} chars max")]);
+    let input = json!({"name": "あいうえおかきくけこさ", "credit_limit": "x"});
 
+    let errors = common::patch::<Samples>(r, Some(7), input).unwrap_err();
+
+    assert_eq!(errors.0["name"][0].message, "10 chars max");
     assert_eq!(
-        m.render("max_length", "{max} 文字以内", &max),
-        "5 chars max"
-    );
-    assert_eq!(
-        m.render("required", "入力してください", &[]),
-        "入力してください",
+        errors.0["credit_limit"][0].message, "The value has an invalid format",
         "keys missing from the table use the default message"
-    );
-    assert_eq!(
-        Messages::default().render("max_length", "{max} 文字以内", &max),
-        "5 文字以内"
     );
 }
 

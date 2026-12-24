@@ -8,7 +8,6 @@ use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::patch::Patching;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
@@ -365,8 +364,8 @@ async fn unchanged_patch_ignores_values_added_by_before_save() {
     );
     let repo = ctx.repo::<Orders>();
     let body = columns(json!({"title": o.title, "customer_id": c.id}));
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
+    let am = repo.patch(Some(o.id), &body).await.unwrap();
+    let saved = repo.update(o.id, am).await.unwrap();
     assert_eq!(saved, o);
     assert_eq!(raw_order(&db, o.id).await, o);
     assert_eq!(updates_of(&sql.take(), "orders"), 0);
@@ -380,11 +379,9 @@ async fn unchanged_patch_checks_the_condition_before_comparing_values() {
     let (ctx, log, _) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
     let body = columns(json!({"title": o.title}));
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
+    let am = repo.patch(Some(o.id), &body).await.unwrap();
     let stale = o.modified - chrono::Duration::seconds(1);
-    let result = repo
-        .save_patch_if(patch, orders::Column::Modified.eq(stale))
-        .await;
+    let result = repo.save_if(am, orders::Column::Modified.eq(stale)).await;
     assert!(matches!(result, Err(RepoError::Conflict)), "{result:?}");
     assert!(log.take().is_empty());
 }
@@ -397,8 +394,8 @@ async fn unchanged_patch_columns_are_omitted_from_a_partial_update() {
     let (ctx, log, _) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
     let body = columns(json!({"title": "changed", "customer_id": c.id}));
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    let saved = repo.save_patch(patch).await.unwrap();
+    let am = repo.patch(Some(o.id), &body).await.unwrap();
+    let saved = repo.update(o.id, am).await.unwrap();
     let statements = sql.take();
     assert_eq!(updates_of(&statements, "orders"), 1);
     let update = statements.iter().find(|q| q.starts_with("UPDATE")).unwrap();
@@ -433,8 +430,8 @@ async fn saving_only_the_order_keeps_its_items_and_runs_no_item_hooks() {
     .await
     .unwrap();
     let body = columns(json!({"title": "patched"}));
-    let patch = repo.patch(Some(o.id), &body).await.unwrap();
-    repo.save_patch(patch).await.unwrap();
+    let am = repo.patch(Some(o.id), &body).await.unwrap();
+    repo.update(o.id, am).await.unwrap();
 
     let entries = log.take();
     assert!(

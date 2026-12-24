@@ -8,16 +8,17 @@ use std::marker::PhantomData;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
 
-use super::built_in::{BuiltIn, WrittenKey};
 use super::declaration::{Marker, sort_names};
+use super::keys::WrittenKey;
 use super::load::read_target;
 use super::lookup::resolve;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
+use super::sealed::Sealed;
 use super::verify::{check_foreign_key_type, require_foreign_key, require_single_key};
 use super::{
-    Arity, Association, AssociationType, Declaration, Finder, LoadQuery, Loadable, Many, One,
-    RelationInfo, SortOrder,
+    Arity, Association, Declaration, Finder, LoadQuery, Loadable, Many, One, RelationInfo,
+    SortOrder,
 };
 use crate::context::Context;
 use crate::dome::Dome;
@@ -163,6 +164,8 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> fmt::Debug for HasOf<S, T, K, C> {
     }
 }
 
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Sealed for HasOf<S, T, K, C> {}
+
 impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: RowKey, C: Arity> Declaration<E>
     for HasOf<S, T, K, C>
 where
@@ -181,10 +184,6 @@ where
 
     fn target(&self) -> &'static str {
         <T as Dome>::dome_name()
-    }
-
-    fn child_foreign_key(&self) -> Option<&'static str> {
-        Some(self.foreign_key.as_str())
     }
 
     fn binding_key(&self) -> Option<&'static str> {
@@ -221,10 +220,6 @@ where
         can_view::<T>(ctx).await
     }
 
-    fn association_type(&self) -> AssociationType {
-        C::TYPE
-    }
-
     async fn matching_condition(
         &self,
         ctx: &Context,
@@ -243,15 +238,6 @@ where
         self
     }
 
-    fn built_in(&self) -> Option<&dyn BuiltIn> {
-        Some(self)
-    }
-}
-
-impl<S: Dome, T: Dome, K: RowKey, C: Arity> BuiltIn for HasOf<S, T, K, C>
-where
-    <T::Entity as EntityTrait>::Column: Send + Sync,
-{
     fn written_keys(&self) -> Vec<WrittenKey> {
         if self.filter.is_some() || self.finder.is_some() {
             return Vec::new();

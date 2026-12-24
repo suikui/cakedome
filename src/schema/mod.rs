@@ -17,7 +17,7 @@ use sea_orm::ColumnType;
 
 use self::field::field_schemas;
 use self::relation::{foreign_key_schemas, relation_schemas};
-use crate::association::{AssociationType, RelationKind};
+use crate::association::RelationKind;
 use crate::dome::Dome;
 use crate::key::KeyKind;
 use crate::policy::Action;
@@ -39,8 +39,8 @@ pub struct Schema {
     /// Left out, but still checked by a save: one whose own column is hidden from the caller in some
     /// rows, whose target the caller cannot view or whose target column is hidden from the caller.
     pub foreign_keys: Vec<ForeignKeySchema>,
-    /// Every association the caller can use (`Association::usable`), in registration order. Empty
-    /// without `can(View)`.
+    /// Every association the caller can use (see `Dome::column_access`), in registration order.
+    /// Empty without `can(View)`.
     pub relations: Vec<RelationSchema>,
     pub permissions: Permissions,
 }
@@ -58,7 +58,7 @@ pub struct EntityInfo {
 
 /// The schema of one field: a column, or a virtual field after the columns.
 ///
-/// `insertable` and `updatable` tell whether `Patching::patch` takes the field from the caller, by
+/// `insertable` and `updatable` tell whether `Repo::patch` takes the field from the caller, by
 /// the same rule. They do not promise that a value or a row can be saved.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -93,13 +93,12 @@ pub struct ForeignKeySchema {
 pub struct RelationSchema {
     pub name: String,
     pub kind: RelationKind,
-    pub association_type: AssociationType,
     /// The Dome name of the target.
     pub target: String,
     /// The Dome name of the join table of a many-to-many.
     pub through: Option<String>,
     /// The columns the association joins on. `None` when the caller may not know the name of one of
-    /// them, and for an association kind of the application.
+    /// them.
     pub join: Option<JoinKeys>,
 }
 

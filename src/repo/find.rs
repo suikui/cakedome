@@ -127,7 +127,7 @@ where
     }
 
     /// Marks this as a read of an association target, so `before_find` gets `primary = false`.
-    pub fn for_association(mut self) -> Self {
+    pub(crate) fn for_association(mut self) -> Self {
         self.primary = false;
         self
     }
@@ -183,7 +183,8 @@ where
     ///
     /// Uses the association registered on this Dome under the same name, which must have the same
     /// type; otherwise `all`, `count` and `subquery` fail with `RepoError::Db`. They fail with
-    /// `Forbidden` before reading any row if the association is not `usable`.
+    /// `Forbidden` before reading any row if the association is not usable (see
+    /// `Dome::column_access`).
     pub fn has<A: Loadable<D> + Association>(self, association: A) -> Self {
         self.matching(association, Condition::all(), true)
     }
@@ -288,7 +289,7 @@ where
     ///
     /// Uses the association registered on this Dome under the same name and type (otherwise
     /// `RepoError::Db`). Before reading any row, `all` fails with `Forbidden` if the association is
-    /// not `usable`. The children are counted with their `row_access`, soft delete, `before_find`
+    /// not usable. The children are counted with their `row_access`, soft delete, `before_find`
     /// and the association `filter` and `finder`, in one statement per association for every
     /// 30,000 rows. A child belongs to a row when the DB finds their key columns equal, as in
     /// `has`.

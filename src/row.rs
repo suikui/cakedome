@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use sea_orm::sea_query::ValueType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, EntityTrait, IdenStatic, Iterable, ModelTrait,
+    ActiveModelTrait, ActiveValue, EntityTrait, IdenStatic, IntoActiveModel, Iterable, ModelTrait,
     PrimaryKeyToColumn, Value,
 };
 
@@ -67,20 +67,24 @@ pub(crate) fn unique<K: RowKey>(keys: impl IntoIterator<Item = K>) -> Vec<K> {
         .collect()
 }
 
-pub(crate) fn strip_same_values<D: Dome>(am: &mut ActiveModelOf<D>, now: &ModelOf<D>) -> bool {
+// The row `now` with the values of `am` that differ from it `Set` and every other column `Unchanged`.
+// `None` if none differ; the primary key is not compared.
+pub(crate) fn changes_from<D: Dome>(
+    now: &ModelOf<D>,
+    am: &ActiveModelOf<D>,
+) -> Option<ActiveModelOf<D>> {
     let pk = primary_column::<D>();
-    for c in ColumnOf::<D>::iter() {
-        if c.as_str() == pk.as_str() {
-            continue;
-        }
+    let mut changes = now.clone().into_active_model();
+    let mut any = false;
+    for c in ColumnOf::<D>::iter().filter(|c| c.as_str() != pk.as_str()) {
         if let ActiveValue::Set(v) = am.get(c)
-            && v == now.get(c)
+            && v != now.get(c)
         {
-            am.not_set(c);
+            changes.set(c, v);
+            any = true;
         }
     }
-    ColumnOf::<D>::iter()
-        .any(|c| c.as_str() != pk.as_str() && matches!(am.get(c), ActiveValue::Set(_)))
+    any.then_some(changes)
 }
 
 // A row is updated under the key the caller named, so another key in `am` is refused.

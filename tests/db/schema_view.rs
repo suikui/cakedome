@@ -2,7 +2,7 @@
 //! test cannot build an expected `FieldSchema` or `RelationSchema`; it builds these views instead
 //! and compares every value the schema carries.
 
-use cakedome::association::{AssociationType, RelationKind};
+use cakedome::association::RelationKind;
 use cakedome::key::KeyKind;
 use cakedome::schema::{FieldSchema, JoinKeys, Permissions, RelationSchema, Schema};
 use sea_orm::ColumnType;
@@ -147,7 +147,6 @@ pub enum Join<'a> {
 pub struct Relation<'a> {
     pub name: &'a str,
     pub kind: RelationKind,
-    pub association_type: AssociationType,
     pub target: &'a str,
     pub through: Option<&'a str>,
     pub join: Option<Join<'a>>,
@@ -156,17 +155,17 @@ pub struct Relation<'a> {
 impl Relation<'static> {
     pub fn belongs_to(name: &'static str, target: &'static str, join: Join<'static>) -> Self {
         let kind = RelationKind::BelongsTo;
-        Self::direct(name, kind, AssociationType::ManyToOne, target, join)
+        Self::direct(name, kind, target, join)
     }
 
     pub fn has_one(name: &'static str, target: &'static str, join: Join<'static>) -> Self {
         let kind = RelationKind::HasOne;
-        Self::direct(name, kind, AssociationType::OneToOne, target, join)
+        Self::direct(name, kind, target, join)
     }
 
     pub fn has_many(name: &'static str, target: &'static str, join: Join<'static>) -> Self {
         let kind = RelationKind::HasMany;
-        Self::direct(name, kind, AssociationType::OneToMany, target, join)
+        Self::direct(name, kind, target, join)
     }
 
     pub fn many_to_many(
@@ -178,21 +177,19 @@ impl Relation<'static> {
         let kind = RelationKind::ManyToMany;
         Relation {
             through: Some(through),
-            ..Self::direct(name, kind, AssociationType::ManyToMany, target, join)
+            ..Self::direct(name, kind, target, join)
         }
     }
 
     fn direct(
         name: &'static str,
         kind: RelationKind,
-        association_type: AssociationType,
         target: &'static str,
         join: Join<'static>,
     ) -> Self {
         Relation {
             name,
             kind,
-            association_type,
             target,
             through: None,
             join: Some(join),
@@ -209,7 +206,6 @@ impl<'a> From<&'a RelationSchema> for Relation<'a> {
         Relation {
             name: &r.name,
             kind: r.kind,
-            association_type: r.association_type,
             target: &r.target,
             through: r.through.as_deref(),
             join: r.join.as_ref().map(|join| match join {

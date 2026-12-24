@@ -19,13 +19,12 @@ mod relations;
 pub use before_find::{FindOptions, FindQuery};
 pub use chunks::Chunks;
 pub use contain::{Containable, With};
-pub use contain_by_name::typed_contain;
-pub(crate) use contain_by_name::typed_decl_of;
+pub(crate) use contain_by_name::{typed_contain, typed_decl_of};
 pub use find::Find;
 pub use find_with::FindWith;
 pub(crate) use guard::registered;
 pub use handle::Repo;
-pub(crate) use handle::{KnownRefs, Removal, UpdateOptions};
+pub(crate) use handle::{KnownRefs, Removal};
 pub(crate) use loaded::JoinJson;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
 pub use relations::{BelongsToHandle, HasManyHandle, HasOneHandle, ManyToManyHandle};
@@ -55,14 +54,14 @@ pub enum RepoError {
     /// (`Dome::validate`) failed.
     #[error("invalid input")]
     Validation(FieldErrors),
-    /// Inputs of an association operation that takes several (`attach`, `detach`, `sync`) failed
-    /// validation. Errors of the whole association are a `Validation` instead.
+    /// Inputs of an association operation that takes several (`attach`, `sync`) failed validation.
+    /// Errors of the whole association are a `Validation` instead.
     #[error("invalid input")]
     IndexedValidation {
         association: &'static str,
         errors: Vec<IndexedFieldError>,
     },
-    /// The row does not meet the condition of `save_if` or `save_patch_if`.
+    /// The row does not meet the condition of `save_if`.
     #[error("conflict with another update")]
     Conflict,
     /// A unique constraint was violated, e.g. by a concurrent insert.
@@ -99,10 +98,10 @@ impl RepoError {
     }
 }
 
-/// An error of one input of `attach`, `detach` or `sync`.
+/// An error of one input of `attach` or `sync`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IndexedFieldError {
-    /// The position in the ids the caller passed, from 0.
+    /// The position in the ids the caller passed, from 0; the first one of a repeated id.
     pub index: usize,
     /// The column, for an error of a join row; `None` for an error of the input itself.
     pub field: Option<String>,

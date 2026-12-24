@@ -1,5 +1,5 @@
-//! Conditional saves: `save_if` and `save_patch_if` check the condition after the permission and
-//! row_access checks, and change nothing when it is false.
+//! Conditional saves: `save_if` checks the condition after the permission and row_access checks, and
+//! changes nothing when it is false.
 
 use crate::common::User;
 use crate::common::columns;
@@ -11,7 +11,6 @@ use cakedome::Context;
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
 use cakedome::observer::{Change, ChangeObserver};
-use cakedome::patch::{Patch, Patching};
 use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -191,9 +190,12 @@ async fn stored(db: &DatabaseConnection, id: i64) -> products::Model {
         .unwrap()
 }
 
-async fn patch_of(ctx: &Context, id: Option<i64>, input: serde_json::Value) -> Patch<Products> {
+async fn patch_of(ctx: &Context, id: i64, input: serde_json::Value) -> products::ActiveModel {
     let input = columns(input);
-    ctx.repo::<Products>().patch(id, &input).await.unwrap()
+    ctx.repo::<Products>()
+        .patch(Some(id), &input)
+        .await
+        .unwrap()
 }
 
 fn sorted(mut entries: Vec<String>) -> Vec<String> {
@@ -241,15 +243,17 @@ async fn the_condition_is_checked_even_when_nothing_changes() {
     let db = db().await;
     let (ctx, _log, row) = setup(&db, "draft", ALL).await;
     let repo = ctx.repo::<Products>();
-    let unchanged = || products::ActiveModel {
+    let nothing = products::ActiveModel {
         id: Unchanged(row.id),
         ..Default::default()
     };
 
-    let res = repo.save_if(unchanged(), Version.eq(2)).await;
-    assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
-    assert_eq!(repo.save_if(unchanged(), Version.eq(3)).await.unwrap(), row);
-    assert_eq!(stored(&db, row.id).await, row);
+    for unchanged in [nothing, priced(row.id, row.price)] {
+        let res = repo.save_if(unchanged.clone(), Version.eq(2)).await;
+        assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
+        assert_eq!(repo.save_if(unchanged, Version.eq(3)).await.unwrap(), row);
+        assert_eq!(stored(&db, row.id).await, row);
+    }
 }
 
 #[tokio::test]
@@ -444,22 +448,16 @@ async fn racing_saves_of_one_version_do_not_both_succeed() {
 // ---- JSON ----
 
 #[tokio::test]
-async fn save_patch_needs_no_modified_time_and_writes_it_only_on_a_change() {
+async fn an_update_from_patch_needs_no_modified_time_and_writes_it_only_on_a_change() {
     let db = db().await;
     let (ctx, _log, row) = setup(&db, "draft", ALL).await;
     let repo = ctx.repo::<Products>();
 
-    let p = repo
-        .patch(Some(row.id), &columns(json!({"price": 100})))
-        .await
-        .unwrap();
-    assert_eq!(repo.save_patch(p).await.unwrap(), row);
+    let am = patch_of(&ctx, row.id, json!({"price": 100})).await;
+    assert_eq!(repo.update(row.id, am).await.unwrap(), row);
 
-    let p = repo
-        .patch(Some(row.id), &columns(json!({"price": 200})))
-        .await
-        .unwrap();
-    let saved = repo.save_patch(p).await.unwrap();
+    let am = patch_of(&ctx, row.id, json!({"price": 200})).await;
+    let saved = repo.update(row.id, am).await.unwrap();
     assert_eq!(saved.price, 200);
     assert!(saved.modified > row.modified);
 }
@@ -482,16 +480,13 @@ async fn the_modified_time_is_no_input() {
 }
 
 #[tokio::test]
-async fn save_patch_if_returns_a_conflict_on_a_false_condition() {
+async fn save_if_of_a_patch_returns_a_conflict_on_a_false_condition() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let repo = ctx.repo::<Products>();
-    let p = repo
-        .patch(Some(row.id), &columns(json!({"price": 200})))
-        .await
-        .unwrap();
+    let am = patch_of(&ctx, row.id, json!({"price": 200})).await;
 
-    let res = repo.save_patch_if(p, Version.eq(2)).await;
+    let res = repo.save_if(am, Version.eq(2)).await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
@@ -514,34 +509,35 @@ async fn insert_product(db: &DatabaseConnection, version: i32, status: &str) -> 
 }
 
 #[tokio::test]
-async fn save_patch_updates_the_row_the_app_set_in_the_patch() {
+async fn update_refuses_a_patch_whose_key_the_app_changed() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let other = insert_product(&db, 5, "draft").await;
     let repo = ctx.repo::<Products>();
-    let mut p = patch_of(&ctx, Some(row.id), json!({"price": 200})).await;
-    p.am.id = Set(other.id);
+    let mut am = patch_of(&ctx, row.id, json!({"price": 200})).await;
+    am.id = Set(other.id);
 
-    let saved = repo.save_patch(p).await.unwrap();
+    let res = repo.update(row.id, am).await;
 
-    assert_eq!((saved.id, saved.price), (other.id, 200));
-    assert_eq!(stored(&db, row.id).await, row);
-    assert_eq!(
-        sorted(log.take()),
-        ["after_save", "before_save", "observer"]
+    assert!(
+        matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "id"),
+        "{res:?}"
     );
+    assert_eq!(stored(&db, row.id).await, row);
+    assert_eq!(stored(&db, other.id).await, other);
+    assert!(log.take().is_empty());
 }
 
 #[tokio::test]
-async fn save_patch_if_checks_the_condition_on_the_row_the_app_set() {
+async fn save_if_checks_the_condition_on_the_row_the_app_set_in_a_patch() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let other = insert_product(&db, 5, "draft").await;
     let repo = ctx.repo::<Products>();
-    let mut p = patch_of(&ctx, Some(row.id), json!({"price": 200})).await;
-    p.am.id = Set(other.id);
+    let mut am = patch_of(&ctx, row.id, json!({"price": 200})).await;
+    am.id = Set(other.id);
 
-    let res = repo.save_patch_if(p, Version.eq(3)).await;
+    let res = repo.save_if(am, Version.eq(3)).await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
@@ -550,15 +546,15 @@ async fn save_patch_if_checks_the_condition_on_the_row_the_app_set() {
 }
 
 #[tokio::test]
-async fn save_patch_cannot_reach_a_row_outside_the_edit_scope_by_changing_the_patch() {
+async fn a_patch_with_a_changed_key_cannot_reach_a_row_outside_the_edit_scope() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let archived = insert_product(&db, 5, "archived").await;
     let repo = ctx.repo::<Products>();
-    let mut p = patch_of(&ctx, Some(row.id), json!({"price": 200})).await;
-    p.am.id = Set(archived.id);
+    let mut am = patch_of(&ctx, row.id, json!({"price": 200})).await;
+    am.id = Set(archived.id);
 
-    let res = repo.save_patch(p).await;
+    let res = repo.save(am).await;
 
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);

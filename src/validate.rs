@@ -1,5 +1,5 @@
-//! Business-rule validation, the second stage after `marshal::from_json` has checked types,
-//! required and length.
+//! Business-rule validation, the second stage after `Repo::patch` has checked types, required and
+//! length.
 
 use sea_orm::EntityTrait;
 
@@ -13,6 +13,7 @@ pub struct ValidationInput<'a, E: EntityTrait> {
     pub mode: WriteMode,
     /// The current row for an update; `None` for an add.
     pub before: Option<&'a E::Model>,
-    /// The ActiveModel about to be written (`Set` columns are the values to write).
+    /// The ActiveModel about to be written. On an update it is the whole row: the columns to write
+    /// are `Set`, and those that keep their value are `Unchanged`.
     pub after: &'a E::ActiveModel,
 }

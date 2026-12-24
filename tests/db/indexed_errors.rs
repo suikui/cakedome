@@ -108,18 +108,14 @@ async fn attach_reports_an_input_by_its_position_counting_the_linked_ones() {
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
     let res = tags
-        .attach(vec![linked.id, 9_998, free.id, free.id, 9_999])
+        .attach(vec![linked.id, 9_998, free.id, free.id, 9_999, 9_998])
         .await;
 
     assert_eq!(
         indexed(res),
         (
             "tags",
-            errors(&[
-                (1, None, "invalid_ref"),
-                (3, None, "duplicate"),
-                (4, None, "invalid_ref"),
-            ])
+            errors(&[(1, None, "invalid_ref"), (4, None, "invalid_ref"),])
         )
     );
     assert_eq!(pairs_of(&db, order.id).await.len(), 1);
@@ -136,7 +132,9 @@ async fn a_join_row_error_keeps_the_position_and_the_column() {
     let ctx = links_context(&db, refused.id);
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
-    let attached = tags.attach(vec![linked.id, free.id, refused.id]).await;
+    let attached = tags
+        .attach(vec![linked.id, free.id, refused.id, refused.id])
+        .await;
     let synced = tags.sync(vec![refused.id, linked.id]).await;
 
     assert_eq!(
@@ -156,7 +154,7 @@ async fn a_join_row_error_keeps_the_position_and_the_column() {
 }
 
 #[tokio::test]
-async fn sync_and_detach_report_inputs_by_their_position() {
+async fn sync_reports_a_repeated_input_once_by_its_first_position() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let linked = insert_tag(&db, "linked", true).await;
@@ -165,15 +163,8 @@ async fn sync_and_detach_report_inputs_by_their_position() {
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
     assert_eq!(
-        indexed(tags.sync(vec![linked.id, 9_999, linked.id]).await),
-        (
-            "tags",
-            errors(&[(1, None, "invalid_ref"), (2, None, "duplicate")])
-        )
-    );
-    assert_eq!(
-        indexed(tags.detach(vec![linked.id, linked.id]).await),
-        ("tags", errors(&[(1, None, "duplicate")]))
+        indexed(tags.sync(vec![linked.id, 9_999, linked.id, 9_999]).await),
+        ("tags", errors(&[(1, None, "invalid_ref")]))
     );
     assert_eq!(pairs_of(&db, order.id).await.len(), 1);
 }

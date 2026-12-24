@@ -195,12 +195,7 @@ async fn each_target_that_cannot_be_linked_is_reported_at_its_position() {
     let ids = vec![hidden.id, free.id, linked.id, free.id, hidden.id, 9_999];
     let expected = (
         "tags",
-        vec![
-            (0, None, "invalid_ref"),
-            (3, None, "duplicate"),
-            (4, None, "duplicate"),
-            (5, None, "invalid_ref"),
-        ],
+        vec![(0, None, "invalid_ref"), (5, None, "invalid_ref")],
     );
 
     assert_eq!(indexed(links.attach(ids.clone()).await), expected);

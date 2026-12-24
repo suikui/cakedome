@@ -9,16 +9,16 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic};
 
-use super::built_in::{BuiltIn, WrittenKey};
 use super::declaration::{Marker, sort_names};
+use super::keys::WrittenKey;
 use super::load::{first_by_key, read_in_parts, read_target};
 use super::lookup::resolve;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
+use super::sealed::Sealed;
 use super::verify::{check_foreign_key_type, require_foreign_key, require_single_key};
 use super::{
-    Association, AssociationType, Declaration, Finder, LoadQuery, Loadable, RelationInfo,
-    RelationKind, SortOrder,
+    Association, Declaration, Finder, LoadQuery, Loadable, RelationInfo, RelationKind, SortOrder,
 };
 use crate::context::Context;
 use crate::dome::Dome;
@@ -202,6 +202,8 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> fmt::Debug for ManyToMany
     }
 }
 
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Sealed for ManyToManyOf<S, J, T, K, TK> {}
+
 impl<E: EntityTrait, S: Dome<Entity = E>, J: Dome, T: Dome, K: RowKey, TK: RowKey> Declaration<E>
     for ManyToManyOf<S, J, T, K, TK>
 where
@@ -266,10 +268,6 @@ where
         Ok(can_view::<J>(ctx).await? && can_view::<T>(ctx).await?)
     }
 
-    fn association_type(&self) -> AssociationType {
-        AssociationType::ManyToMany
-    }
-
     async fn matching_condition(
         &self,
         ctx: &Context,
@@ -292,15 +290,6 @@ where
         self
     }
 
-    fn built_in(&self) -> Option<&dyn BuiltIn> {
-        Some(self)
-    }
-}
-
-impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> BuiltIn for ManyToManyOf<S, J, T, K, TK>
-where
-    <J::Entity as EntityTrait>::Column: Send + Sync,
-{
     fn written_keys(&self) -> Vec<WrittenKey> {
         if self.filter.is_some() || self.finder.is_some() {
             return Vec::new();

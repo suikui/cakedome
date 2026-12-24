@@ -7,6 +7,7 @@ use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, Order};
 
 use super::LoadQuery;
+use super::sealed::Sealed;
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::RowKey;
@@ -14,9 +15,10 @@ use crate::meta::default_order;
 use crate::repo::{Repo, RepoError};
 use crate::row::{ColumnOf, IN_LIST_MAX, ModelOf, row_key};
 
-/// Loads one typed association for `Repo::load` and `load_where`.
+/// Loads one typed association for `Repo::load` and `load_where`. Sealed: cannot be implemented
+/// outside cakedome.
 #[async_trait]
-pub trait Loadable<S: Dome>: Send + Sync {
+pub trait Loadable<S: Dome>: Sealed + Send + Sync {
     /// Result type, decided by the kind of declaration.
     type Output: Send;
 

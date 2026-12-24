@@ -1,5 +1,5 @@
-//! Checks the ids given to `attach`, `detach` and `sync` before anything is written, and collects
-//! the errors of each.
+//! Looks up the ids given to `attach`, `detach` and `sync` before anything is written, and checks
+//! those to add, collecting the errors of each.
 
 use std::collections::HashSet;
 
@@ -29,6 +29,16 @@ pub(super) struct NewPair {
     pub(super) value: RowId,
 }
 
+// Each id once, with its first position.
+pub(super) fn distinct<K: RowKey>(ids: Vec<K>) -> Vec<(usize, RowId)> {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .map(RowKey::into_row_id)
+        .enumerate()
+        .filter(|(_, id)| seen.insert(id.clone()))
+        .collect()
+}
+
 impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     pub(super) fn input_errors(&self) -> InputErrors<'a> {
         InputErrors {
@@ -36,24 +46,6 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             association: self.parent.name,
             errors: Vec::new(),
         }
-    }
-
-    // The ids with their positions, without those seen before, which are `duplicate`.
-    pub(super) fn distinct<K: RowKey>(
-        &self,
-        ids: Vec<K>,
-    ) -> (Vec<(usize, RowId)>, InputErrors<'a>) {
-        let mut errors = self.input_errors();
-        let mut seen = HashSet::new();
-        let mut kept = Vec::new();
-        for (index, id) in ids.into_iter().map(RowKey::into_row_id).enumerate() {
-            if seen.insert(id.clone()) {
-                kept.push((index, id));
-            } else {
-                errors.add(index, "duplicate");
-            }
-        }
-        (kept, errors)
     }
 
     pub(super) async fn targets(&self, ids: Vec<(usize, RowId)>) -> Result<Vec<Target>, RepoError> {
@@ -122,7 +114,7 @@ impl InputErrors<'_> {
             error: FieldError {
                 code,
                 params: Map::new(),
-                message: self.messages.text(code, &[]),
+                message: self.messages.text(code),
             },
         });
     }
@@ -139,12 +131,10 @@ impl InputErrors<'_> {
             }));
     }
 
-    // Puts the errors in the order of the ids.
-    pub(super) fn into_result(mut self) -> Result<(), RepoError> {
+    pub(super) fn into_result(self) -> Result<(), RepoError> {
         if self.errors.is_empty() {
             return Ok(());
         }
-        self.errors.sort_by_key(|e| e.index);
         Err(RepoError::IndexedValidation {
             association: self.association,
             errors: self.errors,

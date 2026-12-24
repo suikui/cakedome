@@ -1,6 +1,6 @@
-//! The association updates check every column the caller sets before leaving out those equal to
-//! the current row: an unwritable column is `Forbidden` even with its current value, and writable
-//! columns set to their current values write nothing and call no hook.
+//! Every update checks every column the caller sets before leaving out those equal to the current
+//! row: an unwritable column is `Forbidden` even with its current value, and writable columns set to
+//! their current values write nothing and call no hook.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -8,17 +8,22 @@ use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::{HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::marshal::WriteMode;
+use cakedome::marshal::{FieldErrors, WriteMode};
+use cakedome::observer::{Change, ChangeObserver};
 use cakedome::policy::ColumnAccess;
 use cakedome::repo::RepoError;
-use sea_orm::ActiveValue::Set;
+use cakedome::validate::ValidationInput;
+use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IdenStatic, Iterable,
+};
 
 use crate::common::registry;
 use crate::entities::setting_order_tags as links;
 use crate::entities::{customer_billings, customers, master_tags, order_items, orders};
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
+use crate::relation_edit::{record_sql, writes};
+use crate::support::{Log, context, db, insert_customer, insert_tag, past, raw_customer, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -437,4 +442,186 @@ async fn update_join_with_current_values_writes_nothing() {
 
     assert_eq!(same, link);
     assert!(log.take().is_empty());
+}
+
+// ---- save, update and save_if ----
+
+/// Customers whose `account_no` is read-only. The hooks log the columns they are given.
+struct Contacts(Log);
+
+fn given(am: &customers::ActiveModel) -> String {
+    let set: Vec<&str> = customers::Column::iter()
+        .filter(|column| matches!(am.get(*column), Set(_)))
+        .map(|column| column.as_str())
+        .collect();
+    set.join(",")
+}
+
+#[async_trait]
+impl Dome for Contacts {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        t.conventions()
+    }
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+        Ok(ColumnAccess::all().read_only(customers::Column::AccountNo))
+    }
+
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        am: &mut customers::ActiveModel,
+        _mode: WriteMode,
+        before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        let name = before.map_or("", |row| row.name.as_str());
+        self.0.push(format!("before_save:{}:{name}", given(am)));
+        Ok(())
+    }
+
+    fn validate(&self, input: &ValidationInput<'_, customers::Entity>, _errors: &mut FieldErrors) {
+        self.0.push(format!("validate:{}", given(input.after)));
+    }
+
+    async fn after_save(
+        &self,
+        _ctx: &Context,
+        _model: &customers::Model,
+        _mode: WriteMode,
+        _before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        self.0.push("after_save");
+        Ok(())
+    }
+}
+
+struct Observer(Log);
+
+#[async_trait]
+impl ChangeObserver for Observer {
+    fn name(&self) -> &'static str {
+        "observer"
+    }
+
+    async fn on_change(&self, _ctx: &Context, _change: &Change<'_>) -> Result<(), RepoError> {
+        self.0.push("observer");
+        Ok(())
+    }
+}
+
+fn contacts_context(db: &DatabaseConnection) -> (Context, Log) {
+    let log = Log::default();
+    let mut r = registry();
+    r.add(Contacts(log.clone()));
+    r.observe(Observer(log.clone()));
+    (context(db, user(ALL), r), log)
+}
+
+/// Runs `save`, `update` and `save_if` in turn with the same columns of the row `id`.
+async fn each_update(
+    ctx: &Context,
+    id: i64,
+    changes: customers::ActiveModel,
+) -> [Result<customers::Model, RepoError>; 3] {
+    let repo = ctx.repo::<Contacts>();
+    let keyed = customers::ActiveModel {
+        id: Unchanged(id),
+        ..changes.clone()
+    };
+    [
+        repo.save(keyed.clone()).await,
+        repo.update(id, changes).await,
+        repo.save_if(keyed, customers::Column::Id.eq(id)).await,
+    ]
+}
+
+#[tokio::test]
+async fn an_update_with_current_values_writes_nothing() {
+    let mut db = db().await;
+    let row = insert_customer(&db, "顧客", true).await;
+    let sql = record_sql(&mut db);
+    let (ctx, log) = contacts_context(&db);
+
+    let same = customers::ActiveModel {
+        name: Set(row.name.clone()),
+        email: Set(row.email.clone()),
+        ..Default::default()
+    };
+    for saved in each_update(&ctx, row.id, same).await {
+        assert_eq!(saved.unwrap(), row);
+    }
+
+    assert!(writes(&sql.take()).is_empty());
+    assert!(log.take().is_empty());
+    assert_eq!(raw_customer(&db, row.id).await, Some(row));
+}
+
+#[tokio::test]
+async fn an_update_gives_the_hooks_and_the_database_only_the_columns_that_differ() {
+    let mut db = db().await;
+    let row = insert_customer(&db, "顧客", true).await;
+    let sql = record_sql(&mut db);
+    let (ctx, log) = contacts_context(&db);
+    let repo = ctx.repo::<Contacts>();
+    let with_email = |email: &str| customers::ActiveModel {
+        id: Unchanged(row.id),
+        name: Set(row.name.clone()),
+        email: Set(Some(email.to_string())),
+        ..Default::default()
+    };
+
+    repo.save(with_email("a@example.com")).await.unwrap();
+    repo.update(row.id, with_email("b@example.com"))
+        .await
+        .unwrap();
+    let last = repo
+        .save_if(
+            with_email("c@example.com"),
+            customers::Column::Email.eq("b@example.com"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(last.email.as_deref(), Some("c@example.com"));
+    assert!(last.modified > row.modified);
+    let once = [
+        "before_save:email:顧客",
+        "validate:email",
+        "after_save",
+        "observer",
+    ];
+    assert_eq!(log.take(), once.repeat(3));
+    let sql = sql.take();
+    let updates = writes(&sql);
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    for update in updates {
+        let assignments = update.split(" WHERE ").next().unwrap();
+        assert!(assignments.contains("email"), "{update}");
+        assert!(!assignments.contains("name"), "{update}");
+    }
+}
+
+#[tokio::test]
+async fn an_update_refuses_an_unwritable_column_with_its_current_value() {
+    let db = db().await;
+    let row = insert_customer(&db, "顧客", true).await;
+    let (ctx, log) = contacts_context(&db);
+
+    let same = customers::ActiveModel {
+        account_no: Set(row.account_no),
+        ..Default::default()
+    };
+    for refused in each_update(&ctx, row.id, same).await {
+        assert_forbidden(refused);
+    }
+
+    assert!(log.take().is_empty());
+    assert_eq!(raw_customer(&db, row.id).await, Some(row));
 }

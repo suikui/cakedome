@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
+use super::RelationKind;
 use super::load::first_by_key;
-use super::{AssociationType, RelationKind};
 use crate::key::RowKey;
 
 mod sealed {
@@ -25,7 +25,6 @@ impl sealed::Sealed for One {}
 /// Number of targets of a `HasOf` declaration. Sealed: cannot be implemented outside cakedome.
 pub trait Arity: sealed::Sealed + Copy + Send + Sync + 'static {
     const KIND: RelationKind;
-    const TYPE: AssociationType;
     const NAME: &'static str;
 
     /// Result shape of `Loadable::load`: parent value to children (`Many`) or to one row (`One`).
@@ -53,7 +52,6 @@ pub trait Arity: sealed::Sealed + Copy + Send + Sync + 'static {
 
 impl Arity for Many {
     const KIND: RelationKind = RelationKind::HasMany;
-    const TYPE: AssociationType = AssociationType::OneToMany;
     const NAME: &'static str = "HasManyOf";
 
     type Grouped<K: RowKey, M: Send> = HashMap<K, Vec<M>>;
@@ -93,7 +91,6 @@ impl Arity for Many {
 
 impl Arity for One {
     const KIND: RelationKind = RelationKind::HasOne;
-    const TYPE: AssociationType = AssociationType::OneToOne;
     const NAME: &'static str = "HasOneOf";
 
     type Grouped<K: RowKey, M: Send> = HashMap<K, M>;

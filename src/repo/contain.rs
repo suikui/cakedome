@@ -8,6 +8,7 @@ use sea_orm::EntityTrait;
 use sea_orm::prelude::async_trait::async_trait;
 
 use super::{Loaded, Related, Repo, RepoError};
+use crate::association::sealed::Sealed;
 use crate::association::{Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, resolve};
 use crate::dome::Dome;
 use crate::json::json_join_of;
@@ -16,12 +17,15 @@ use crate::row::{ColumnOf, ModelOf, key_value};
 
 type Value = Box<dyn Any + Send + Sync>;
 
-/// An association declaration that `contain` accepts.
+/// An association declaration that `contain` accepts. Sealed: cannot be implemented outside
+/// cakedome.
 ///
 /// Values are built in the order `fetch`, `fetch_loaded`, `assemble`. A nested contain (`With`)
 /// hands the target rows of all parents to its children between `fetch_loaded` and `assemble`.
 #[async_trait]
-pub trait Containable<D: Dome>: Loadable<D> + Related<ModelOf<D>> + Clone + 'static {
+pub trait Containable<D: Dome>:
+    Sealed + Loadable<D> + Related<ModelOf<D>> + Clone + 'static
+{
     /// Returns the target Models per row, in the order of `rows` (belongsTo has zero or one).
     async fn fetch(
         self,
@@ -48,8 +52,8 @@ pub trait Containable<D: Dome>: Loadable<D> + Related<ModelOf<D>> + Clone + 'sta
 
     /// Boxes the target `Loaded` rows as `Related::Value` per row.
     ///
-    /// The shape follows `Association::cardinality()`: `Option<Loaded<T>>` for `One`,
-    /// `Vec<Loaded<T>>` for `Many`. A mismatch is a `Db` error.
+    /// The shape follows the kind: `Option<Loaded<T>>` for belongsTo and hasOne, `Vec<Loaded<T>>`
+    /// for hasMany and many-to-many.
     fn assemble(rows: Vec<Vec<Loaded<ModelOf<Self::Target>>>>) -> Vec<Value>;
 
     /// Checks for duplicate child names before any read.
@@ -334,6 +338,8 @@ impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
         With::new(self).query(f)
     }
 }
+
+impl<A, T: Dome> Sealed for With<A, T> {}
 
 impl<M, A: Related<M>, T: Dome> Related<M> for With<A, T> {
     type Value = A::Value;

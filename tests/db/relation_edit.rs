@@ -739,22 +739,25 @@ async fn attach_adds_only_the_missing_pairs() {
 }
 
 #[tokio::test]
-async fn attach_checks_new_targets_and_repeated_ids() {
+async fn attach_checks_new_targets_and_counts_a_repeated_id_once() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
+    let t2 = insert_tag(&db, "t2", true).await;
     let (ctx, _) = edit_context(&db, ALL);
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
     assert_eq!(
-        indexed(tags.attach(vec![t1.id, t1.id + 100]).await),
+        indexed(tags.attach(vec![t1.id, t2.id + 100]).await),
         ("tags", vec![(1, None, "invalid_ref")])
     );
-    assert_eq!(
-        indexed(tags.attach(vec![t1.id, t1.id]).await),
-        ("tags", vec![(1, None, "duplicate")])
-    );
     assert!(pairs_of(&db, order.id).await.is_empty());
+
+    tags.attach(vec![t1.id, t2.id, t1.id]).await.unwrap();
+    assert_eq!(
+        pairs_of(&db, order.id).await,
+        [(t1.id, 0, None), (t2.id, 0, None)]
+    );
     assert_eq!(raw_order(&db, order.id).await, order);
 }
 

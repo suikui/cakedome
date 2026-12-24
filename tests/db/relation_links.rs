@@ -272,21 +272,26 @@ async fn detach_deletes_only_the_given_pairs() {
 }
 
 #[tokio::test]
-async fn detach_rejects_repeated_ids() {
+async fn detach_counts_a_repeated_id_once() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
+    let t2 = insert_tag(&db, "t2", true).await;
     insert_pair(&db, order.id, t1.id, "memo").await;
-    let (ctx, _) = links_context(&db, ALL);
+    insert_pair(&db, order.id, t2.id, "memo").await;
+    let (ctx, logs) = links_context(&db, ALL);
 
-    let res = ctx
-        .repo::<Orders>()
+    ctx.repo::<Orders>()
         .belongs_to_many(Orders::TAGS, order.id)
         .detach(vec![t1.id, t1.id])
-        .await;
+        .await
+        .unwrap();
 
-    assert_eq!(indexed(res), ("tags", vec![(1, None, "duplicate")]));
-    assert_eq!(pairs_of(&db, order.id).await.len(), 1);
+    assert_eq!(
+        pairs_of(&db, order.id).await,
+        [(t2.id, 7, Some("memo".into()))]
+    );
+    assert_eq!(logs.changes.take(), ["setting_order_tags:delete"]);
 }
 
 // ---- sync ----
@@ -353,7 +358,7 @@ async fn an_empty_sync_detaches_every_pair_of_the_association() {
 }
 
 #[tokio::test]
-async fn sync_checks_new_targets_and_repeated_ids() {
+async fn sync_checks_new_targets_and_counts_a_repeated_id_once() {
     let db = db().await;
     let order = insert_order(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
@@ -363,21 +368,16 @@ async fn sync_checks_new_targets_and_repeated_ids() {
     insert_pair(&db, order.id, t2.id, "memo").await;
     let (ctx, logs) = links_context(&db, ALL);
 
-    let res = ctx
-        .repo::<Orders>()
-        .belongs_to_many(Orders::TAGS, order.id)
-        .sync(vec![t1.id, hidden.id, t3.id, t3.id + 100, t1.id])
+    let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
+    let res = tags
+        .sync(vec![t1.id, hidden.id, t3.id, t3.id + 100, t1.id, hidden.id])
         .await;
 
     assert_eq!(
         indexed(res),
         (
             "tags",
-            vec![
-                (1, None, "invalid_ref"),
-                (3, None, "invalid_ref"),
-                (4, None, "duplicate"),
-            ]
+            vec![(1, None, "invalid_ref"), (3, None, "invalid_ref"),]
         )
     );
     assert_eq!(
@@ -385,6 +385,14 @@ async fn sync_checks_new_targets_and_repeated_ids() {
         [(t2.id, 7, Some("memo".into()))]
     );
     assert!(logs.changes.take().is_empty());
+
+    tags.sync(vec![t1.id, t3.id, t1.id]).await.unwrap();
+    let linked: Vec<i64> = pairs_of(&db, order.id)
+        .await
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(linked, [t1.id, t3.id]);
 }
 
 #[tokio::test]
@@ -773,10 +781,7 @@ async fn a_target_with_a_null_binding_value_is_not_linked() {
         .repo::<CustomersByNumber>()
         .belongs_to_many(CustomersByNumber::PEERS, parent.id);
     let ids = vec![numbered.id, without.id, numbered.id];
-    let expected = (
-        "peers",
-        vec![(1, None, "invalid_ref"), (2, None, "duplicate")],
-    );
+    let expected = ("peers", vec![(1, None, "invalid_ref")]);
 
     assert_eq!(indexed(peers.attach(ids.clone()).await), expected);
     assert_eq!(indexed(peers.sync(ids).await), expected);

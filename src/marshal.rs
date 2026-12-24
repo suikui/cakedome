@@ -1,5 +1,5 @@
-//! Conversion between JSON and Model / ActiveModel, and the first validation stage (type, required,
-//! length, writable columns).
+//! Conversion between JSON and Model / ActiveModel for `Repo::to_json` and `Repo::patch`, and the
+//! first validation stage (type, required, length, writable columns).
 //!
 //! Uses no DB. JSON keys are column names; datetimes are UTC RFC 3339 with 6 fractional digits
 //! (`2026-10-17T01:02:03.123456Z`) and dates are `YYYY-MM-DD`.
@@ -25,7 +25,7 @@ pub enum WriteMode {
 /// Converts a Model to JSON, leaving out hidden, internal and unreadable columns.
 ///
 /// Datetimes are `2026-10-17T01:02:03.123456Z`, dates `2026-10-01` and NULL is null.
-pub fn to_json<E: EntityTrait>(
+pub(crate) fn to_json<E: EntityTrait>(
     fields: &[FieldMeta],
     model: &E::Model,
     readable: impl Fn(&FieldMeta) -> bool,
@@ -54,49 +54,11 @@ pub(crate) fn takes_input(f: &FieldMeta, mode: WriteMode, writable: bool) -> boo
     !fixed_key && !f.managed && writable
 }
 
-/// Converts JSON to an ActiveModel (first validation stage), checking every field before returning
-/// all errors.
+/// Converts JSON to an ActiveModel under the rules of `Repo::patch`.
 ///
-/// - Error codes: `unknown` for a missing or hidden column; `read_only` for a primary key (except a
-///   string key on add), a managed column or a non-writable one; `required` for null in a NOT NULL
-///   column (also an empty string there; for a nullable string it becomes NULL); `type` for a
-///   wrong type.
-/// - Integers must be JSON integers in range. Dates are `YYYY-MM-DD`; datetimes are RFC 3339 with
-///   an offset, converted to UTC and truncated to microseconds. The year of both, in UTC, is 1 to
-///   9999. json accepts an object or array only, double any JSON number, decimal
-///   `-?[0-9]+(\.[0-9]+)?` as a string or number. A UUID is a string of 36 characters with hyphens or
-///   32 without, in any case.
-/// - A NUL character in a string, or anywhere in json, is a `type` error.
-/// - `decimal_places` if the fraction exceeds `scale`, `max_digits` if the integer part exceeds
-///   `precision - scale` (no rounding; trailing zeros do not count). `max_length` if a string
-///   exceeds its length, or TEXT exceeds 65,535 bytes.
-/// - `Add` fills omitted writable columns with defaults and reports `required` for NOT NULL ones
-///   without one, but not for a primary key, which may still come from `Dome::new_key`. Omitted
-///   non-writable columns stay `NotSet`, for `before_save` or the DB to fill. `Edit` leaves
-///   omitted columns `NotSet`.
-///
-/// A value that does not match the column's Rust type becomes a `type_mismatch` error under key
-/// `""`; use `try_from_json` to keep that apart from input errors.
-pub fn from_json<E: EntityTrait>(
-    fields: &[FieldMeta],
-    input: &Map<String, Json>,
-    mode: WriteMode,
-    writable: impl Fn(&FieldMeta) -> bool,
-) -> Result<E::ActiveModel, FieldErrors> {
-    match try_from_json::<E>(fields, input, mode, writable, &Messages::default()) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            let mut errors = FieldErrors::default();
-            errors.add("", "type_mismatch", &e.to_string());
-            Err(errors)
-        }
-    }
-}
-
-/// Like `from_json`, but returns a type mismatch (`DbErr`) apart from input errors (`FieldErrors`).
-///
-/// The outer `Err` is a cakedome bug or misconfiguration; the inner `Err` is an input error.
-pub fn try_from_json<E: EntityTrait>(
+/// The inner `Err` holds the errors of the input. The outer one is a cakedome bug or a
+/// misconfiguration: a value that does not match the Rust type of its column.
+pub(crate) fn try_from_json<E: EntityTrait>(
     fields: &[FieldMeta],
     input: &Map<String, Json>,
     mode: WriteMode,
@@ -141,6 +103,28 @@ pub fn try_from_json<E: EntityTrait>(
     })
 }
 
+/// Fills the columns of a new row that are `NotSet` with their defaults, where `writable`. A primary
+/// key comes from new_key or the DB instead.
+///
+/// Returns the errors of defaults that do not fit their column. `Err` is as in `try_from_json`.
+pub(crate) fn fill_defaults<E: EntityTrait>(
+    fields: &[FieldMeta],
+    am: &mut E::ActiveModel,
+    writable: impl Fn(&FieldMeta) -> bool,
+    messages: &Messages,
+) -> Result<FieldErrors, DbErr> {
+    let mut errors = FieldErrors::default();
+    for f in fields.iter().filter(|f| !f.primary_key && !f.managed) {
+        if let Some(default) = &f.default
+            && column_named::<E>(f.name).is_some_and(|c| am.get(c).is_not_set())
+            && writable(f)
+        {
+            apply::<E>(am, &mut errors, f, default, messages)?;
+        }
+    }
+    Ok(errors)
+}
+
 fn apply<E: EntityTrait>(
     am: &mut E::ActiveModel,
     errors: &mut FieldErrors,
@@ -169,17 +153,58 @@ fn has_nul(value: &Json) -> bool {
     }
 }
 
-/// Converts one value under the rules of `from_json`.
+/// Converts one value under the rules of `Repo::patch`.
 fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Value, Rejected> {
     let is_empty_text = is_text(f.kind) && value.as_str() == Some("");
     if value.is_null() || is_empty_text {
         if !f.nullable {
-            return Err(("required", messages.text("required", &[]), Map::new()));
+            return Err(("required", messages.text("required"), Map::new()));
         }
         return Ok(null_value(f.kind));
     }
     if has_nul(value) {
-        return Err(("type", messages.text("type", &[]), Map::new()));
+        return Err(("type", messages.text("type"), Map::new()));
     }
     value_from_json(f.kind, value, messages)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::meta::fields_of;
+
+    mod counts {
+        use sea_orm::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "counts")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i64,
+            pub count: Option<i64>,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    #[test]
+    fn a_field_that_does_not_match_its_column_is_not_an_input_error() {
+        let input = json!({"count": 5});
+        let parse = |fields: &[FieldMeta]| {
+            let input = input.as_object().unwrap();
+            let messages = Messages::default();
+            try_from_json::<counts::Entity>(fields, input, WriteMode::Edit, |_| true, &messages)
+        };
+        let mut fields = fields_of::<counts::Entity>();
+        assert!(matches!(parse(&fields), Ok(Ok(_))));
+
+        fields[1].kind = FieldKind::Integer;
+
+        assert!(parse(&fields).is_err());
+    }
 }

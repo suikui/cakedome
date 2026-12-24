@@ -97,12 +97,32 @@
 //! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", customers::Column::Id);
 //! ```
+//!
+//! These four kinds are all there are: the traits of a declaration cannot be implemented outside
+//! cakedome.
+//!
+//! ```compile_fail,E0277
+//! use cakedome::repo::Related;
+//!
+//! struct Own;
+//!
+//! impl Related<()> for Own {
+//!     type Value = ();
+//!     type Ref<'a> = ();
+//!
+//!     fn name(&self) -> &'static str {
+//!         "own"
+//!     }
+//!
+//!     fn pick(_value: &()) {}
+//! }
+//! ```
 
 mod arity;
 mod belongs_to;
-mod built_in;
 mod declaration;
 mod has;
+mod keys;
 mod load;
 mod lookup;
 mod many_to_many;
@@ -112,13 +132,13 @@ mod verify;
 
 pub use arity::{Arity, Many, One};
 pub use belongs_to::BelongsToOf;
-pub(crate) use built_in::{ReferenceCheck, WrittenKey, reference_check};
 pub use declaration::{Declaration, Finder, FinderFuture, SortOrder};
 pub use has::{HasManyOf, HasOf, HasOneOf};
+pub(crate) use keys::{ReferenceCheck, WrittenKey};
 pub use load::Loadable;
 pub(crate) use lookup::{registered, resolve};
 pub use many_to_many::ManyToManyOf;
-pub use query::{LoadQuery, target_subquery};
+pub use query::LoadQuery;
 
 use std::any::Any;
 use std::fmt;
@@ -126,10 +146,13 @@ use std::fmt;
 use sea_orm::Condition;
 use sea_orm::prelude::async_trait::async_trait;
 
-use self::built_in::BuiltIn;
 use crate::context::Context;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::RepoError;
+
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
 
 /// Kind of an association.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,8 +163,16 @@ pub enum RelationKind {
     /// The target holds the foreign key; one parent row has zero or one target row.
     HasOne,
     ManyToMany,
-    /// A kind added by the application, named by the string.
-    Custom(&'static str),
+}
+
+impl RelationKind {
+    /// Whether a row has one value (null if absent) instead of an array.
+    pub(crate) fn is_single(self) -> bool {
+        match self {
+            RelationKind::BelongsTo | RelationKind::HasOne => true,
+            RelationKind::HasMany | RelationKind::ManyToMany => false,
+        }
+    }
 }
 
 /// A value snapshot of a registered association, built from the declaration on each call.
@@ -170,41 +201,11 @@ pub struct RelationInfo {
     pub sort: Vec<(&'static str, SortOrder)>,
 }
 
-/// How an association connects the two tables, whatever its kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AssociationType {
-    /// Own column points at the target (belongsTo).
-    ManyToOne,
-    /// Target column points at this entity; one parent has many targets (hasMany).
-    OneToMany,
-    /// Target column points at this entity; one parent has zero or one target (hasOne).
-    OneToOne,
-    /// Connected through a join table.
-    ManyToMany,
-}
-
-/// Number of values an association yields per parent row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cardinality {
-    /// One value, or null if absent (belongsTo, hasOne).
-    One,
-    /// An array.
-    Many,
-}
-
 /// A registered association, implemented by the typed declarations.
 ///
-/// The Registry holds it as `Arc<dyn Association>`. An application can add its own kind by
-/// implementing this trait with `Declaration`, `Related`, `Loadable` and `Containable`, and
-/// registering through `DomeConfig::association`; `target_subquery`, `repo::typed_contain` and
-/// `LoadQuery::into_parts` help with the pieces.
-///
-/// An association of the application only reads. `Registry::verify` calls its `verify` but does not
-/// compare it with the other associations on the same foreign key, and a save does not check the row
-/// it points at. Check that in `Dome::before_save` or `Dome::validate`, and write its rows through
-/// their own Dome.
+/// The Registry holds it as `Arc<dyn Association>`. Sealed: cannot be implemented outside cakedome.
 #[async_trait]
-pub trait Association: Send + Sync + fmt::Debug + 'static {
+pub trait Association: sealed::Sealed + Send + Sync + fmt::Debug + 'static {
     /// Name used in `contain` and as the JSON key.
     fn name(&self) -> &'static str;
 
@@ -214,26 +215,14 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Returns a value snapshot of the association.
     fn info(&self) -> RelationInfo;
 
-    /// Whether a parent row has one value (null if absent) or many (an array). Follows from
-    /// `association_type`.
-    fn cardinality(&self) -> Cardinality {
-        match self.association_type() {
-            AssociationType::ManyToOne | AssociationType::OneToOne => Cardinality::One,
-            AssociationType::OneToMany | AssociationType::ManyToMany => Cardinality::Many,
-        }
-    }
-
-    /// Target-side foreign key column (hasMany); `None` for other kinds.
-    fn child_foreign_key(&self) -> Option<&'static str> {
-        None
-    }
-
     /// Column name when the association points at a non-primary-key column (`bindingKey`).
+    #[doc(hidden)]
     fn binding_key(&self) -> Option<&'static str> {
         None
     }
 
     /// Checks the association against `owner` after registration and panics if it is invalid.
+    #[doc(hidden)]
     fn verify(&self, owner: &EntityMeta, registry: &Registry);
 
     /// Returns whether the viewer may use the association.
@@ -241,15 +230,14 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     /// Needs `can(View)` on the target (and on the join table for many-to-many); belongsTo also
     /// needs the foreign key column to be readable in every row. Async because a permission method
     /// may read the DB.
+    #[doc(hidden)]
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError>;
-
-    /// Returns how the association connects the tables.
-    fn association_type(&self) -> AssociationType;
 
     /// Turns a condition on the target rows into `column IN (subquery)` on the own side.
     ///
     /// The subquery carries the `row_access` and soft delete of the target (and join table) and the
     /// association `filter` and `finder`. Parent rows are not duplicated.
+    #[doc(hidden)]
     async fn matching_condition(
         &self,
         ctx: &Context,
@@ -257,14 +245,21 @@ pub trait Association: Send + Sync + fmt::Debug + 'static {
     ) -> Result<Condition, RepoError>;
 
     /// Builds the typed contain, boxed as `Arc<dyn TypedDecl<S>>`; the caller downcasts it.
+    #[doc(hidden)]
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync>;
 
     /// Returns the declaration as `Any`, so it can be downcast to its concrete type.
+    #[doc(hidden)]
     fn as_any(&self) -> &dyn Any;
 
-    /// What only the built-in declarations have.
+    /// The foreign keys an operation or a save through this declaration can write; empty for a
+    /// read-only one.
     #[doc(hidden)]
-    fn built_in(&self) -> Option<&dyn BuiltIn> {
+    fn written_keys(&self) -> Vec<WrittenKey>;
+
+    /// The check of the own foreign key in a save; `None` unless this is a belongsTo.
+    #[doc(hidden)]
+    fn reference_check(&self) -> Option<&dyn ReferenceCheck> {
         None
     }
 }

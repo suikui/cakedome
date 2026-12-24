@@ -60,6 +60,7 @@ fn the_futures_of_repo_operations_are_send() {
     assert_send(orders.get_detail(1));
     assert_send(orders.find().all());
     assert_send(orders.find().count());
+    assert_send(orders.patch(None, &Default::default()));
     assert_send(orders.save(Default::default()));
     assert_send(orders.insert(Default::default()));
     assert_send(orders.update(1, Default::default()));

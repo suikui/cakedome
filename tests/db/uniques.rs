@@ -84,7 +84,7 @@ async fn add_with_a_duplicate_code_is_a_unique_error() {
 }
 
 #[tokio::test]
-async fn inactive_rows_count_and_the_system_also_checks() {
+async fn rows_with_an_ordinary_flag_off_count_and_the_system_also_checks() {
     let db = db().await;
     let tags = || {
         let mut r = registry();
@@ -267,4 +267,56 @@ async fn an_update_from_an_old_model_checks_the_row_as_it_is_now() {
 
     assert_eq!(unique_keys(taken), ["order_id"], "(2, b) exists");
     assert_eq!((free.order_id, free.name.as_str()), (2, "a"));
+}
+
+#[tokio::test]
+async fn a_soft_deleted_row_does_not_count() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Items::new())
+        .conventions()
+        .unique([order_items::Column::OrderId, order_items::Column::Name]);
+    let ctx = context(&db, user(ALL), r);
+    let repo = ctx.repo::<Items>();
+    let new_item = |name: &str| order_items::ActiveModel {
+        order_id: Set(1),
+        name: Set(name.to_string()),
+        ..Default::default()
+    };
+    let first = repo.insert(new_item("a")).await.unwrap();
+    let other = repo.insert(new_item("b")).await.unwrap();
+
+    repo.delete(first.id).await.unwrap();
+    let second = repo.insert(new_item("a")).await.unwrap();
+    assert_eq!(unique_keys(repo.insert(new_item("a")).await), ["order_id"]);
+
+    repo.delete(second.id).await.unwrap();
+    let renamed = order_items::ActiveModel {
+        name: Set("a".to_string()),
+        ..item_edit(other.id)
+    };
+    assert_eq!(repo.save(renamed).await.unwrap().name, "a");
+}
+
+#[tokio::test]
+async fn a_soft_deleted_row_keeps_its_primary_key() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(Items::new())
+        .conventions()
+        .unique([order_items::Column::Id]);
+    let ctx = context(&db, user(ALL), r);
+    let deleted = insert_item(&db, 1, "a", false).await;
+
+    let res = ctx
+        .repo::<Items>()
+        .insert(order_items::ActiveModel {
+            id: Set(deleted.id),
+            order_id: Set(1),
+            name: Set("b".to_string()),
+            ..Default::default()
+        })
+        .await;
+
+    assert_eq!(unique_keys(res), ["id"]);
 }

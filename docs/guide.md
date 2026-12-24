@@ -98,8 +98,8 @@ has no managed column, and `delete` removes its rows.
 
 The last of `soft_delete` and `hard_delete` wins, and so does the last setting of
 each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
-a column does not fit its role: the flag must be Boolean, the time columns DateTime and the order
-column `Integer`.
+a column does not fit its role: the flag must be Boolean and the time columns DateTime. The type of
+the order column is not checked.
 
 Share your conventions with a function that each Dome calls first, so that the Dome's own
 settings come after it:
@@ -128,7 +128,7 @@ the flag means:
 |---|---|
 | Refuse a new reference to an inactive row | Check it in `before_save` of the row that refers to it, or of the join row, as `OrderTagsDome` does ([section 3](#3-domes)) |
 | Never delete the rows | Return `Ok(false)` from `can` for `Action::Delete` |
-| Make new rows active | Set `default(column, json!(true))` for `patch`, or fill the column in `before_save` |
+| Make new rows active | `default(column, json!(true))` |
 
 **Unique indexes.** cakedome does not create them, and only the database can keep a value single
 when two transactions write at the same time. Add one for
@@ -139,9 +139,10 @@ when two transactions write at the same time. Add one for
 
 cakedome checks these before it writes, to return an error the user can read. When two
 transactions pass the check together, the index refuses the later row and the save returns
-`RepoError::Duplicate`; without the index both rows stay. With `soft_delete`, leave the deleted rows
-out of the index: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
-and SQLite, `… ON billings ((CASE WHEN is_active THEN customer_id END))` on MySQL.
+`RepoError::Duplicate`; without the index both rows stay. With `soft_delete`, the check does not count
+the deleted rows, so leave them out of the index too: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
+and SQLite, `… ON billings ((CASE WHEN is_active THEN customer_id END))` on MySQL. To keep the value of a deleted
+row from being used again, index every row; the save is then refused with `Duplicate`.
 
 **Foreign key constraints.** cakedome does not create them either, and it does not look for children
 when a parent is deleted ([section 7](#7-writing)). Add a constraint to every foreign key whose parent
@@ -325,7 +326,7 @@ Other settings in `initialize`:
 
 | Method | Purpose |
 |---|---|
-| `default(column, json)` | A fixed default on an add, for an omitted column the caller can write. A column the caller cannot write stays unset: fill it in `before_save` or with a database default |
+| `default(column, json)` | A fixed default for a column an add leaves out, through `patch` or from code, if the caller can write it. A column the caller cannot write stays unset: fill it in `before_save` or with a database default |
 | `hidden(column)` | Never read, written or shown |
 | `unique([columns])` | Unique checks |
 | `virtual_field(field, \|f\| f.value(..))` | A value computed per row for the JSON output (below) |
@@ -536,9 +537,24 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 
 - Soft-deleted rows are never read. Targets of associations go through their own Dome's
   permissions.
-- `to_json` returns only the columns `column_access` lets this user read.
+- `to_json` returns only the columns `column_access` lets this user read. A contained row has the same
+  columns as when it is read by itself, such as the `order_id` of an item. Hide the ones you do not
+  want with `column_access` or `hidden`, or remove them in the application.
 - `get_detail(id)` reads one row with the associations `Dome::default_contain` returns.
   `find().contain_default()` uses the same paths; `get` and `find().all()` read none.
+
+`contain` and `contain_default` differ for a user who cannot use the association
+([section 4](#4-permissions)). Choose by whether that user may still see the page:
+
+| Page | A user who may not view customers | Use |
+|---|---|---|
+| Printing an invoice, which needs the customer | gets `Forbidden`, and no order | `contain` |
+| A list of orders the warehouse also sees | gets the orders without the customer | `contain_default`, or `get_detail` for one row |
+
+An administrator gets the same result from both, so test with a user who has fewer permissions. For
+an association that was left out, `related` is `Err(NotLoaded)`: handle it instead of calling
+`expect`. `to_json` has no key for it. A target outside `row_access` is not an error with either:
+it is only missing from the result (`None` for belongsTo).
 
 `default_contain` gets the `Context`, so a screen can choose its own associations. A path may be
 as deep as the application needs; cakedome checks each level against the registered associations
@@ -578,6 +594,12 @@ let order = orders
 and reference checks on the values it will write, and `after_save`, and sets `created`,
 `modified` and the soft-delete flag. Errors are `RepoError`: `Validation(errors)`,
 `Forbidden`, `NotFound`, `Duplicate` and so on.
+
+**An update writes only the values that differ from the current row**, whether it is `save`, `update`,
+`save_if` or an association operation. It checks every column you set against the column access, also
+one equal to the current row, and then leaves out the equal ones. If none differ, nothing more runs:
+no `before_save`, validation, UPDATE, `after_save` or observer, and `modified` stays. To move only the
+update time, call `touch(id)`.
 
 Use `insert(am)` for a new row, including one with a caller-supplied key. Use
 `update(id, changes)` to edit an existing row. Leave the primary key in `changes` unset or
@@ -631,8 +653,6 @@ below).
   yourself is `ManagedColumn`. A child of another parent is `NotFound`, and a target that cannot be
   selected is `invalid_ref`. A `before_save` of the child or join Dome may still change those keys;
   the row is then validated and saved with its values.
-- `update` and `update_join` check every column you set against the column access, also one
-  equal to the current row, and then write only the values that differ.
 - Each child and join row is written through its own Repo, with the permissions, column access,
   validation, hooks and observers of its Dome.
 - belongsTo `select` and `clear` update the row holding the foreign key, with its Edit permission
@@ -643,11 +663,12 @@ below).
   (`Forbidden` otherwise, before anything is changed). `detach_all` also detaches join rows whose
   target is soft-deleted or missing. They act on the rows of the start: a row a hook of an earlier
   row moved away is a `Db` error and one it deleted is `NotFound`, while rows a hook adds are kept.
+- An id passed twice to `attach`, `detach` or `sync` counts once.
 - Errors of a single row (`insert`, `update`, `update_join`) are a `Validation` keyed by column
-  name. `attach`, `detach` and `sync` return the errors of their inputs as
-  `RepoError::IndexedValidation`, with the position in the ids passed and, for a join row, the
-  column; a form builds names such as `tags.1._joinData.note` from them. An error of the whole
-  association stays a `Validation` keyed by the association name.
+  name. `attach` and `sync` return the errors of their inputs as `RepoError::IndexedValidation`, with
+  the position in the ids passed (the first one of a repeated id) and, for a join row, the column; a
+  form builds names such as `tags.1._joinData.note` from them. An error of the whole association stays
+  a `Validation` keyed by the association name.
 - To change the order of children, update their order column yourself; the declared
   `order_column` is still used as the default order when reading.
 
@@ -675,7 +696,9 @@ What it protects depends on the condition:
 
 - **To not overwrite the save of someone else**, use a value that every save changes: a version column
   (`Column::Version.eq(read)`, with the next version set in `am`) or the `modified` value read from the
-  database. Of two saves that read the same value, one is a `Conflict`.
+  database. Of two saves that read the same value, one is a `Conflict`. If the columns of the row stay
+  the same, as when only its items change, `save_if` checks the condition but writes nothing: call
+  `touch(id)` after it, in the same transaction, to move `modified`.
 - **A business rule** such as `Column::Status.eq("draft")` only keeps the row from changing once the
   rule no longer holds. Two saves that both leave it a draft both succeed, and the later one overwrites.
 
@@ -748,8 +771,9 @@ Without a lock, while another transaction runs at the same time,
 
 - an update can go through on a row that has just left `row_access` or was soft-deleted. If the row
   itself is gone, the write is `NotFound`;
-- the `before` given to hooks and observers can be out of date, and `save_patch`, `select` and the
-  `update` of a child can leave out a value that the other transaction has just changed;
+- the `before` given to hooks and observers can be out of date, and an update (`save`, `update`,
+  `select`, the `update` of a child and so on) can leave out a value that the other transaction has
+  just changed. A condition with `save_if`, or a lock taken first, prevents it;
 - a child can be added after `before_delete` counted them, and a parent can be soft-deleted while a
   child is added to it. A foreign key constraint stops only physical deletes;
 - two `sync` calls on the same parent can mix their results.
@@ -901,31 +925,35 @@ kept.
 ## 8. Saving request data
 
 `patch` turns the columns and values of one row, a `serde_json::Map`, into an ActiveModel with the
-first-stage validation; `save_patch` saves it in one transaction:
+first-stage validation. It saves nothing: pass the result to `insert` for a new row and to `update`
+for an edit:
 
 ```rust
 let mut columns = Map::new();
 columns.insert("title".into(), json!("Third"));
-let patch = orders.patch(Some(order.id), &columns).await?;
-let saved = orders.save_patch(patch).await?;
+let am = orders.patch(Some(order.id), &columns).await?; // set or change columns of `am` as needed
+let saved = orders.update(order.id, am).await?;
 ```
 
-`None` adds a row and `Some(id)` edits one. On an edit the key is not among the columns, an omitted
-column is kept and a `null` sets NULL.
+`None` adds a row and `Some(id)` edits one. On an edit the key is not among the columns (`patch` sets
+it in `am`), an omitted column is kept and a `null` sets NULL.
 
-To save only if the row is unchanged, pass a condition to `save_patch_if`. It is checked like
-`save_if`, and a false one returns `Conflict` without reading the row again:
+**Save a new row with `insert`.** The `am` that `patch(None, ..)` returns already has a string primary
+key, so `save` would take it for an update and return `NotFound`.
+
+To save only if the row is unchanged, pass a condition to `save_if`. A false one returns `Conflict`
+without reading the row again:
 
 ```rust
-let patch = orders.patch(Some(order.id), &columns).await?;
+let am = orders.patch(Some(order.id), &columns).await?;
 let saved = orders
-    .save_patch_if(patch, orders::Column::Modified.eq(read_at))
+    .save_if(am, orders::Column::Modified.eq(read_at))
     .await?;
 ```
 
 **Every key is a column name.** Whatever a value looks like, `patch` never takes it as an
 association or an option. Take the request apart before the call: pass the columns of the row, turn a
-time of the last read into the condition of `save_patch_if`, and save associations with the operations
+time of the last read into the condition of `save_if`, and save associations with the operations
 of [section 7](#7-writing), after the row and in the same transaction if they belong together. The
 name of an association or of no column is an `unknown` field error, and `modified` is `read_only`, so
 nothing the client sends is dropped silently.
@@ -935,19 +963,16 @@ Dates and times outside the years 1 to 9999 (in UTC) and strings or JSON with a 
 this.
 
 A column the user may not write is refused even when the hook would overwrite it:
-`read_only` for a read-only column and `unknown` for a hidden one. On updates, `save_patch` checks
-permissions (and `save_patch_if` its condition), then drops input values equal to the current
-row. If the form sends only unchanged values, nothing more runs: no `before_save`, validation,
-UPDATE, change to `modified`, or observer notification. In code, `save` honors an explicit `Set`
-even when the value is unchanged.
+`read_only` for a read-only column and `unknown` for a hidden one. If the form sends only unchanged
+values, the update writes nothing ([section 7](#7-writing)).
 
-`patch`, `save_patch` and `save_patch_if` return a `RepoError`, like `save`: `Validation(FieldErrors)` for
-input that is refused and `Conflict` when the condition does not hold. `FieldErrors` serializes as
+`patch` returns a `RepoError`, like `save`: `Validation(FieldErrors)` for input that is refused.
+`FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
-**When to reload a row.** The row returned by `save_patch` or `update` is not read again after
-every hook has run. For example, if an item's `after_save` updates the order total in a separate
+**When to reload a row.** The row returned by `save`, `update` or `save_if` is not read again
+after every hook has run. For example, if an item's `after_save` updates the order total in a separate
 write after the order's `update` in the same transaction, the order it returned still carries the
 old total and `modified`. Using that timestamp as the condition of the next edit can cause a
 conflict even without another user editing the order.
@@ -1013,12 +1038,28 @@ a question.
 2. For an update, the current row within `row_access(Edit)`, soft delete and `before_find`
    (`NotFound` otherwise).
 3. `column_access` on the columns the caller writes, even if the value is unchanged.
-4. The condition of `save_if` and `save_patch_if` (`Conflict`).
+4. The condition of `save_if` (`Conflict`). An update then ends here if every value is equal to the
+   current row.
 5. `before_save`.
 6. `validate`, reference and unique checks, on the values from `before_save` too.
 7. The write, with `created`, `modified` and the key set by cakedome. An UPDATE checks the condition
    of step 4 again.
 8. `after_save` and the observers.
+
+**On an update, `before_save` and `validate` get the whole row.** A column whose value changes is
+`Set`; every other one is `Unchanged` with its current value, also when the caller left it out. Read a
+value with `try_as_ref`, which takes both, and match `Set` only to ask whether the column changes.
+
+```rust
+// in the `before_save` of an item with the columns quantity, price and amount
+if let (Some(quantity), Some(price)) = (am.quantity.try_as_ref(), am.price.try_as_ref()) {
+    am.amount = Set(quantity * price); // also when only the price changes
+}
+```
+
+With `Set` in that pattern the amount would stay as it was when only the price changes. In `validate`,
+a rule that uses `try_as_ref` also refuses a row whose old value breaks it, whichever column changes; to
+check new values only, match `Set`.
 
 Values `before_save` sets are not checked against `column_access`, so it can fill a read-only
 column such as the user who made the change. Take such values from the user on the `Context`,
@@ -1057,7 +1098,9 @@ impl ChangeObserver for AuditLog {
 To leave out some entities, look at `change.table`, the name of the Dome (its table by default), and
 return early: `if change.table == "sessions" { return Ok(()); }`.
 
-`change.before` and `change.after` hold the row as JSON. Write with SeaORM directly inside an
+`change.before` and `change.after` hold the row as JSON, without the `hidden` columns, so that a password
+does not end up in the log. When only a hidden column changes, the two are therefore the same. To record
+that change, compare the columns in `after_save`, which gets both rows with every column. Write with SeaORM directly inside an
 observer; writing through a Repo would call the observers again.
 
 Hooks and observers run in the transaction of the save, so a statement or save that fails in one
@@ -1122,8 +1165,8 @@ types do not implement `Serialize`: the application chooses the JSON keys, type 
   neither. They do not promise that a value or a save is accepted: `row_access(Edit)`, the reference
   check and the validation run on the save.
 - Hidden and unreadable columns and unusable associations are left out. The `join` of a relation is
-  `None` when one of its column names may not be shown, and for associations of your own. Without View,
-  only the columns the user may enter are listed and `relations` is empty.
+  `None` when one of its column names may not be shown. Without View, only the columns the user may
+  enter are listed and `relations` is empty.
 - The schema of an association's target or join table is not included: take it from that Dome's own
   `repo.schema()`.
 

@@ -13,7 +13,15 @@ use crate::messages::{Messages, params};
 const TEXT_MAX_BYTES: usize = 65_535;
 const DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6fZ";
 
-/// The type of a field, decided by the DB column type.
+/// The type of a field, decided by the column type of the Entity.
+///
+/// `String(N)` and `Char(Some(n))` are `String`, `TimestampWithTimeZone` is `DateTime`,
+/// `JsonBinary` is `Json` and `Decimal(Some((p, s)))` is `Decimal`; the others have the name of
+/// their column type.
+///
+/// `Registry::add` panics, naming `table.column`, for any other column type, a string without a
+/// length and a `Decimal(None)`. Use `column_type = "String(StringLen::N(n))"` or
+/// `"Decimal(Some((10, 2)))"` on the entity column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FieldKind {
@@ -146,13 +154,13 @@ pub(crate) fn value_to_json(kind: FieldKind, value: Value) -> Json {
 /// A failed conversion: error code, message, and the values used in the message.
 pub(crate) type Rejected = (&'static str, String, Map<String, Json>);
 
-/// Converts a value that is not null, under the rules of `marshal::from_json`.
+/// Converts a value that is not null, under the rules of `Repo::patch`.
 pub(crate) fn value_from_json(
     kind: FieldKind,
     value: &Json,
     messages: &Messages,
 ) -> Result<Value, Rejected> {
-    let invalid = || ("type", messages.text("type", &[]), Map::new());
+    let invalid = || ("type", messages.text("type"), Map::new());
 
     match kind {
         FieldKind::String { max_length } => {

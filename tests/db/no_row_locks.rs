@@ -8,7 +8,6 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::patch::Patching;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
@@ -175,14 +174,11 @@ async fn only_lock_exclusive_locks_rows() {
         .unwrap();
     for name in ["patched", "patched again"] {
         let input = columns(json!({ "name": name }));
-        let patch = accounts.patch(Some(customer), &input).await.unwrap();
+        let am = accounts.patch(Some(customer), &input).await.unwrap();
         if name == "patched" {
-            accounts.save_patch(patch).await.unwrap();
+            accounts.update(customer, am).await.unwrap();
         } else {
-            accounts
-                .save_patch_if(patch, named("patched"))
-                .await
-                .unwrap();
+            accounts.save_if(am, named("patched")).await.unwrap();
         }
     }
     accounts.delete(leaving).await.unwrap();
@@ -304,11 +300,11 @@ async fn a_row_gone_before_it_is_written_is_not_found_or_a_conflict() {
     };
 
     let updated = repo.update(row.id, renamed("new")).await.map(drop);
-    let patched = repo.save_patch(patch().await).await.map(drop);
+    let patched = repo.update(row.id, patch().await).await.map(drop);
     let deleted = repo.delete(row.id).await;
     let purged = repo.purge(row.id).await;
     let saved_if = repo.save_if(rename(row.id, "new"), named()).await.map(drop);
-    let patched_if = repo.save_patch_if(patch().await, named()).await.map(drop);
+    let patched_if = repo.save_if(patch().await, named()).await.map(drop);
 
     assert!(matches!(updated, Err(RepoError::NotFound)), "{updated:?}");
     assert!(matches!(patched, Err(RepoError::NotFound)), "{patched:?}");

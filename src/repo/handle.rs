@@ -23,19 +23,21 @@ use crate::row::{check_key, primary_column};
 mod checks;
 mod delete;
 mod notify;
+mod patch;
 mod save;
 
 pub(crate) use delete::Removal;
-pub(crate) use save::{KnownRefs, UpdateOptions};
+pub(crate) use save::KnownRefs;
 
 /// Reads and writes the rows of Dome `D`'s Entity through its permissions. Created by
 /// `ctx.repo::<D>()`.
 ///
 /// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`.
+/// - Input: `patch` converts JSON to the columns to save.
 /// - Write: `save`, `insert`, `update`, `save_if`, `touch`, `delete`, `purge`.
 /// - Associations, each operation chosen by the caller: `has_many`, `has_one`, `belongs_to`,
 ///   `belongs_to_many`. Run several in one transaction begun with `Context::begin`.
-/// - Authorization: `check`, `can`, `column_access`.
+/// - Authorization: `can`, `column_access`.
 /// - Modes: `option` passes a value to `before_find`.
 pub struct Repo<'c, D: Dome> {
     ctx: &'c Context,
@@ -60,9 +62,9 @@ where
     /// Passes a value to `before_find`, looked up by type. It reaches `get`, the reads before
     /// updates and deletes, and any `find` made from this `Repo`.
     ///
-    /// The reads before updates include the parent row read by the association operations and
-    /// `save_patch`. Associated rows (children, belongsTo targets, join rows and many-to-many
-    /// targets) are read through their own Dome without these values.
+    /// The reads before updates include the parent row read by the association operations.
+    /// Associated rows (children, belongsTo targets, join rows and many-to-many targets) are read
+    /// through their own Dome without these values.
     pub fn option<T: Any + Send + Sync>(mut self, value: T) -> Self {
         self.options.insert(value);
         self
@@ -104,7 +106,7 @@ where
     }
 
     /// Returns the Context, so `Loadable::load` can read targets in the same Context.
-    pub fn context(&self) -> &'c Context {
+    pub(crate) fn context(&self) -> &'c Context {
         self.ctx
     }
 
@@ -222,14 +224,18 @@ where
     /// `ManagedColumn` first if a managed column (`created`, `modified`, or `is_active` of soft
     /// delete) is written.
     ///
-    /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), `before_save`, the primary
-    ///   key if it is still `NotSet` (`new_key`), and the validation. Then sets `created` and
-    ///   `modified` unless `before_save` wrote them and, for soft delete, `is_active`.
+    /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), the defaults of writable
+    ///   columns that are `NotSet` (`DomeConfig::default`), `before_save`, the primary key if it is
+    ///   still `NotSet` (`new_key`), and the validation. Then sets `created` and `modified` unless
+    ///   `before_save` wrote them and, for soft delete, `is_active`.
     /// - Update: `can(Edit)`, then reads the current row under `row_access(Edit)`, soft delete and
     ///   `before_find` (`NotFound` if missing), then `can_write` per `Set` column (primary key
-    ///   excluded). Without `Set` columns it returns the current row and calls neither the hooks
-    ///   nor the validation; otherwise it runs `before_save` and the validation, then sets
-    ///   `modified` unless `before_save` set it. `created` changes only if `before_save` sets it.
+    ///   excluded), even one equal to the current row. Values equal to the current row are then
+    ///   left out. If none differ, nothing is written, no hook, validation or observer runs, and
+    ///   the current row is returned; to advance only `modified`, use `touch`. Otherwise it runs
+    ///   `before_save` and the validation, which are given the whole row with the columns that
+    ///   differ `Set` and the others `Unchanged`, then sets `modified` unless `before_save` set it.
+    ///   `created` changes only if `before_save` sets it.
     ///
     /// The validation sees the values after `before_save`: `Dome::validate`, belongsTo targets
     /// (`invalid_ref`, without any association `finder`) and unique groups. Errors are returned
@@ -242,9 +248,10 @@ where
     /// rolled back. To go on without the row, save it in a savepoint (see `Context::begin`).
     ///
     /// No row is locked. Another connection can change the row between that read and the write, and
-    /// the update then goes by what was read; if it deleted the row, the update is `NotFound`. To
-    /// hold others back, read the row with `Find::lock_exclusive` first in the same transaction, or
-    /// in `before_save`. To refuse the update when a value has changed, use `save_if`.
+    /// the update then goes by what was read, also for the values it leaves out as equal; if it
+    /// deleted the row, the update is `NotFound`. To hold others back, read the row with
+    /// `Find::lock_exclusive` first in the same transaction, or in `before_save`. To refuse the
+    /// update when a value has changed, use `save_if`.
     ///
     /// On SQLite a save outside a transaction, or in one from `Context::begin_immediate`, waits for
     /// another connection that is writing (up to the busy timeout). In one from `Context::begin`
@@ -255,7 +262,7 @@ where
             if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
                 repo.insert_row(am, &KnownRefs::default()).await
             } else {
-                repo.update_row(am, UpdateOptions::default()).await
+                repo.update_row(am, None).await
             }
         })
         .await
@@ -272,7 +279,8 @@ where
     }
 
     /// Updates the existing row with this primary key, using the edit checks and hooks of
-    /// [`Self::save`]. Returns `NotFound` if the row is missing or outside `row_access(Edit)`.
+    /// [`Self::save`]. Returns `NotFound` if the row is missing or outside `row_access(Edit)`. As
+    /// there, values equal to the current row are left out, and nothing is written if none differ.
     ///
     /// Leave the primary key in `changes` unset or supply the same key. A different key,
     /// even an `Unchanged` one, returns `ManagedColumn`. To update only while the row meets a
@@ -301,8 +309,9 @@ where
     /// never inserts. Order: registration and `ManagedColumn`, `can(Edit)`, then the row is read
     /// under `row_access(Edit)`, soft delete and `before_find` (`NotFound` if missing),
     /// `can_write` per column (`Forbidden`), then `condition` is checked (`Conflict` if it does
-    /// not hold), even when no column changes. The rest is the update path of `save`:
-    /// `before_save`, validation, `modified`, `after_save` and observers.
+    /// not hold), even when no column changes. The rest is the update path of `save`: values equal
+    /// to the current row are left out, and if any differ, `before_save`, validation, `modified`,
+    /// `after_save` and observers follow.
     ///
     /// `condition` is also in the `WHERE` of the UPDATE. If it no longer holds by then, because
     /// another connection or a hook of this save changed the row, or if the row was deleted, that is
@@ -331,20 +340,9 @@ where
         if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
             return Err(RepoError::custom("save_if only supports updates"));
         }
-        let options = UpdateOptions {
-            condition: Some(condition.into_condition()),
-            ..Default::default()
-        };
-        self.write(async |repo| repo.update_row(am, options).await)
+        let condition = condition.into_condition();
+        self.write(async |repo| repo.update_row(am, Some(condition)).await)
             .await
-    }
-
-    /// Checks only registration and `can(action)`.
-    ///
-    /// For operations that read or write no row, such as a "new" form.
-    pub async fn check(&self, action: Action) -> Result<(), RepoError> {
-        authorize::<D>(self.ctx, action).await?;
-        Ok(())
     }
 
     /// Returns whether `action` is allowed in this Context (`Dome::can`), e.g. to show a button.

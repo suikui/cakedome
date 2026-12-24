@@ -11,7 +11,6 @@ use cakedome::Context;
 use cakedome::association::{HasManyOf, ManyToManyOf};
 use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
-use cakedome::patch::Patching;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::{Loaded, RepoError};
 use sea_orm::ActiveValue::{Set, Unchanged};
@@ -451,14 +450,14 @@ async fn run(db: &DatabaseConnection, op: Op, deny: Deny) -> Outcome {
         Op::PatchAdd => {
             let body = columns(json!({"customer_id": 1, "title": "patched"}));
             match repo.patch(None, &body).await {
-                Ok(patch) => done(repo.save_patch(patch).await),
+                Ok(am) => done(repo.insert(am).await),
                 Err(e) => failure(e),
             }
         }
         Op::PatchEdit => {
             let body = columns(json!({"title": "patched"}));
             match repo.patch(Some(id), &body).await {
-                Ok(patch) => done(repo.save_patch(patch).await),
+                Ok(am) => done(repo.update(id, am).await),
                 Err(e) => failure(e),
             }
         }

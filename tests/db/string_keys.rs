@@ -11,7 +11,6 @@ use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::KeyKind;
 use cakedome::marshal::FieldErrors;
-use cakedome::patch::Patching;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -477,8 +476,12 @@ async fn patch_region(
     data: Value,
 ) -> Result<regions::Model, RepoError> {
     let repo = ctx.repo::<Regions>();
-    let patch = repo.patch(id.map(str::to_string), &columns(data)).await?;
-    repo.save_patch(patch).await
+    let id = id.map(str::to_string);
+    let am = repo.patch(id.clone(), &columns(data)).await?;
+    match id {
+        Some(id) => repo.update(id, am).await,
+        None => repo.insert(am).await,
+    }
 }
 
 /// Records the writes made through connections cloned from `db` after this call.
@@ -1001,19 +1004,16 @@ async fn a_dome_that_assigns_its_keys_can_refuse_them_from_the_body() {
         invalid(repo.patch(None, &sent).await),
         one("id", "read_only")
     );
-    let patch = repo
+    let am = repo
         .patch(None, &columns(json!({"name": "n"})))
         .await
         .unwrap();
-    assert_eq!(repo.save_patch(patch).await.unwrap().id, "R-1");
+    assert_eq!(repo.insert(am).await.unwrap().id, "R-1");
     let duplicate = repo
         .patch(None, &columns(json!({"name": "another"})))
         .await
         .unwrap();
-    assert_eq!(
-        invalid(repo.save_patch(duplicate).await),
-        one("id", "unique")
-    );
+    assert_eq!(invalid(repo.insert(duplicate).await), one("id", "unique"));
     assert_eq!(region_ids(&db).await, ["R-1"]);
 
     let schema = repo.schema().await.unwrap();

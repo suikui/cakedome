@@ -1,7 +1,7 @@
 //! The `foreign_keys` and `relations` parts of a schema.
 
 use super::{FieldSchema, ForeignKeySchema, JoinKeys, RelationSchema};
-use crate::association::{Association, AssociationType, reference_check};
+use crate::association::{Association, RelationKind};
 use crate::context::Context;
 use crate::registry::EntityMeta;
 use crate::repo::RepoError;
@@ -15,7 +15,9 @@ pub(super) async fn foreign_key_schemas(
     for field in fields {
         // The one a save checks. Another belongsTo on the column does not stand in for it.
         let checked = meta.relations.iter().find(|relation| {
-            reference_check(relation.as_ref()).is_some_and(|c| c.foreign_key() == field.name)
+            relation
+                .reference_check()
+                .is_some_and(|c| c.foreign_key() == field.name)
         });
         let Some(relation) = checked else {
             continue;
@@ -50,7 +52,6 @@ pub(super) async fn relation_schemas(
         schemas.push(RelationSchema {
             name: relation.name().to_string(),
             kind: info.kind,
-            association_type: relation.association_type(),
             target: relation.target().to_string(),
             through: info.through.map(str::to_string),
             join: join_keys(ctx, meta, relation.as_ref()).await?,
@@ -59,29 +60,25 @@ pub(super) async fn relation_schemas(
     Ok(schemas)
 }
 
-/// `None` if one of the columns may not be shown. An association of the application has none either:
-/// the columns in its `info` need not mean anything.
+/// `None` if one of the columns may not be shown.
 async fn join_keys(
     ctx: &Context,
     meta: &EntityMeta,
     relation: &dyn Association,
 ) -> Result<Option<JoinKeys>, RepoError> {
-    if relation.built_in().is_none() {
-        return Ok(None);
-    }
     let info = relation.info();
     let (source, target) = (meta.name.as_str(), relation.target());
     let foreign_key = Some(info.foreign_key);
-    let (source_column, target_column) = match relation.association_type() {
-        AssociationType::ManyToOne => (
+    let (source_column, target_column) = match info.kind {
+        RelationKind::BelongsTo => (
             shown_column(ctx, source, foreign_key).await?,
             shown_column(ctx, target, info.binding_key).await?,
         ),
-        AssociationType::OneToMany | AssociationType::OneToOne => (
+        RelationKind::HasMany | RelationKind::HasOne => (
             shown_column(ctx, source, info.binding_key).await?,
             shown_column(ctx, target, foreign_key).await?,
         ),
-        AssociationType::ManyToMany => {
+        RelationKind::ManyToMany => {
             let (Some(through), Some(_)) = (info.through, info.target_foreign_key) else {
                 return Ok(None);
             };

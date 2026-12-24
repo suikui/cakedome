@@ -7,10 +7,13 @@ use std::marker::PhantomData;
 use cakedome::Context;
 use cakedome::dome::DomeEntity;
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::meta::{FieldMeta, column_named};
+use cakedome::key::Key;
+use cakedome::marshal::FieldErrors;
+use cakedome::meta::FieldMeta;
 use cakedome::policy::Action;
 use cakedome::registry::{EntityMeta, Registry};
-use sea_orm::EntityTrait;
+use cakedome::repo::RepoError;
+use sea_orm::{EntityTrait, IdenStatic, Iterable};
 use serde_json::json;
 
 pub fn registry() -> Registry {
@@ -29,7 +32,7 @@ pub fn registry() -> Registry {
 pub fn conventions<E: EntityTrait>(t: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
     let table = E::default().table_name();
     let master = table.starts_with("master_");
-    let column = column_named::<E>;
+    let column = |name: &str| E::Column::iter().find(|c| c.as_str() == name);
     let mut t = t;
     if let Some(flag) = column("is_active") {
         t = if master || table == "users" {
@@ -69,17 +72,26 @@ impl<E: EntityTrait> Conventions for DomeConfig<'_, E> {
 
 /// Context without a DB (for permission-only tests; reading the DB fails).
 pub fn context(user: User) -> Context {
+    context_of(registry(), user)
+}
+
+fn context_of(registry: Registry, user: User) -> Context {
     Context::new(
         sea_orm::DatabaseConnection::default(),
-        std::sync::Arc::new(registry()),
+        std::sync::Arc::new(registry),
     )
     .with_extension(user)
 }
 
-/// The meta of `E` registered alone with `PlainDome` and `conventions`.
-pub fn meta<E: DomeEntity>() -> EntityMeta {
+/// `E` registered alone with `PlainDome` and `conventions`.
+pub fn registry_of<E: DomeEntity>() -> Registry {
     let mut r = registry();
     r.add(PlainDome::<E>::new()).conventions();
+    r
+}
+
+pub fn meta<E: DomeEntity>() -> EntityMeta {
+    let r = registry_of::<E>();
     r.meta_of::<E>().expect("registered above").clone()
 }
 
@@ -176,4 +188,34 @@ pub fn columns(row: serde_json::Value) -> serde_json::Map<String, serde_json::Va
         serde_json::Value::Object(columns) => columns,
         other => panic!("not an object: {other}"),
     }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+/// `Repo::patch` for a user with every permission. It reads no DB.
+pub fn patch<D: Dome>(
+    registry: Registry,
+    id: Option<Key<D>>,
+    row: serde_json::Value,
+) -> Result<<D::Entity as EntityTrait>::ActiveModel, FieldErrors> {
+    let ctx = context_of(registry, User::system());
+    match block_on(ctx.repo::<D>().patch(id, &columns(row))) {
+        Ok(am) => Ok(am),
+        Err(RepoError::Validation(errors)) => Err(errors),
+        Err(other) => panic!("not a validation error: {other:?}"),
+    }
+}
+
+/// `Repo::to_json_one` for a user with every permission. It reads no DB.
+pub fn row_json<D: Dome>(
+    registry: Registry,
+    row: <D::Entity as EntityTrait>::Model,
+) -> serde_json::Value {
+    let ctx = context_of(registry, User::system());
+    block_on(ctx.repo::<D>().to_json_one(&row.into())).unwrap()
 }

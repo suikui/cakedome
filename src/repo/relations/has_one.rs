@@ -37,7 +37,7 @@ where
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
 /// declaration is read-only, and every operation returns a `Db` error before writing. The
-/// association must be `usable` (`Forbidden`). The row is read and written through the child
+/// association must be usable (`Forbidden`). The row is read and written through the child
 /// Dome, so its permissions, validation, hooks and observers apply; the foreign key is set from
 /// the parent and a `Set` one is a `ManagedColumn`. Validation error keys of the row are its
 /// column names, without a prefix; an error of the association itself, such as `duplicate`, is

@@ -159,15 +159,23 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     /// Adds a group of columns that must be unique (like a DB UNIQUE index), checked before saving.
     ///
-    /// A duplicate becomes a `unique` validation error on the first column. Groups add up; an
-    /// empty group or one already added is ignored.
+    /// A duplicate becomes a `unique` validation error on the first column. Rows the caller may not
+    /// see count. Soft-deleted ones do not, unless the group has the primary key: leave them out of
+    /// the index too, or index every row to keep a deleted value from being used again, which a
+    /// save then reports as `Duplicate`. Groups add up; an empty group or one already added is
+    /// ignored.
     pub fn unique(mut self, columns: impl IntoIterator<Item = E::Column>) -> Self {
         let group = columns.into_iter().map(|c| c.as_str()).collect();
         self.meta().add_unique(group);
         self
     }
 
-    /// Sets the default (JSON) used for writable columns omitted on an add.
+    /// Sets the default (JSON) of a column that an add leaves out, whether through `Repo::patch` or
+    /// from code (`NotSet`). `before_save` sees it.
+    ///
+    /// Only for a column the caller can write (`column_access`): fill any other one in
+    /// `before_save` or with a DB default. A primary key gets none. A default that does not fit the
+    /// column makes the add fail with `Validation`.
     pub fn default(mut self, column: E::Column, default: Value) -> Self {
         self.meta().set_default(column.as_str(), default);
         self
@@ -180,15 +188,12 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     }
 
     /// Registers an association: a typed declaration (`BelongsToOf` / `HasManyOf` / `HasOneOf` /
-    /// `ManyToManyOf`), or a kind of the app's own that implements `Declaration`.
+    /// `ManyToManyOf`).
     ///
     /// A declaration of another entity than `E` fails to compile. Panics, naming the association,
     /// if the name equals a column, registered virtual field or registered association.
     /// `Registry::verify` checks that the referenced primary key is a single column, that targets
     /// and join tables are registered and that foreign key columns exist.
-    ///
-    /// An association of the app's own only reads: `Registry::verify` does not compare it with the
-    /// other associations on its foreign key, and a save does not check the row it points at.
     ///
     /// ```text
     /// .association(Self::CUSTOMER)

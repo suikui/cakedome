@@ -6,7 +6,6 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
-use cakedome::patch::Patching;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use sea_orm::prelude::Decimal;
@@ -105,7 +104,7 @@ async fn every_key_is_a_column_name() {
 }
 
 #[tokio::test]
-async fn save_patch_if_returns_a_conflict_without_reading_the_row_again() {
+async fn a_false_condition_is_a_conflict_without_reading_the_row_again() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let o = insert_order(&db, c.id, "now").await;
@@ -125,13 +124,11 @@ async fn save_patch_if_returns_a_conflict_without_reading_the_row_again() {
     let repo = ctx.repo::<OrdersDome>();
 
     let stale = past() - chrono::Duration::seconds(1);
-    let p = repo
+    let am = repo
         .patch(Some(o.id), &columns(json!({"title": "x"})))
         .await
         .unwrap();
-    let res = repo
-        .save_patch_if(p, orders::Column::Modified.eq(stale))
-        .await;
+    let res = repo.save_if(am, orders::Column::Modified.eq(stale)).await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{:?}", res.err());
     let stored = orders::Entity::find_by_id(o.id)
@@ -152,7 +149,7 @@ async fn decimal_is_saved_and_read_back() {
     let repo = ctx.repo::<Prices>();
 
     let saved = repo
-        .save_patch(
+        .insert(
             repo.patch(
                 None,
                 &columns(json!({"amount": "1234.5", "discount": "0.10"})),
@@ -184,7 +181,7 @@ async fn double_is_saved_and_read_back() {
     let repo = ctx.repo::<Measures>();
 
     let saved = repo
-        .save_patch(
+        .insert(
             repo.patch(None, &columns(json!({"ratio": 1.25, "weight": null})))
                 .await
                 .unwrap(),
@@ -210,7 +207,7 @@ async fn json_is_saved_and_read_back() {
     let data = json!({"tags": ["a", "b"], "limit": 3, "nested": {"on": true}});
 
     let saved = repo
-        .save_patch(
+        .insert(
             repo.patch(None, &columns(json!({"data": data, "extra": null})))
                 .await
                 .unwrap(),
@@ -268,8 +265,8 @@ async fn patch_and_save<D: Dome>(
     input: Value,
 ) -> Result<<D::Entity as EntityTrait>::Model, RepoError> {
     let repo = ctx.repo::<D>();
-    let patch = repo.patch(Some(id), &columns(input)).await?;
-    repo.save_patch(patch).await
+    let am = repo.patch(Some(id.clone()), &columns(input)).await?;
+    repo.update(id, am).await
 }
 
 #[tokio::test]

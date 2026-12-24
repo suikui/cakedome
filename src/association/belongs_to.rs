@@ -8,16 +8,14 @@ use std::marker::PhantomData;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
 
-use super::built_in::{BuiltIn, ReferenceCheck, WrittenKey};
+use super::keys::{ReferenceCheck, WrittenKey};
 use super::load::{first_by_key, read_target};
 use super::lookup::resolve;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::{can_view, selectable, selectable_by};
+use super::sealed::Sealed;
 use super::verify::{check_foreign_key_type, require_single_key};
-use super::{
-    Association, AssociationType, Declaration, Finder, LoadQuery, Loadable, RelationInfo,
-    RelationKind,
-};
+use super::{Association, Declaration, Finder, LoadQuery, Loadable, RelationInfo, RelationKind};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
@@ -124,6 +122,8 @@ impl<S: Dome, T: Dome, K: RowKey> fmt::Debug for BelongsToOf<S, T, K> {
     }
 }
 
+impl<S: Dome, T: Dome, K: RowKey> Sealed for BelongsToOf<S, T, K> {}
+
 impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: RowKey> Declaration<E>
     for BelongsToOf<S, T, K>
 where
@@ -184,10 +184,6 @@ where
         );
     }
 
-    fn association_type(&self) -> AssociationType {
-        AssociationType::ManyToOne
-    }
-
     fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
         typed_contain::<S, _>(*self)
     }
@@ -196,7 +192,15 @@ where
         self
     }
 
-    fn built_in(&self) -> Option<&dyn BuiltIn> {
+    // `select` writes through a declaration with a `finder` too.
+    fn written_keys(&self) -> Vec<WrittenKey> {
+        vec![WrittenKey::new::<S, T>(
+            self.foreign_key,
+            self.binding_column(),
+        )]
+    }
+
+    fn reference_check(&self) -> Option<&dyn ReferenceCheck> {
         Some(self)
     }
 
@@ -208,23 +212,6 @@ where
         let condition = self.association_query(ctx).await?.narrow(target);
         let sub = column_subquery::<T>(ctx, self.binding_column(), condition).await?;
         Ok(Condition::all().add(self.foreign_key.in_subquery(sub)))
-    }
-}
-
-impl<S: Dome, T: Dome, K: RowKey> BuiltIn for BelongsToOf<S, T, K>
-where
-    <S::Entity as EntityTrait>::Column: Send + Sync,
-{
-    // `select` writes through a declaration with a `finder` too.
-    fn written_keys(&self) -> Vec<WrittenKey> {
-        vec![WrittenKey::new::<S, T>(
-            self.foreign_key,
-            self.binding_column(),
-        )]
-    }
-
-    fn reference_check(&self) -> Option<&dyn ReferenceCheck> {
-        Some(self)
     }
 }
 

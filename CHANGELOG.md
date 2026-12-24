@@ -76,16 +76,13 @@ All notable changes to this project are documented in this file. The format is b
   another transaction must not change a row between the check and the write, lock it first** with
   `Find::lock_exclusive`, in the transaction or in a hook, as shown in the guide. On PostgreSQL the
   database role no longer needs `UPDATE` on the tables a save only refers to.
-- `save_if` and `save_patch_if` check the condition a second time in the `WHERE` of the UPDATE instead
-  of locking the row, so of two racing saves with the same version one still ends in `Conflict`.
+- `save_if` checks the condition a second time in the `WHERE` of the UPDATE instead of locking the row,
+  so of two racing saves with the same version one still ends in `Conflict`.
   `before_save` and the validation may have run by then, and on MySQL the condition cannot read the
   same table in a subquery.
 - **Breaking**. `to_json` leaves out the primary key and the `modified` column when `column_access`
   hides them, and applies their `read_where`. Before, it always put them in the output. Without such
   a rule they are still there.
-- **Breaking**. An association of the application's own is registered with `DomeConfig::association`,
-  like the built-in ones. Add `impl Declaration<orders::Entity> for MyAssociation {}` to name the
-  entity it belongs to. `association::Declaration` now requires `Association` and has no `register`.
 - The association operations no longer keep a hasOne or a pair single when two of them run at the same
   time. **Add a unique index** on the foreign key of a hasOne and on the two keys of a join table; the
   later row is then `Duplicate`. On MySQL a transaction that has already read something sees the parent
@@ -111,9 +108,37 @@ All notable changes to this project are documented in this file. The format is b
   the one a save checked. An association with a `filter` or `finder` only reads and is not compared.
 - **Breaking**. `patch` takes the columns and values of the row (`&Map<String, Value>`) instead of a body
   with `data`. Every key is a column name: anything else is an `unknown` or `read_only` field error.
-- **Breaking**. `patch`, `save_patch` and `save_patch_if` return `RepoError`, like the other writes, and
-  `PatchError` is gone. Replace `PatchError::Invalid` with `RepoError::Validation`,
-  `PatchError::Conflict` with `RepoError::Conflict` and `PatchError::Repo(e)` with `e`.
+- **Breaking**. `patch` returns `RepoError`, like the other operations, and `PatchError` is gone. Replace
+  `PatchError::Invalid` with `RepoError::Validation`, `PatchError::Conflict` with `RepoError::Conflict`
+  and `PatchError::Repo(e)` with `e`.
+- **Breaking**. `patch` is a method of `Repo` and returns the `ActiveModel`; `patch.am.note` is now
+  `am.note`. Save it like any other: `insert(am)` for a new row, `update(id, am)` for an edit and
+  `save_if(am, condition)` for an edit with a condition. Do not pass a new row to `save`: a string primary
+  key is already set, so it would be taken for an update and be `NotFound`. `update` refuses a changed
+  primary key with `ManagedColumn`, where `save_patch` updated the other row.
+- **Breaking, and it still compiles**. **`save`, `update` and `save_if` leave out the values equal to the
+  current row**, as `save_patch` and the association operations did. An update with only such values
+  writes nothing, calls no hook, validation or observer and does not move `modified`. Call `touch(id)` to
+  move only the update time.
+- **Breaking, and it still compiles**. **`before_save` and `validate` of an update get the whole row**: a
+  column whose value changes is `Set`, and every other one is `Unchanged` with its current value. Before,
+  they got what the caller passed: a column left out was `NotSet`, one set to its current value was `Set`,
+  and a model read earlier brought its old values. Read a value with `try_as_ref` and match `Set` only to
+  ask whether the column changes. A `validate` that uses `try_as_ref` now also refuses a row whose old
+  value breaks the rule when another column changes.
+- **Breaking, and it still compiles**. **`unique` no longer counts soft-deleted rows**, so the code of a
+  deleted order can be used again, as with the index the guide shows. To prevent that, put the unique
+  index on every row; the save is then `Duplicate`. The primary key of a deleted row still counts.
+- **Breaking, and it still compiles**. **An add from code gets the defaults of `DomeConfig::default`** for the
+  writable columns it leaves `NotSet`, also of a child or a join row, and `before_save` sees them. Before,
+  only `patch` filled them. A `hidden` column gets its default too.
+- **Breaking, and it still compiles**. **The JSON of the rows of a hasMany or hasOne has their foreign key**,
+  such as the `order_id` of an item, as when they are read by themselves. Hide it with `column_access` or
+  `hidden`, or remove it in the application.
+- **Breaking, and it still compiles**. **An id passed twice to `attach`, `detach` or `sync` counts once** and
+  is no longer a `duplicate` error. An error of a repeated id has its first position, and `detach` returns
+  no `IndexedValidation`. `duplicate` is left for the `insert` of a hasOne that has a row, and its default
+  message is now `A row already exists`.
 - **Breaking**. `Registry::new` takes no arguments, and `Context::new` takes the connection and the
   registry only. Set your user with `with_extension` and read it with `ctx.extension::<AppUser>()`.
 - **Breaking**. `Dome::can` has no default, so a Dome without it does not compile. **Refuse callers who
@@ -122,7 +147,6 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking**. `ValidationInput` has the `Context` as `ctx` instead of `identity`.
 - **Breaking**. `repo::RepoEntity` is now `dome::DomeEntity`, also in `prelude`, for a Dome that is
   generic over its entity: `impl<E: DomeEntity> Dome for AppDome<E>`.
-- `Association::cardinality` has a default, which follows from `association_type`.
 
 ### Removed
 
@@ -145,6 +169,10 @@ questions to ask and checks on an HTTP response are up to the application.
   permissions; to find handlers that use no `Context`, set a mark of your own where they obtain it.
 - **Breaking**. From the schema: `FieldSchema::required` and `reference`, `FieldSchemaKind`, `FieldRef`,
   `NestedSchema`, `SchemaBuilder`, `meta::VirtualKind`, `Dome::schema_refs` and `SchemaRefs`.
+- **Breaking**. The save of a patch: `patch::Patching` (also in `prelude`), `Patch`, `save_patch` and
+  `save_patch_if`; see `patch` under Changed. The id is the one you passed to `patch`.
+- **Breaking**. `Repo::check(action)`, use `can(action)`, and `FieldErrors::merge_prefixed`, which the nested
+  saves of 0.2.0 used.
 - **Breaking**. `Association::read_order`. `Association::info` has the `sort` of the declaration; the order
   a `finder` sets is not reported. The targets are read in the same order as before.
 - **Breaking**. `RowKey::parse`, `to_json` and `from_json`. Read a key from a URL with the type itself
@@ -155,8 +183,25 @@ questions to ask and checks on an HTTP response are up to the application.
 - **Breaking**. `DomeConfig::skip_observer`. Return early in the observer for the entities it leaves out:
   `if change.table == "sessions" { return Ok(()); }`.
 - **Breaking**. The module `layer` and `marshal::defaults_json`. Use the operations of `Repo`,
-  `to_json`, `patch` and the schema. `Association::join_ops`, `owner_foreign_key`, `check_exists` and
-  `check_parent_delete` are gone too: an association of your own is only read.
+  `to_json`, `patch` and the schema.
+- **Breaking**. Association kinds of the application's own. `Association`, `Declaration`, `Related`,
+  `Loadable` and `Containable` can no longer be implemented outside cakedome, and
+  `RelationKind::Custom`, `repo::typed_contain`, `association::target_subquery`,
+  `LoadQuery::into_parts`, `Find::for_association` and `Repo::context` are gone. Of `Association` only
+  `name`, `target` and `info` are for the application. cakedome could not make sure that such a kind
+  leaves out the rows the user may not see. Read the targets with a function of your own, through
+  their Dome: `ctx.repo::<TaxRatesDome>().find()`. `filter`, `finder`, `sort` and `.query(..)` on the
+  built-in kinds stay.
+- **Breaking**. `AssociationType`, `Cardinality` and `RelationSchema::association_type`, which said the
+  same as `RelationKind`. Use `kind`.
+- **Breaking**. Parts that only cakedome itself uses: `marshal::to_json`, `from_json` and
+  `try_from_json` (use `Repo::to_json` and `Repo::patch`), `meta::column_named`, `fields_of` and
+  `default_order` (use the `Column` of the entity and `Registry::fields_of`), the module `clock` (use
+  `chrono::Utc::now()`), `messages::Messages` and `Registry::messages` (`Registry::set_messages`
+  stays), `messages::params` (pass a `serde_json::Map` to `FieldErrors::add_with_params`), and
+  `can_read_named`, `can_write_named` and `read_scope_named` of `ColumnAccess` (use `can_read`,
+  `can_write` and `read_scope`). `chrono::Utc::now()` has nanoseconds: cut a time to microseconds
+  before comparing it with the one read back.
 - **Breaking**. `DomeConfig::api` and `EntityMeta::api`, which cakedome only stored. Keep the list of
   entities a generic API leaves out in the application.
 - **Breaking**. The check of the string key columns: `Registry::verify_keys`, `KeyColumnProblem`,
@@ -186,7 +231,8 @@ questions to ask and checks on an HTTP response are up to the application.
   `is_valid_pattern`, `entity_permission`, `Context::identity`, `identity_as` and `new_shared`,
   `DefaultDome` and `RepoError::Unauthenticated`. To keep the strings `entity.<name>.<action>`, match
   them in your own `can`. Tables with the same rule can share one generic Dome, as shown in the guide.
-- **Breaking**. `DomeConfig::add_association`; see `DomeConfig::association` under Changed.
+- **Breaking**. `DomeConfig::add_association`, which registered an association kind of your own, and
+  `association::Declaration::register`.
 - **Breaking**. `association::RelationCondition`, of which an application could only make an empty
   one, and `association::Arity::CARDINALITY`.
 

@@ -444,14 +444,14 @@ async fn guide_examples_run() {
 
     let mut columns = Map::new();
     columns.insert("title".into(), json!("Third"));
-    let patch = orders.patch(Some(order.id), &columns).await.unwrap();
-    let saved = orders.save_patch(patch).await.unwrap();
+    let am = orders.patch(Some(order.id), &columns).await.unwrap();
+    let saved = orders.update(order.id, am).await.unwrap();
     assert_eq!(saved.title, "Third");
     let read_at = orders.get(order.id).await.unwrap().modified;
     columns.insert("title".into(), json!("Fourth"));
-    let patch = orders.patch(Some(order.id), &columns).await.unwrap();
+    let am = orders.patch(Some(order.id), &columns).await.unwrap();
     let saved = orders
-        .save_patch_if(patch, orders::Column::Modified.eq(read_at))
+        .save_if(am, orders::Column::Modified.eq(read_at))
         .await
         .unwrap();
     assert_eq!(saved.title, "Fourth");
@@ -460,7 +460,7 @@ async fn guide_examples_run() {
         Err(RepoError::Validation(errors)) => {
             let _ = serde_json::to_value(&errors).unwrap();
         }
-        Ok(p) => match orders.save_patch(p).await {
+        Ok(am) => match orders.insert(am).await {
             Err(RepoError::Validation(errors)) => {
                 let _ = serde_json::to_value(&errors).unwrap();
             }
@@ -507,9 +507,13 @@ async fn guide_examples_run() {
         .await
         .unwrap();
     assert!(!locked.is_empty());
-    in_tx.update(draft.id, changes.clone()).await.unwrap();
+    in_tx.update(draft.id, changes).await.unwrap();
     tx.commit().await.unwrap();
-    let refused = orders.update(draft.id, changes).await;
+    let reopening = orders::ActiveModel {
+        title: Set("Reopened".into()),
+        ..Default::default()
+    };
+    let refused = orders.update(draft.id, reopening).await;
     assert!(matches!(refused, Err(RepoError::Forbidden)));
     orders.purge(draft.id).await.unwrap();
 }

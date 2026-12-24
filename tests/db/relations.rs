@@ -6,9 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use cakedome::Context;
-use cakedome::association::{
-    Association, AssociationType, BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf,
-};
+use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::registry::Registry;
 use sea_orm::ActiveValue::Set;
@@ -182,26 +180,6 @@ async fn contain_reads_each_relation_with_one_query() {
     assert!(items(1).is_empty());
     assert_eq!(items(2), ["o3_a"]);
     assert_eq!(tags, ["t2", "t1"], "junction table order");
-}
-
-#[test]
-fn association_type_tells_how_each_relation_connects() {
-    const LATEST: HasOneOf<OrdersDome, Items> =
-        HasOneOf::new("latest", order_items::Column::OrderId);
-
-    assert_eq!(
-        OrdersDome::CUSTOMER.association_type(),
-        AssociationType::ManyToOne
-    );
-    assert_eq!(
-        OrdersDome::ITEMS.association_type(),
-        AssociationType::OneToMany
-    );
-    assert_eq!(LATEST.association_type(), AssociationType::OneToOne);
-    assert_eq!(
-        OrdersDome::TAGS.association_type(),
-        AssociationType::ManyToMany
-    );
 }
 
 async fn order_ids(ctx: &Context, condition: Condition) -> Vec<i64> {

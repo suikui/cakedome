@@ -48,7 +48,7 @@ impl FieldErrors {
 
     // Adds the error `code` with the default message of the code.
     pub(crate) fn add_code(&mut self, messages: &Messages, field: &str, code: &'static str) {
-        self.add(field, code, &messages.text(code, &[]));
+        self.add(field, code, &messages.text(code));
     }
 }
 
@@ -62,17 +62,6 @@ impl FieldErrors {
     pub fn merge(&mut self, other: FieldErrors) {
         for (field, list) in other.0 {
             self.0.entry(field).or_default().extend(list);
-        }
-    }
-
-    /// Adds the errors of `other` with `prefix.` before each key (`items.0` and `quantity` give
-    /// `items.0.quantity`).
-    pub fn merge_prefixed(&mut self, prefix: &str, other: FieldErrors) {
-        for (field, list) in other.0 {
-            self.0
-                .entry(format!("{prefix}.{field}"))
-                .or_default()
-                .extend(list);
         }
     }
 }

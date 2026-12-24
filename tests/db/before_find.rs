@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use cakedome::Context;
 use cakedome::association::{Association, BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::patch::Patching;
 use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
@@ -700,7 +699,7 @@ fn new_opt_item(name: &str) -> order_items::ActiveModel {
 }
 
 #[tokio::test]
-async fn save_patch_reads_the_row_with_the_handle_options() {
+async fn an_update_from_patch_reads_the_row_with_the_handle_options() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
     let o = bf_order(&db, c.id, "mine").await;
@@ -709,11 +708,11 @@ async fn save_patch_reads_the_row_with_the_handle_options() {
     let other = ctx.repo::<OptOrders>().option(OnlyTitle("other"));
     let mine = ctx.repo::<OptOrders>().option(OnlyTitle("mine"));
 
-    let p = other.patch(Some(o.id), &body).await.unwrap();
-    let refused = other.save_patch(p).await;
+    let am = other.patch(Some(o.id), &body).await.unwrap();
+    let refused = other.update(o.id, am).await;
     let kept = order_title(&db, o.id).await;
-    let p = mine.patch(Some(o.id), &body).await.unwrap();
-    let saved = mine.save_patch(p).await;
+    let am = mine.patch(Some(o.id), &body).await.unwrap();
+    let saved = mine.update(o.id, am).await;
 
     assert!(
         matches!(refused, Err(RepoError::NotFound)),

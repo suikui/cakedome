@@ -1,12 +1,11 @@
-//! What only the built-in declarations have. The module is private, so an application cannot name
-//! these traits and its own associations cannot take part.
+//! The foreign keys a declaration can write, and the check of a belongsTo in a save. `pub` for the
+//! hidden methods of `Association`; the module is private.
 
 use std::fmt;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{EntityName, IdenStatic};
 
-use super::Association;
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::RowId;
@@ -61,18 +60,6 @@ impl WrittenKey {
     }
 }
 
-/// A built-in declaration, from `Association::built_in`.
-pub trait BuiltIn: Send + Sync {
-    /// The foreign keys an operation or a save through this declaration can write; empty for a
-    /// read-only one.
-    fn written_keys(&self) -> Vec<WrittenKey>;
-
-    /// The check of the own foreign key in a save; `None` unless this is a belongsTo.
-    fn reference_check(&self) -> Option<&dyn ReferenceCheck> {
-        None
-    }
-}
-
 /// The check of a belongsTo in a save.
 #[async_trait]
 pub trait ReferenceCheck: Send + Sync {
@@ -85,9 +72,4 @@ pub trait ReferenceCheck: Send + Sync {
     /// Whether a save may point the foreign key at the row whose value is `id`: the row exists and
     /// the target Dome lets the caller view it. The `finder` of the declaration is not applied.
     async fn check_exists(&self, ctx: &Context, id: &RowId) -> Result<bool, RepoError>;
-}
-
-/// The check of `relation` in a save; `None` for other kinds than a built-in belongsTo.
-pub(crate) fn reference_check(relation: &dyn Association) -> Option<&dyn ReferenceCheck> {
-    relation.built_in()?.reference_check()
 }

@@ -1,5 +1,5 @@
-//! `patch` and `save_patch` of one row on an Entity with associations: association keys are
-//! refused, the foreign key is checked, and conflicts report the current row.
+//! `patch` of one row on an Entity with associations, and the save of its result: association keys
+//! are refused, the foreign key is checked, and conflicts do not read the row again.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -10,7 +10,6 @@ use cakedome::association::{
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::marshal::FieldErrors;
-use cakedome::patch::Patching;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
@@ -178,8 +177,11 @@ async fn run<D: Dome>(
     input: &Map<String, Value>,
 ) -> Result<<D::Entity as EntityTrait>::Model, RepoError> {
     let repo = ctx.repo::<D>();
-    let patch = repo.patch(id, input).await?;
-    repo.save_patch(patch).await
+    let am = repo.patch(id.clone(), input).await?;
+    match id {
+        Some(id) => repo.update(id, am).await,
+        None => repo.insert(am).await,
+    }
 }
 
 fn invalid<T>(res: Result<T, RepoError>) -> Vec<(String, &'static str)> {
@@ -330,7 +332,7 @@ async fn the_foreign_key_must_point_at_a_row_the_caller_can_choose() {
 }
 
 #[tokio::test]
-async fn patch_exposes_the_id_and_needs_a_registered_dome() {
+async fn patch_sets_the_key_of_an_update_and_needs_a_registered_dome() {
     struct Stray;
 
     impl Dome for Stray {
@@ -343,15 +345,15 @@ async fn patch_exposes_the_id_and_needs_a_registered_dome() {
     let c = insert_customer(&db, "顧客", true).await;
     let o = insert_order(&db, c.id, "注文").await;
     let ctx = all_context(&db);
-    let patch = ctx
+    let am = ctx
         .repo::<OrdersDome>()
         .patch(Some(o.id), &columns(json!({"title": "変更"})))
         .await
         .unwrap();
     let elsewhere = context(&db, user(ALL), registry());
 
-    assert_eq!(patch.id(), Some(&o.id));
-    let unregistered = elsewhere.repo::<OrdersDome>().save_patch(patch).await;
+    assert_eq!(am.id, Set(o.id));
+    let unregistered = elsewhere.repo::<OrdersDome>().update(o.id, am).await;
     let stray = ctx
         .repo::<Stray>()
         .patch(None, &columns(json!({"message": "x"})))
@@ -369,7 +371,7 @@ async fn patch_exposes_the_id_and_needs_a_registered_dome() {
     assert_eq!(raw_order(&db, o.id).await.title, "注文");
 }
 
-// ---- conflicts of save_patch_if ----
+// ---- conflicts ----
 
 #[derive(Clone, Copy)]
 enum Probe {
@@ -439,7 +441,7 @@ async fn stale_save(
     let ctx = context(db, user(ALL), r);
     let repo = ctx.repo::<ProbeCustomers>();
     let stale = past() - chrono::Duration::seconds(1);
-    let patch = repo
+    let am = repo
         .patch(Some(c.id), &columns(json!({"name": "変更"})))
         .await
         .unwrap();
@@ -448,7 +450,7 @@ async fn stale_save(
             .await
             .unwrap();
     }
-    repo.save_patch_if(patch, customers::Column::Modified.eq(stale))
+    repo.save_if(am, customers::Column::Modified.eq(stale))
         .await
 }
 

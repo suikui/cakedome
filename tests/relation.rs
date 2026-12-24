@@ -1,4 +1,4 @@
-//! belongsTo registration, default order, `seq` for `setting_*`. No DB.
+//! belongsTo registration, `seq` for `setting_*`. No DB.
 
 mod common;
 
@@ -8,9 +8,9 @@ use cakedome::association::{
     BelongsToOf, HasManyOf, ManyToManyOf, RelationInfo, RelationKind, SortOrder,
 };
 use cakedome::dome::Dome;
-use cakedome::meta::{FieldKind, default_order};
+use cakedome::meta::FieldKind;
 use cakedome::registry::Registry;
-use sea_orm::{IdenStatic, Order};
+use sea_orm::IdenStatic;
 use serde_json::json;
 
 fn infos<E: sea_orm::EntityTrait>(r: &Registry) -> Vec<RelationInfo> {
@@ -150,13 +150,6 @@ const COLORS: ManyToManyOf<Items, ItemColors, Colors> = ManyToManyOf::new(
     setting_item_colors::Column::ColorId,
 );
 
-fn order_names<C: IdenStatic>(order: Vec<(C, Order)>) -> Vec<(&'static str, bool)> {
-    order
-        .into_iter()
-        .map(|(c, o)| (c.as_str(), matches!(o, Order::Asc)))
-        .collect()
-}
-
 // ---- seq ----
 
 #[test]
@@ -166,26 +159,6 @@ fn seq_is_an_integer_field_defaulting_to_zero() {
     assert_eq!(seq.kind, FieldKind::Integer);
     assert!(!seq.managed);
     assert_eq!(seq.default, Some(json!(0)));
-}
-
-#[test]
-fn default_order_uses_seq_then_id() {
-    assert_eq!(
-        order_names(default_order::<setting_tags::Entity>(&common::meta::<
-            setting_tags::Entity,
-        >())),
-        [("seq", true), ("id", true)]
-    );
-}
-
-#[test]
-fn default_order_is_id_without_seq() {
-    assert_eq!(
-        order_names(default_order::<items::Entity>(
-            &common::meta::<items::Entity>()
-        )),
-        [("id", true)]
-    );
 }
 
 fn registry() -> Registry {

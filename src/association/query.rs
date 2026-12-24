@@ -7,7 +7,6 @@ use sea_orm::{Condition, Order};
 use super::{Finder, SortOrder};
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::meta::column_named;
 use crate::repo::RepoError;
 use crate::row::ColumnOf;
 
@@ -36,7 +35,7 @@ impl<T: Dome> LoadQuery<T> {
     }
 
     /// Returns the condition and order as they are, for the query that reads the target.
-    pub fn into_parts(self) -> (Condition, Vec<(ColumnOf<T>, Order)>) {
+    pub(super) fn into_parts(self) -> (Condition, Vec<(ColumnOf<T>, Order)>) {
         (self.condition, self.orders)
     }
 
@@ -136,21 +135,6 @@ impl<T: Dome> AssociationQuery<T> {
 
 /// Builds the subquery `SELECT column FROM target WHERE condition` without running it.
 /// The target's `Repo::find()` adds its `row_access` and soft delete (`for_association`).
-pub async fn target_subquery<T: Dome>(
-    ctx: &Context,
-    column: &str,
-    condition: Condition,
-) -> Result<SelectStatement, RepoError> {
-    let column = column_named::<T::Entity>(column).ok_or_else(|| {
-        RepoError::custom(format!(
-            "{}: column {column} does not exist",
-            <T as Dome>::dome_name()
-        ))
-    })?;
-    column_subquery::<T>(ctx, column, condition).await
-}
-
-// `target_subquery` of a typed column.
 pub(super) async fn column_subquery<T: Dome>(
     ctx: &Context,
     column: ColumnOf<T>,

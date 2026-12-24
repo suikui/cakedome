@@ -1,6 +1,6 @@
-//! Column and table information: `column_named`, `Lifecycle`, `FieldMeta` built from column
-//! definitions (`fields_of`) and the default order. The Dome names the managed columns in
-//! `Dome::initialize`: cakedome guesses nothing from table or column names.
+//! Column and table information: `FieldMeta` built from column definitions, `VirtualFieldMeta` and
+//! `Lifecycle`. The Dome names the managed columns in `Dome::initialize`: cakedome guesses nothing
+//! from table or column names.
 
 pub use crate::field_kind::FieldKind;
 
@@ -14,7 +14,7 @@ use crate::field_kind::{kind_of, sample_of};
 use crate::registry::EntityMeta;
 
 /// Returns the column of `E` named `name`, or `None`.
-pub fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
+pub(crate) fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
     E::Column::iter().find(|c| c.as_str() == name)
 }
 
@@ -88,7 +88,8 @@ impl Lifecycle {
     }
 }
 
-/// Information about one column (field), built by `fields_of`; registration sets `default` etc.
+/// Information about one column (field), built from its definition at registration; `DomeConfig`
+/// sets `default` etc.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldMeta {
     /// The column name, also the JSON key.
@@ -127,15 +128,9 @@ pub struct VirtualFieldMeta {
 
 /// Builds the `FieldMeta` of every column of `E` in definition order.
 ///
-/// The kind comes from the column type: `String(N)` or `Char(Some(n))` to `String`, `Text`,
-/// `Integer`, `BigInteger`, `Uuid`, `Boolean`, `Date`, `TimestampWithTimeZone` to `DateTime`,
-/// `Double`, `Json` or `JsonBinary` to `Json`, `Decimal(Some((p, s)))` to `Decimal`. `managed` and
-/// `internal` are false and `default` is `None`; registration sets them from `DomeConfig`.
-///
-/// Panics naming `table.column` for an unsupported type, a string without a length or a
-/// `Decimal(None)`, so a misconfiguration surfaces at startup. Use `column_type =
-/// "String(StringLen::N(n))"` or `"Decimal(Some((10, 2)))"` on the entity column.
-pub fn fields_of<E: EntityTrait>() -> Vec<FieldMeta> {
+/// `managed` and `internal` are false and `default` is `None`; registration sets them from
+/// `DomeConfig`. Panics for a column type that has no `FieldKind`.
+pub(crate) fn fields_of<E: EntityTrait>() -> Vec<FieldMeta> {
     let table = E::default().table_name().to_string();
     let primary: Vec<&'static str> = E::PrimaryKey::iter()
         .map(|k| k.into_column().as_str())
@@ -168,7 +163,7 @@ pub fn fields_of<E: EntityTrait>() -> Vec<FieldMeta> {
 
 /// Returns the default order of `E`: `meta.order_column` (ascending) then the primary key, or the
 /// primary key alone.
-pub fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column, Order)> {
+pub(crate) fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column, Order)> {
     let pk = E::PrimaryKey::iter()
         .next()
         .expect("the entity has a primary key")
@@ -206,5 +201,73 @@ pub(crate) fn check_value_types<E: EntityTrait>(table: &str, fields: &[FieldMeta
                 field.kind.as_str()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::prelude::async_trait::async_trait;
+
+    use super::*;
+    use crate::context::Context;
+    use crate::dome::Dome;
+    use crate::policy::Action;
+    use crate::registry::Registry;
+    use crate::repo::RepoError;
+
+    mod items {
+        use sea_orm::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "items")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i64,
+            pub position: i32,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    struct Items;
+
+    #[async_trait]
+    impl Dome for Items {
+        type Entity = items::Entity;
+
+        async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn column_named_finds_a_column_by_its_name() {
+        let found = |name| column_named::<items::Entity>(name).map(|c| c.as_str());
+
+        assert_eq!(found("position"), Some("position"));
+        assert_eq!(found("no_such_column"), None);
+    }
+
+    #[test]
+    fn the_default_order_is_the_order_column_then_the_primary_key() {
+        let order = |registry: &Registry| -> Vec<(&str, Order)> {
+            default_order::<items::Entity>(registry.meta_of::<items::Entity>().unwrap())
+                .into_iter()
+                .map(|(column, order)| (column.as_str(), order))
+                .collect()
+        };
+        let mut plain = Registry::new();
+        plain.add(Items);
+        let mut ordered = Registry::new();
+        ordered.add(Items).order_column(items::Column::Position);
+
+        assert_eq!(order(&plain), [("id", Order::Asc)]);
+        assert_eq!(
+            order(&ordered),
+            [("position", Order::Asc), ("id", Order::Asc)]
+        );
     }
 }

@@ -83,7 +83,7 @@ cakedome は、表や列の名前から何も推測しません。各 Dome が�
 | `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が入れる DateTime の列 |
 | `order_column(列)` | 子と中間テーブルの行を読むときの並び順に使う列。数値・名前・日付など、DB が並べられる型ならよい。同じ値の行は主キーの順。書くのはアプリ |
 
-`soft_delete` と `hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime、並び順の列は `Integer` です。
+`soft_delete` と `hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime です。並び順の列の型は確かめません。
 
 共通の決まりは関数にして、各 Dome の最初で呼びます。Dome 自身の設定がその後に来るようにするためです。
 
@@ -108,7 +108,7 @@ fn tracked<E: EntityTrait>(
 |---|---|
 | 無効な行を、新しく選べないようにする | 選ぶ側の行か、中間テーブルの行の `before_save` で確かめる（[3章](#3-dome) の `OrderTagsDome`） |
 | 行を消させない | `can` で、`Action::Delete` に `Ok(false)` を返す |
-| 新しい行を有効にする | `patch` には `default(列, json!(true))`。Rust のコードからの追加は `before_save` で入れる |
+| 新しい行を有効にする | `default(列, json!(true))` |
 
 **一意索引。** cakedome は索引を作りません。2つのトランザクションが同時に書いても値を1つに保てるのは、DB だけです。次に付けてください。
 
@@ -116,7 +116,7 @@ fn tracked<E: EntityTrait>(
 - 多対多の中間テーブルの、2つのキーの組
 - `unique` で宣言した組
 
-cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、削除済みの行を索引から除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です。
+cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、この確かめは削除済みの行を数えないので、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
 
 **外部キー制約。** これも cakedome は作りません。親を削除するときに、子が残っているかも調べません（[7章](#7-書く)）。使われている間は消してはいけない親には、外部キーに制約を付けてください。`ON DELETE` は書きません。既定の `NO ACTION` なら、断られた削除は `RepoError::Restricted` になります。`ON DELETE RESTRICT` でも削除は止まりますが、PostgreSQL と SQLite では SeaORM がそのエラーを見分けられず、`Db` エラーのままです。SQLite が制約を確かめるのは `PRAGMA foreign_keys = ON` のときだけです（sqlx は既定で ON にします）。
 
@@ -276,7 +276,7 @@ belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(
 
 | メソッド | 用途 |
 |---|---|
-| `default(列, json)` | 追加のときの固定の既定値。送られなかった列のうち、利用者が書ける列にだけ入る。書けない列は入れないままなので、`before_save` か DB の既定値で補う |
+| `default(列, json)` | 追加のときの固定の既定値。`patch` でも Rust のコードからの追加でも、値の無い列のうち、利用者が書ける列にだけ入る。書けない列は入れないままなので、`before_save` か DB の既定値で補う |
 | `hidden(列)` | 読まない・書かない・見せない |
 | `unique([列])` | 一意の確かめ |
 | `virtual_field(フィールド, \|f\| f.value(..))` | JSON に出す、行ごとに計算する値（下記） |
@@ -457,8 +457,17 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 ```
 
 - 論理削除した行は読みません。関連の相手も、相手の Dome の権限の判定を通ります。
-- `to_json` は、この利用者が読める列だけを出します。
+- `to_json` は、この利用者が読める列だけを出します。関連の相手も、単独で読んだときと同じ列を出します（明細の `order_id` なども）。要らない列は `column_access` か `hidden` で隠すか、アプリで取り除いてください。
 - `get_detail(id)` は、`Dome::default_contain` が返す関連を付けて1件を読みます。`find().contain_default()` も同じ経路を使います。`get` と `find().all()` は関連を読みません。
+
+`contain` と `contain_default` は、その関連を使えない利用者のときに動きが違います（[4章](#4-権限)）。その利用者にも画面を出してよいかで選びます。
+
+| 画面 | 顧客を見られない利用者 | 使うもの |
+|---|---|---|
+| 請求書の印刷（顧客が無いと成り立たない） | `Forbidden` になり、注文も返らない | `contain` |
+| 倉庫の担当者も見る注文の一覧 | 顧客を除いた注文が返る | `contain_default`（1件なら `get_detail`） |
+
+管理者ではどちらも同じ結果になるので、権限の少ない利用者でも試してください。省かれた関連の `related` は `Err(NotLoaded)` です。`expect` で受けずに、省かれた場合の処理を書いてください。`to_json` にはその関連のキーが出ません。`row_access` の外の相手は、どちらでもエラーにならず、結果に入らないだけです（belongsTo は `None`）。
 
 `default_contain` は `Context` を受け取るので、画面ごとに読む関連を選べます。経路の深さに上限はありません。cakedome は経路を使うたびに各段を登録した関連と照合し（空の段や登録の無い名前は `Db`）、利用者が使えない段から先は読みません。
 
@@ -492,6 +501,8 @@ let order = orders
 ```
 
 `save` は追加か更新をします。権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです。
+
+**更新は、今の行と違う値だけを書きます。** `save`・`update`・`save_if` と関連の操作のどれでも同じです。入れた列をすべて列の権限で確かめてから（同じ値の列も）、今の行と同じ値を外します。違う列が無ければ、`before_save`・検証・UPDATE・`after_save`・observer のどれも行わず、`modified` も変わりません。更新日時だけを進めるときは `touch(id)` を呼びます。
 
 主キーを指定して追加する場合も含め、追加専用の操作は `insert(am)` です。更新専用の `update(id, changes)` では、変更データの主キーは省略するか、同じ値を指定します。違う値は `ManagedColumn`、該当行がない場合や編集範囲外は `NotFound` になります。
 
@@ -530,12 +541,12 @@ tags.attach(vec![tag.id]).await?;
 - 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。親は読むだけで、書くこともロックすることもしません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`save_if`・`touch` を呼びます。
 - 「確定した注文には明細を足せない」のような決まりはアプリが書きます。親のフックは呼ばれないので、明細の Dome の `before_save` かサービスで注文を確かめます。
 - 子の外部キーと、中間テーブルの行の2つのキーは、cakedome が親から入れます。自分で入れると `ManagedColumn` です。別の親の子は `NotFound`、選べない相手は `invalid_ref` になります。子や中間テーブルの Dome の `before_save` は、そのキーを変えられます。そのときは、変えた値で検証して保存します。
-- `update`・`update_join` は、入れた列をすべて列の権限で確かめます（今の行と同じ値の列も）。その後、今の行と違う値だけを書きます。
 - 子と中間テーブルの行は、それぞれの Repo を通して書きます。その Dome の権限・列の権限・検証・フック・observer が働きます。
 - belongsTo の `select`・`clear` は、`update` と同じく、外部キーを持つ行をその行の Edit の権限と列の権限で更新します。相手の行は変えません。
 - `nullify` は子を残し、外部キーを NULL にします。NULL を許さない列なら `required` のエラーで、代わりに子を削除することはしません。
 - `delete_all`・`detach_all`・`sync` は、親のすべての行が利用者に見えるときだけ動きます（見えなければ、何も変える前に `Forbidden`）。`detach_all` は、相手が論理削除済みや存在しない中間テーブルの行も外します。対象は始めに決めた行です。前の行のフックが後の行を関連から外していれば `Db`、消していれば `NotFound` です。フックが足した行は残ります。
-- 1行の操作（`insert`・`update`・`update_join`）のエラーは、列名をキーにした `Validation` です。`attach`・`detach`・`sync` の入力ごとのエラーは `RepoError::IndexedValidation` で、渡した ID の位置と、中間テーブルの行なら列を持ちます。`tags.1._joinData.note` のようなフォームの項目名は、アプリが組み立てます。関連全体のエラーは、関連名をキーにした `Validation` のままです。
+- `attach`・`detach`・`sync` に同じ ID を2回渡すと、1回とみなします。
+- 1行の操作（`insert`・`update`・`update_join`）のエラーは、列名をキーにした `Validation` です。`attach`・`sync` の入力ごとのエラーは `RepoError::IndexedValidation` で、渡した ID の位置（2回渡した ID は最初の位置）と、中間テーブルの行なら列を持ちます。`tags.1._joinData.note` のようなフォームの項目名は、アプリが組み立てます。関連全体のエラーは、関連名をキーにした `Validation` のままです。
 - 子の並び順を変えるときは、アプリが並び順の列を更新します。宣言した `order_column` は、読むときの既定の順に使います。
 
 トランザクションと条件付きの保存:
@@ -555,7 +566,7 @@ tx.commit().await?;
 
 何を防げるかは、条件によって違います。
 
-- **ほかの人の保存を上書きしない**: 保存のたびに変わる値を条件にします。バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）か、DB から読んだ `modified` です。同じ値を読んだ2つの保存は、片方が `Conflict` になります。
+- **ほかの人の保存を上書きしない**: 保存のたびに変わる値を条件にします。バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）か、DB から読んだ `modified` です。同じ値を読んだ2つの保存は、片方が `Conflict` になります。明細だけが変わったときのように、その行の列に違う値が無ければ、`save_if` は条件を確かめるだけで何も書きません。`modified` を進めるには、同じトランザクションで続けて `touch(id)` を呼んでください。
 - **業務の条件**（`Column::Status.eq("draft")` など）: 条件に合わなくなった行を変えないだけです。どちらも下書きのままにする2つの保存は、両方とも成功し、後の方が上書きします。
 
 いくつかの条件は `Condition::all()` でまとめます。
@@ -616,7 +627,7 @@ async fn before_save(
 ロックしないと、別のトランザクションが同時に動いたときに、次のことが起こりえます。
 
 - `row_access` の外に出たばかりの行や、論理削除されたばかりの行の更新が通る。行そのものが消えていれば `NotFound`。
-- フックと observer に渡る「変更前の行」が古い。`save_patch`・`select`・子の `update` が、別のトランザクションが変えたばかりの値を「今と同じ」と見て書かない。
+- フックと observer に渡る「変更前の行」が古い。更新が、別のトランザクションが変えたばかりの値を「今と同じ」と見て書かない（`save`・`update`・`select`・子の `update` など）。`save_if` で条件を付けるか、先にロックすれば防げます。
 - `before_delete` で数えた後に子が増える。子を足している間に、親が論理削除される。外部キー制約が止めるのは、行を消す削除だけです。
 - 同じ親への2つの `sync` の結果が混ざる。
 
@@ -732,35 +743,37 @@ tx.commit().await?;
 
 ## 8. リクエストの値を保存する
 
-`patch` は、1行分の列の名前と値（`serde_json::Map`）を、1段目の検証をしながら ActiveModel にします。`save_patch` は、それを1つのトランザクションで保存します。
+`patch` は、1行分の列の名前と値（`serde_json::Map`）を、1段目の検証をしながら ActiveModel にします。保存はしません。追加は `insert`、更新は `update` で保存します。
 
 ```rust
 let mut columns = Map::new();
 columns.insert("title".into(), json!("Third"));
-let patch = orders.patch(Some(order.id), &columns).await?;
-let saved = orders.save_patch(patch).await?;
+let am = orders.patch(Some(order.id), &columns).await?; // コードで `am` の列を足しても、変えてもよい
+let saved = orders.update(order.id, am).await?;
 ```
 
-`None` は追加、`Some(id)` は更新です。更新では、主キーを列に含めません。送らなかった列はそのまま残り、`null` は NULL にします。
+`None` は追加、`Some(id)` は更新です。更新では、主キーを列に含めません（`patch` が `am` に入れます）。送らなかった列はそのまま残り、`null` は NULL にします。
 
-行が変わっていないときだけ保存するには、`save_patch_if` に条件を渡します。条件は `save_if` と同じく確かめ、偽なら `Conflict` を返します。行は読み直しません。
+**追加は `insert` で保存してください。** 文字列の主キーは、`patch(None, ..)` が返した `am` にもう入っています。`save` に渡すと更新とみなされ、`NotFound` になります。
+
+行が変わっていないときだけ保存するには、`save_if` に条件を渡します。偽なら `Conflict` を返します。行は読み直しません。
 
 ```rust
-let patch = orders.patch(Some(order.id), &columns).await?;
+let am = orders.patch(Some(order.id), &columns).await?;
 let saved = orders
-    .save_patch_if(patch, orders::Column::Modified.eq(read_at))
+    .save_if(am, orders::Column::Modified.eq(read_at))
     .await?;
 ```
 
-**キーはすべて列の名前です。** 値がどんな形でも、関連や指定とはみなしません。リクエストは、呼ぶ前にアプリが分けます。`patch` には行の列だけを渡し、読んだときの更新日時は `save_patch_if` の条件にします。関連は、行の保存の後に [7章](#7-書く)の操作で保存します。一緒に確定するものは同じトランザクションで呼びます。関連の名前や、列に無い名前は `unknown`、`modified` は `read_only` の項目エラーになるので、送られた値が黙って捨てられることはありません。
+**キーはすべて列の名前です。** 値がどんな形でも、関連や指定とはみなしません。リクエストは、呼ぶ前にアプリが分けます。`patch` には行の列だけを渡し、読んだときの更新日時は `save_if` の条件にします。関連は、行の保存の後に [7章](#7-書く)の操作で保存します。一緒に確定するものは同じトランザクションで呼びます。関連の名前や、列に無い名前は `unknown`、`modified` は `read_only` の項目エラーになるので、送られた値が黙って捨てられることはありません。
 
 年が（UTC で）1〜9999 の外にある日付・日時と、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust のコードで入れた値には、この確かめは働きません。
 
-`patch`・`save_patch`・`save_patch_if` のエラーは、`save` と同じ `RepoError` です。断った入力は `Validation(FieldErrors)`、条件が偽なら `Conflict` になります。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
+`patch` のエラーは、`save` と同じ `RepoError` です。断った入力は `Validation(FieldErrors)` になります。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
 
-書けない列の入力は、フックが上書きする予定でも断ります。読み取り専用の列は `read_only`、隠した列は `unknown` です。更新時の `save_patch` は、権限（`save_patch_if` なら条件も）を確かめてから、今の行と同じ値を入力から外します。同じ値だけを送った場合は、その先を何もしません。`before_save`・検証・UPDATE は行わず、`modified` も変わらず、observer も呼びません。コードから `save` で列を明示的に `Set` した場合は、今と同じ値でも書き込みます。
+書けない列の入力は、フックが上書きする予定でも断ります。読み取り専用の列は `read_only`、隠した列は `unknown` です。フォームが今と同じ値だけを送った場合、更新は何も書きません（[7章](#7-書く)）。
 
-**保存後に行を再取得するとき**　`save_patch`・`update` が返す行は、すべてのフックが終わった時点で読み直したものではありません。
+**保存後に行を再取得するとき**　`save`・`update`・`save_if` が返す行は、すべてのフックが終わった時点で読み直したものではありません。
 例えば、同じトランザクションで注文の `update` の後に明細の `after_save` が注文の合計金額を別途更新すると、`update` が返した注文の合計金額や `modified` は古いままです。
 その日時を次の編集の条件に使うと、ほかの人が編集していなくても競合することがあります。
 
@@ -818,11 +831,22 @@ async fn add_customer(
 1. `can(Add)` または `can(Edit)`。
 2. 更新なら、`row_access(Edit)`・論理削除・`before_find` の中で今の行を読む（無ければ `NotFound`）。
 3. 呼び出し元が書く列を `column_access` で確かめる（今と同じ値でも）。
-4. `save_if`・`save_patch_if` の条件（偽なら `Conflict`）。
+4. `save_if` の条件（偽なら `Conflict`）。更新で、どの値も今の行と同じなら、ここで終わる。
 5. `before_save`。
 6. `validate`・参照先・一意の確かめ。`before_save` が入れた値も対象。
 7. 書き込み。`created`・`modified`・キーは cakedome が入れる。更新では、4 の条件をもう一度確かめる。
 8. `after_save` と observer。
+
+**更新の `before_save` と `validate` には、行の全部の列が渡ります。** 値が変わる列は `Set`、ほかの列は今の値の入った `Unchanged` です（呼び出し元が入れなかった列も）。値を使うときは、両方を受け取る `try_as_ref` で読みます。`Set` だけを見るのは、その列が変わるかを知りたいときです。
+
+```rust
+// quantity・price・amount の列を持つ明細の before_save の中
+if let (Some(quantity), Some(price)) = (am.quantity.try_as_ref(), am.price.try_as_ref()) {
+    am.amount = Set(quantity * price); // 単価だけが変わるときも計算する
+}
+```
+
+ここで `Set` の列だけを見ると、単価だけが変わったときに金額が古いまま残ります。`validate` で `try_as_ref` を使うと、元の値が決まりに合わない行は、どの列を変えても断られます。新しい値だけを確かめるなら、`Set` の列だけを見てください。
 
 `before_save` が入れた値には `column_access` を当てません。変更した利用者のような読み取り専用の列も、フックなら入れられます。その値は `Context` に入れた利用者から決め、別の入力の列から写さないでください。更新の主キーか論理削除のフラグを変えると、`ManagedColumn` です。フックが入れた `created`・`modified` は、その値のまま書きます。書く列が無い更新は、5〜8 を何も行いません。検証エラーを直して保存をやり直すと、`before_save` はもう一度呼ばれるので、DB の外への副作用を持たせないでください。
 
@@ -850,7 +874,7 @@ impl ChangeObserver for AuditLog {
 
 記録しない Entity があれば、`change.table`（Dome の名前。既定では表の名前）を見て、先に返します。例: `if change.table == "sessions" { return Ok(()); }`
 
-`change.before` と `change.after` に、行が JSON で入ります。observer の中では SeaORM で直接書いてください。Repo を通して書くと、その書き込みでもう一度 observer が呼ばれます。
+`change.before` と `change.after` に、行が JSON で入ります。`hidden` の列は入りません（パスワードなどを記録に残さないため）。そのため、隠した列だけが変わったときは、2つが同じ内容になります。その変更も記録するなら、すべての列を持つ変更前と変更後の行を受け取る `after_save` で比べてください。observer の中では SeaORM で直接書いてください。Repo を通して書くと、その書き込みでもう一度 observer が呼ばれます。
 
 フックと observer は、保存のトランザクションの中で動きます。その中で文や保存が失敗すると、フックがエラーを無視しても、保存全体が失敗します。エラーの後も続けたいときは、savepoint の中で実行してください。
 
@@ -902,7 +926,7 @@ let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 | `permissions` | 閲覧・追加・編集・削除ができるか |
 
 - 項目の `insertable`・`updatable` は、`patch` が追加・編集でその列を受け付けるかを表します。文字列の主キーは `insertable` だけです。cakedome が管理する列、読み取り専用の列、仮想フィールドは、どちらも false です。true でも、値や保存が通ることは約束しません。`row_access(Edit)`・参照先の確かめ・検証は、保存のときに行います。
-- 隠した列、読めない列、使えない関連は出ません。つなぐ列の名前を1つでも出せないときと、アプリが作った関連では、関連の `join` が `None` になります。閲覧の権限が無いときは、入力できる列だけを出し、`relations` は空です。
+- 隠した列、読めない列、使えない関連は出ません。つなぐ列の名前を1つでも出せないときは、関連の `join` が `None` になります。閲覧の権限が無いときは、入力できる列だけを出し、`relations` は空です。
 - 関連の相手や中間テーブルの Schema は入りません。その Dome の `repo.schema()` で取得します。
 
 Schema の型は `#[non_exhaustive]` です。`ColumnType` と `JoinKeys` の `match` では、将来追加される種類を `_` で扱い、パターンには `..` を付けます。

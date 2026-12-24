@@ -1,4 +1,4 @@
-//! Column lookup, defaults of the permission methods, Registry and clock. No DB.
+//! Defaults of the permission methods and Registry. No DB.
 
 mod common;
 
@@ -6,7 +6,6 @@ use crate::common::Conventions;
 use crate::common::{PlainDome, User};
 use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
-use cakedome::meta::column_named;
 use cakedome::policy::Action;
 
 mod widgets {
@@ -53,25 +52,6 @@ fn user(permissions: &[&str]) -> User {
     User::new(permissions)
 }
 
-/// Name of the found column (`Column` has no `==`, so compare by name).
-fn found<E: sea_orm::EntityTrait>(name: &str) -> Option<&'static str> {
-    use sea_orm::IdenStatic;
-    column_named::<E>(name).map(|c| c.as_str())
-}
-
-#[test]
-fn column_named_finds_common_columns() {
-    assert_eq!(found::<widgets::Entity>("created"), Some("created"));
-    assert_eq!(found::<widgets::Entity>("is_active"), Some("is_active"));
-    assert_eq!(found::<links::Entity>("modified"), Some("modified"));
-    assert_eq!(
-        found::<links::Entity>("is_active"),
-        None,
-        "hard delete without is_active"
-    );
-    assert_eq!(found::<widgets::Entity>("no_such_column"), None);
-}
-
 #[test]
 fn action_names() {
     assert_eq!(Action::View.as_str(), "view");
@@ -97,7 +77,7 @@ async fn default_hooks_allow_every_row() {
     use sea_orm::ActiveValue::NotSet;
     let p = PlainDome::<widgets::Entity>::new();
     let ctx = common::context(user(&[]));
-    let now = cakedome::clock::now();
+    let now = chrono::Utc::now();
     let model = widgets::Model {
         id: 1,
         name: "a".into(),
@@ -136,14 +116,6 @@ fn registering_the_same_entity_twice_panics() {
     let mut r = common::registry();
     r.add(PlainDome::<widgets::Entity>::new()).conventions();
     r.add(PlainDome::<widgets::Entity>::new()).conventions();
-}
-
-#[test]
-fn clock_is_truncated_to_microseconds() {
-    use chrono::Timelike;
-    for _ in 0..100 {
-        assert_eq!(cakedome::clock::now().nanosecond() % 1_000, 0);
-    }
 }
 
 struct WidgetsDome;

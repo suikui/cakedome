@@ -157,17 +157,17 @@ impl<E: EntityTrait> ColumnAccess<E> {
     }
 
     /// Like `can_read`, by column or virtual field name.
-    pub fn can_read_named(&self, name: &str) -> bool {
+    pub(crate) fn can_read_named(&self, name: &str) -> bool {
         self.rules.get(name).is_none_or(|r| r.readable)
     }
 
     /// Like `can_write`, by column name.
-    pub fn can_write_named(&self, name: &str) -> bool {
+    pub(crate) fn can_write_named(&self, name: &str) -> bool {
         self.rules.get(name).is_none_or(|r| r.writable)
     }
 
     /// Like `read_scope`, by column name.
-    pub fn read_scope_named(&self, name: &str) -> Option<Condition> {
+    pub(crate) fn read_scope_named(&self, name: &str) -> Option<Condition> {
         self.rules.get(name).and_then(|r| r.read_where.clone())
     }
 }

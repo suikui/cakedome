@@ -2,14 +2,11 @@
 
 mod common;
 
-use crate::common::Conventions;
 use crate::common::PlainDome;
-use cakedome::marshal::{FieldErrors, WriteMode, from_json};
-use cakedome::meta::{FieldKind, FieldMeta};
-use cakedome::registry::Registry;
+use cakedome::marshal::FieldErrors;
 use chrono::{NaiveDate, TimeZone, Utc};
 use sea_orm::ActiveValue::Set;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod value_rows {
@@ -34,27 +31,9 @@ mod value_rows {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-fn fields() -> Vec<FieldMeta> {
-    let mut r: Registry = common::registry();
-    r.add(PlainDome::<value_rows::Entity>::new()).conventions();
-    r.fields_of::<value_rows::Entity>()
-        .expect("registered")
-        .to_vec()
-}
-
-fn obj(v: Value) -> Map<String, Value> {
-    match v {
-        Value::Object(m) => m,
-        other => panic!("not an object: {other}"),
-    }
-}
-
-fn convert(
-    fields: &[FieldMeta],
-    mode: WriteMode,
-    input: Value,
-) -> Result<value_rows::ActiveModel, FieldErrors> {
-    from_json::<value_rows::Entity>(fields, &obj(input), mode, |_| true)
+fn convert(id: Option<i64>, input: Value) -> Result<value_rows::ActiveModel, FieldErrors> {
+    let registry = common::registry_of::<value_rows::Entity>();
+    common::patch::<PlainDome<value_rows::Entity>>(registry, id, input)
 }
 
 #[test]
@@ -62,8 +41,7 @@ fn nullable_and_non_null_kinds_are_converted_and_cleared() {
     let id = Uuid::parse_str("67e55044-10b1-426f-9247-bb680e5fe0c8").unwrap();
 
     let am = convert(
-        &fields(),
-        WriteMode::Add,
+        None,
         json!({"count": 5, "ref_id": id.to_string(), "flag": true,
                "on_day": "2026-10-05", "at": "2026-10-05T01:02:03Z",
                "seen_at": "2026-10-06T01:02:03Z"}),
@@ -82,8 +60,7 @@ fn nullable_and_non_null_kinds_are_converted_and_cleared() {
     );
 
     let cleared = convert(
-        &fields(),
-        WriteMode::Edit,
+        Some(1),
         json!({"count": null, "ref_id": null, "flag": null, "seen_at": null}),
     )
     .unwrap();
@@ -95,12 +72,8 @@ fn nullable_and_non_null_kinds_are_converted_and_cleared() {
 
 #[test]
 fn a_date_must_be_written_in_the_canonical_form() {
-    let errors = convert(
-        &fields(),
-        WriteMode::Edit,
-        json!({"on_day": "2026-1-5", "at": "2026-10-05"}),
-    )
-    .expect_err("rejected");
+    let errors =
+        convert(Some(1), json!({"on_day": "2026-1-5", "at": "2026-10-05"})).expect_err("rejected");
 
     let codes: Vec<(&str, &str)> = errors
         .0
@@ -108,23 +81,4 @@ fn a_date_must_be_written_in_the_canonical_form() {
         .flat_map(|(k, v)| v.iter().map(move |e| (k.as_str(), e.code)))
         .collect();
     assert_eq!(codes, [("at", "type"), ("on_day", "type")]);
-}
-
-#[test]
-fn a_field_that_does_not_match_its_column_is_a_type_mismatch() {
-    let mut fields = fields();
-    for f in &mut fields {
-        if f.name == "count" {
-            f.kind = FieldKind::Integer;
-        }
-    }
-
-    let errors = convert(&fields, WriteMode::Edit, json!({"count": 5})).expect_err("mismatch");
-
-    let codes: Vec<(&str, &str)> = errors
-        .0
-        .iter()
-        .flat_map(|(k, v)| v.iter().map(move |e| (k.as_str(), e.code)))
-        .collect();
-    assert_eq!(codes, [("", "type_mismatch")]);
 }

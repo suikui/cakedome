@@ -9,12 +9,11 @@ use std::collections::HashSet;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::Dome;
 use cakedome::key::{Key, KeyKind, RowId, RowKey};
-use cakedome::marshal::{WriteMode, from_json, to_json};
 use cakedome::meta::{FieldKind, FieldMeta};
 use cakedome::registry::Registry;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::Value;
-use serde_json::{Map, json};
+use serde_json::json;
 use uuid::Uuid;
 
 mod docs {
@@ -182,14 +181,6 @@ fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
     fields.iter().find(|f| f.name == name).unwrap()
 }
 
-fn obj(v: serde_json::Value) -> Map<String, serde_json::Value> {
-    v.as_object().unwrap().clone()
-}
-
-fn all(_: &FieldMeta) -> bool {
-    true
-}
-
 const SAMPLE: &str = "0192f5c4-7a1b-7c3d-8e4f-0123456789ab";
 
 fn sample() -> Uuid {
@@ -229,15 +220,8 @@ fn a_string_code_has_no_key_semantics() {
 
 #[test]
 fn a_business_code_round_trips_without_becoming_a_key() {
-    let r = registry();
-    let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
-    let am = from_json::<countries::Entity>(
-        fields,
-        &obj(json!({"code":"01", "name":"test"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap();
+    let input = json!({"code": "01", "name": "test"});
+    let am = common::patch::<Countries>(registry(), None, input).unwrap();
     assert_eq!(am.id, NotSet);
     assert_eq!(am.code, Set("01".to_string()));
 }
@@ -345,29 +329,21 @@ fn only_the_declared_business_code_is_checked_for_uniqueness() {
 
 #[test]
 fn uuid_column_serializes_lowercase_hyphenated() {
-    let r = registry();
-    let fields = &r.meta_of::<docs::Entity>().unwrap().fields;
     let model = docs::Model {
         id: sample(),
         title: "見積".to_string(),
         order_id: Some(3),
     };
-    let out = to_json::<docs::Entity>(fields, &model, all);
+    let out = common::row_json::<Docs>(registry(), model);
     assert_eq!(out["id"], json!(SAMPLE));
     assert_eq!(out["order_id"], json!(3));
 }
 
 #[test]
 fn uuid_is_read_from_json_with_or_without_hyphens_only() {
-    let r = registry();
-    let fields = &r.meta_of::<setting_order_docs::Entity>().unwrap().fields;
     let read = |doc_id: serde_json::Value| {
-        from_json::<setting_order_docs::Entity>(
-            fields,
-            &obj(json!({"order_id": 1, "doc_id": doc_id, "seq": 0})),
-            WriteMode::Add,
-            all,
-        )
+        let input = json!({"order_id": 1, "doc_id": doc_id, "seq": 0});
+        common::patch::<OrderDocs>(registry(), None, input)
     };
 
     for text in [
@@ -393,19 +369,11 @@ fn uuid_is_read_from_json_with_or_without_hyphens_only() {
 
 #[test]
 fn uuid_primary_key_cannot_be_sent() {
-    let r = registry();
-    let fields = &r.meta_of::<docs::Entity>().unwrap().fields;
-    let errors = from_json::<docs::Entity>(
-        fields,
-        &obj(json!({"id": SAMPLE, "title": "見積"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
+    let input = json!({"id": SAMPLE, "title": "見積"});
+    let errors = common::patch::<Docs>(registry(), None, input).unwrap_err();
     assert_eq!(errors.0["id"][0].code, "read_only");
 
-    let am = from_json::<docs::Entity>(fields, &obj(json!({"title": "見積"})), WriteMode::Add, all)
-        .unwrap();
+    let am = common::patch::<Docs>(registry(), None, json!({"title": "見積"})).unwrap();
     assert_eq!(
         am.id, NotSet,
         "NotSet when omitted (new_key fills it on save)"
@@ -414,43 +382,22 @@ fn uuid_primary_key_cannot_be_sent() {
 
 #[test]
 fn a_string_code_is_writable_and_the_primary_key_is_read_only() {
-    let r = registry();
-    let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
+    let patch = |id, input| common::patch::<Countries>(registry(), id, input);
 
-    let am = from_json::<countries::Entity>(
-        fields,
-        &obj(json!({"code": "JP", "name": "日本"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap();
+    let am = patch(None, json!({"code": "JP", "name": "日本"})).unwrap();
     assert_eq!(am.code, Set("JP".to_string()));
 
-    let errors = from_json::<countries::Entity>(
-        fields,
-        &obj(json!({"code": "JPN", "name": "日本"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
+    let errors = patch(None, json!({"code": "JPN", "name": "日本"})).unwrap_err();
     assert_eq!(
         errors.0["code"][0].code, "max_length",
         "checks the column length"
     );
 
-    let am =
-        from_json::<countries::Entity>(fields, &obj(json!({"code":"US"})), WriteMode::Edit, all)
-            .unwrap();
+    let am = patch(Some(81), json!({"code": "US"})).unwrap();
     assert_eq!(am.code, Set("US".to_string()));
-    assert_eq!(am.id, NotSet);
+    assert_eq!(am.id, Set(81));
 
-    let errors = from_json::<countries::Entity>(
-        fields,
-        &obj(json!({"id": 1, "name": "米国"})),
-        WriteMode::Edit,
-        all,
-    )
-    .unwrap_err();
+    let errors = patch(Some(81), json!({"id": 1, "name": "米国"})).unwrap_err();
     assert_eq!(
         errors.0["id"][0].code, "read_only",
         "the primary key cannot change on update"
@@ -459,15 +406,8 @@ fn a_string_code_is_writable_and_the_primary_key_is_read_only() {
 
 #[test]
 fn integer_primary_key_still_cannot_be_sent() {
-    let r = registry();
-    let fields = &r.meta_of::<orders::Entity>().unwrap().fields;
-    let errors = from_json::<orders::Entity>(
-        fields,
-        &obj(json!({"id": 5, "note": "x"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
+    let input = json!({"id": 5, "note": "x"});
+    let errors = common::patch::<Orders>(registry(), None, input).unwrap_err();
     assert_eq!(errors.0["id"][0].code, "read_only");
 }
 

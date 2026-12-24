@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig, VirtualField, VirtualFuture};
-use cakedome::patch::Patching;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::{Loaded, RepoError};

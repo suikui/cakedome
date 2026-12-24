@@ -7,8 +7,7 @@ use sea_orm::{
 };
 
 use super::Repo;
-use super::save::{KnownRefs, is_written, write_mode};
-use crate::association::reference_check;
+use super::save::{KnownRefs, SaveSetup, is_written, write_mode};
 use crate::dome::{Dome, DomeEntity};
 use crate::marshal::FieldErrors;
 use crate::meta::column_named;
@@ -33,7 +32,7 @@ where
         // A foreign key column is checked once, through the first belongsTo registered on it.
         let mut seen = HashSet::new();
         for relation in registry.relations_of::<E>().unwrap_or_default() {
-            let Some(check) = reference_check(relation.as_ref()) else {
+            let Some(check) = relation.reference_check() else {
                 continue;
             };
             let foreign_key = check.foreign_key();
@@ -65,14 +64,15 @@ where
     }
 
     // The condition a row that breaks each unique group would meet, with the column that gets the
-    // error. Groups with a NULL, and on update those that do not change, are left out.
+    // error. Groups with a NULL, and on update those that do not change, are left out. A soft-deleted
+    // row does not break a group, except one with the primary key, which it still occupies.
     fn unique_conditions(
-        uniques: &[Vec<E::Column>],
+        setup: &SaveSetup<E>,
         before: Option<&E::Model>,
         am: &E::ActiveModel,
     ) -> Vec<(&'static str, Condition)> {
         let mut conditions = Vec::new();
-        for set in uniques {
+        for set in &setup.uniques {
             let mut values = Vec::new();
             let mut changed = before.is_none();
             for &column in set {
@@ -104,13 +104,17 @@ where
             if !known {
                 continue;
             }
+            if let Some(flag) = setup.soft_delete_column
+                && !set.iter().any(|c| c.as_str() == setup.pk.as_str())
+            {
+                condition = condition.add(flag.eq(true));
+            }
             conditions.push((set[0].as_str(), condition));
         }
         conditions
     }
 
-    // Reads without the permission methods or soft delete, because DB unique constraints cover
-    // every row.
+    // Reads without the permission methods, as a unique index covers the rows the caller may not see.
     async fn check_unique(
         &self,
         before: Option<&E::Model>,
@@ -133,7 +137,7 @@ where
     pub(super) async fn validate(
         &self,
         dome: &D,
-        uniques: &[Vec<E::Column>],
+        setup: &SaveSetup<E>,
         before: Option<&E::Model>,
         am: &E::ActiveModel,
         known: &KnownRefs,
@@ -150,7 +154,7 @@ where
         );
         self.check_references(before, am, known, &mut errors)
             .await?;
-        let conditions = Self::unique_conditions(uniques, before, am);
+        let conditions = Self::unique_conditions(setup, before, am);
         self.check_unique(before, conditions, &mut errors).await?;
         errors.into_result()
     }

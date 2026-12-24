@@ -173,14 +173,14 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
         .unwrap();
     tx.commit().await.unwrap();
     let orders: Repo<'_, OrdersDome> = ctx.repo::<OrdersDome>();
-    let patch = orders
+    let am = orders
         .patch(
             None,
             &columns(json!({"customer_id": customer.id, "title": "o"})),
         )
         .await
         .unwrap();
-    let order = orders.save_patch(patch).await.unwrap();
+    let order = orders.insert(am).await.unwrap();
     let key: Key<OrdersDome> = order.id;
     let found: Find<'_, OrdersDome> = orders.find();
     let detail: Loaded<orders::Model> = Loaded::from(orders.get(key).await.unwrap());

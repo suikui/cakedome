@@ -16,12 +16,8 @@ pub(super) type Marker<X> = PhantomData<fn() -> X>;
 
 /// An association of the Entity `E`, which `DomeConfig::association` accepts.
 ///
-/// The built-in kinds implement it for the Entity of their `S`, so a declaration of another Entity
-/// does not compile. For a kind of your own, name the Entity in an empty `impl`:
-///
-/// ```text
-/// impl Declaration<orders::Entity> for LegacyCustomer {}
-/// ```
+/// Each kind implements it for the Entity of its `S`, so a declaration of another Entity does not
+/// compile. Sealed: cannot be implemented outside cakedome.
 pub trait Declaration<E: EntityTrait>: Association {}
 
 /// Sort direction of an association; a `Copy` enum so it can live in a const array.

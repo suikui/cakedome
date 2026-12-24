@@ -11,7 +11,7 @@ use crate::association::{Arity, HasOf};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
-use crate::repo::{KnownRefs, Removal, Repo, RepoError, UpdateOptions};
+use crate::repo::{KnownRefs, Removal, Repo, RepoError};
 use crate::row::{ActiveModelOf, ColumnOf, ModelOf, check_key, primary_column, row_key};
 
 // Runs `op` on the registered declaration of a hasMany or hasOne in the transaction that reads the
@@ -75,9 +75,7 @@ impl<'a, C: Dome> Children<'a, C> {
         check_key::<C>(&changes, &key)?;
         self.require_child(&id).await?;
         changes.try_set(self.pk, key)?;
-        self.handle()
-            .update_row(changes, UpdateOptions::skip_unchanged())
-            .await
+        self.handle().update_row(changes, None).await
     }
 
     pub(super) async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
@@ -188,9 +186,7 @@ impl<'a, C: Dome> Children<'a, C> {
         let mut am = <ActiveModelOf<C> as ActiveModelTrait>::default();
         am.try_set(self.pk, id.into())?;
         am.try_set(self.fk, Value::from(parent).as_null())?;
-        self.handle()
-            .update_row(am, UpdateOptions::default())
-            .await?;
+        self.handle().update_row(am, None).await?;
         Ok(())
     }
 }

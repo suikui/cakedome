@@ -10,6 +10,7 @@ use std::pin::Pin;
 use serde_json::Value as Json;
 
 use super::RepoError;
+use crate::association::sealed::Sealed;
 use crate::association::{Arity, BelongsToOf, HasManyOf, HasOf, ManyToManyOf};
 use crate::context::Context;
 use crate::dome::Dome;
@@ -206,7 +207,8 @@ impl From<NotLoaded> for RepoError {
 }
 
 /// Maps an association declaration to the type stored in `Loaded` and the type `related` returns.
-pub trait Related<M> {
+/// Sealed: cannot be implemented outside cakedome.
+pub trait Related<M>: Sealed {
     type Value: Send + Sync + 'static;
     type Ref<'a>;
 

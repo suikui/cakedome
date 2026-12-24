@@ -3,18 +3,14 @@
 
 use crate::common::Conventions;
 use cakedome::Context;
-use std::any::Any;
 
-use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, Declaration, HasManyOf, HasOneOf,
-    ManyToManyOf, RelationInfo, RelationKind,
-};
+use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::policy::ColumnAccess;
-use cakedome::registry::{EntityMeta, Registry};
+use cakedome::registry::Registry;
 use cakedome::repo::{Containable, Loaded, NotLoaded, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, Set};
 use serde_json::{Value, json};
 
 use crate::common::registry;
@@ -47,8 +43,6 @@ struct Setup {
     hide_note: bool,
     /// `master_tags.name` is unreadable for the tag whose code is "secret".
     tag_name_unless_secret: bool,
-    /// `customers` has an association that is not a typed declaration, listed in `default_contain`.
-    custom_default: bool,
 }
 
 struct TagsDome(Setup);
@@ -150,11 +144,7 @@ impl Dome for CustomersDome {
     }
 
     fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
-        if self.0.custom_default {
-            vec!["orders", "custom"]
-        } else {
-            vec!["orders", "orders.tags"]
-        }
+        vec!["orders", "orders.tags"]
     }
 
     async fn column_access(
@@ -174,69 +164,6 @@ impl Dome for CustomersDome {
         Ok(access)
     }
 }
-
-/// An association written by hand: it has no typed declaration to look up.
-#[derive(Debug)]
-struct CustomAssociation;
-
-#[async_trait]
-impl Association for CustomAssociation {
-    fn name(&self) -> &'static str {
-        "custom"
-    }
-
-    fn target(&self) -> &'static str {
-        "orders"
-    }
-
-    fn info(&self) -> RelationInfo {
-        RelationInfo {
-            name: "custom",
-            kind: RelationKind::Custom("custom"),
-            target: "orders",
-            through: None,
-            foreign_key: "customer_id",
-            target_foreign_key: None,
-            binding_key: None,
-            target_binding_key: None,
-            filtered: false,
-            finder: false,
-            sort: Vec::new(),
-        }
-    }
-
-    fn cardinality(&self) -> Cardinality {
-        Cardinality::Many
-    }
-
-    fn verify(&self, _owner: &EntityMeta, _registry: &Registry) {}
-
-    async fn usable(&self, _ctx: &Context) -> Result<bool, RepoError> {
-        Ok(true)
-    }
-
-    fn association_type(&self) -> AssociationType {
-        AssociationType::OneToMany
-    }
-
-    async fn matching_condition(
-        &self,
-        _ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        Ok(target)
-    }
-
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        Box::new(())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl Declaration<customers::Entity> for CustomAssociation {}
 
 struct OrdersDome;
 
@@ -280,13 +207,8 @@ fn build_registry(s: Setup) -> Registry {
     r.add(ItemsDome);
     r.add(BillingsDome);
     let c = r.add(CustomersDome(s));
-    let c = if s.hidden_email_column {
-        c.hidden(customers::Column::Email)
-    } else {
-        c
-    };
-    if s.custom_default {
-        c.association(CustomAssociation);
+    if s.hidden_email_column {
+        c.hidden(customers::Column::Email);
     }
     r.add(OrdersDome);
     r.verify();
@@ -852,36 +774,6 @@ async fn explicit_contain_adds_to_the_default_but_not_twice() {
     assert_eq!(bare[0].related(ItemsDome::TAG).unwrap_err().name, "tag");
 }
 
-#[tokio::test]
-async fn default_naming_a_hand_written_association_fails_to_look_it_up() {
-    let db = db().await;
-    let o = full_order(&db, "bk").await;
-    let setup = Setup {
-        custom_default: true,
-        ..Setup::default()
-    };
-    let user = ctx_with(&db, ALL, setup);
-    let system = system_context(&db, build_registry(setup));
-
-    for (who, ctx) in [("user", &user), ("system", &system)] {
-        let res = ctx
-            .repo::<Customers>()
-            .find()
-            .filter(customers::Column::Id.eq(o.customer_id))
-            .contain_default()
-            .all()
-            .await;
-
-        match res {
-            Err(RepoError::Db(DbErr::Custom(message))) => assert!(
-                message.contains("cannot look up the typed declaration of association custom"),
-                "{message}"
-            ),
-            other => panic!("{who}: {other:?}"),
-        }
-    }
-}
-
 // ---- conditions ----
 
 #[tokio::test]
@@ -1140,7 +1032,7 @@ async fn json_of_a_row_with_nested_associations() {
     };
     let item_json = |i: &order_items::Model, tag_json: Value| {
         json!({
-            "id": i.id, "name": i.name, "tag_id": i.tag_id, "seq": i.seq,
+            "id": i.id, "order_id": o.id, "name": i.name, "tag_id": i.tag_id, "seq": i.seq,
             "created": TS, "modified": TS,
             "tag": tag_json,
         })
@@ -1169,7 +1061,7 @@ async fn json_of_a_row_with_nested_associations() {
 }
 
 #[tokio::test]
-async fn json_of_has_one_leaves_out_the_foreign_key() {
+async fn json_of_has_one_has_the_foreign_key() {
     let db = db().await;
     let ctx = ctx(&db);
     let with = insert_customer(&db, "請求あり", true).await;
@@ -1188,7 +1080,7 @@ async fn json_of_has_one_leaves_out_the_foreign_key() {
     let json = ctx.repo::<Customers>().to_json(&rows).await.unwrap();
 
     assert_eq!(json[0]["billing"]["billing_name"], "請求先");
-    assert!(json[0]["billing"].get("customer_id").is_none(), "{json:?}");
+    assert_eq!(json[0]["billing"]["customer_id"], with.id);
     assert_eq!(json[1]["billing"], Value::Null);
 }
 

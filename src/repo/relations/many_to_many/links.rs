@@ -6,15 +6,15 @@ use std::marker::PhantomData;
 
 use sea_orm::{ActiveModelTrait, ActiveValue, IdenStatic, ModelTrait, Value};
 
-use super::targets::NewPair;
+use super::targets::{NewPair, distinct};
 use crate::association::reference::foreign_key_values;
-use crate::association::{BelongsToOf, ManyToManyOf, ReferenceCheck, reference_check};
+use crate::association::{BelongsToOf, ManyToManyOf, ReferenceCheck};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::repo::relations::parent::ParentKey;
 use crate::repo::relations::{rows_of_parent, writable};
-use crate::repo::{KnownRefs, Repo, RepoError, UpdateOptions};
+use crate::repo::{KnownRefs, Repo, RepoError};
 use crate::row::{ActiveModelOf, ColumnOf, ModelOf, check_key, primary_column, row_key};
 
 // The registered declaration of a many-to-many, with the parent's value of its binding column.
@@ -67,9 +67,9 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             return Ok(());
         }
         let parent = self.parent.require()?;
-        let (ids, mut errors) = self.distinct(ids);
-        let targets = self.targets(ids).await?;
+        let targets = self.targets(distinct(ids)).await?;
         let current = self.pairs(&parent, None).await?;
+        let mut errors = self.input_errors();
         let adding = self.new_targets(targets, &current, &mut errors).await?;
         errors.into_result()?;
         self.add(&parent, adding).await
@@ -80,12 +80,10 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             return Ok(());
         }
         let parent = self.parent.require()?;
-        let (ids, errors) = self.distinct(ids);
-        errors.into_result()?;
         // Two targets can have the same `binding_key` value.
         let mut seen = HashSet::new();
         let values: Vec<RowId> = self
-            .targets(ids)
+            .targets(distinct(ids))
             .await?
             .into_iter()
             .filter_map(|target| target.value)
@@ -134,12 +132,12 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         }
         let parent = self.parent.require()?;
         let current = self.whole_set(&parent).await?;
-        let (ids, mut errors) = self.distinct(ids);
-        let targets = self.targets(ids).await?;
+        let targets = self.targets(distinct(ids)).await?;
         let wanted: HashSet<RowId> = targets
             .iter()
             .filter_map(|target| target.value.clone())
             .collect();
+        let mut errors = self.input_errors();
         let adding = self.new_targets(targets, &current, &mut errors).await?;
         errors.into_result()?;
         let mut left_out: Vec<(Key<J>, RowId)> = current
@@ -177,9 +175,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         let key: Value = now.get(pk);
         check_key::<J>(&changes, &key)?;
         changes.try_set(pk, key)?;
-        self.join()
-            .update_row(changes, UpdateOptions::skip_unchanged())
-            .await
+        self.join().update_row(changes, None).await
     }
 
     fn check_changes(&self, am: &ActiveModelOf<J>) -> Result<(), RepoError> {
@@ -266,7 +262,8 @@ fn reference_to<J: Dome, T: Dome, K: RowKey>(
         .relations_of::<J::Entity>()?
         .iter()
         .find(|relation| {
-            reference_check(relation.as_ref())
+            relation
+                .reference_check()
                 .is_some_and(|check| check.foreign_key() == foreign_key.as_str())
         })?;
     let belongs_to = relation.as_any().downcast_ref::<BelongsToOf<J, T, K>>()?;

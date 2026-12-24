@@ -25,7 +25,9 @@ impl ChangeKind {
     }
 }
 
-/// A change to one row. Values are `marshal::to_json` output without hidden or internal columns.
+/// A change to one row. Values have the format of `Repo::to_json`, without hidden or internal
+/// columns: when only a hidden one changes, `before` and `after` are the same. `Dome::after_save`
+/// has the rows with every column.
 pub struct Change<'a> {
     /// The name of the Dome (`Dome::dome_name`), by default the table name.
     pub table: &'a str,

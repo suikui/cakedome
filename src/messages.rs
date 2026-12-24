@@ -1,51 +1,35 @@
-//! Message tables for errors, set through `Registry::set_messages`.
+//! The default messages of errors, which `Registry::set_messages` replaces.
 
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-/// A table of message templates (message key to template) that replaces the default messages.
-///
-/// `{name}` in a template is replaced by the error's value. Unknown keys use the default.
+/// The message templates set through `Registry::set_messages`, by message key.
 #[derive(Clone, Debug, Default)]
-pub struct Messages(HashMap<&'static str, &'static str>);
+pub(crate) struct Messages(HashMap<&'static str, &'static str>);
 
 impl Messages {
-    /// Creates a table from (key, template) pairs.
-    pub fn new(entries: &[(&'static str, &'static str)]) -> Self {
+    pub(crate) fn new(entries: &[(&'static str, &'static str)]) -> Self {
         Messages(entries.iter().copied().collect())
     }
 
-    /// Renders the template for `key` (or `default`), replacing `{name}` with the `params` values.
-    pub fn render(&self, key: &str, default: &str, params: &[(&str, String)]) -> String {
-        let mut text = self.0.get(key).copied().unwrap_or(default).to_string();
+    /// The message of a `key` whose template takes no values.
+    pub(crate) fn text(&self, key: &str) -> String {
+        self.text_params(key, &Map::new())
+    }
+
+    /// The message of `key`, with each `{name}` in the template replaced by the value in `params`.
+    pub(crate) fn text_params(&self, key: &str, params: &Map<String, Value>) -> String {
+        let template = self.0.get(key).copied();
+        let mut text = template.unwrap_or_else(|| default_of(key)).to_string();
         for (name, value) in params {
-            text = text.replace(&format!("{{{name}}}"), value);
+            let value = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            text = text.replace(&format!("{{{name}}}"), &value);
         }
         text
-    }
-
-    /// Like `render`, taking the error's values; numbers are formatted in decimal.
-    pub fn render_params(&self, key: &str, default: &str, params: &Map<String, Value>) -> String {
-        let values: Vec<(&str, String)> = params
-            .iter()
-            .map(|(name, value)| {
-                let text = match value {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                (name.as_str(), text)
-            })
-            .collect();
-        self.render(key, default, &values)
-    }
-
-    pub(crate) fn text(&self, key: &str, params: &[(&str, String)]) -> String {
-        self.render(key, default_of(key), params)
-    }
-
-    pub(crate) fn text_params(&self, key: &str, params: &Map<String, Value>) -> String {
-        self.render_params(key, default_of(key), params)
     }
 }
 
@@ -57,7 +41,7 @@ fn default_of(key: &str) -> &str {
 }
 
 /// Builds a `params` map from name and value pairs.
-pub fn params<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
+pub(crate) fn params<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
     pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 
@@ -75,7 +59,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "Must have at most {digits} digits before the decimal point",
     ),
     ("unique", "This value is already in use"),
-    ("duplicate", "The same row is given twice"),
+    ("duplicate", "A row already exists"),
     ("invalid_ref", "This value cannot be selected"),
     ("not_found", "Not found"),
     (

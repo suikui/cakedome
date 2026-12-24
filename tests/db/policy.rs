@@ -6,7 +6,6 @@ use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
-use cakedome::patch::Patching;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
@@ -286,12 +285,12 @@ async fn an_unchanged_patch_still_checks_row_access_and_columns() {
     r.add(Guarded::default()).conventions();
     let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
-    let mut patch = repo
+    let mut am = repo
         .patch(Some(outside.id), &columns(json!({})))
         .await
         .unwrap();
-    patch.am.name = Set(outside.name.clone());
-    let result = repo.save_patch(patch).await;
+    am.name = Set(outside.name.clone());
+    let result = repo.update(outside.id, am).await;
     assert!(matches!(result, Err(RepoError::NotFound)), "{result:?}");
 
     let c = insert_customer(&db, "a", true).await;
@@ -299,9 +298,9 @@ async fn an_unchanged_patch_still_checks_row_access_and_columns() {
     r.add(Columned).conventions();
     let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Columned>();
-    let mut patch = repo.patch(Some(c.id), &columns(json!({}))).await.unwrap();
-    patch.am.name = Set(c.name.clone());
-    let result = repo.save_patch(patch).await;
+    let mut am = repo.patch(Some(c.id), &columns(json!({}))).await.unwrap();
+    am.name = Set(c.name.clone());
+    let result = repo.update(c.id, am).await;
     assert!(matches!(result, Err(RepoError::Forbidden)), "{result:?}");
 }
 

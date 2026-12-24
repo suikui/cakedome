@@ -268,10 +268,14 @@ async fn insert_adds_the_row_with_the_parent_key() {
         matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "customer_id"),
         "{res:?}"
     );
-    assert_eq!(
-        codes(billing_of.insert(billing("二つ目")).await),
-        [("billing".to_string(), "duplicate")]
-    );
+    match billing_of.insert(billing("二つ目")).await {
+        Err(RepoError::Validation(errors)) => {
+            let error = &errors.0["billing"][0];
+            assert_eq!(error.code, "duplicate");
+            assert_eq!(error.message, "A row already exists");
+        }
+        other => panic!("expected Validation: {other:?}"),
+    }
     assert_eq!(billings_of(&db, customer.id).await, [added]);
     assert!(changes.take().is_empty());
 }
