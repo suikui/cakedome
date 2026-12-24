@@ -3,10 +3,11 @@
 
 use sea_orm::EntityTrait;
 
-use super::children::{Children, run_on_children};
+use super::children::{Children, checked_child, run_on_children};
 use crate::association::HasManyOf;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowKey};
+use crate::marshal::WriteMode;
 use crate::repo::{Repo, RepoError};
 use crate::row::ModelOf;
 
@@ -17,13 +18,15 @@ where
 {
     /// Returns the hasMany operations of `association` on the row `parent_id`.
     ///
-    /// Each operation runs in its own transaction and rolls back on `Err`. Inside a transaction it
-    /// joins it, and after an `Err` that transaction can only be rolled back (see
-    /// `Context::begin`). It first checks the parent's `can(View)` (`Forbidden`) and reads the parent
-    /// row within `row_access(View)`, soft delete and `before_find` (`NotFound` if missing). The
-    /// parent's Edit permission, save hooks and observers are not involved and the parent is not
-    /// written; to change it as well, call `update`, `save_if` or `touch` in the same transaction.
-    /// Values passed with `option` reach the read of the parent.
+    /// Each operation first checks the declaration (`Usage`) and the columns given
+    /// (`ManagedColumn`). The rest runs in its own transaction and rolls back on `Err`. Inside a
+    /// transaction it joins it, and after an `Err` that transaction can only be rolled back (see
+    /// `Context::begin`). It checks the parent's `can(View)` and that the association is usable
+    /// (`Forbidden`), then reads the parent row within `row_access(View)`, soft delete and
+    /// `before_find` (`NotFound` if missing). The parent's Edit permission, save hooks and observers
+    /// are not involved and the parent is not written; to change it as well, call `update`,
+    /// `save_if` or `touch` in the same transaction. Values passed with `option` reach the read of
+    /// the parent.
     ///
     /// No row is locked, so operations on the same parent do not wait for each other. When the
     /// result depends on their order, as that of `sync` does, or the parent must not be deleted
@@ -90,6 +93,7 @@ where
         &self,
         am: <C::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<C>, RepoError> {
+        let am = checked_child(&self.repo, self.association, am, WriteMode::Add)?;
         self.run(async |children| children.insert(am).await).await
     }
 
@@ -107,6 +111,8 @@ where
         id: Key<C>,
         changes: <C::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<C>, RepoError> {
+        let changes = checked_child(&self.repo, self.association, changes, WriteMode::Edit)?;
+        changes.check_key(&id)?;
         self.run(async |children| children.update(id, changes).await)
             .await
     }

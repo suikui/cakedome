@@ -1,17 +1,18 @@
 //! belongsTo operations: `select` and `clear` of the row the foreign key points at, written as an
 //! update of the row that holds the foreign key.
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
+use sea_orm::{ActiveModelTrait, ColumnTrait, IdenStatic, Value};
 
 use crate::association::reference::selectable_row;
-use crate::association::{BelongsToOf, registered_declaration, require_usable};
+use crate::association::{BelongsToOf, registered_declaration};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
+use crate::marshal::WriteMode;
 use crate::policy::Action;
-use crate::repo::guard::authorize;
-use crate::repo::{Repo, RepoError};
-use crate::row::{ColumnOf, ModelOf, check_key, primary_column, row_id_of};
+use crate::repo::guard::DeletedRows;
+use crate::repo::{Checked, Repo, RepoError};
+use crate::row::{ModelOf, primary_column, row_id_of};
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -36,12 +37,13 @@ where
 /// The belongsTo operations of one association on one row, from `Repo::belongs_to`. They
 /// only set the row's foreign key; add or change the target row through its own Dome first.
 ///
-/// The declaration must match the registered one (`Usage` error), and the association must be
-/// usable (`Forbidden`). The row is updated like `Repo::update`, in its own transaction or the
-/// one it is called in, which an `Err` fails: its `can(Edit)`, `row_access(Edit)` and `before_find`
-/// (`NotFound` if missing), the column permission of the foreign key, validation (the reference
-/// check of a save included, which applies no `finder`), hooks and observers apply. The target row
-/// is never changed.
+/// The declaration must match the registered one: otherwise it is a `Usage` error, before the write
+/// begins. The row is then updated like `Repo::update`, in its own transaction or the one it is
+/// called in, which an `Err` fails. It checks in this order: `can(Edit)` and that the association is
+/// usable (`Forbidden`), the row within `row_access(Edit)` and `before_find` (`NotFound` if missing),
+/// the column permission of the foreign key (`Forbidden`), then the target of `select`. Validation
+/// (the reference check of a save included, which applies no `finder`), hooks and observers follow.
+/// The target row is never changed.
 pub struct BelongsToHandle<'c, D: Dome, T: Dome, K: RowKey> {
     repo: Repo<'c, D>,
     association: BelongsToOf<D, T, K>,
@@ -64,49 +66,58 @@ where
     /// that of another association on the same foreign key. A foreign key that is also the primary
     /// key cannot be changed: a target with another value is `ManagedColumn`.
     pub async fn select(&self, target: Key<T>) -> Result<ModelOf<D>, RepoError> {
-        self.repo
-            .write(async |repo| {
-                authorize::<D>(repo.context(), Action::Edit).await?;
-                let reference = Reference::open(repo.context(), self.association).await?;
-                let Some(value) = reference.target_value(target.into_row_id()).await? else {
-                    return Err(reference.error("invalid_ref"));
-                };
-                let fk = reference.association.foreign_key();
-                self.set_key(&repo, fk, Value::from(&value)).await
-            })
-            .await
+        self.write(async |reference| {
+            let value = reference.target_value(target.into_row_id()).await?;
+            match value {
+                Some(value) => Ok(Value::from(&value)),
+                None => Err(reference.error("invalid_ref")),
+            }
+        })
+        .await
     }
 
     /// Sets the row's foreign key to NULL and returns the row. Writes nothing if it is already
     /// NULL. A foreign key that is not nullable is `required` under `name`.
     pub async fn clear(&self) -> Result<ModelOf<D>, RepoError> {
-        self.repo
-            .write(async |repo| {
-                authorize::<D>(repo.context(), Action::Edit).await?;
-                let reference = Reference::open(repo.context(), self.association).await?;
-                let fk = reference.association.foreign_key();
-                if !fk.def().is_null() {
-                    return Err(reference.error("required"));
-                }
-                self.set_key(&repo, fk, K::null()).await
-            })
-            .await
+        self.write(async |reference| {
+            if !reference.association.foreign_key().def().is_null() {
+                return Err(reference.error("required"));
+            }
+            Ok(K::null())
+        })
+        .await
     }
 
-    // Updates the foreign key like `Repo::update`.
-    async fn set_key(
+    // Updates the foreign key to `value`, found once the row is read and its foreign key may be
+    // written.
+    async fn write(
         &self,
-        repo: &Repo<'_, D>,
-        fk: ColumnOf<D>,
-        value: Value,
+        value: impl AsyncFnOnce(Reference<'_, D, T, K>) -> Result<Value, RepoError>,
     ) -> Result<ModelOf<D>, RepoError> {
-        let mut changes = <E::ActiveModel as ActiveModelTrait>::default();
-        changes.try_set(fk, value)?;
-        // The foreign key may itself be the primary key.
-        let key: Value = self.id.clone().into();
-        check_key::<D>(&changes, &key)?;
-        changes.try_set(primary_column::<D>(), key)?;
-        repo.update_row(changes, None).await
+        let ctx = self.repo.context();
+        let none = <E::ActiveModel as ActiveModelTrait>::default();
+        let mut changes = Checked::new(ctx, none, WriteMode::Edit)?;
+        let association =
+            registered_declaration::<D, BelongsToOf<D, T, K>>(ctx, self.association.name())?;
+        let fk = association.foreign_key();
+        self.repo
+            .write(async |repo| {
+                let ctx = repo.context();
+                let id = self.id.clone();
+                let opened = repo
+                    .open(Action::Edit, Some(association), id, DeletedRows::Without)
+                    .await?;
+                // As in any update, the primary key takes no column permission.
+                if fk.as_str() != primary_column::<D>().as_str()
+                    && !opened.0.column_access(ctx).await?.can_write(fk)
+                {
+                    return Err(RepoError::Forbidden);
+                }
+                changes.set(fk, value(Reference { ctx, association }).await?)?;
+                changes.check_key(&self.id)?;
+                repo.update_opened(opened, changes, None).await
+            })
+            .await
     }
 }
 
@@ -116,14 +127,7 @@ struct Reference<'a, D: Dome, T: Dome, K: RowKey> {
     association: &'a BelongsToOf<D, T, K>,
 }
 
-impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
-    async fn open(ctx: &'a Context, association: BelongsToOf<D, T, K>) -> Result<Self, RepoError> {
-        let association =
-            registered_declaration::<D, BelongsToOf<D, T, K>>(ctx, association.name())?;
-        require_usable(ctx, association).await?;
-        Ok(Self { ctx, association })
-    }
-
+impl<D: Dome, T: Dome, K: RowKey> Reference<'_, D, T, K> {
     // The foreign key value for the target `id`: `None` if the target is missing, does not match
     // the association's condition or is not `selectable`, or if its `binding_key` value is NULL.
     //

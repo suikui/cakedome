@@ -46,7 +46,9 @@ impl Context {
     /// transaction they are called in. Once one of them returns an `Err`, such as a validation
     /// error or a `Conflict`, or any statement in the transaction fails, or either is cancelled,
     /// the transaction can only be rolled back: every later read, write, `begin` and `commit` in
-    /// it is an `Err`. A read that returns `NotFound` or `Forbidden` changes nothing.
+    /// it is an `Err`. A read that returns `NotFound` or `Forbidden` changes nothing. Neither does a
+    /// write refused before it begins for a mistake in the code: a wrong declaration (`Usage`) or a
+    /// column the caller cannot give (`ManagedColumn`, except for what `before_save` set).
     ///
     /// To go on after a failure, call the operation in a savepoint and end that with `rollback` or
     /// `finish`. A failed savepoint that is only dropped, or that `commit` refuses, fails the

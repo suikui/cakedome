@@ -38,11 +38,14 @@ use crate::validate::ValidationInput;
 /// dropped when that is rolled back. The save, delete and restore hooks run for every row.
 ///
 /// The hooks are `before_find`, `before_save`, `after_save`, `before_delete`, `after_delete`,
-/// `before_restore` and `after_restore`. A save checks `can`, reads the current row on update and
-/// checks the caller's columns, then runs `before_save`, `validate`, the write and `after_save`. A
-/// delete checks `can` and reads the row, then runs `before_delete`, the delete and `after_delete`.
-/// A restore checks `can` and reads the deleted row, then runs `before_restore`, the check of the
-/// unique groups, the write and `after_restore`.
+/// `before_restore` and `after_restore`. Every operation first refuses mistakes in the code, such as
+/// a wrong declaration (`Usage`) or a column cakedome sets (`ManagedColumn`), before it calls a
+/// permission method or a hook. Then a save checks `can`, reads the current row on update and checks
+/// the caller's columns, then runs `before_save`, `validate`, the write and `after_save`. A delete
+/// checks `can` and reads the row, then runs `before_delete`, the delete and `after_delete`. A
+/// restore checks `can` and reads the deleted row, then runs `before_restore`, the check of the
+/// unique groups, the write and `after_restore`. An operation that uses associations checks that
+/// they are usable after `can` and before it reads the row.
 ///
 /// The permission methods and hooks are async, so an impl needs `#[async_trait]`
 /// (`sea_orm::prelude::async_trait`).
@@ -107,8 +110,9 @@ pub trait Dome: Send + Sync + 'static {
     /// Returns whether the action is allowed. It has no default, because cakedome does not know the
     /// user.
     ///
-    /// Called first by every `Repo` operation. When false, the result is `Forbidden` and no DB read
-    /// happens. Row-dependent checks belong in `row_access`, `before_save` or `before_delete`.
+    /// The first permission method that every `Repo` operation calls, once it has refused the
+    /// mistakes in the code. When false, the result is `Forbidden` and no DB read happens.
+    /// Row-dependent checks belong in `row_access`, `before_save` or `before_delete`.
     ///
     /// Refusing a caller who is not logged in is up to this method. Refuse with `Ok(false)`, not
     /// `Err`: it also decides whether an association is usable, where false leaves the association

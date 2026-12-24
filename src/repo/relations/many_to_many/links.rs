@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::marker::PhantomData;
 
-use sea_orm::{ActiveModelTrait, ActiveValue, IdenStatic, ModelTrait, Value};
+use sea_orm::{ActiveModelTrait, IdenStatic, Value};
 
 use super::targets::{NewPair, distinct};
 use crate::association::reference::foreign_key_values;
@@ -12,10 +12,11 @@ use crate::association::{BelongsToOf, ManyToManyOf, ReferenceCheck};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
+use crate::marshal::WriteMode;
 use crate::repo::relations::parent::ParentKey;
-use crate::repo::relations::{rows_of_parent, writable};
-use crate::repo::{KnownRefs, Repo, RepoError};
-use crate::row::{ActiveModelOf, ColumnOf, ModelOf, check_key, primary_column, row_key};
+use crate::repo::relations::rows_of_parent;
+use crate::repo::{Checked, KnownRefs, Repo, RepoError};
+use crate::row::{ActiveModelOf, ColumnOf, ModelOf, primary_column, row_key};
 
 // The registered declaration of a many-to-many, with the parent's value of its binding column.
 pub(super) struct Links<'a, J: Dome, T: Dome, TK: RowKey> {
@@ -34,20 +35,18 @@ pub(super) struct Links<'a, J: Dome, T: Dome, TK: RowKey> {
 }
 
 impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
-    pub(super) async fn open<D: Dome, K: RowKey>(
+    pub(super) fn of<D: Dome, K: RowKey>(
         ctx: &'a Context,
-        association: ManyToManyOf<D, J, T, K, TK>,
+        registered: &ManyToManyOf<D, J, T, K, TK>,
         parent: &ModelOf<D>,
-    ) -> Result<Self, RepoError> {
-        let name = association.name();
-        let registered = writable::<D, ManyToManyOf<D, J, T, K, TK>>(ctx, name).await?;
+    ) -> Self {
         let binding = registered.binding_column();
         let parent_column = registered.foreign_key();
         let target_column = registered.target_foreign_key();
         let target_binding = registered.target_binding_column();
-        Ok(Self {
+        Self {
             ctx,
-            parent: ParentKey::of::<D>(ctx, name, parent, binding),
+            parent: ParentKey::of::<D>(ctx, registered.name(), parent, binding),
             parent_column,
             target_column,
             target_binding_key: registered.target_binding_key,
@@ -55,7 +54,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             parent_ref: reference_to::<J, D, K>(ctx, parent_column, binding),
             target_ref: reference_to::<J, T, TK>(ctx, target_column, target_binding),
             _key: PhantomData,
-        })
+        }
     }
 
     pub(super) fn join(&self) -> Repo<'a, J> {
@@ -155,9 +154,8 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     pub(super) async fn update_join<K: RowKey>(
         &self,
         target: K,
-        mut changes: ActiveModelOf<J>,
+        changes: Checked<J>,
     ) -> Result<ModelOf<J>, RepoError> {
-        self.check_changes(&changes)?;
         let parent = self.parent.value.as_ref().ok_or(RepoError::NotFound)?;
         let ids = [target.into_row_id()];
         let value = foreign_key_values::<T>(self.ctx, self.target_binding_key, &ids)
@@ -165,26 +163,15 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             .pop()
             .flatten()
             .ok_or(RepoError::NotFound)?;
-        let now = self
+        let id = self
             .current(parent, Some(std::slice::from_ref(&value)))
             .await?
-            .into_iter()
-            .min_by_key(row_key::<J>)
+            .iter()
+            .filter_map(row_key::<J>)
+            .min()
             .ok_or(RepoError::NotFound)?;
-        let pk = primary_column::<J>();
-        let key: Value = now.get(pk);
-        check_key::<J>(&changes, &key)?;
-        changes.try_set(pk, key)?;
-        self.join().update_row(changes, None).await
-    }
-
-    fn check_changes(&self, am: &ActiveModelOf<J>) -> Result<(), RepoError> {
-        for column in [self.parent_column, self.target_column] {
-            if matches!(am.get(column), ActiveValue::Set(_)) {
-                return Err(RepoError::ManagedColumn(column.as_str().to_string()));
-            }
-        }
-        Ok(())
+        changes.check_key(&id)?;
+        self.join().update_row(id, changes, None).await
     }
 
     // Join rows are deleted one by one from a list read first, and a hook of an earlier row may
@@ -239,6 +226,7 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
             let mut am = <ActiveModelOf<J> as ActiveModelTrait>::default();
             am.try_set(self.parent_column, Value::from(parent))?;
             am.try_set(self.target_column, Value::from(&value))?;
+            let am = Checked::new(self.ctx, am, WriteMode::Add)?;
             match join.insert_row(am, &checked).await {
                 Ok(_) => {}
                 Err(RepoError::Validation(e)) => errors.add_row(index, e),

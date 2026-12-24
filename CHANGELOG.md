@@ -80,7 +80,8 @@ All notable changes to this project are documented in this file. The format is b
   row in `after` and no `before`.
 - **Breaking**. A transaction in which a statement or a write failed or was cancelled can only be
   rolled back: every later read, write, `begin` and `commit` on it is an error, on every database.
-  This includes validation errors, `Conflict` and statements run directly through `Context::conn`.
+  This includes validation errors, `Conflict` and statements run directly through `Context::conn`, but
+  not a write refused for a mistake in the code before it begins (`Usage`, `ManagedColumn`).
   Before, a failed save undid only itself and the transaction could go on. To go on, run the part
   that may fail in a savepoint (`begin`) and end it with `finish` or `rollback`. A savepoint that
   is dropped after a failure fails the outer transaction too.
@@ -93,11 +94,12 @@ All notable changes to this project are documented in this file. The format is b
   `Forbidden` before any row is read, also for nested ones, and `Usage` for one that is not registered.
   Before, that depended on the data: without rows, links or foreign key values they succeeded.
   `contain` and `get_detail` check `can(View)` of the Dome they read before that of an association.
-- **Breaking**. Every read makes its checks in one order: mistakes in the code (`Usage`), a failed
-  transaction (`Db`), `can(View)`, whether the associations it uses are usable, then `row_access` and
-  `before_find`. When two of them fail, the error can be another one than before: a wrong declaration in
-  `contain` comes before `can(View)`, and an association of `has` that the caller cannot use before an
-  error of `row_access` or `before_find`.
+- **Breaking**. Every operation makes its checks in one order: mistakes in the code (`NotRegistered`,
+  `Usage`, `ManagedColumn`), a failed transaction (`Db`), `can`, whether the associations it uses are
+  usable, the row within `row_access` and `before_find`, the columns to write, then the condition of
+  `save_if` or the target of `select`, the hooks and the validation. When two of them fail, the error can
+  be another one than before. A wrong declaration in `contain` or `has_many` now comes before a denied
+  `can` or a missing row, and a missing row before a target that `belongs_to(..).select` cannot take.
 - **Breaking, and it still compiles**. `load` and `load_where` of a declaration with nested ones
   (`ITEMS.with(PRODUCT)`) are a `Usage` error. They return plain Models and ignored what was nested: use
   `contain` to read it, or leave out the `with`.

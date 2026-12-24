@@ -5,20 +5,23 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, Condition, QueryFilter, Value};
+use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, Condition, QueryFilter};
 use serde_json::Value as Json;
 
 use super::before_find::run_before_find;
-use super::guard::{DeletedRows, Guard, authorize, registered_dome, scoped_condition};
+use super::guard::{
+    DeletedRows, Guard, authorize, deleted_flag, registered_dome, scoped_condition,
+};
 use super::{Find, FindOptions, Loaded, RepoError};
-use crate::association::{LoadQuery, Loadable};
+use crate::association::{Association, LoadQuery, Loadable, require_usable};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::json::loaded_to_json;
 use crate::key::Key;
+use crate::marshal::WriteMode;
 use crate::policy::resolve;
 use crate::policy::{Action, ColumnAccess};
-use crate::row::{check_key, primary_column};
+use crate::row::{ModelOf, primary_column, row_key};
 
 mod checks;
 mod delete;
@@ -26,9 +29,11 @@ mod notify;
 mod patch;
 mod restore;
 mod save;
+mod setup;
 
 pub(crate) use delete::Removal;
 pub(crate) use save::KnownRefs;
+pub(crate) use setup::Checked;
 
 /// Reads and writes the rows of Dome `D`'s Entity through its permissions. Created by
 /// `ctx.repo::<D>()`.
@@ -80,8 +85,8 @@ where
         }
     }
 
-    // Runs `op` on this Repo in the transaction of one write, which `Err` undoes. An unregistered
-    // Dome fails before the transaction begins.
+    // Runs `op` on this Repo in the transaction of one write, which `Err` undoes. An `Err` of `op`
+    // fails the transaction it joins, so the caller refuses mistakes in the code before calling this.
     pub(crate) async fn write<R>(
         &self,
         op: impl AsyncFnOnce(Repo<'_, D>) -> Result<R, RepoError>,
@@ -90,6 +95,25 @@ where
         let tx = self.ctx.begin_write().await?;
         let result = op(self.with_context(&tx)).await;
         tx.finish(result).await
+    }
+
+    // Reads the row `id` for `action`, after the checks that come before it. `association` is the one
+    // the operation uses. `get`, the writes of a row that exists and the association operations all
+    // read their row here.
+    pub(super) async fn open(
+        &self,
+        action: Action,
+        association: Option<&dyn Association>,
+        id: Key<D>,
+        deleted: DeletedRows,
+    ) -> Result<(Guard<D>, E::Model), RepoError> {
+        let guard = authorize::<D>(self.ctx, action).await?;
+        if let Some(association) = association {
+            require_usable(self.ctx, association).await?;
+        }
+        let condition = self.row_condition(&guard, action, deleted).await?;
+        let row = self.read_row(id, condition).await?;
+        Ok((guard, row.ok_or(RepoError::NotFound)?))
     }
 
     // The conditions a row must meet to be read for `action`: `row_access`, the soft delete flag
@@ -123,13 +147,10 @@ where
     /// Returns `Forbidden` without permission, and `NotFound` for a missing or deleted row or one
     /// outside `row_access(View)`.
     pub async fn get(&self, id: Key<D>) -> Result<E::Model, RepoError> {
-        let guard = authorize::<D>(self.ctx, Action::View).await?;
-        let condition = self
-            .row_condition(&guard, Action::View, DeletedRows::Without)
+        let (_, row) = self
+            .open(Action::View, None, id, DeletedRows::Without)
             .await?;
-        self.read_row(id, condition)
-            .await?
-            .ok_or(RepoError::NotFound)
+        Ok(row)
     }
 
     // The row `id` if it meets `condition`.
@@ -242,8 +263,9 @@ where
     ///
     /// After the write, `after_save` and the observers run. It all runs in one transaction, so an
     /// `Err` from `after_save` or an observer leaves no change. Inside a transaction the save joins
-    /// it: after any `Err` of the save, validation errors included, that transaction can only be
-    /// rolled back. To go on without the row, save it in a savepoint (see `Context::begin`).
+    /// it: after an `Err` of the save, validation errors included, that transaction can only be
+    /// rolled back, unless the save was refused before it began (`ManagedColumn` for `am`). To go on
+    /// without the row, save it in a savepoint (see `Context::begin`).
     ///
     /// No row is locked. Another connection can change the row between that read and the write, and
     /// the update then goes by what was read, also for the values it leaves out as equal; if it
@@ -256,14 +278,13 @@ where
     /// the write follows the reads, so if another connection writes in between, the save fails at
     /// once with `Db` (`database is locked`). Retry the whole transaction then.
     pub async fn save(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
-        self.write(async |repo| {
-            if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
-                repo.insert_row(am, &KnownRefs::default()).await
-            } else {
-                repo.update_row(am, None).await
-            }
-        })
-        .await
+        if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
+            return self.insert(am).await;
+        }
+        let am = Checked::new(self.ctx, am, WriteMode::Edit)?;
+        let id = am.key()?;
+        self.write(async |repo| repo.update_row(id, am, None).await)
+            .await
     }
 
     /// Inserts a row even with a caller-supplied primary key, such as a string one. When the key
@@ -272,6 +293,7 @@ where
     /// supplied by `new_key`. A concurrent insert after the check may still cause `Duplicate`.
     /// Like the insert path of `save`, this runs in one transaction; see `save` for its failures.
     pub async fn insert(&self, am: E::ActiveModel) -> Result<E::Model, RepoError> {
+        let am = Checked::new(self.ctx, am, WriteMode::Add)?;
         self.write(async |repo| repo.insert_row(am, &KnownRefs::default()).await)
             .await
     }
@@ -283,18 +305,11 @@ where
     /// Leave the primary key in `changes` unset or supply the same key. A different key,
     /// even an `Unchanged` one, returns `ManagedColumn`. To update only while the row meets a
     /// condition, use [`Self::save_if`].
-    pub async fn update(
-        &self,
-        id: Key<D>,
-        mut changes: E::ActiveModel,
-    ) -> Result<E::Model, RepoError> {
-        let pk = primary_column::<D>();
-        let key: Value = id.into();
-        check_key::<D>(&changes, &key)?;
-        if matches!(changes.get(pk), ActiveValue::NotSet) {
-            changes.try_set(pk, key)?;
-        }
-        self.save(changes).await
+    pub async fn update(&self, id: Key<D>, changes: E::ActiveModel) -> Result<E::Model, RepoError> {
+        let changes = Checked::new(self.ctx, changes, WriteMode::Edit)?;
+        changes.check_key(&id)?;
+        self.write(async |repo| repo.update_row(id, changes, None).await)
+            .await
     }
 
     /// Updates a row like the update path of [`Self::save`], only if the row meets `condition`.
@@ -344,8 +359,10 @@ where
         if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
             return Err(RepoError::usage("save_if only supports updates"));
         }
+        let am = Checked::new(self.ctx, am, WriteMode::Edit)?;
+        let id = am.key()?;
         let condition = condition.into_condition();
-        self.write(async |repo| repo.update_row(am, Some(condition)).await)
+        self.write(async |repo| repo.update_row(id, am, Some(condition)).await)
             .await
     }
 
@@ -467,6 +484,11 @@ where
     /// let order = ctx.repo::<OrdersDome>().restore(42).await?;
     /// ```
     pub async fn restore(&self, id: Key<D>) -> Result<E::Model, RepoError> {
+        deleted_flag::<D>(self.ctx)?;
         self.write(async |repo| repo.restore_row(id).await).await
     }
+}
+
+fn key_of<D: Dome>(row: &ModelOf<D>) -> Result<Key<D>, RepoError> {
+    row_key::<D>(row).ok_or_else(|| RepoError::usage("the row has no id"))
 }

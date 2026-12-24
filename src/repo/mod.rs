@@ -20,7 +20,7 @@ pub use chunks::Chunks;
 pub use contain::{Containable, With};
 pub(crate) use default_contain::{ContainTree, contain_tree};
 pub use entry::Repo;
-pub(crate) use entry::{KnownRefs, Removal};
+pub(crate) use entry::{Checked, KnownRefs, Removal};
 pub use find::{Find, Plain};
 pub use find_with::{Contained, FindWith};
 pub(crate) use guard::registered_dome;

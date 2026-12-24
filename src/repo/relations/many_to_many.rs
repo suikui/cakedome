@@ -5,9 +5,11 @@
 use sea_orm::EntityTrait;
 
 use self::links::Links;
+use super::{checked_member, read_parent, writable};
 use crate::association::ManyToManyOf;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowKey};
+use crate::marshal::WriteMode;
 use crate::repo::{Repo, RepoError};
 use crate::row::ModelOf;
 
@@ -151,6 +153,10 @@ where
         target: Key<T>,
         changes: <J::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<J>, RepoError> {
+        let registered = self.registered()?;
+        let keys = [registered.foreign_key(), registered.target_foreign_key()];
+        let ctx = self.repo.context();
+        let changes = checked_member::<J>(ctx, &keys, changes, WriteMode::Edit)?;
         self.run(async |links| links.update_join(target, changes).await)
             .await
     }
@@ -160,11 +166,16 @@ where
         &self,
         op: impl AsyncFnOnce(Links<'_, J, T, TK>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
+        let registered = self.registered()?;
         self.repo
             .write(async |repo| {
-                let parent = repo.get(self.parent_id.clone()).await?;
-                op(Links::open(repo.context(), self.association, &parent).await?).await
+                let parent = read_parent(&repo, registered, &self.parent_id).await?;
+                op(Links::of(repo.context(), registered, &parent)).await
             })
             .await
+    }
+
+    fn registered(&self) -> Result<&'c ManyToManyOf<D, J, T, K, TK>, RepoError> {
+        writable::<D, _>(self.repo.context(), self.association.name())
     }
 }

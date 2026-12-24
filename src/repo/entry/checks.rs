@@ -9,7 +9,8 @@ use sea_orm::{
 };
 
 use super::Repo;
-use super::save::{KnownRefs, SaveSetup, is_written, write_mode};
+use super::save::{KnownRefs, write_mode};
+use super::setup::{Setup, is_written};
 use crate::dome::{Dome, DomeEntity};
 use crate::marshal::FieldErrors;
 use crate::meta::column_named;
@@ -71,7 +72,7 @@ where
     // break a group, except one with the primary key, which it still occupies. The soft delete flag
     // is left out of a group's values: the saved or restored row is not deleted.
     fn unique_conditions(
-        setup: &SaveSetup<E>,
+        setup: &Setup<E>,
         before: Option<&E::Model>,
         am: &E::ActiveModel,
     ) -> Vec<(&'static str, Condition)> {
@@ -122,7 +123,7 @@ where
     // Reads without the permission methods, as a unique index covers the rows the caller may not see.
     pub(super) async fn check_unique(
         &self,
-        setup: &SaveSetup<E>,
+        setup: &Setup<E>,
         before: Option<&E::Model>,
         am: &E::ActiveModel,
         errors: &mut FieldErrors,

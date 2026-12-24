@@ -37,11 +37,6 @@ pub(crate) fn soft_delete_column<E: EntityTrait>(
     })
 }
 
-/// Returns the update time column of `meta` as a column of `E`.
-pub(crate) fn modified_column<E: EntityTrait>(meta: &EntityMeta) -> Option<E::Column> {
-    meta.modified_column.and_then(column_named::<E>)
-}
-
 /// Resolves the `uniques` groups to columns of `E`.
 ///
 /// Fails on a name that is not a column of `E` or an empty group, so a misconfigured group stops

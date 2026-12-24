@@ -852,7 +852,8 @@ operations join the transaction they are called on; outside one, each runs in it
 through `ctx.conn()` included), a write returns an `Err` (a validation error or `Conflict`
 included), or either is cancelled partway, every later read, write, `begin` and `commit` on that
 transaction is an error. Usually `?` is all it takes, since it drops the transaction. After a
-deadlock, run the transaction again from its start.
+deadlock, run the transaction again from its start. A write that is refused for a mistake in the code
+before it begins, with `Usage` or with `ManagedColumn` for a column you passed, changes nothing here.
 
 To go on after a failure, run the part that may fail in a savepoint, and end it with `finish` or
 `rollback`:
@@ -1143,7 +1144,8 @@ a question.
 | `before_restore` | After the deleted row is found within `row_access(Delete)`: refuse with `Err(RepoError::Forbidden)` |
 | `after_restore` | After a restore, inside the transaction, before the observers |
 
-`validate` (business rules on every save) is not a hook but runs in the same order. A save runs:
+`validate` (business rules on every save) is not a hook but runs in the same order. A save first
+refuses a column that only cakedome sets (`ManagedColumn`), whoever the caller is. Then it runs:
 
 1. `can(Add)` or `can(Edit)`.
 2. For an update, the current row within `row_access(Edit)`, soft delete and `before_find`

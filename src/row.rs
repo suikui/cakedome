@@ -10,7 +10,6 @@ use sea_orm::{
 
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
-use crate::repo::RepoError;
 
 pub(crate) type ModelOf<D> = <<D as Dome>::Entity as EntityTrait>::Model;
 pub(crate) type ColumnOf<D> = <<D as Dome>::Entity as EntityTrait>::Column;
@@ -85,13 +84,4 @@ pub(crate) fn changes_from<D: Dome>(
         }
     }
     any.then_some(changes)
-}
-
-// A row is updated under the key the caller named, so another key in `am` is refused.
-pub(crate) fn check_key<D: Dome>(am: &ActiveModelOf<D>, key: &Value) -> Result<(), RepoError> {
-    let pk = primary_column::<D>();
-    if am.get(pk).into_value().is_some_and(|value| &value != key) {
-        return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
-    }
-    Ok(())
 }

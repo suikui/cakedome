@@ -13,6 +13,7 @@ mod association_conditions;
 mod association_hooks;
 mod before_find;
 mod bypass;
+mod check_order;
 mod child_order;
 mod chunks;
 mod contain;

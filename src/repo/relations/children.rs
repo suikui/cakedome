@@ -3,16 +3,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, IdenStatic, Value};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
 
 use super::parent::ParentKey;
-use super::{rows_of_parent, writable};
+use super::{checked_member, read_parent, rows_of_parent, writable};
 use crate::association::{Arity, HasOf};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
-use crate::repo::{KnownRefs, Removal, Repo, RepoError};
-use crate::row::{ActiveModelOf, ColumnOf, ModelOf, check_key, primary_column, row_key};
+use crate::marshal::WriteMode;
+use crate::repo::{Checked, KnownRefs, Removal, Repo, RepoError};
+use crate::row::{ActiveModelOf, ColumnOf, ModelOf, primary_column, row_key};
 
 // Runs `op` on the registered declaration of a hasMany or hasOne in the transaction that reads the
 // parent.
@@ -22,11 +23,24 @@ pub(super) async fn run_on_children<D: Dome, C: Dome, K: RowKey, A: Arity, R>(
     parent_id: &Key<D>,
     op: impl AsyncFnOnce(Children<'_, C>) -> Result<R, RepoError>,
 ) -> Result<R, RepoError> {
+    let registered = writable::<D, HasOf<D, C, K, A>>(repo.context(), association.name())?;
     repo.write(async |repo| {
-        let parent = repo.get(parent_id.clone()).await?;
-        op(Children::open(repo.context(), association, &parent).await?).await
+        let parent = read_parent(&repo, registered, parent_id).await?;
+        op(Children::of(repo.context(), registered, &parent)).await
     })
     .await
+}
+
+// The input for a child, which cannot name its foreign key.
+pub(super) fn checked_child<D: Dome, C: Dome, K: RowKey, A: Arity>(
+    repo: &Repo<'_, D>,
+    association: HasOf<D, C, K, A>,
+    am: ActiveModelOf<C>,
+    mode: WriteMode,
+) -> Result<Checked<C>, RepoError> {
+    let ctx = repo.context();
+    let registered = writable::<D, HasOf<D, C, K, A>>(ctx, association.name())?;
+    checked_member::<C>(ctx, &[registered.foreign_key()], am, mode)
 }
 
 // The registered declaration of a hasMany or hasOne, with the parent's value of its binding
@@ -39,42 +53,35 @@ pub(super) struct Children<'a, C: Dome> {
 }
 
 impl<'a, C: Dome> Children<'a, C> {
-    async fn open<D: Dome, K: RowKey, A: Arity>(
+    fn of<D: Dome, K: RowKey, A: Arity>(
         ctx: &'a Context,
-        association: HasOf<D, C, K, A>,
+        registered: &HasOf<D, C, K, A>,
         parent: &ModelOf<D>,
-    ) -> Result<Self, RepoError> {
-        let name = association.name();
-        let registered = writable::<D, HasOf<D, C, K, A>>(ctx, name).await?;
-        Ok(Self {
+    ) -> Self {
+        let binding = registered.binding_column();
+        Self {
             ctx,
-            parent: ParentKey::of::<D>(ctx, name, parent, registered.binding_column()),
+            parent: ParentKey::of::<D>(ctx, registered.name(), parent, binding),
             fk: registered.foreign_key(),
             pk: primary_column::<C>(),
-        })
+        }
     }
 
     fn repo(&self) -> Repo<'a, C> {
         self.ctx.repo::<C>()
     }
 
-    pub(super) async fn insert(&self, am: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {
-        let parent = self.parent.require()?;
-        self.check_foreign_key(&am)?;
-        self.add(&parent, am).await
+    pub(super) async fn insert(&self, am: Checked<C>) -> Result<ModelOf<C>, RepoError> {
+        self.add(&self.parent.require()?, am).await
     }
 
     pub(super) async fn update(
         &self,
         id: Key<C>,
-        mut changes: ActiveModelOf<C>,
+        changes: Checked<C>,
     ) -> Result<ModelOf<C>, RepoError> {
-        self.check_foreign_key(&changes)?;
-        let key: Value = id.clone().into();
-        check_key::<C>(&changes, &key)?;
         self.require_child(&id).await?;
-        changes.try_set(self.pk, key)?;
-        self.repo().update_row(changes, None).await
+        self.repo().update_row(id, changes, None).await
     }
 
     pub(super) async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
@@ -106,20 +113,13 @@ impl<'a, C: Dome> Children<'a, C> {
         self.nullify(id).await
     }
 
-    pub(super) fn check_foreign_key(&self, am: &ActiveModelOf<C>) -> Result<(), RepoError> {
-        if matches!(am.get(self.fk), ActiveValue::Set(_)) {
-            return Err(RepoError::ManagedColumn(self.fk.as_str().to_string()));
-        }
-        Ok(())
-    }
-
     // Inserts `am` as a child of `parent`, even if its primary key is set.
     pub(super) async fn add(
         &self,
         parent: &RowId,
-        mut am: ActiveModelOf<C>,
+        mut am: Checked<C>,
     ) -> Result<ModelOf<C>, RepoError> {
-        am.try_set(self.fk, Value::from(parent))?;
+        am.set(self.fk, Value::from(parent))?;
         self.repo().insert_row(am, &KnownRefs::default()).await
     }
 
@@ -183,9 +183,9 @@ impl<'a, C: Dome> Children<'a, C> {
         }
         let parent = self.parent.value.as_ref().ok_or(RepoError::NotFound)?;
         let mut am = <ActiveModelOf<C> as ActiveModelTrait>::default();
-        am.try_set(self.pk, id.into())?;
         am.try_set(self.fk, Value::from(parent).as_null())?;
-        self.repo().update_row(am, None).await?;
+        let am = Checked::new(self.ctx, am, WriteMode::Edit)?;
+        self.repo().update_row(id, am, None).await?;
         Ok(())
     }
 }

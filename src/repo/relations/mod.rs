@@ -9,6 +9,10 @@
 //! written through their own Dome. A belongsTo operation updates the row that holds the foreign
 //! key, like `Repo::update`.
 //!
+//! The declaration (`Usage`) and the columns given (`ManagedColumn`) are checked before the
+//! transaction begins. Then come `can` of the parent, or of the row that holds the foreign key,
+//! whether the association is usable, and the read of that row.
+//!
 //! To run several operations as one, or to change the parent as well, begin a transaction and
 //! call them on its Dome:
 //!
@@ -32,15 +36,20 @@ pub use has_many::HasManyHandle;
 pub use has_one::HasOneHandle;
 pub use many_to_many::ManyToManyHandle;
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Select, Value};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, IdenStatic, QueryFilter, Select, Value,
+};
 
-use super::RepoError;
-use crate::association::{Association, registered_declaration, require_usable};
+use super::guard::{DeletedRows, registered_dome};
+use super::{Checked, Repo, RepoError};
+use crate::association::{Association, registered_declaration};
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::key::RowId;
+use crate::key::{Key, RowId};
+use crate::marshal::WriteMode;
 use crate::meta::not_deleted;
-use crate::row::ColumnOf;
+use crate::policy::Action;
+use crate::row::{ActiveModelOf, ColumnOf, ModelOf};
 
 fn not_writable<D: Dome>(name: &str) -> RepoError {
     RepoError::usage(format!(
@@ -49,17 +58,47 @@ fn not_writable<D: Dome>(name: &str) -> RepoError {
     ))
 }
 
-async fn writable<'c, D: Dome, A: Association>(
-    ctx: &'c Context,
-    name: &str,
-) -> Result<&'c A, RepoError> {
+// Call it before the write begins, like `checked_member`: a mistake then leaves the transaction
+// around it usable.
+fn writable<'c, D: Dome, A: Association>(ctx: &'c Context, name: &str) -> Result<&'c A, RepoError> {
+    registered_dome::<D>(ctx)?;
     let registered = registered_declaration::<D, A>(ctx, name)?;
     let info = Association::info(registered);
     if info.filtered || info.finder {
         return Err(not_writable::<D>(name));
     }
-    require_usable(ctx, registered).await?;
     Ok(registered)
+}
+
+// The input for a child or a join row, whose columns `keys` the operation sets.
+fn checked_member<M: Dome>(
+    ctx: &Context,
+    keys: &[ColumnOf<M>],
+    am: ActiveModelOf<M>,
+    mode: WriteMode,
+) -> Result<Checked<M>, RepoError> {
+    for key in keys {
+        if matches!(am.get(*key), ActiveValue::Set(_)) {
+            return Err(RepoError::ManagedColumn(key.as_str().to_string()));
+        }
+    }
+    Checked::new(ctx, am, mode)
+}
+
+async fn read_parent<D: Dome>(
+    repo: &Repo<'_, D>,
+    association: &dyn Association,
+    id: &Key<D>,
+) -> Result<ModelOf<D>, RepoError> {
+    let (_, parent) = repo
+        .open(
+            Action::View,
+            Some(association),
+            id.clone(),
+            DeletedRows::Without,
+        )
+        .await?;
+    Ok(parent)
 }
 
 fn rows_of_parent<C: Dome>(

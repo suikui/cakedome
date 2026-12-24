@@ -2,12 +2,13 @@
 
 use sea_orm::EntityTrait;
 
-use super::children::{Children, run_on_children};
+use super::children::{Children, checked_child, run_on_children};
 use crate::association::HasOneOf;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
-use crate::repo::{Repo, RepoError};
-use crate::row::{ActiveModelOf, ModelOf, row_key};
+use crate::marshal::WriteMode;
+use crate::repo::{Checked, Repo, RepoError};
+use crate::row::{ModelOf, row_key};
 
 impl<'c, D, E> Repo<'c, D>
 where
@@ -70,6 +71,7 @@ where
         &self,
         am: <C::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<C>, RepoError> {
+        let am = checked_child(&self.repo, self.association, am, WriteMode::Add)?;
         self.run(async |children| children.insert_one(am).await)
             .await
     }
@@ -87,6 +89,7 @@ where
         &self,
         changes: <C::Entity as EntityTrait>::ActiveModel,
     ) -> Result<ModelOf<C>, RepoError> {
+        let changes = checked_child(&self.repo, self.association, changes, WriteMode::Edit)?;
         self.run(async |children| children.update_one(changes).await)
             .await
     }
@@ -155,8 +158,7 @@ impl<C: Dome> Children<'_, C> {
         row_key::<C>(&now).ok_or_else(|| RepoError::usage("the current row has no id"))
     }
 
-    async fn insert_one(&self, am: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {
-        self.check_foreign_key(&am)?;
+    async fn insert_one(&self, am: Checked<C>) -> Result<ModelOf<C>, RepoError> {
         let parent = self.parent.require()?;
         if self.the_one(&parent).await?.is_some() {
             return Err(self.parent.error("duplicate"));
@@ -164,9 +166,9 @@ impl<C: Dome> Children<'_, C> {
         self.add(&parent, am).await
     }
 
-    async fn update_one(&self, changes: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {
-        self.check_foreign_key(&changes)?;
+    async fn update_one(&self, changes: Checked<C>) -> Result<ModelOf<C>, RepoError> {
         let id = self.require_current().await?;
+        changes.check_key(&id)?;
         self.update(id, changes).await
     }
 }

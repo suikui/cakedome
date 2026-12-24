@@ -2,18 +2,18 @@
 //! left to the constraints of the database and to `before_delete`. The caller holds the
 //! transaction, as for a save.
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DbErr, IntoActiveModel, SqlErr, Value};
+use sea_orm::{ColumnTrait, Condition, DbErr, IntoActiveModel, SqlErr};
 
-use super::Repo;
-use crate::clock;
+use super::notify::Written;
+use super::setup::Setup;
+use super::{Repo, key_of};
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId};
-use crate::meta::{modified_column, soft_delete_column};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::RepoError;
-use crate::repo::guard::{DeletedRows, authorize};
-use crate::row::{row_id_of, row_key};
+use crate::repo::guard::DeletedRows;
+use crate::row::row_id_of;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Removal {
@@ -58,36 +58,18 @@ where
         check: impl FnOnce(&E::Model) -> Result<(), RepoError>,
     ) -> Result<(), RepoError> {
         let ctx = self.ctx;
-        let meta = ctx.registry().registered_meta::<D>()?;
-        let purge = removal == Removal::Purge;
-        let guard = authorize::<D>(ctx, Action::Delete).await?;
-        let deleted = if purge {
-            DeletedRows::With
-        } else {
-            DeletedRows::Without
+        let setup = Setup::of::<D>(ctx)?;
+        let (flag, deleted) = match removal {
+            Removal::Delete => (setup.soft_delete_column, DeletedRows::Without),
+            Removal::Purge => (None, DeletedRows::With),
         };
-        let condition = self.row_condition(&guard, Action::Delete, deleted).await?;
-        let model = self
-            .read_row(id, condition)
-            .await?
-            .ok_or(RepoError::NotFound)?;
+        let (guard, model) = self.open(Action::Delete, None, id, deleted).await?;
         check(&model)?;
         guard.dome.before_delete(ctx, &model).await?;
-        // An explicit purge deletes physically and does not need the flag.
-        let flag = if purge {
-            None
-        } else {
-            soft_delete_column::<E>(meta)?
-        };
-        let id =
-            row_key::<D>(&model).ok_or_else(|| RepoError::usage("the deleted row has no id"))?;
         match flag {
             Some(flag) => {
                 let mut am = model.clone().into_active_model();
-                am.try_set(flag, Value::from(false))?;
-                if let Some(modified) = modified_column::<E>(meta) {
-                    am.try_set(modified, Value::from(clock::now()))?;
-                }
+                setup.stamp(&mut am, ChangeKind::Delete)?;
                 // Another transaction may have deleted the row since it was read.
                 let not_deleted = Condition::all().add(flag.eq(true));
                 self.write_update(am, Some(not_deleted))
@@ -95,7 +77,7 @@ where
                     .ok_or(RepoError::NotFound)?;
             }
             None => {
-                let deleted = E::delete_by_id(id.clone())
+                let deleted = E::delete_by_id(key_of::<D>(&model)?)
                     .exec(&ctx.repo_conn().await?)
                     .await
                     .map_err(delete_error)?;
@@ -104,9 +86,7 @@ where
                 }
             }
         }
-        guard.dome.after_delete(ctx, &model).await?;
-        self.notify(ctx, ChangeKind::Delete, id, Some(&model), None)
-            .await
+        self.finish(&guard.dome, Written::Deleted(&model)).await
     }
 }
 
