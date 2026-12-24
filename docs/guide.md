@@ -93,7 +93,7 @@ has no managed column, and `delete` removes its rows.
 |---|---|
 | `soft_delete(column)` | `delete` sets the Boolean flag to false; reads see only rows where it is true |
 | `hard_delete()` | `delete` removes the row (the default) |
-| `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update |
+| `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update, unless your code gives a value |
 | `order_column(column)` | A column of any sortable type (a number, a name, a date) that orders children and join rows when they are read, then the primary key; the application writes it |
 
 The last of `soft_delete` and `hard_delete` wins, and so does the last setting of
@@ -626,7 +626,8 @@ let order = orders
 
 `save` inserts or updates, checks the permissions, runs `before_save`, then `validate`, unique
 and reference checks on the values it will write, and `after_save`, and sets `created`,
-`modified` and the soft-delete flag. Errors are `RepoError`: `Validation(errors)`,
+`modified` and the soft-delete flag. A `created` or `modified` that `am` gives is saved instead of the
+current time, as when you import old rows; the flag is `ManagedColumn`. Errors are `RepoError`: `Validation(errors)`,
 `Forbidden`, `NotFound`, `Duplicate` and so on ([Errors](#errors)).
 
 **An update writes only the values that differ from the current row**, whether it is `save`, `update`,
@@ -1145,7 +1146,7 @@ a question.
 | `after_restore` | After a restore, inside the transaction, before the observers |
 
 `validate` (business rules on every save) is not a hook but runs in the same order. A save first
-refuses a column that only cakedome sets (`ManagedColumn`), whoever the caller is. Then it runs:
+refuses the soft-delete flag (`ManagedColumn`), whoever the caller is. Then it runs:
 
 1. `can(Add)` or `can(Edit)`.
 2. For an update, the current row within `row_access(Edit)`, soft delete and `before_find`
@@ -1177,7 +1178,7 @@ check new values only, match `Set`.
 Values `before_save` sets are not checked against `column_access`, so it can fill a read-only
 column such as the user who made the change. Take such values from the user on the `Context`,
 never from another input column. Changing the primary key of an update or the soft delete flag is
-a `ManagedColumn`. A `created` or `modified` value the hook sets is written as set.
+a `ManagedColumn`. A `created` or `modified` value that the caller or the hook sets is written as set.
 An update without a column to write runs none of steps 5 to 8. When a save is tried again after
 a validation error, `before_save` runs again, so keep it free of side effects outside the
 database.

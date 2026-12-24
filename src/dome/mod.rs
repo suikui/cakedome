@@ -39,7 +39,7 @@ use crate::validate::ValidationInput;
 ///
 /// The hooks are `before_find`, `before_save`, `after_save`, `before_delete`, `after_delete`,
 /// `before_restore` and `after_restore`. Every operation first refuses mistakes in the code, such as
-/// a wrong declaration (`Usage`) or a column cakedome sets (`ManagedColumn`), before it calls a
+/// a wrong declaration (`Usage`) or the soft delete flag in a save (`ManagedColumn`), before it calls a
 /// permission method or a hook. Then a save checks `can`, reads the current row on update and checks
 /// the caller's columns, then runs `before_save`, `validate`, the write and `after_save`. A delete
 /// checks `can` and reads the row, then runs `before_delete`, the delete and `after_delete`. A

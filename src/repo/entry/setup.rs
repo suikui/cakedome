@@ -37,29 +37,17 @@ impl<E: DomeEntity> Setup<E> {
         })
     }
 
-    // The columns a caller cannot write.
-    fn managed(&self) -> impl Iterator<Item = E::Column> {
-        [
-            self.created_column,
-            self.modified_column,
-            self.soft_delete_column,
-        ]
-        .into_iter()
-        .flatten()
+    // Only `delete` and `restore` change the soft delete flag. Checked for the caller's input and
+    // again after `before_save`.
+    pub(super) fn check_flag(&self, am: &E::ActiveModel, mode: WriteMode) -> Result<(), RepoError> {
+        match self.soft_delete_column {
+            Some(flag) if is_written(&am.get(flag), mode) => Err(managed::<E>(flag)),
+            _ => Ok(()),
+        }
     }
 
-    // Run right after `before_save`. The hook may set `created` and `modified`, but not the soft
-    // delete flag.
-    pub(super) fn check_hook_changes(
-        &self,
-        am: &E::ActiveModel,
-        mode: WriteMode,
-    ) -> Result<(), RepoError> {
-        check_not_written::<E>(self.soft_delete_column, am, mode)
-    }
-
-    // Sets the columns the write itself fills: the times, unless a hook wrote them, and the soft
-    // delete flag.
+    // Sets the columns the write itself fills: the times, unless the caller or a hook wrote them,
+    // and the soft delete flag.
     pub(super) fn stamp(&self, am: &mut E::ActiveModel, kind: ChangeKind) -> Result<(), RepoError> {
         let (mode, active) = match kind {
             ChangeKind::Add => (WriteMode::Add, Some(true)),
@@ -81,8 +69,8 @@ impl<E: DomeEntity> Setup<E> {
     }
 }
 
-/// The input of an insert or an update, without the columns that cakedome sets. Only `new` makes
-/// one, so that such a mistake is refused before the write begins.
+/// The input of an insert or an update, without the soft delete flag. Only `new` makes one, so that
+/// such a mistake is refused before the write begins.
 pub(crate) struct Checked<D: Dome> {
     am: ActiveModelOf<D>,
     setup: Setup<D::Entity>,
@@ -95,7 +83,7 @@ impl<D: Dome> Checked<D> {
         mode: WriteMode,
     ) -> Result<Self, RepoError> {
         let setup = Setup::of::<D>(ctx)?;
-        check_not_written::<D::Entity>(setup.managed(), &am, mode)?;
+        setup.check_flag(&am, mode)?;
         Ok(Self { am, setup })
     }
 
@@ -121,25 +109,12 @@ impl<D: Dome> Checked<D> {
     /// Sets a column whose value the operation finds only after the checks, such as the foreign key
     /// of a child.
     pub(crate) fn set(&mut self, column: ColumnOf<D>, value: Value) -> Result<(), RepoError> {
-        if self.setup.managed().any(|c| c.as_str() == column.as_str()) {
-            return Err(managed::<D::Entity>(column));
-        }
-        Ok(self.am.try_set(column, value)?)
+        self.am.try_set(column, value)?;
+        self.setup.check_flag(&self.am, WriteMode::Edit)
     }
 
     pub(super) fn into_parts(self) -> (ActiveModelOf<D>, Setup<D::Entity>) {
         (self.am, self.setup)
-    }
-}
-
-fn check_not_written<E: EntityTrait>(
-    columns: impl IntoIterator<Item = E::Column>,
-    am: &E::ActiveModel,
-    mode: WriteMode,
-) -> Result<(), RepoError> {
-    match columns.into_iter().find(|c| is_written(&am.get(*c), mode)) {
-        Some(column) => Err(managed::<E>(column)),
-        None => Ok(()),
     }
 }
 

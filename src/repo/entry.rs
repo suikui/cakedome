@@ -240,21 +240,20 @@ where
     /// `Unchanged` updates.
     ///
     /// Columns written are `Set` and `Unchanged` on insert, and `Set` only on update. Returns
-    /// `ManagedColumn` first if a managed column (`created`, `modified`, or `is_active` of soft
-    /// delete) is written.
+    /// `ManagedColumn` first if the soft delete flag is written.
     ///
     /// - Insert: `can(Add)`, then `can_write` per column (`Forbidden`), the defaults of writable
     ///   columns that are `NotSet` (`DomeConfig::default`), `before_save`, the primary key if it is
     ///   still `NotSet` (`new_key`), and the validation. Then sets `created` and `modified` unless
-    ///   `before_save` wrote them and, for soft delete, `is_active`.
+    ///   `am` or `before_save` wrote them and, for soft delete, the flag.
     /// - Update: `can(Edit)`, then reads the current row under `row_access(Edit)`, soft delete and
     ///   `before_find` (`NotFound` if missing), then `can_write` per `Set` column (primary key
     ///   excluded), even one equal to the current row. Values equal to the current row are then
     ///   left out. If none differ, nothing is written, no hook, validation or observer runs, and
     ///   the current row is returned; to advance only `modified`, use `touch`. Otherwise it runs
     ///   `before_save` and the validation, which are given the whole row with the columns that
-    ///   differ `Set` and the others `Unchanged`, then sets `modified` unless `before_save` set it.
-    ///   `created` changes only if `before_save` sets it.
+    ///   differ `Set` and the others `Unchanged`, then sets `modified` unless `am` changes it or
+    ///   `before_save` set it. `created` changes only if one of them sets it.
     ///
     /// The validation sees the values after `before_save`: `Dome::validate`, belongsTo targets
     /// (`invalid_ref`, without any association `finder`) and unique groups, which take the `created`

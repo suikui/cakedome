@@ -51,7 +51,7 @@ where
             .dome
             .before_save(self.ctx, &mut am, WriteMode::Add, None)
             .await?;
-        setup.check_hook_changes(&am, WriteMode::Add)?;
+        setup.check_flag(&am, WriteMode::Add)?;
         // Before the validation, as the key can be unique or a foreign key.
         self.fill_key(&guard.dome, &mut am, setup.pk)?;
         let mut errors = self.validate(&guard.dome, None, &am, known).await?;
@@ -109,7 +109,7 @@ where
         if am.get(setup.pk).into_value() != Some(before.get(setup.pk)) {
             return Err(RepoError::ManagedColumn(setup.pk.as_str().to_string()));
         }
-        setup.check_hook_changes(&am, WriteMode::Edit)?;
+        setup.check_flag(&am, WriteMode::Edit)?;
         let mut errors = self
             .validate(&guard.dome, Some(&before), &am, &KnownRefs::default())
             .await?;

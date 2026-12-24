@@ -1,6 +1,7 @@
 //! What `before_save` may change. The keys an association operation set on a child or a join row
 //! are the app's: a changed key is saved after the usual validation. The soft delete flag is a
-//! `ManagedColumn`. A creation or modification time it sets is saved instead of the current time.
+//! `ManagedColumn`. A creation or modification time it or the caller
+//! sets is saved instead of the current time.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -607,33 +608,62 @@ async fn both_times_set_by_a_hook_are_saved_on_insert_and_update() {
 }
 
 #[tokio::test]
-async fn the_caller_cannot_set_a_managed_time() {
+async fn both_times_given_by_the_caller_are_saved_on_insert_and_update() {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
-    let (ctx, log) = stamping_context(&db, Stamping::default());
+    let (ctx, _log) = stamping_context(&db, Stamping::default());
     let repo = ctx.repo::<Stamping>();
+    let times = |am: customers::ActiveModel| customers::ActiveModel {
+        created: Set(created_at()),
+        modified: Set(modified_at()),
+        ..am
+    };
 
-    let added = repo
+    let added = repo.insert(times(new_customer())).await.unwrap();
+    assert_eq!(
+        (added.created, added.modified),
+        (created_at(), modified_at())
+    );
+    let updated = repo.update(customer.id, times(renamed())).await.unwrap();
+    assert_eq!(
+        (updated.created, updated.modified),
+        (created_at(), modified_at())
+    );
+
+    // The time the row already has is no value to write.
+    let same = customers::ActiveModel {
+        modified: Set(modified_at()),
+        name: Set("また変えた".to_string()),
+        ..Default::default()
+    };
+    let updated = repo.update(customer.id, same).await.unwrap();
+    assert!(updated.modified > modified_at());
+    assert_eq!(updated.created, created_at());
+}
+
+#[tokio::test]
+async fn a_time_set_by_a_hook_replaces_the_one_of_the_caller() {
+    let db = db().await;
+    let (ctx, _log) = stamping_context(
+        &db,
+        Stamping {
+            modified: Some(modified_at()),
+            ..Default::default()
+        },
+    );
+
+    let added = ctx
+        .repo::<Stamping>()
         .insert(customers::ActiveModel {
             created: Set(created_at()),
+            modified: Set(created_at()),
             ..new_customer()
         })
-        .await;
-    let updated = repo
-        .update(
-            customer.id,
-            customers::ActiveModel {
-                modified: Set(modified_at()),
-                ..renamed()
-            },
-        )
-        .await;
+        .await
+        .unwrap();
 
-    assert_managed(added, "created");
-    assert_managed(updated, "modified");
     assert_eq!(
-        customers::Entity::find().all(&*db).await.unwrap(),
-        [customer]
+        (added.created, added.modified),
+        (created_at(), modified_at())
     );
-    assert!(log.take().is_empty(), "before_save is not called");
 }

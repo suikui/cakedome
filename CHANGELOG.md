@@ -105,6 +105,9 @@ All notable changes to this project are documented in this file. The format is b
   `contain` to read it, or leave out the `with`.
 - **Breaking**. `Loaded::related` returns `NotLoaded` for a declaration of the same name but another type,
   like `count` and `exists`. Before, a hasOne could read what a belongsTo had loaded.
+- A `created` or `modified` that the code of the application passes to a save is written as given,
+  such as when old rows are imported. Before, it was `ManagedColumn`, and only `before_save` could set
+  it. In the input of `patch` it is still `read_only`.
 - `touch` outside a transaction runs in its own, like a save.
 - `repo::FindWith` is now an alias of `Find` with its third type parameter set. The type is written and
   used as before.

@@ -98,8 +98,8 @@ pub struct FieldMeta {
     /// Whether NULL is allowed.
     pub nullable: bool,
     pub primary_key: bool,
-    /// Not written by the caller: the created/modified columns, which `before_save` may set, and
-    /// the soft-delete flag.
+    /// `read_only` on input: the created/modified columns, which cakedome sets unless the
+    /// application gives a value, and the soft-delete flag.
     pub managed: bool,
     /// The soft-delete flag: left out of output, schema and initial values, and `read_only` on
     /// input.

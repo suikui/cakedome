@@ -80,7 +80,7 @@ cakedome は、表や列の名前から何も推測しません。各 Dome が�
 |---|---|
 | `soft_delete(列)` | `delete` は Boolean のフラグを false にする。読むのはフラグが true の行だけ |
 | `hard_delete()` | `delete` は行を消す（既定） |
-| `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が入れる DateTime の列 |
+| `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が入れる DateTime の列。コードで値を渡せば、その値を使う |
 | `order_column(列)` | 子と中間テーブルの行を読むときの並び順に使う列。数値・名前・日付など、DB が並べられる型ならよい。同じ値の行は主キーの順。書くのはアプリ |
 
 `soft_delete` と `hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime です。並び順の列の型は確かめません。
@@ -527,7 +527,7 @@ let order = orders
     .await?;
 ```
 
-`save` は追加か更新をします。権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです（[エラー](#エラー)）。
+`save` は追加か更新をします。権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。`am` に入れた `created`・`modified` は、今の時刻の代わりにその値で保存します（古いデータの移行など）。有効フラグを入れると `ManagedColumn` です。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです（[エラー](#エラー)）。
 
 **更新は、今の行と違う値だけを書きます。** `save`・`update`・`save_if` と関連の操作のどれでも同じです。入れた列をすべて列の権限で確かめてから（同じ値の列も）、今の行と同じ値を外します。違う列が無ければ、`before_save`・検証・UPDATE・`after_save`・observer のどれも行わず、`modified` も変わりません。更新日時だけを進めるときは `touch(id)` を呼びます。
 
@@ -918,7 +918,7 @@ async fn add_customer(
 | `before_restore` | `row_access(Delete)` の中で、削除した行を見つけた後。`Err(RepoError::Forbidden)` で断る |
 | `after_restore` | 行を戻した後（トランザクションの中、observer の前） |
 
-`validate`（すべての保存の業務の決まり）はフックではありませんが、同じ順番の中で呼ばれます。保存は、cakedome だけが入れる列を渡されていれば、利用者が誰でも最初に `ManagedColumn` で断ります。その後は次の順に進みます。
+`validate`（すべての保存の業務の決まり）はフックではありませんが、同じ順番の中で呼ばれます。保存は、論理削除のフラグを渡されていれば、利用者が誰でも最初に `ManagedColumn` で断ります。その後は次の順に進みます。
 
 1. `can(Add)` または `can(Edit)`。
 2. 更新なら、`row_access(Edit)`・論理削除・`before_find` の中で今の行を読む（無ければ `NotFound`）。
@@ -940,7 +940,7 @@ if let (Some(quantity), Some(price)) = (am.quantity.try_as_ref(), am.price.try_a
 
 ここで `Set` の列だけを見ると、単価だけが変わったときに金額が古いまま残ります。`validate` で `try_as_ref` を使うと、元の値が決まりに合わない行は、どの列を変えても断られます。新しい値だけを確かめるなら、`Set` の列だけを見てください。
 
-`before_save` が入れた値には `column_access` を当てません。変更した利用者のような読み取り専用の列も、フックなら入れられます。その値は `Context` に入れた利用者から決め、別の入力の列から写さないでください。更新の主キーか論理削除のフラグを変えると、`ManagedColumn` です。フックが入れた `created`・`modified` は、その値のまま書きます。書く列が無い更新は、5〜8 を何も行いません。検証エラーを直して保存をやり直すと、`before_save` はもう一度呼ばれるので、DB の外への副作用を持たせないでください。
+`before_save` が入れた値には `column_access` を当てません。変更した利用者のような読み取り専用の列も、フックなら入れられます。その値は `Context` に入れた利用者から決め、別の入力の列から写さないでください。更新の主キーか論理削除のフラグを変えると、`ManagedColumn` です。呼び出し元かフックが入れた `created`・`modified` は、その値のまま書きます。書く列が無い更新は、5〜8 を何も行いません。検証エラーを直して保存をやり直すと、`before_save` はもう一度呼ばれるので、DB の外への副作用を持たせないでください。
 
 **フックと関連の操作**　行を保存すると、その行のフックだけが呼ばれます。関連の操作は、書いた子や中間テーブルの行のフックと observer を呼び、親のフックは呼びません。
 

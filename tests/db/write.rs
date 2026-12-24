@@ -116,17 +116,17 @@ async fn update_rejects_a_different_key_even_when_unchanged() {
 }
 
 #[tokio::test]
-async fn managed_columns_cannot_be_set() {
+async fn the_soft_delete_flag_cannot_be_set() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = context(&db, user(ALL), full_registry());
     let repo = ctx.repo::<Customers>();
 
     let mut add = new_customer("added");
-    add.created = Set(past());
+    add.is_active = Set(true);
     let res = repo.save(add).await;
     assert!(
-        matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "created"),
+        matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "is_active"),
         "{res:?}"
     );
 

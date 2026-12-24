@@ -634,7 +634,7 @@ async fn call(ctx: &Context, seed: &Seed, op: Op, faults: &[Fault]) -> Result<()
             let mut am = title("新しい注文");
             am.customer_id = Set(seed.customer);
             if has(Managed) {
-                am.modified = Set(crate::support::past());
+                am.is_active = Set(false);
             }
             repo.insert(am).await.map(drop)
         }
@@ -649,7 +649,7 @@ async fn call(ctx: &Context, seed: &Seed, op: Op, faults: &[Fault]) -> Result<()
             let mut am = title("変えた注文");
             am.id = Unchanged(id);
             if has(Managed) {
-                am.modified = Set(crate::support::past());
+                am.is_active = Set(false);
             }
             let now = if has(Unmet) { "違う件名" } else { "注文" };
             repo.save_if(am, orders::Column::Title.eq(now))
