@@ -10,7 +10,7 @@ use sea_orm::{
 };
 
 use super::before_find::run_before_find;
-use super::guard::{DeletedRows, authorize, deleted_flag, scoped_condition};
+use super::guard::{DeletedRows, Guard, authorize, deleted_flag, scoped_condition};
 use super::{FindOptions, RepoError};
 use crate::association::{Association, Loadable, registered_association, require_usable};
 use crate::context::Context;
@@ -345,17 +345,22 @@ where
         Ok(select.select_only().column(column).into_query())
     }
 
-    /// Checks `can(View)` and builds the select with `row_access`, soft delete, `before_find` and
-    /// association conditions. Returns it with the orders, the caller's first.
-    async fn select(self) -> Result<(Select<E>, Vec<(E::Column, Order)>), RepoError> {
-        if let Some(error) = self.error {
+    // `can(View)`, after the mistakes that the calls on this `Find` have shown.
+    pub(super) async fn authorize(&mut self) -> Result<Guard<D>, RepoError> {
+        if let Some(error) = self.error.take() {
             return Err(error);
         }
-        let query = self.query;
-        if query.deleted != DeletedRows::Without {
-            deleted_flag::<D>(query.ctx)?;
+        if self.query.deleted != DeletedRows::Without {
+            deleted_flag::<D>(self.query.ctx)?;
         }
-        let guard = authorize::<D>(query.ctx, Action::View).await?;
+        authorize::<D>(self.query.ctx, Action::View).await
+    }
+
+    /// Checks `can(View)` and builds the select with `row_access`, soft delete, `before_find` and
+    /// association conditions. Returns it with the orders, the caller's first.
+    async fn select(mut self) -> Result<(Select<E>, Vec<(E::Column, Order)>), RepoError> {
+        let guard = self.authorize().await?;
+        let query = self.query;
         for association in &query.aggregated {
             require_usable(query.ctx, &**association).await?;
         }

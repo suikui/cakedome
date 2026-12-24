@@ -91,6 +91,7 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking**. `contain`, `load` and `load_where` of an association that the caller cannot use are
   `Forbidden` before any row is read, also for nested ones, and `Usage` for one that is not registered.
   Before, that depended on the data: without rows, links or foreign key values they succeeded.
+  `contain` and `get_detail` check `can(View)` of the Dome they read before that of an association.
 - **Breaking, and it still compiles**. `load` and `load_where` of a declaration with nested ones
   (`ITEMS.with(PRODUCT)`) are a `Usage` error. They return plain Models and ignored what was nested: use
   `contain` to read it, or leave out the `with`.

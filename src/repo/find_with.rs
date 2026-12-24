@@ -80,7 +80,7 @@ where
     ///
     /// Before reading any row, `all` fails with `Usage` if the declaration does not match the
     /// registry, and with `Forbidden` if the association is not usable (see `Dome::column_access`).
-    /// The same goes for every association nested in it.
+    /// The same goes for every association nested in it. `can(View)` of this Dome comes first.
     pub fn contain<A: Containable<D>>(self, association: A) -> FindWith<'c, D> {
         let mut find = self.contained();
         find.read.contains.push(association.into_contain());
@@ -198,17 +198,19 @@ where
     pub async fn all(self) -> Result<Vec<Loaded<E::Model>>, RepoError> {
         let Find { query, error, read } = self;
         let ctx = query.ctx;
+        let mut find: Find<'c, D> = Find {
+            query,
+            error,
+            read: Plain,
+        };
+        // Before the permission methods of the associated Domes run.
+        find.authorize().await?;
         let mut contains = read.contains;
         if read.defaults {
             contains.extend(default_contains::<D>(ctx).await?);
         }
         validate_all(&contains)?;
         check_all(ctx, &contains).await?;
-        let find: Find<'c, D> = Find {
-            query,
-            error,
-            read: Plain,
-        };
         let rows = find.all().await?;
         if rows.is_empty() {
             return Ok(Vec::new());

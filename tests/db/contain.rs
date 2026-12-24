@@ -6,7 +6,7 @@ use cakedome::Context;
 
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::policy::ColumnAccess;
+use cakedome::policy::{Action, ColumnAccess};
 use cakedome::registry::Registry;
 use cakedome::repo::{Containable, Loaded, NotLoaded, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
@@ -623,6 +623,72 @@ async fn an_association_the_viewer_may_not_use_is_forbidden_before_any_row_is_re
         assert_eq!(rows.unwrap().len(), stored.len());
         let counted = orders.find().contain(OrdersDome::CUSTOMER).count().await;
         assert_eq!(counted.unwrap(), stored.len() as u64);
+    }
+}
+
+/// `can` fails, so its error shows that it was asked.
+struct AskedTags;
+
+#[async_trait]
+impl Dome for AskedTags {
+    type Entity = master_tags::Entity;
+
+    async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Err(RepoError::app("asked"))
+    }
+}
+
+struct ItemsOfAskedTags;
+
+impl ItemsOfAskedTags {
+    const TAG: BelongsToOf<Self, AskedTags> = BelongsToOf::new("tag", order_items::Column::TagId);
+}
+
+impl Dome for ItemsOfAskedTags {
+    type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
+        e.conventions().association(Self::TAG)
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["tag"]
+    }
+}
+
+#[tokio::test]
+async fn the_rows_are_authorized_before_their_associations_are_asked() {
+    let db = db().await;
+    let ctx = |patterns: &[&str]| {
+        let mut r = registry();
+        r.add(AskedTags).conventions();
+        r.add(ItemsOfAskedTags);
+        r.verify();
+        context(&db, user(patterns), r)
+    };
+    let read = async |ctx: &Context| {
+        let repo = ctx.repo::<ItemsOfAskedTags>();
+        let contained = repo.find().contain(ItemsOfAskedTags::TAG).all().await;
+        [contained.map(|_| ()), repo.get_detail(1).await.map(|_| ())]
+    };
+
+    let viewer = ctx(&["entity.order_items.*"]);
+    for res in read(&viewer).await {
+        assert!(matches!(res, Err(RepoError::App(_))), "{res:?}");
+    }
+    for res in read(&ctx(&[])).await {
+        assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+    }
+    let tx = viewer.begin().await.unwrap();
+    let failed = tx
+        .conn()
+        .execute_unprepared("INSERT INTO no_such_table VALUES (1)")
+        .await;
+    assert!(failed.is_err());
+    for res in read(&tx).await {
+        assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
     }
 }
 
