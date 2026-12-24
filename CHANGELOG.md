@@ -11,6 +11,15 @@ All notable changes to this project are documented in this file. The format is b
 - `Context::begin_immediate` begins a transaction that takes the write lock of SQLite at once
   (`BEGIN IMMEDIATE`), for transactions that read before they write. On the other databases it is
   the same as `begin`.
+- `Find::with_deleted` and `Find::only_deleted` read the soft-deleted rows, within the same permissions
+  and `before_find`, and `Repo::restore(id)` puts one back. It needs `Action::Delete`, checks the
+  `unique` groups again, and runs the new hooks `Dome::before_restore` and `after_restore`. Before, a
+  deleted row could only be brought back with SeaORM, past the permissions.
+- `RepoError::App`, made with `RepoError::app(error)`, carries an error of the application's own from a hook,
+  a permission method or an observer to the caller, who can get its type back.
+- The conditions, ordering, limits and the other methods of `Find` can also be called after `contain`,
+  `contain_default`, `with_count` and `with_exists`, with the same result as before them, as can `count`
+  and `subquery`, which read no association.
 
 ### Fixed
 
@@ -23,8 +32,7 @@ All notable changes to this project are documented in this file. The format is b
   when another connection wrote between its read and its write. It now takes the write lock first
   and waits up to the busy timeout. Two racing `save_if` calls now end in `Conflict`, as on the
   other databases.
-- `contain`, `load`, `with_count`, `with_exists`, `to_json` with a `read_where` column and the
-  many-to-many operations failed when they had more rows than the database takes as values of one
+- `contain`, `load`, `with_count`, `with_exists` and the many-to-many operations failed when they had more rows than the database takes as values of one
   statement (32,766 on SQLite, 65,535 on PostgreSQL and MySQL). They now read 30,000 at a time.
   Only the targets of a many-to-many with an order of their own (`sort`, or an order from a
   `finder` or a `contain` query) are still read in one statement.
@@ -52,9 +60,23 @@ All notable changes to this project are documented in this file. The format is b
 - On MySQL, `attach`, `sync` and `insert` of a hasOne on different new parents at the same time ended
   in deadlocks. On PostgreSQL, so did two transactions that each saved a child and then ran an
   association operation on its parent.
+- A `unique` group with the soft delete flag in it was not checked on an insert. The flag now counts as
+  the value the row has after the save, so the group is checked as if it were left out.
+- A `unique` group with the `created` or `modified` column in it was checked with the `modified` the row
+  had before an update, which could refuse a valid one, and not at all on an insert. It is now checked
+  with the times the save writes.
+- A many-to-many with a `target_binding_key` that several targets share, read in an order of its own,
+  put the target at the place of the last of them, although it gives the first.
 
 ### Changed
 
+- **Breaking, and it still compiles**. **A mistake in the code of the application is `RepoError::Usage`**
+  instead of `Db(DbErr::Custom(_))`: an association contained twice, a declaration that is not registered
+  or is read-only, `save_if` for a new row, `related` of an association that was not contained, more than
+  one row in a hasOne, and the like. `Db` is left for the errors of the database and for a transaction
+  that already failed. `Context::begin` and `Transaction::commit` still return a `DbErr`.
+- **Breaking**. `ChangeKind` has a new value `Restore`, for observers that `match` on it. The change has the
+  row in `after` and no `before`.
 - **Breaking**. A transaction in which a statement or a write failed or was cancelled can only be
   rolled back: every later read, write, `begin` and `commit` on it is an error, on every database.
   This includes validation errors, `Conflict` and statements run directly through `Context::conn`.
@@ -66,7 +88,17 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking**. `Context::conn` returns `context::ContextConnection` instead of SeaORM's
   `DatabaseExecutor`. It implements `ConnectionTrait` but not `TransactionTrait`: open a savepoint
   with `Context::begin`. In a transaction its statements now wait for a write that is running.
+- **Breaking**. `contain`, `load` and `load_where` of an association that the caller cannot use are
+  `Forbidden` before any row is read, also for nested ones, and `Usage` for one that is not registered.
+  Before, that depended on the data: without rows, links or foreign key values they succeeded.
+- **Breaking, and it still compiles**. `load` and `load_where` of a declaration with nested ones
+  (`ITEMS.with(PRODUCT)`) are a `Usage` error. They return plain Models and ignored what was nested: use
+  `contain` to read it, or leave out the `with`.
+- **Breaking**. `Loaded::related` returns `NotLoaded` for a declaration of the same name but another type,
+  like `count` and `exists`. Before, a hasOne could read what a belongsTo had loaded.
 - `touch` outside a transaction runs in its own, like a save.
+- `repo::FindWith` is now an alias of `Find` with its third type parameter set. The type is written and
+  used as before.
 - `attach` and `sync` check the new targets in one statement instead of one per target, and do not
   repeat the check for a belongsTo of the join table's Dome to the same parent or target.
 - **Breaking**. cakedome no longer locks rows on its own. Before, `save_if`, `save_patch`, `delete`,
@@ -74,15 +106,16 @@ All notable changes to this project are documented in this file. The format is b
   operations locked the parent, and the rows a save refers to were read with a shared lock. They are
   now read without one, and operations on the same parent no longer wait for one another. **Where
   another transaction must not change a row between the check and the write, lock it first** with
-  `Find::lock_exclusive`, in the transaction or in a hook, as shown in the guide. On PostgreSQL the
+  `Find::lock_exclusive`, in the transaction or in a hook, as shown in the guide. This includes an edit
+  that changes only the children of a row and moves its `modified` with `touch`: `save_if` writes nothing
+  then, and no longer holds back another such edit. On PostgreSQL the
   database role no longer needs `UPDATE` on the tables a save only refers to.
 - `save_if` checks the condition a second time in the `WHERE` of the UPDATE instead of locking the row,
   so of two racing saves with the same version one still ends in `Conflict`.
   `before_save` and the validation may have run by then, and on MySQL the condition cannot read the
   same table in a subquery.
 - **Breaking**. `to_json` leaves out the primary key and the `modified` column when `column_access`
-  hides them, and applies their `read_where`. Before, it always put them in the output. Without such
-  a rule they are still there.
+  hides them. Before, it always put them in the output. Without such a rule they are still there.
 - The association operations no longer keep a hasOne or a pair single when two of them run at the same
   time. **Add a unique index** on the foreign key of a hasOne and on the two keys of a join table; the
   later row is then `Duplicate`. On MySQL a transaction that has already read something sees the parent
@@ -114,8 +147,9 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking**. `patch` is a method of `Repo` and returns the `ActiveModel`; `patch.am.note` is now
   `am.note`. Save it like any other: `insert(am)` for a new row, `update(id, am)` for an edit and
   `save_if(am, condition)` for an edit with a condition. Do not pass a new row to `save`: a string primary
-  key is already set, so it would be taken for an update and be `NotFound`. `update` refuses a changed
-  primary key with `ManagedColumn`, where `save_patch` updated the other row.
+  key is already set, so it would be taken for an update. **That overwrites a row that has the key**, if the
+  caller may edit it, and is `NotFound` without one. `update` refuses a changed primary key with
+  `ManagedColumn`, where `save_patch` updated the other row.
 - **Breaking, and it still compiles**. **`save`, `update` and `save_if` leave out the values equal to the
   current row**, as `save_patch` and the association operations did. An update with only such values
   writes nothing, calls no hook, validation or observer and does not move `modified`. Call `touch(id)` to
@@ -153,6 +187,10 @@ All notable changes to this project are documented in this file. The format is b
 cakedome answers which rows, columns, associations and actions a user may use. Names to display,
 questions to ask and checks on an HTTP response are up to the application.
 
+- **Breaking**. `ColumnAccess::read_where` and `read_scope`, which showed a column in some rows only. `hide`
+  the column and add a virtual field that returns its value for those rows and `None` for the others, as
+  shown in the guide. The JSON key has another name, and is `null` where it was left out. A belongsTo
+  on such a foreign key was not usable; without the rule it is.
 - **Breaking**. Labels: `label` and `labels` of `DomeConfig`, `FieldConfig`, `VirtualFieldConfig`, the
   associations, `Association`, `RelationInfo`, `EntityMeta`, `FieldMeta`, `VirtualFieldMeta` and the
   schema types, the two dictionaries of `Registry::new` and `Registry::label_of`. Look a label up by
@@ -199,8 +237,8 @@ questions to ask and checks on an HTTP response are up to the application.
   `default_order` (use the `Column` of the entity and `Registry::fields_of`), the module `clock` (use
   `chrono::Utc::now()`), `messages::Messages` and `Registry::messages` (`Registry::set_messages`
   stays), `messages::params` (pass a `serde_json::Map` to `FieldErrors::add_with_params`), and
-  `can_read_named`, `can_write_named` and `read_scope_named` of `ColumnAccess` (use `can_read`,
-  `can_write` and `read_scope`). `chrono::Utc::now()` has nanoseconds: cut a time to microseconds
+  `can_read_named`, `can_write_named` and `read_scope_named` of `ColumnAccess` (use `can_read` and
+  `can_write`). `chrono::Utc::now()` has nanoseconds: cut a time to microseconds
   before comparing it with the one read back.
 - **Breaking**. `DomeConfig::api` and `EntityMeta::api`, which cakedome only stored. Keep the list of
   entities a generic API leaves out in the application.

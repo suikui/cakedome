@@ -116,7 +116,7 @@ fn tracked<E: EntityTrait>(
 - 多対多の中間テーブルの、2つのキーの組
 - `unique` で宣言した組
 
-cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、この確かめは削除済みの行を数えないので、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
+cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、この確かめは削除済みの行を数えないので（組にフラグの列を入れる必要はありません）、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
 
 **外部キー制約。** これも cakedome は作りません。親を削除するときに、子が残っているかも調べません（[7章](#7-書く)）。使われている間は消してはいけない親には、外部キーに制約を付けてください。`ON DELETE` は書きません。既定の `NO ACTION` なら、断られた削除は `RepoError::Restricted` になります。`ON DELETE RESTRICT` でも削除は止まりますが、PostgreSQL と SQLite では SeaORM がそのエラーを見分けられず、`Db` エラーのままです。SQLite が制約を確かめるのは `PRAGMA foreign_keys = ON` のときだけです（sqlx は既定で ON にします）。
 
@@ -266,7 +266,7 @@ async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
 
 宣言は、表のつなぎ方と行の読み方だけを決めます。保存や削除の設定はありません。行を保存しても関連には書き込みません。関連の操作は、アプリが1つずつ呼びます（[7章](#7-書く)）。
 
-`filter` と `finder` は読む行を絞り、hasMany・hasOne・多対多の宣言を読み取り専用にします。その宣言を通した操作は、書き込む前に `Db` エラーになります。書き込むときは、絞り込んだ `bulk_items` とは別に宣言した `items` のように、条件の無い宣言を使います。`sort` は書き込みを制限せず、並び順の列を書くこともありません。
+`filter` と `finder` は読む行を絞り、hasMany・hasOne・多対多の宣言を読み取り専用にします。その宣言を通した操作は、書き込む前に `Usage` エラーになります。書き込むときは、絞り込んだ `bulk_items` とは別に宣言した `items` のように、条件の無い宣言を使います。`sort` は書き込みを制限せず、並び順の列を書くこともありません。
 
 belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(相手)` に効きます。保存のときの参照先の確かめには効きません。保存では、相手の Dome を通して利用者が選べる行かだけを、外部キーの列ごとに1回確かめます。すべての保存で守る決まりは、DB を読むなら `before_save` に、読まないなら `validate` に書きます。関連は、それぞれの Entity の主キーでつなぎます。主キーの列名は問いませんが、1列である必要があります。
 
@@ -321,6 +321,17 @@ e.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
 
 - `to_json` は、読める仮想フィールドを列の後ろに出します。`contain` の相手と `_joinData` にも出します。行ごとに1回、1つずつ順に計算します。計算の関数の `Err` は、`null` にせず呼び出し元へ返します。
 - `ColumnAccess::hide(Self::FULL_NAME)` で列と同じく隠せます。隠したものは計算しません。計算に使う列を隠しても、計算した値は隠れません。両方を隠してください。
+- 行によって値を見せるとき（給与は自分の行だけ、など）は、列を `hide` で隠し、`Option` の仮想フィールドで返します。見せない行は `null` になります。
+
+  ```rust
+  const OWN_SALARY: VirtualField<users::Entity, Option<i64>> = VirtualField::new("own_salary");
+
+  fn own_salary<'a>(ctx: &'a Context, row: &'a users::Model) -> VirtualFuture<'a, Option<i64>> {
+      let own = ctx.extension::<AppUser>().is_some_and(|user| user.id == row.id);
+      Box::pin(async move { Ok(if own { row.salary } else { None }) })
+  }
+  ```
+
 - Schema には計算せずに、`is_virtual` を true にして載せます。`patch` は仮想フィールドを受け付けません（`read_only`。隠したものは `unknown`）。DB には書かず、検索条件と並べ替えには列だけを使えます。
 - 計算の関数は非同期で `Context` を受け取るので、DB を読めます。行ごとの問い合わせはまとまりません。一覧では、行に要るものを一度に読んで `with_extension` で `Context` に入れ、関数の中で読んでください。
 
@@ -456,20 +467,30 @@ let json = orders.to_json(&rows).await?;
 let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<order_items::Model>
 ```
 
-- 論理削除した行は読みません。関連の相手も、相手の Dome の権限の判定を通ります。
+- 論理削除した行は、下のように指定しなければ読みません。関連の相手も、相手の Dome の権限の判定を通ります。
 - `to_json` は、この利用者が読める列だけを出します。関連の相手も、単独で読んだときと同じ列を出します（明細の `order_id` なども）。要らない列は `column_access` か `hidden` で隠すか、アプリで取り除いてください。
+- `filter`・`order_by_desc`・`limit` などは、`contain` の前にも後にも書けます。どちらもこの表の行に効きます。`count` は `limit` と `offset` を使いません。
 - `get_detail(id)` は、`Dome::default_contain` が返す関連を付けて1件を読みます。`find().contain_default()` も同じ経路を使います。`get` と `find().all()` は関連を読みません。
+
+ゴミ箱の画面のように、削除した行を見せるとき:
+
+```rust
+let trash = orders.find().only_deleted().all().await?; // 削除済みだけ
+let all = orders.find().with_deleted().all().await?; // 削除済みも含める
+```
+
+どちらでも `can(View)`・`row_access(View)`・`before_find` は付きます。効くのはこの表の行だけで、`contain` した行、数えた行、絞り込みに使う関連の行は、削除済みを除いたままです。行の JSON に論理削除のフラグは出ないので、削除済みの印を付けるときは Model の列を見てください。論理削除でない表で使うと、実行したときにエラーになります。行を戻すには、[7章](#7-書く)の `restore` を使います。
 
 `contain` と `contain_default` は、その関連を使えない利用者のときに動きが違います（[4章](#4-権限)）。その利用者にも画面を出してよいかで選びます。
 
 | 画面 | 顧客を見られない利用者 | 使うもの |
 |---|---|---|
-| 請求書の印刷（顧客が無いと成り立たない） | `Forbidden` になり、注文も返らない | `contain` |
+| 請求書の印刷（顧客が無いと成り立たない） | 注文を読む前に `Forbidden` になる | `contain` |
 | 倉庫の担当者も見る注文の一覧 | 顧客を除いた注文が返る | `contain_default`（1件なら `get_detail`） |
 
 管理者ではどちらも同じ結果になるので、権限の少ない利用者でも試してください。省かれた関連の `related` は `Err(NotLoaded)` です。`expect` で受けずに、省かれた場合の処理を書いてください。`to_json` にはその関連のキーが出ません。`row_access` の外の相手は、どちらでもエラーにならず、結果に入らないだけです（belongsTo は `None`）。
 
-`default_contain` は `Context` を受け取るので、画面ごとに読む関連を選べます。経路の深さに上限はありません。cakedome は経路を使うたびに各段を登録した関連と照合し（空の段や登録の無い名前は `Db`）、利用者が使えない段から先は読みません。
+`default_contain` は `Context` を受け取るので、画面ごとに読む関連を選べます。経路の深さに上限はありません。cakedome は経路を使うたびに各段を登録した関連と照合し（空の段や登録の無い名前は `Usage`）、利用者が使えない段から先は読みません。
 
 ```rust
 impl OrdersDome {
@@ -500,7 +521,7 @@ let order = orders
     .await?;
 ```
 
-`save` は追加か更新をします。権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです。
+`save` は追加か更新をします。権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです（[エラー](#エラー)）。
 
 **更新は、今の行と違う値だけを書きます。** `save`・`update`・`save_if` と関連の操作のどれでも同じです。入れた列をすべて列の権限で確かめてから（同じ値の列も）、今の行と同じ値を外します。違う列が無ければ、`before_save`・検証・UPDATE・`after_save`・observer のどれも行わず、`modified` も変わりません。更新日時だけを進めるときは `touch(id)` を呼びます。
 
@@ -544,7 +565,7 @@ tags.attach(vec![tag.id]).await?;
 - 子と中間テーブルの行は、それぞれの Repo を通して書きます。その Dome の権限・列の権限・検証・フック・observer が働きます。
 - belongsTo の `select`・`clear` は、`update` と同じく、外部キーを持つ行をその行の Edit の権限と列の権限で更新します。相手の行は変えません。
 - `nullify` は子を残し、外部キーを NULL にします。NULL を許さない列なら `required` のエラーで、代わりに子を削除することはしません。
-- `delete_all`・`detach_all`・`sync` は、親のすべての行が利用者に見えるときだけ動きます（見えなければ、何も変える前に `Forbidden`）。`detach_all` は、相手が論理削除済みや存在しない中間テーブルの行も外します。対象は始めに決めた行です。前の行のフックが後の行を関連から外していれば `Db`、消していれば `NotFound` です。フックが足した行は残ります。
+- `delete_all`・`detach_all`・`sync` は、親のすべての行が利用者に見えるときだけ動きます（見えなければ、何も変える前に `Forbidden`）。`detach_all` は、相手が論理削除済みや存在しない中間テーブルの行も外します。対象は始めに決めた行です。前の行のフックが後の行を関連から外していれば `Usage`、消していれば `NotFound` です。フックが足した行は残ります。
 - `attach`・`detach`・`sync` に同じ ID を2回渡すと、1回とみなします。
 - 1行の操作（`insert`・`update`・`update_join`）のエラーは、列名をキーにした `Validation` です。`attach`・`sync` の入力ごとのエラーは `RepoError::IndexedValidation` で、渡した ID の位置（2回渡した ID は最初の位置）と、中間テーブルの行なら列を持ちます。`tags.1._joinData.note` のようなフォームの項目名は、アプリが組み立てます。関連全体のエラーは、関連名をキーにした `Validation` のままです。
 - 子の並び順を変えるときは、アプリが並び順の列を更新します。宣言した `order_column` は、読むときの既定の順に使います。
@@ -566,10 +587,32 @@ tx.commit().await?;
 
 何を防げるかは、条件によって違います。
 
-- **ほかの人の保存を上書きしない**: 保存のたびに変わる値を条件にします。バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）か、DB から読んだ `modified` です。同じ値を読んだ2つの保存は、片方が `Conflict` になります。明細だけが変わったときのように、その行の列に違う値が無ければ、`save_if` は条件を確かめるだけで何も書きません。`modified` を進めるには、同じトランザクションで続けて `touch(id)` を呼んでください。
+- **ほかの人の保存を上書きしない**: 保存のたびに変わる値を条件にします。バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）か、DB から読んだ `modified` です。同じ値を読んだ2つの保存は、片方が `Conflict` になります。ただし、その行の列に違う値が1つも無ければ、`save_if` は条件を確かめるだけで何も書かず、同時の保存を防げません。明細だけを変えるときは、下の手順を使ってください。
 - **業務の条件**（`Column::Status.eq("draft")` など）: 条件に合わなくなった行を変えないだけです。どちらも下書きのままにする2つの保存は、両方とも成功し、後の方が上書きします。
 
 いくつかの条件は `Condition::all()` でまとめます。
+
+**明細だけを変える保存**では、先に注文をロックし、ロックした行の `modified` を比べます。最後に `touch` で `modified` を進めます。`save_if` の後に `touch` を呼ぶだけでは、同じ `modified` を読んだ2人の保存が両方とも成功し、後の方が上書きします。
+
+```rust
+let tx = ctx.begin().await?;
+let in_tx = tx.repo::<OrdersDome>();
+let locked = in_tx
+    .find()
+    .filter(orders::Column::Id.eq(order_id))
+    .lock_exclusive()
+    .all()
+    .await?;
+let current = locked.first().ok_or(RepoError::NotFound)?;
+if current.modified != read_at {
+    return Err(RepoError::Conflict);
+}
+in_tx.has_many(OrdersDome::ITEMS, order_id).insert(item).await?;
+in_tx.touch(order_id).await?;
+tx.commit().await?;
+```
+
+バージョンの列があれば、ロックの代わりに、毎回 `am` に次の番号を入れて `save_if` を呼ぶ方法もあります。番号は必ず変わるので、書くときにも条件が確かめられます。
 
 MySQL では、更新する表そのものを副問い合わせで読む条件は、`Db` エラー（1093）になります。例えば「この顧客に、ほかに未払いの注文が無い」です。このような決まりは `before_save` で確かめてください。また、SQLx が「条件に合った行の数」を返す既定の設定のまま使ってください（`found_rows(false)` にしない）。
 
@@ -700,8 +743,9 @@ PostgreSQL と MySQL では `begin` と同じです。保存やこのトラン�
 |---|---|---|
 | `delete(id)` | フラグを false にする | 行を消す |
 | `purge(id)` | 行を消す（論理削除した行も） | 行を消す |
+| `restore(id)` | 削除した行のフラグを true に戻す | エラー |
 
-どちらも `can(Delete)`・`row_access(Delete)`・`before_find` を確かめ、`before_delete` を呼び、削除して `after_delete` を呼びます。子や中間テーブルの行は変えません。**残っているかも調べません。**
+`delete` と `purge` は、`can(Delete)`・`row_access(Delete)`・`before_find` を確かめ、`before_delete` を呼び、削除して `after_delete` を呼びます。子や中間テーブルの行は変えません。**残っているかも調べません。**
 
 | したいこと | 方法 |
 |---|---|
@@ -741,6 +785,46 @@ tx.commit().await?;
 
 子と中間テーブルの行は、それぞれの Dome の権限とフックで削除します。親の Delete の権限と `before_delete` は、子を外した後の `in_tx.delete` で確かめます。断られたら、トランザクションを捨てると子の変更も取り消されます。タグ自体は残ります。
 
+`restore(id)` は、論理削除した行を戻して返します。
+
+```rust
+let order = orders.restore(42).await?;
+```
+
+- 権限は `delete` と同じです。注文を消せる人は、戻すこともできます。削除されていない行は `NotFound` です。同時に2回戻しても、成功するのは1回だけで、もう一方は `NotFound` です（`delete` も同じ）。
+- 消している間に、`unique` の値（注文のコードなど）を別の行が使っていれば、コード `unique` の `Validation` になり、行は削除されたままです。
+- `before_restore` と `after_restore` を呼びます。保存のフック、`validate`、参照先の確かめは動きません（ほかの列は変わらないため）。`after_delete` で注文の在庫を戻しているなら、`after_restore` でもう一度引き当ててください。
+- 子は戻しません（`delete` も子を消さないため）。アプリが一緒に消したのなら、同じトランザクションで戻してください。どの子を親と一緒に消したかは残らないので、先に消した子と区別するなら、アプリで印を残します。
+
+### エラー
+
+| `RepoError` | 起きたこと | ふつうの応答 |
+|---|---|---|
+| `Validation`・`IndexedValidation` | 入力を断った | 422 とエラーの中身 |
+| `Forbidden` | この利用者には許されていない | 403 |
+| `NotFound` | 行が無い、削除済み、利用者の範囲の外 | 404 |
+| `Conflict`・`Duplicate`・`Restricted` | `save_if` の条件が偽、一意索引が値を断った、行がまだ使われている | 409 |
+| `App` | フックが返した、アプリのエラー | アプリが決める |
+| `Db` | DB が文を断った、DB につながらない | 500 |
+| `Usage`・`NotRegistered`・`ManagedColumn`・`BeforeFindReentered` | アプリの間違い。同じ関連を2回 `contain` した、登録していない宣言を使った、など。利用者の入力では起きない | 500。コードを直す |
+
+`RepoError` の値は増えることがあるので、`match` の最後に `_` を書いてください。
+
+フックがアプリの都合で失敗したときは、`RepoError::app` で返します。ほかのエラーと同じく書き込みは取り消され、呼び出し元は元の値を受け取れます。
+
+```rust
+// before_save の中
+stock_client.reserve(sku, 3).await.map_err(RepoError::app)?;
+
+// 呼び出し元
+match orders.insert(am).await {
+    Err(RepoError::App(error)) if error.is::<StockError>() => { /* 在庫サービスの失敗 */ }
+    other => { /* … */ }
+}
+```
+
+`RepoError::app` には文字列も渡せます。利用者が入力を直せば済むものは、`Validation` で返してください。
+
 ## 8. リクエストの値を保存する
 
 `patch` は、1行分の列の名前と値（`serde_json::Map`）を、1段目の検証をしながら ActiveModel にします。保存はしません。追加は `insert`、更新は `update` で保存します。
@@ -754,7 +838,7 @@ let saved = orders.update(order.id, am).await?;
 
 `None` は追加、`Some(id)` は更新です。更新では、主キーを列に含めません（`patch` が `am` に入れます）。送らなかった列はそのまま残り、`null` は NULL にします。
 
-**追加は `insert` で保存してください。** 文字列の主キーは、`patch(None, ..)` が返した `am` にもう入っています。`save` に渡すと更新とみなされ、`NotFound` になります。
+**追加は `insert` で保存してください。** 文字列の主キーは、`patch(None, ..)` が返した `am` にもう入っています。`save` に渡すと更新とみなされます。同じ主キーの行が無ければ `NotFound` ですが、**あって編集もできれば、その行を上書きします**。`insert` なら `unique` のエラーになります。
 
 行が変わっていないときだけ保存するには、`save_if` に条件を渡します。偽なら `Conflict` を返します。行は読み直しません。
 
@@ -825,6 +909,8 @@ async fn add_customer(
 | `after_save` | 書き込みの後（トランザクションの中、observer の前） |
 | `before_delete` | `row_access(Delete)` の中で行を見つけた後。`Err(RepoError::Forbidden)` で断る。まだ使われているときは `Restricted` |
 | `after_delete` | 削除と purge の後（トランザクションの中、observer の前） |
+| `before_restore` | `row_access(Delete)` の中で、削除した行を見つけた後。`Err(RepoError::Forbidden)` で断る |
+| `after_restore` | 行を戻した後（トランザクションの中、observer の前） |
 
 `validate`（すべての保存の業務の決まり）はフックではありませんが、同じ順番の中で呼ばれます。保存は次の順に進みます。
 
@@ -874,7 +960,7 @@ impl ChangeObserver for AuditLog {
 
 記録しない Entity があれば、`change.table`（Dome の名前。既定では表の名前）を見て、先に返します。例: `if change.table == "sessions" { return Ok(()); }`
 
-`change.before` と `change.after` に、行が JSON で入ります。`hidden` の列は入りません（パスワードなどを記録に残さないため）。そのため、隠した列だけが変わったときは、2つが同じ内容になります。その変更も記録するなら、すべての列を持つ変更前と変更後の行を受け取る `after_save` で比べてください。observer の中では SeaORM で直接書いてください。Repo を通して書くと、その書き込みでもう一度 observer が呼ばれます。
+`change.kind` は `Add`・`Edit`・`Delete`（purge も）・`Restore` です。`change.before` と `change.after` に、行が JSON で入ります。追加と `restore` に `before` は無く、削除に `after` はありません。`hidden` の列は入りません（パスワードなどを記録に残さないため）。そのため、隠した列だけが変わったときは、2つが同じ内容になります。その変更も記録するなら、すべての列を持つ変更前と変更後の行を受け取る `after_save` で比べてください。observer の中では SeaORM で直接書いてください。Repo を通して書くと、その書き込みでもう一度 observer が呼ばれます。
 
 フックと observer は、保存のトランザクションの中で動きます。その中で文や保存が失敗すると、フックがエラーを無視しても、保存全体が失敗します。エラーの後も続けたいときは、savepoint の中で実行してください。
 

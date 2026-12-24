@@ -35,12 +35,13 @@ Claude) under the maintainer's direction.
   (`has_many(..).insert`, `belongs_to_many(..).sync`), in a transaction for several at once.
   An operation on children needs only the parent's View and never writes the parent.
 - **Table lifecycles.** Each Dome names its soft-delete flag and its timestamp columns,
-  which cakedome then manages; nothing is guessed from column names.
+  which cakedome then manages; nothing is guessed from column names. Deleted rows can be listed
+  (`only_deleted`, `with_deleted`) and put back (`restore`) within the same permissions.
 - **JSON in and out.** Request data becomes an ActiveModel with validation errors as codes and
   parameters (`required`, `max_length {max}`, …); rows become JSON with only the columns the user may read.
   Default messages are English; pass your own table to translate them.
-- **Hooks and observers.** `before_find`, `before_save`, `after_save`, `before_delete` and
-  `after_delete`, and observers for every change. Values set in `before_save` are validated
+- **Hooks and observers.** `before_find`, `before_save`, `after_save`, `before_delete`,
+  `after_delete`, `before_restore` and `after_restore`, and observers for every change. Values set in `before_save` are validated
   before they are written.
 - **Virtual fields.** Values computed per row, typed by their Rust type, such as a full name from
   two columns. They are output in JSON and follow `column_access` like columns. A hidden one is not computed, and none is ever written.

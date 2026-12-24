@@ -140,7 +140,7 @@ when two transactions write at the same time. Add one for
 cakedome checks these before it writes, to return an error the user can read. When two
 transactions pass the check together, the index refuses the later row and the save returns
 `RepoError::Duplicate`; without the index both rows stay. With `soft_delete`, the check does not count
-the deleted rows, so leave them out of the index too: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
+the deleted rows (the group does not need the flag), so leave them out of the index too: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
 and SQLite, `… ON billings ((CASE WHEN is_active THEN customer_id END))` on MySQL. To keep the value of a deleted
 row from being used again, index every row; the save is then refused with `Duplicate`.
 
@@ -304,7 +304,7 @@ setting. Saving a row never writes its associations: the application calls each 
 operation explicitly ([section 7](#7-writing)).
 
 `filter` and `finder` narrow the rows read and make a hasMany, hasOne or many-to-many declaration
-read-only: an operation through it returns a `Db` error before writing. To write, use a
+read-only: an operation through it returns a `Usage` error before writing. To write, use a
 declaration without them, such as `items` next to a filtered `bulk_items`. `sort` does not
 restrict writes and never writes the order column.
 
@@ -377,6 +377,18 @@ e.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
   is returned, not replaced by `null`.
 - `ColumnAccess::hide(Self::FULL_NAME)` hides it like a column, and it is not computed. Hiding the
   columns a value is computed from does not hide the value: hide both.
+- To show a value in some rows only, such as a salary to its owner, `hide` the column and return it from
+  a virtual field with an `Option`. The other rows have `null`.
+
+  ```rust
+  const OWN_SALARY: VirtualField<users::Entity, Option<i64>> = VirtualField::new("own_salary");
+
+  fn own_salary<'a>(ctx: &'a Context, row: &'a users::Model) -> VirtualFuture<'a, Option<i64>> {
+      let own = ctx.extension::<AppUser>().is_some_and(|user| user.id == row.id);
+      Box::pin(async move { Ok(if own { row.salary } else { None }) })
+  }
+  ```
+
 - The schema lists it with `is_virtual` set, without computing it, and `patch` refuses it
   (`read_only`, or `unknown` when hidden). It is never written, and conditions and ordering take
   only columns.
@@ -535,20 +547,35 @@ let json = orders.to_json(&rows).await?;
 let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<order_items::Model>
 ```
 
-- Soft-deleted rows are never read. Targets of associations go through their own Dome's
-  permissions.
+- Soft-deleted rows are not read, unless you ask for them (below). Targets of associations go through
+  their own Dome's permissions.
 - `to_json` returns only the columns `column_access` lets this user read. A contained row has the same
   columns as when it is read by itself, such as the `order_id` of an item. Hide the ones you do not
   want with `column_access` or `hidden`, or remove them in the application.
+- `filter`, `order_by_desc`, `limit` and the like may come before or after `contain`. They are about the
+  rows of this table. `count` ignores `limit` and `offset`.
 - `get_detail(id)` reads one row with the associations `Dome::default_contain` returns.
   `find().contain_default()` uses the same paths; `get` and `find().all()` read none.
+
+To show the deleted rows, such as in a trash page:
+
+```rust
+let trash = orders.find().only_deleted().all().await?; // only the deleted ones
+let all = orders.find().with_deleted().all().await?; // the deleted ones too
+```
+
+Both keep `can(View)`, `row_access(View)` and `before_find`, and only affect the rows of this table: the
+rows you `contain`, count or filter by still leave out their own deleted ones. The JSON of a row does not
+have the soft-delete flag; read it from the Model to mark the deleted rows. On a table without soft
+delete both are an error when the query runs. To put a row back, see `restore` in
+[section 7](#7-writing).
 
 `contain` and `contain_default` differ for a user who cannot use the association
 ([section 4](#4-permissions)). Choose by whether that user may still see the page:
 
 | Page | A user who may not view customers | Use |
 |---|---|---|
-| Printing an invoice, which needs the customer | gets `Forbidden`, and no order | `contain` |
+| Printing an invoice, which needs the customer | gets `Forbidden` before any order is read | `contain` |
 | A list of orders the warehouse also sees | gets the orders without the customer | `contain_default`, or `get_detail` for one row |
 
 An administrator gets the same result from both, so test with a user who has fewer permissions. For
@@ -558,7 +585,7 @@ it is only missing from the result (`None` for belongsTo).
 
 `default_contain` gets the `Context`, so a screen can choose its own associations. A path may be
 as deep as the application needs; cakedome checks each level against the registered associations
-when the path is used (`Db` for an empty or unknown name) and leaves out the levels from the
+when the path is used (`Usage` for an empty or unknown name) and leaves out the levels from the
 first one the user cannot use.
 
 ```rust
@@ -593,7 +620,7 @@ let order = orders
 `save` inserts or updates, checks the permissions, runs `before_save`, then `validate`, unique
 and reference checks on the values it will write, and `after_save`, and sets `created`,
 `modified` and the soft-delete flag. Errors are `RepoError`: `Validation(errors)`,
-`Forbidden`, `NotFound`, `Duplicate` and so on.
+`Forbidden`, `NotFound`, `Duplicate` and so on ([Errors](#errors)).
 
 **An update writes only the values that differ from the current row**, whether it is `save`, `update`,
 `save_if` or an association operation. It checks every column you set against the column access, also
@@ -662,7 +689,7 @@ below).
 - `delete_all`, `detach_all` and `sync` need every row of the parent to be visible to the user
   (`Forbidden` otherwise, before anything is changed). `detach_all` also detaches join rows whose
   target is soft-deleted or missing. They act on the rows of the start: a row a hook of an earlier
-  row moved away is a `Db` error and one it deleted is `NotFound`, while rows a hook adds are kept.
+  row moved away is a `Usage` error and one it deleted is `NotFound`, while rows a hook adds are kept.
 - An id passed twice to `attach`, `detach` or `sync` counts once.
 - Errors of a single row (`insert`, `update`, `update_join`) are a `Validation` keyed by column
   name. `attach` and `sync` return the errors of their inputs as `RepoError::IndexedValidation`, with
@@ -696,13 +723,38 @@ What it protects depends on the condition:
 
 - **To not overwrite the save of someone else**, use a value that every save changes: a version column
   (`Column::Version.eq(read)`, with the next version set in `am`) or the `modified` value read from the
-  database. Of two saves that read the same value, one is a `Conflict`. If the columns of the row stay
-  the same, as when only its items change, `save_if` checks the condition but writes nothing: call
-  `touch(id)` after it, in the same transaction, to move `modified`.
+  database. Of two saves that read the same value, one is a `Conflict`. If no column of the row
+  changes, `save_if` checks the condition but writes nothing, and does not hold back a save at the same
+  time. When only the items change, use the steps below.
 - **A business rule** such as `Column::Status.eq("draft")` only keeps the row from changing once the
   rule no longer holds. Two saves that both leave it a draft both succeed, and the later one overwrites.
 
 Join several with `Condition::all()`.
+
+**When only the items change**, lock the order first and compare the `modified` of the locked row. Then
+`touch` the order to move `modified`. With only `save_if` and a `touch` after it, two users who read the
+same `modified` both succeed, and the later one overwrites:
+
+```rust
+let tx = ctx.begin().await?;
+let in_tx = tx.repo::<OrdersDome>();
+let locked = in_tx
+    .find()
+    .filter(orders::Column::Id.eq(order_id))
+    .lock_exclusive()
+    .all()
+    .await?;
+let current = locked.first().ok_or(RepoError::NotFound)?;
+if current.modified != read_at {
+    return Err(RepoError::Conflict);
+}
+in_tx.has_many(OrdersDome::ITEMS, order_id).insert(item).await?;
+in_tx.touch(order_id).await?;
+tx.commit().await?;
+```
+
+With a version column you can call `save_if` instead of the lock, with the next version set in `am`
+every time. The version always changes, so the condition is checked again by the write.
 
 On MySQL, a condition with a subquery on the table being updated is a `Db` error (1093), such as "no
 other order of this customer is unpaid": check such a rule in `before_save`. SQLx must also report
@@ -873,9 +925,10 @@ Deleting:
 |---|---|---|
 | `delete(id)` | sets the flag to false | deletes the row |
 | `purge(id)` | deletes the row (also when already soft-deleted) | deletes the row |
+| `restore(id)` | sets the flag of a deleted row back to true | is an error |
 
-Both check `can(Delete)`, `row_access(Delete)` and `before_find`, run `before_delete`, delete and
-run `after_delete`. They never change children or join rows, and **they
+`delete` and `purge` check `can(Delete)`, `row_access(Delete)` and `before_find`, run `before_delete`,
+delete and run `after_delete`. They never change children or join rows, and **they
 do not check whether any are left**:
 
 | To | Do this |
@@ -922,6 +975,54 @@ Delete permission and `before_delete` are checked at `in_tx.delete`, after the c
 if it is refused, dropping the transaction rolls the children back too. The tags themselves are
 kept.
 
+`restore(id)` puts a soft-deleted row back and returns it:
+
+```rust
+let order = orders.restore(42).await?;
+```
+
+- It needs the same permissions as `delete`: whoever may delete an order may bring it back. A row that is
+  not deleted is `NotFound`. Of two restores at the same time one succeeds and the other is `NotFound`,
+  as with `delete`.
+- If another row took a value of a `unique` group in the meantime, such as the code of the order, it is a
+  `Validation` error with the code `unique`, and the row stays deleted.
+- It runs `before_restore` and `after_restore`, not the hooks of a save, `validate` or the check of the
+  rows it refers to: no other column changes. If `after_delete` returned the stock of an order, take it
+  again in `after_restore`.
+- It does not restore the children, as `delete` does not delete them. Do so in the same transaction if
+  the application deleted them together. `delete` leaves no mark of which ones went with the parent, so
+  keep one if some were deleted before.
+
+### Errors
+
+| `RepoError` | What happened | Usual response |
+|---|---|---|
+| `Validation`, `IndexedValidation` | The input is refused | 422 with the errors |
+| `Forbidden` | The user may not do this | 403 |
+| `NotFound` | The row is missing, deleted or out of the user's reach | 404 |
+| `Conflict`, `Duplicate`, `Restricted` | The condition of `save_if` is false, a unique index refuses the value, or the row is still in use | 409 |
+| `App` | An error of your own, returned by a hook | up to you |
+| `Db` | The database refused a statement or cannot be reached | 500 |
+| `Usage`, `NotRegistered`, `ManagedColumn`, `BeforeFindReentered` | A mistake in the application, such as an association contained twice or a declaration that is not registered. No input of a user causes it | 500, and fix the code |
+
+`RepoError` can grow, so end a `match` with a `_` arm.
+
+When a hook fails for a reason of its own, return it with `RepoError::app`. It undoes the write like any
+other error, and the caller gets the same value back:
+
+```rust
+// in before_save
+stock_client.reserve(sku, 3).await.map_err(RepoError::app)?;
+
+// at the caller
+match orders.insert(am).await {
+    Err(RepoError::App(error)) if error.is::<StockError>() => { /* the stock service failed */ }
+    other => { /* ... */ }
+}
+```
+
+`RepoError::app` also takes a string. If the user can correct the input, return `Validation` instead.
+
 ## 8. Saving request data
 
 `patch` turns the columns and values of one row, a `serde_json::Map`, into an ActiveModel with the
@@ -939,7 +1040,8 @@ let saved = orders.update(order.id, am).await?;
 it in `am`), an omitted column is kept and a `null` sets NULL.
 
 **Save a new row with `insert`.** The `am` that `patch(None, ..)` returns already has a string primary
-key, so `save` would take it for an update and return `NotFound`.
+key, so `save` would take it for an update. Without a row of that key it is `NotFound`, but **a row that
+has the key and may be edited is overwritten**. `insert` returns a `unique` error instead.
 
 To save only if the row is unchanged, pass a condition to `save_if`. A false one returns `Conflict`
 without reading the row again:
@@ -1031,6 +1133,8 @@ a question.
 | `after_save` | After the write, inside the transaction, before the observers |
 | `before_delete` | After the row is found within `row_access(Delete)`: refuse with `Err(RepoError::Forbidden)`, or `Restricted` when it is still in use |
 | `after_delete` | After a delete or purge, inside the transaction, before the observers |
+| `before_restore` | After the deleted row is found within `row_access(Delete)`: refuse with `Err(RepoError::Forbidden)` |
+| `after_restore` | After a restore, inside the transaction, before the observers |
 
 `validate` (business rules on every save) is not a hook but runs in the same order. A save runs:
 
@@ -1098,8 +1202,9 @@ impl ChangeObserver for AuditLog {
 To leave out some entities, look at `change.table`, the name of the Dome (its table by default), and
 return early: `if change.table == "sessions" { return Ok(()); }`.
 
-`change.before` and `change.after` hold the row as JSON, without the `hidden` columns, so that a password
-does not end up in the log. When only a hidden column changes, the two are therefore the same. To record
+`change.kind` is `Add`, `Edit`, `Delete` (also for a purge) or `Restore`. `change.before` and
+`change.after` hold the row as JSON, without the `hidden` columns, so that a password does not end up in
+the log. An add and a restore have no `before`, and a delete has no `after`. When only a hidden column changes, the two are therefore the same. To record
 that change, compare the columns in `after_save`, which gets both rows with every column. Write with SeaORM directly inside an
 observer; writing through a Repo would call the observers again.
 
