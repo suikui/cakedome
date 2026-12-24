@@ -38,28 +38,11 @@ pub(crate) fn soft_delete_column<E: EntityTrait>(
 }
 
 /// Resolves the `uniques` groups to columns of `E`.
-///
-/// Fails on a name that is not a column of `E` or an empty group, so a misconfigured group stops
-/// saves instead of being skipped.
-pub(crate) fn resolve_uniques<E: EntityTrait>(
-    groups: &[Vec<&'static str>],
-) -> Result<Vec<Vec<E::Column>>, RepoError> {
-    let table = E::default().table_name();
+pub(crate) fn resolve_uniques<E: EntityTrait>(groups: &[Vec<&'static str>]) -> Vec<Vec<E::Column>> {
+    let column = |name: &&str| column_named::<E>(name).expect("the column is in fields_of");
     groups
         .iter()
-        .map(|group| {
-            if group.is_empty() {
-                return Err(RepoError::usage(format!("{table}: empty unique group")));
-            }
-            group
-                .iter()
-                .map(|name| {
-                    column_named::<E>(name).ok_or_else(|| {
-                        RepoError::usage(format!("{table}: unique column {name} does not exist"))
-                    })
-                })
-                .collect()
-        })
+        .map(|group| group.iter().map(column).collect())
         .collect()
 }
 

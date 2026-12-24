@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 use sea_orm::{EntityTrait, IdenStatic};
 
 use crate::dome::{VirtualField, VirtualType};
+use crate::meta::FieldMeta;
 
 mod sealed {
     pub trait Sealed<E, K> {}
@@ -145,5 +146,10 @@ impl<E: EntityTrait> ColumnAccess<E> {
     /// Like `can_write`, by column name.
     pub(crate) fn can_write_named(&self, name: &str) -> bool {
         self.rules.get(name).is_none_or(|r| r.writable)
+    }
+
+    /// Whether the viewer may know the column `field`: it is not `hidden` and is readable.
+    pub(crate) fn shows(&self, field: &FieldMeta) -> bool {
+        !field.hidden && self.can_read_named(field.name)
     }
 }

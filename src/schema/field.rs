@@ -15,7 +15,7 @@ pub(super) fn field_schemas<E: EntityTrait>(
     let columns = meta
         .fields
         .iter()
-        .filter(|f| !f.hidden && !f.internal && access.can_read_named(f.name))
+        .filter(|f| !f.internal && access.shows(f))
         .map(|f| {
             let taken = |mode| takes_input(f, mode, access.can_write_named(f.name));
             FieldSchema {

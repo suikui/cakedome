@@ -15,7 +15,7 @@ use super::lookup::{registered_declaration, require_usable};
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::{can_view, selectable, selectable_by};
 use super::sealed::Sealed;
-use super::verify::{check_foreign_key_type, require_single_key};
+use super::verify::check_foreign_key_type;
 use super::{
     Arity, Association, Declaration, Finder, LoadQuery, Loadable, One, RelationInfo, RelationKind,
 };
@@ -23,8 +23,7 @@ use crate::context::Context;
 use crate::dome::Dome;
 use crate::json::related_json;
 use crate::key::{Key, RowId, RowKey};
-use crate::policy::resolve::column_access;
-use crate::registry::{EntityMeta, Registry};
+use crate::registry::{DomeOps, EntityMeta, Registry};
 use crate::repo::{ContainTree, RepoError, contain_tree};
 use crate::row::{ColumnOf, ModelOf, key_value, primary_column, unique};
 
@@ -165,8 +164,13 @@ impl<S: Dome, T: Dome, K: RowKey> Association for BelongsToOf<S, T, K> {
     }
 
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
+        let Some(source) = ctx.registry().dome::<S>() else {
+            return Ok(false);
+        };
+        // The target's primary key (or binding key) is the foreign key value, so reading the target
+        // would reveal a foreign key that is hidden.
         Ok(
-            foreign_key_readable::<S>(ctx, self.foreign_key.as_str()).await?
+            source.column_shown(ctx, self.foreign_key.as_str()).await?
                 && can_view::<T>(ctx).await?,
         )
     }
@@ -174,7 +178,6 @@ impl<S: Dome, T: Dome, K: RowKey> Association for BelongsToOf<S, T, K> {
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
         registry.declared_meta::<S>(&owner.name, self.name, "own");
         let target = registry.declared_meta::<T>(&owner.name, self.name, "target");
-        require_single_key::<T>(&owner.name, self.name, "target");
         check_foreign_key_type(
             owner,
             self.foreign_key.as_str(),
@@ -281,25 +284,4 @@ impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K> {
     fn output(targets: Targets<K, ModelOf<T>>) -> Self::Output {
         One::grouped(targets)
     }
-}
-
-/// Whether the viewer may read the foreign key column of `S`: it is not `hidden` and
-/// `column_access` lets it be read.
-///
-/// The target's primary key (or binding key) is the foreign key value, so reading the target would
-/// reveal a foreign key that is hidden.
-async fn foreign_key_readable<S: Dome>(
-    ctx: &Context,
-    foreign_key: &str,
-) -> Result<bool, RepoError> {
-    let Some(source) = ctx.registry().dome::<S>() else {
-        return Ok(false);
-    };
-    let access = column_access(ctx, &*source).await?;
-    let hidden = ctx
-        .registry()
-        .meta_of::<S::Entity>()
-        .and_then(|m| m.field(foreign_key))
-        .is_some_and(|f| f.hidden);
-    Ok(!hidden && access.can_read_named(foreign_key))
 }

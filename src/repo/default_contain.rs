@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::RepoError;
 use super::contain::{Containable, ErasedContain, With, contained_twice};
+use super::guard::registered_dome;
 use crate::association::Association;
 use crate::context::Context;
 use crate::dome::Dome;
@@ -62,11 +63,7 @@ pub(super) fn default_paths<D: Dome>(
     contains: &[Arc<dyn ErasedContain<D>>],
 ) -> Result<Vec<&'static str>, RepoError> {
     let meta = ctx.registry().registered_meta::<D>()?;
-    let ops = ctx
-        .registry()
-        .ops(&meta.name)
-        .ok_or_else(|| RepoError::NotRegistered(meta.name.clone()))?;
-    let paths = ops.default_contain(ctx);
+    let paths = registered_dome::<D>(ctx)?.default_contain(ctx);
     for path in &paths {
         check_default_path(ctx, meta, path)?;
         let first = path.split('.').next();

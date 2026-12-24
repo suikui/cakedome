@@ -978,6 +978,59 @@ mod coded_targets {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+/// The key type does not match the two key columns, which an Entity written by hand can get wrong.
+mod two_keys {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Copy, Clone, Default, Debug, DeriveEntity)]
+    pub struct Entity;
+
+    impl EntityName for Entity {
+        fn table_name(&self) -> &'static str {
+            "two_keys"
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveModel, DeriveActiveModel)]
+    pub struct Model {
+        pub order_id: i64,
+        pub tag_id: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveColumn)]
+    pub enum Column {
+        OrderId,
+        TagId,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DerivePrimaryKey)]
+    pub enum PrimaryKey {
+        OrderId,
+        TagId,
+    }
+
+    impl PrimaryKeyTrait for PrimaryKey {
+        type ValueType = i64;
+
+        fn auto_increment() -> bool {
+            false
+        }
+    }
+
+    impl ColumnTrait for Column {
+        type EntityName = Entity;
+
+        fn def(&self) -> ColumnDef {
+            ColumnType::BigInteger.def()
+        }
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 mod coded_refs {
     use sea_orm::entity::prelude::*;
 
@@ -1009,6 +1062,7 @@ macro_rules! other_dome {
 other_dome!(OtherPosts, posts::Entity);
 other_dome!(OtherAccounts, accounts::Entity);
 other_dome!(OtherAccountGroups, account_groups::Entity);
+other_dome!(OtherGroups, groups::Entity);
 
 #[test]
 fn a_declaration_that_matches_the_registered_domes_passes_verify() {
@@ -1029,7 +1083,9 @@ fn a_declaration_that_matches_the_registered_domes_passes_verify() {
 }
 
 #[test]
-#[should_panic(expected = "own type")]
+#[should_panic(
+    expected = "posts: association bad: own type registration::OtherPosts differs from the registered Dome type"
+)]
 fn belongs_to_with_another_own_type_panics() {
     const BAD: BelongsToOf<OtherPosts, Accounts> =
         BelongsToOf::new("bad", posts::Column::AccountId);
@@ -1040,7 +1096,9 @@ fn belongs_to_with_another_own_type_panics() {
 }
 
 #[test]
-#[should_panic(expected = "target type")]
+#[should_panic(
+    expected = "posts: association bad: target type registration::OtherAccounts differs from the registered Dome type"
+)]
 fn belongs_to_with_another_target_type_panics() {
     const BAD: BelongsToOf<Posts, OtherAccounts> =
         BelongsToOf::new("bad", posts::Column::AccountId);
@@ -1051,9 +1109,26 @@ fn belongs_to_with_another_target_type_panics() {
 }
 
 #[test]
-#[should_panic(expected = "join table type")]
+#[should_panic(
+    expected = "accounts: association bad: join table type registration::OtherAccountGroups differs from the registered Dome type"
+)]
 fn many_to_many_with_another_join_table_type_panics() {
     const BAD: ManyToManyOf<Accounts, OtherAccountGroups, Groups> = ManyToManyOf::new(
+        "bad",
+        account_groups::Column::PublicId,
+        account_groups::Column::GroupCode,
+    );
+    let mut r = bound_registry(|_| {});
+    r.add(Accounts::new()).conventions().association(BAD);
+    r.verify();
+}
+
+#[test]
+#[should_panic(
+    expected = "accounts: association bad: target type registration::OtherGroups differs from the registered Dome type"
+)]
+fn many_to_many_with_another_target_type_panics() {
+    const BAD: ManyToManyOf<Accounts, AccountGroups, OtherGroups> = ManyToManyOf::new(
         "bad",
         account_groups::Column::PublicId,
         account_groups::Column::GroupCode,
@@ -1073,6 +1148,14 @@ fn a_target_whose_primary_key_is_not_id_registers() {
         .association(BAD);
     r.add(PlainDome::<coded_targets::Entity>::new())
         .conventions();
+    r.verify();
+}
+
+#[test]
+#[should_panic(expected = "two_keys: the primary key has 2 columns (order_id, tag_id)")]
+fn a_primary_key_of_two_columns_with_the_type_of_one_panics() {
+    let mut r = common::registry();
+    r.add(PlainDome::<two_keys::Entity>::new()).conventions();
     r.verify();
 }
 

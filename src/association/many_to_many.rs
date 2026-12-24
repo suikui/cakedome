@@ -17,7 +17,7 @@ use super::lookup::{registered_declaration, require_usable};
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
 use super::sealed::Sealed;
-use super::verify::{check_foreign_key_type, require_foreign_key, require_single_key};
+use super::verify::check_foreign_key_type;
 use super::{
     Arity, Association, Declaration, Finder, LoadQuery, Loadable, Many, RelationInfo, RelationKind,
     SortOrder,
@@ -251,13 +251,8 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Association
         registry.declared_meta::<S>(&owner.name, self.name, "own");
         let target = registry.declared_meta::<T>(&owner.name, self.name, "target");
         let middle = registry.declared_meta::<J>(&owner.name, self.name, "join table");
-        require_single_key::<S>(&owner.name, self.name, "parent");
-        require_single_key::<T>(&owner.name, self.name, "target");
         let foreign_key = self.foreign_key.as_str();
         let target_foreign_key = self.target_foreign_key.as_str();
-        for column in [foreign_key, target_foreign_key] {
-            require_foreign_key(owner, self.name, middle, column);
-        }
         let binding = Association::binding_key(self);
         check_foreign_key_type(middle, foreign_key, owner, binding, K::KIND);
         let target_binding = self.target_binding_name();

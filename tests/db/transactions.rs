@@ -263,6 +263,36 @@ async fn a_lost_transaction_refuses_further_work() {
     assert!(names(&db).await.is_empty());
 }
 
+/// SeaORM then rolls back one level too many, so that the rows of the outer levels may be gone.
+#[tokio::test]
+async fn a_savepoint_cancelled_while_it_opens_fails_every_level() {
+    let db = db().await;
+    let ctx = customers_context(&db);
+    // The savepoint is rarely open after a single poll. Then there was nothing to cancel.
+    for _ in 0..20 {
+        let tx = ctx.begin().await.unwrap();
+        tx.repo::<Customers>().save(customer("a")).await.unwrap();
+        let inner = tx.begin().await.unwrap();
+        let mut opening = Box::pin(inner.begin());
+        let cancelled =
+            std::future::poll_fn(|cx| Poll::Ready(opening.as_mut().poll(cx).is_pending())).await;
+        drop(opening);
+        if !cancelled {
+            continue;
+        }
+
+        // The rollback of the middle level must not make the outermost one usable again.
+        let rolled_back = timeout(Duration::from_secs(5), inner.rollback()).await;
+        assert!(rolled_back.is_ok(), "the rollback waits for the savepoint");
+        let later = tx.repo::<Customers>().save(customer("later")).await;
+        assert!(later.is_err(), "{later:?}");
+        assert!(tx.commit().await.is_err());
+        assert!(names(&db).await.is_empty());
+        return;
+    }
+    panic!("every savepoint opened at once");
+}
+
 #[tokio::test]
 async fn begin_immediate_commits_and_rolls_back_like_begin() {
     let db = db().await;

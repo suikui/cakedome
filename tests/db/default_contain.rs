@@ -65,7 +65,8 @@ mod chain_e {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-struct ChainA;
+/// Returns the default paths it is given.
+struct ChainA(&'static [&'static str]);
 struct ChainB;
 struct ChainC;
 struct ChainD;
@@ -94,7 +95,7 @@ impl Dome for ChainA {
     }
 
     fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
-        vec!["b.c.d.e"]
+        self.0.to_vec()
     }
 }
 
@@ -173,9 +174,13 @@ async fn insert_chain(db: &DatabaseConnection) -> i64 {
     .id
 }
 
-fn chain_context(db: &DatabaseConnection, patterns: &[&str]) -> Context {
+fn chain_context(
+    db: &DatabaseConnection,
+    patterns: &[&str],
+    paths: &'static [&'static str],
+) -> Context {
     let mut r = registry();
-    r.add(ChainA);
+    r.add(ChainA(paths));
     r.add(ChainB);
     r.add(ChainC);
     r.add(ChainD);
@@ -188,15 +193,23 @@ fn chain_context(db: &DatabaseConnection, patterns: &[&str]) -> Context {
 async fn a_default_path_of_four_levels_is_read_to_the_end() {
     let db = db().await;
     let a = insert_chain(&db).await;
-    let ctx = chain_context(&db, ALL);
+    let paths: [&[&str]; 3] = [
+        &["b.c.d.e"],
+        // A shorter path adds nothing to a longer one, whichever comes first.
+        &["b.c.d.e", "b.c"],
+        &["b", "b.c.d.e"],
+    ];
+    for paths in paths {
+        let ctx = chain_context(&db, ALL, paths);
 
-    let row = ctx.repo::<ChainA>().get_detail(a).await.unwrap();
+        let row = ctx.repo::<ChainA>().get_detail(a).await.unwrap();
 
-    let b = row.related(ChainA::B).unwrap().unwrap();
-    let c = b.related(ChainB::C).unwrap().unwrap();
-    let d = c.related(ChainC::D).unwrap().unwrap();
-    let e = d.related(ChainD::E).unwrap().unwrap();
-    assert_eq!(e.name, "末端");
+        let b = row.related(ChainA::B).unwrap().unwrap();
+        let c = b.related(ChainB::C).unwrap().unwrap();
+        let d = c.related(ChainC::D).unwrap().unwrap();
+        let e = d.related(ChainD::E).unwrap().unwrap();
+        assert_eq!(e.name, "末端", "{paths:?}");
+    }
 }
 
 #[tokio::test]
@@ -211,6 +224,7 @@ async fn a_default_path_stops_before_a_level_the_identity_cannot_view() {
             "entity.chain_c.*",
             "entity.chain_d.*",
         ],
+        &["b.c.d.e"],
     );
 
     let row = ctx.repo::<ChainA>().get_detail(a).await.unwrap();

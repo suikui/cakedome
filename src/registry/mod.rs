@@ -44,22 +44,21 @@ impl DomeType {
 /// What is asked of a registered Dome by its name (`Registry::ops`).
 #[async_trait]
 pub(crate) trait DomeOps: Send + Sync {
-    /// Whether the column `name` is readable.
-    async fn column_readable(&self, ctx: &Context, name: &str) -> Result<bool, RepoError>;
-
-    /// The paths of `Dome::default_contain`, unchecked.
-    fn default_contain(&self, ctx: &Context) -> Vec<&'static str>;
+    /// Whether the viewer may know the column `name`.
+    async fn column_shown(&self, ctx: &Context, name: &str) -> Result<bool, RepoError>;
 }
 
 #[async_trait]
 impl<D: Dome> DomeOps for D {
-    async fn column_readable(&self, ctx: &Context, name: &str) -> Result<bool, RepoError> {
-        let access = resolve::column_access(ctx, self).await?;
-        Ok(access.can_read_named(name))
-    }
-
-    fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
-        Dome::default_contain(self, ctx)
+    async fn column_shown(&self, ctx: &Context, name: &str) -> Result<bool, RepoError> {
+        let meta = ctx.registry().meta_of::<D::Entity>();
+        let Some(field) = meta.and_then(|meta| meta.field(name)) else {
+            return Ok(false);
+        };
+        if field.hidden {
+            return Ok(false);
+        }
+        Ok(resolve::column_access(ctx, self).await?.shows(field))
     }
 }
 
@@ -258,11 +257,14 @@ impl Registry {
     /// mistake.
     ///
     /// It checks that the Dome types of the targets and join tables of the associations are
-    /// registered, and that hasMany children have the foreign key column.
+    /// registered, and that the type of each foreign key fits the column it refers to.
     ///
     /// Associations that can write the same foreign key must refer to the same column of the same
     /// table, and the belongsTo of one Dome also to the same Dome. A hasMany, hasOne or
     /// many-to-many with a `filter` or `finder` only reads and is not compared.
+    ///
+    /// A primary key of several columns with the key type of one, possible in an Entity written by
+    /// hand, is refused.
     ///
     /// A primary key, a creation or update time and a soft delete flag take no
     /// `DomeConfig::default`, which no save would use.
@@ -270,6 +272,7 @@ impl Registry {
     /// It does not use the DB.
     pub fn verify(&self) {
         for meta in self.metas_in_order() {
+            meta.verify_primary_key();
             meta.verify_defaults();
             for relation in &meta.relations {
                 relation.verify(meta, self);

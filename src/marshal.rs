@@ -14,6 +14,7 @@ use serde_json::{Map, Value as Json};
 use crate::field_kind::{Rejected, is_text, null_value, value_from_json, value_to_json};
 use crate::messages::Messages;
 use crate::meta::{FieldKind, FieldMeta, column_named};
+use crate::policy::ColumnAccess;
 
 /// Whether a write is an add or an edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,18 +63,18 @@ pub(crate) fn try_from_json<E: EntityTrait>(
     fields: &[FieldMeta],
     input: &Map<String, Json>,
     mode: WriteMode,
-    writable: impl Fn(&FieldMeta) -> bool,
+    access: &ColumnAccess<E>,
     messages: &Messages,
 ) -> Result<Result<E::ActiveModel, FieldErrors>, DbErr> {
     let mut errors = FieldErrors::default();
     let mut am = E::ActiveModel::default();
 
     for (key, value) in input {
-        let Some(f) = fields.iter().find(|f| f.name == key && !f.hidden) else {
+        let Some(f) = fields.iter().find(|f| f.name == key && access.shows(f)) else {
             errors.add_code(messages, key, "unknown");
             continue;
         };
-        if !takes_input(f, mode, writable(f)) {
+        if !takes_input(f, mode, access.can_write_named(f.name)) {
             errors.add_code(messages, key, "read_only");
             continue;
         }
@@ -84,7 +85,9 @@ pub(crate) fn try_from_json<E: EntityTrait>(
         for f in fields {
             // A column the user cannot enter is neither filled nor `required`: `before_save` or the
             // DB fills it. Neither is a primary key, which may still come from new_key.
-            let entered = !f.hidden && !f.primary_key && takes_input(f, mode, writable(f));
+            let entered = access.shows(f)
+                && !f.primary_key
+                && takes_input(f, mode, access.can_write_named(f.name));
             if !entered || input.contains_key(f.name) {
                 continue;
             }
@@ -198,7 +201,8 @@ mod tests {
         let parse = |fields: &[FieldMeta]| {
             let input = input.as_object().unwrap();
             let messages = Messages::default();
-            try_from_json::<counts::Entity>(fields, input, WriteMode::Edit, |_| true, &messages)
+            let access = ColumnAccess::all();
+            try_from_json::<counts::Entity>(fields, input, WriteMode::Edit, &access, &messages)
         };
         let mut fields = fields_of::<counts::Entity>();
         assert!(matches!(parse(&fields), Ok(Ok(_))));

@@ -281,6 +281,21 @@ async fn page_boundaries_neither_skip_nor_repeat_rows() {
 }
 
 #[tokio::test]
+async fn rows_added_after_the_last_page_are_not_read() {
+    let db = db().await;
+    let ctx = setup(&db);
+    insert_orders(&db, &[("a", &[]), ("b", &[])]).await;
+    let mut chunks = ctx.repo::<OrdersDome>().find().chunk_by_id(3).unwrap();
+    let page = chunks.next_page().await.unwrap();
+    assert_eq!(page.map(|rows| rows.len()), Some(2));
+    assert!(chunks.next_page().await.unwrap().is_none());
+
+    insert_orders(&db, &[("late", &[])]).await;
+
+    assert!(chunks.next_page().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn deleting_rows_already_read_does_not_shift_the_next_page() {
     let db = db().await;
     let ctx = setup(&db);

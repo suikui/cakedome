@@ -199,8 +199,8 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// A declaration of another entity than `E` fails to compile. Panics, naming the association,
     /// if the name is reserved (`_joinData`) or equals a column, registered virtual field or
     /// registered association.
-    /// `Registry::verify` checks that the referenced primary key is a single column, that targets
-    /// and join tables are registered and that foreign key columns exist.
+    /// `Registry::verify` checks that targets and join tables are registered and that the type of
+    /// each foreign key fits the column it refers to.
     ///
     /// ```text
     /// .association(Self::CUSTOMER)

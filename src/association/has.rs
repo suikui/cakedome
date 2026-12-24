@@ -16,7 +16,7 @@ use super::lookup::{registered_declaration, require_usable};
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
 use super::sealed::Sealed;
-use super::verify::{check_foreign_key_type, require_foreign_key, require_single_key};
+use super::verify::check_foreign_key_type;
 use super::{
     Arity, Association, Declaration, Finder, LoadQuery, Loadable, Many, One, RelationInfo,
     SortOrder,
@@ -206,9 +206,7 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> Association for HasOf<S, T, K, C> {
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
         registry.declared_meta::<S>(&owner.name, self.name, "own");
         let target = registry.declared_meta::<T>(&owner.name, self.name, "target");
-        require_single_key::<S>(&owner.name, self.name, "parent");
         let foreign_key = self.foreign_key.as_str();
-        require_foreign_key(owner, self.name, target, foreign_key);
         let binding = Association::binding_key(self);
         check_foreign_key_type(target, foreign_key, owner, binding, K::KIND);
     }

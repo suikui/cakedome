@@ -1,8 +1,6 @@
 //! The checks before a save: `Dome::validate`, belongsTo references and uniqueness. A restore
 //! checks only the last.
 
-use std::collections::HashSet;
-
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, Condition, IdenStatic, ModelTrait, QueryFilter,
     Value,
@@ -32,16 +30,8 @@ where
         errors: &mut FieldErrors,
     ) -> Result<(), RepoError> {
         let registry = self.ctx.registry();
-        // A foreign key column is checked once, through the first belongsTo registered on it.
-        let mut seen = HashSet::new();
-        for relation in registry.relations_of::<E>().unwrap_or_default() {
-            let Some(check) = relation.reference_check() else {
-                continue;
-            };
+        for (_, check) in registry.registered_meta::<D>()?.checked_references() {
             let foreign_key = check.foreign_key();
-            if !seen.insert(foreign_key) {
-                continue;
-            }
             let Some(column) = column_named::<E>(foreign_key) else {
                 continue;
             };

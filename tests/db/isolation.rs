@@ -1,5 +1,5 @@
 //! `Context::begin_with`: the isolation level decides whether an aggregate sees a row another
-//! connection committed after the parents were read. MySQL and PostgreSQL only.
+//! connection committed after the parents were read (MySQL and PostgreSQL only).
 
 use crate::common::Conventions;
 use std::sync::{Arc, Mutex};
@@ -138,4 +138,12 @@ async fn repeatable_read_keeps_the_snapshot_of_the_parents() {
         read_with(IsolationLevel::RepeatableRead).await,
         (1, true, vec!["updated:1".to_string()])
     );
+}
+
+/// Asking a disconnected pool for its database would panic.
+#[tokio::test]
+async fn begin_with_on_a_disconnected_pool_is_an_error() {
+    let ctx = context(&DatabaseConnection::default(), user(&[]), registry());
+
+    assert!(ctx.begin_with(IsolationLevel::ReadCommitted).await.is_err());
 }

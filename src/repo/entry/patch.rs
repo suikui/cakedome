@@ -99,19 +99,7 @@ where
                 refused.add_code(messages, v.name, code);
             }
         }
-        let mut input_fields = meta.fields.clone();
-        for f in &mut input_fields {
-            if !access.can_read_named(f.name) {
-                f.hidden = true;
-            }
-        }
-        let parsed = try_from_json::<E>(
-            &input_fields,
-            &columns,
-            mode,
-            |f| access.can_write_named(f.name),
-            messages,
-        )?;
+        let parsed = try_from_json::<E>(&meta.fields, &columns, mode, &access, messages)?;
         let mut am = match parsed {
             Ok(am) if refused.is_empty() => am,
             Ok(_) => return Err(RepoError::Validation(refused)),

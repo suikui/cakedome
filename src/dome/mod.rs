@@ -388,6 +388,34 @@ pub trait Dome: Send + Sync + 'static {
 
 /// An Entity a Dome can be written for: a single-column primary key of type `RowKey`, and a Model and
 /// ActiveModel that are `Send + Sync`.
+///
+/// A Dome for an Entity whose primary key has two columns fails to compile:
+///
+/// ```compile_fail,E0277
+/// # mod order_tags {
+/// #     use sea_orm::entity::prelude::*;
+/// #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+/// #     #[sea_orm(table_name = "order_tags")]
+/// #     pub struct Model {
+/// #         #[sea_orm(primary_key, auto_increment = false)]
+/// #         pub order_id: i64,
+/// #         #[sea_orm(primary_key, auto_increment = false)]
+/// #         pub tag_id: i64,
+/// #     }
+/// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+/// #     pub enum Relation {}
+/// #     impl ActiveModelBehavior for ActiveModel {}
+/// # }
+/// # use cakedome::prelude::*;
+/// # struct OrderTagsDome;
+/// # #[async_trait]
+/// impl Dome for OrderTagsDome {
+///     type Entity = order_tags::Entity;
+/// #     async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+/// #         Ok(true)
+/// #     }
+/// }
+/// ```
 pub trait DomeEntity:
     EntityTrait<
         PrimaryKey: PrimaryKeyTrait<ValueType: RowKey>,

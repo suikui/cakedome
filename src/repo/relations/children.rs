@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
 
 use super::parent::ParentKey;
-use super::{checked_member, read_parent, rows_of_parent, writable};
+use super::{checked_member, read_parent, require_all_seen, rows_of_parent, writable};
 use crate::association::{Arity, HasOf};
 use crate::context::Context;
 use crate::dome::Dome;
@@ -165,15 +165,11 @@ impl<'a, C: Dome> Children<'a, C> {
         Ok(rows.iter().filter_map(row_key::<C>).collect())
     }
 
-    // The current children, if every child of the parent is one. Otherwise `Forbidden`, without
-    // telling which or how many are hidden. A child committed between the two reads is only among
-    // the current ones, and is not a hidden one.
+    // The current children, if every child of the parent is one.
     async fn whole_set(&self, parent: &RowId) -> Result<HashMap<Key<C>, ModelOf<C>>, RepoError> {
         let all = self.all(parent).await?;
         let current = self.current(parent, None).await?;
-        if !all.iter().all(|id| current.contains_key(id)) {
-            return Err(RepoError::Forbidden);
-        }
+        require_all_seen(&all, |id| current.contains_key(id))?;
         Ok(current)
     }
 

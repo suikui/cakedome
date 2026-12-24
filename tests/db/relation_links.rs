@@ -8,6 +8,7 @@ use cakedome::Context;
 use cakedome::association::ManyToManyOf;
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
+use cakedome::observer::{Change, ChangeObserver};
 use cakedome::policy::Action;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::validate::ValidationInput;
@@ -22,7 +23,7 @@ use crate::common::registry;
 use crate::entities::{customers, master_tags, order_tag_links, orders, setting_order_tags};
 use crate::relation_edit::{Changes, codes, indexed, insert_pair, pairs_of};
 use crate::support::{
-    Log, context, db, insert_customer, insert_order_of_new_customer, insert_tag,
+    Log, context, db, insert_customer, insert_order, insert_order_of_new_customer, insert_tag,
     is_usage_error_with, raw_order, user,
 };
 
@@ -291,6 +292,54 @@ async fn detach_counts_a_repeated_id_once() {
     assert_eq!(logs.changes.take(), ["setting_order_tags:delete"]);
 }
 
+/// Logs the id of each deleted row.
+struct Deletions(Log);
+
+#[async_trait]
+impl ChangeObserver for Deletions {
+    fn name(&self) -> &'static str {
+        "deletions"
+    }
+
+    async fn on_change(&self, _ctx: &Context, change: &Change<'_>) -> Result<(), RepoError> {
+        assert_eq!(change.kind.as_str(), "delete");
+        self.0.push(change.id.to_string());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn detach_and_detach_all_delete_the_pairs_in_the_order_of_their_keys() {
+    let db = db().await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let tag = insert_tag(&db, "tag", true).await;
+    let mut r = registry();
+    r.add(Orders);
+    r.add(OrderTags {
+        hooks: Hooks::default(),
+    })
+    .conventions();
+    r.add(Tags).conventions();
+    let deleted = Log::default();
+    r.observe(Deletions(deleted.clone()));
+    let ctx = context(&db, user(ALL), r);
+    let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
+
+    for all in [false, true] {
+        let mut pairs = Vec::new();
+        for _ in 0..3 {
+            pairs.push(insert_pair(&db, order.id, tag.id, "memo").await.id);
+        }
+        if all {
+            tags.detach_all().await.unwrap();
+        } else {
+            tags.detach(vec![tag.id]).await.unwrap();
+        }
+        let expected: Vec<String> = pairs.iter().map(i64::to_string).collect();
+        assert_eq!(deleted.take(), expected, "all: {all}");
+    }
+}
+
 // ---- sync ----
 
 #[tokio::test]
@@ -482,6 +531,32 @@ async fn update_join_changes_the_pair_of_one_target() {
         [(t1.id, 7, Some("new".into()))]
     );
     assert_eq!(logs.changes.take(), ["setting_order_tags:edit"]);
+}
+
+#[tokio::test]
+async fn update_join_changes_the_first_of_two_pairs_of_one_target() {
+    let db = db().await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let tag = insert_tag(&db, "tag", true).await;
+    let first = insert_pair(&db, order.id, tag.id, "first").await;
+    insert_pair(&db, order.id, tag.id, "second").await;
+    let (ctx, _logs) = links_context(&db, ALL);
+
+    let updated = ctx
+        .repo::<Orders>()
+        .belongs_to_many(Orders::TAGS, order.id)
+        .update_join(tag.id, note("new"))
+        .await
+        .unwrap();
+
+    assert_eq!(updated.id, first.id);
+    assert_eq!(
+        pairs_of(&db, order.id).await,
+        [
+            (tag.id, 7, Some("new".into())),
+            (tag.id, 7, Some("second".into())),
+        ]
+    );
 }
 
 // ---- permissions ----
@@ -692,6 +767,40 @@ async fn a_target_binding_key_stores_the_bound_column_in_the_join_row() {
 
     peers.detach(vec![a.id]).await.unwrap();
     assert_eq!(pairs_of(&db, order.id).await, [(b.customer_id, 0, None)]);
+}
+
+#[tokio::test]
+async fn two_targets_with_one_binding_value_are_one_pair() {
+    let db = db().await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let customer = insert_customer(&db, "顧客", true).await.id;
+    let a = insert_order(&db, customer, "a").await.id;
+    let b = insert_order(&db, customer, "b").await.id;
+    let other = insert_order_of_new_customer(&db, "別の顧客の注文").await;
+    let mut r = registry();
+    r.add(OrdersByCustomer);
+    r.add(OrderTags {
+        hooks: Hooks::default(),
+    })
+    .conventions();
+    r.verify();
+    let ctx = context(&db, user(ALL), r);
+    let peers = ctx
+        .repo::<OrdersByCustomer>()
+        .belongs_to_many(OrdersByCustomer::PEERS, order.id);
+    let linked = async || -> Vec<i64> {
+        let pairs = pairs_of(&db, order.id).await;
+        pairs.into_iter().map(|pair| pair.0).collect()
+    };
+
+    peers.attach(vec![a, b]).await.unwrap();
+    assert_eq!(linked().await, [customer]);
+    peers.sync(vec![other.id]).await.unwrap();
+    assert_eq!(linked().await, [other.customer_id]);
+    peers.sync(vec![b, a, other.id]).await.unwrap();
+    assert_eq!(linked().await, [other.customer_id, customer]);
+    peers.detach(vec![a, b]).await.unwrap();
+    assert_eq!(linked().await, [other.customer_id]);
 }
 
 /// Customers linked by `account_no`, which may be NULL, on either side.

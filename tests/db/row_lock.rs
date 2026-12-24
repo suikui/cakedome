@@ -29,8 +29,8 @@ use crate::entities::{
     customer_billings, customer_notes, customers, master_tags, orders, setting_order_tags,
 };
 use crate::support::{
-    context, insert_customer, insert_order_of_new_customer, insert_tag, past, raw_customer, rename,
-    system_context, user,
+    context, insert_customer, insert_order_of_new_customer, insert_tag, note_bodies, past,
+    raw_customer, rename, system_context, user,
 };
 
 type Customers = PlainDome<customers::Entity>;
@@ -248,17 +248,6 @@ fn note(body: &str) -> customer_notes::ActiveModel {
         body: Set(body.to_string()),
         ..Default::default()
     }
-}
-
-async fn note_bodies(db: &sea_orm::DatabaseConnection) -> Vec<String> {
-    customer_notes::Entity::find()
-        .order_by_asc(customer_notes::Column::Id)
-        .all(db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|n| n.body)
-        .collect()
 }
 
 async fn lock_customer<D: Dome<Entity = customers::Entity>>(ctx: &Context, id: i64) {

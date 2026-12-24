@@ -3,6 +3,7 @@
 use sea_orm::EntityTrait;
 
 use super::children::{Children, checked_child, run_on_children};
+use super::require_all_seen;
 use crate::association::HasOneOf;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
@@ -129,9 +130,7 @@ where
 }
 
 impl<C: Dome> Children<'_, C> {
-    // The one current row of a hasOne. Every row the association has must be current, so a hidden
-    // row is `Forbidden` without telling whether one is hidden. A row committed between the two
-    // reads is only among the current ones, and is not a hidden one.
+    // The one current row of a hasOne. Every row the association has must be current.
     async fn the_one(&self, parent: &RowId) -> Result<Option<ModelOf<C>>, RepoError> {
         let several = || {
             RepoError::usage(format!(
@@ -144,9 +143,7 @@ impl<C: Dome> Children<'_, C> {
             return Err(several());
         }
         let current = self.current(parent, None).await?;
-        if !all.iter().all(|id| current.contains_key(id)) {
-            return Err(RepoError::Forbidden);
-        }
+        require_all_seen(&all, |id| current.contains_key(id))?;
         if current.len() > 1 {
             return Err(several());
         }

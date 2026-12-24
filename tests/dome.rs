@@ -73,28 +73,6 @@ impl Dome for ItemsDome {
     }
 }
 
-/// A second Dome of `colors`, never registered.
-struct OtherColors;
-
-impl Dome for OtherColors {
-    type Entity = colors::Entity;
-
-    crate::common::can_by_user!();
-}
-
-/// Takes the name `colors` for another Entity.
-struct ItemsNamedColors;
-
-impl Dome for ItemsNamedColors {
-    type Entity = items::Entity;
-
-    crate::common::can_by_user!();
-
-    fn dome_name() -> &'static str {
-        "colors"
-    }
-}
-
 fn entry<D: Dome>(ctx: &Context) -> Repo<'_, D> {
     ctx.repo::<D>()
 }
@@ -113,12 +91,6 @@ fn the_crate_root_names_dome_and_repo() {
     }
     assert_eq!(bound::<PlainDome<colors::Entity>>(), "colors");
     let _ = std::any::type_name::<cakedome::Repo<'static, ItemsDome>>();
-}
-
-#[test]
-fn dome_name_defaults_to_the_table_name() {
-    assert_eq!(Colors::dome_name(), "colors");
-    assert_eq!(ItemsDome::dome_name(), "tenant_items");
 }
 
 #[test]
@@ -147,23 +119,4 @@ fn initialize_configures_fields_with_field_config() {
     assert_eq!(meta.name, "tenant_items");
     let name = meta.fields.iter().find(|f| f.name == "name").unwrap();
     assert_eq!(name.default, Some(json!("無名")));
-}
-
-#[test]
-#[should_panic(expected = "a Dome with the same name is registered twice: colors")]
-fn registering_two_domes_with_the_same_name_panics() {
-    let mut r = common::registry();
-    r.add(Colors::new());
-    r.add(ItemsNamedColors);
-}
-
-#[test]
-#[should_panic(expected = "differs from the registered Dome type")]
-fn verify_panics_when_a_declared_dome_is_not_the_registered_one() {
-    const COLOR: BelongsToOf<PlainDome<items::Entity>, OtherColors> =
-        BelongsToOf::new("color", items::Column::ColorId);
-    let mut r = common::registry();
-    r.add(Colors::new());
-    r.add(PlainDome::<items::Entity>::new()).association(COLOR);
-    r.verify();
 }

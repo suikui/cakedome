@@ -3,12 +3,13 @@
 //! Only `EntityMeta::new` builds it and only the `set_*` methods change it, which keeps the
 //! `managed` and `internal` marks of the fields in line with the managed columns.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sea_orm::EntityTrait;
 use serde_json::Value;
 
-use crate::association::Association;
+use crate::association::{Association, ReferenceCheck};
 use crate::key::KeyKind;
 use crate::meta::{
     FieldKind, FieldMeta, Lifecycle, VirtualFieldMeta, check_value_types, fields_of,
@@ -70,8 +71,33 @@ impl EntityMeta {
         self.fields.iter().find(|f| f.name == name)
     }
 
+    /// Like `field`, for the name of a typed column.
+    pub(crate) fn column(&self, name: &str) -> &FieldMeta {
+        self.field(name).expect("the column is in fields_of")
+    }
+
     pub(crate) fn primary_field(&self) -> Option<&FieldMeta> {
         self.fields.iter().find(|f| f.primary_key)
+    }
+
+    /// The belongsTo that a save checks for each foreign key: the first one registered on it.
+    pub(crate) fn checked_references(
+        &self,
+    ) -> impl Iterator<Item = (&dyn Association, &dyn ReferenceCheck)> {
+        let mut seen = HashSet::new();
+        self.relations.iter().filter_map(move |relation| {
+            let check = relation.reference_check()?;
+            seen.insert(check.foreign_key())
+                .then_some((relation.as_ref(), check))
+        })
+    }
+
+    pub(crate) fn checked_reference(
+        &self,
+        foreign_key: &str,
+    ) -> Option<(&dyn Association, &dyn ReferenceCheck)> {
+        self.checked_references()
+            .find(|(_, check)| check.foreign_key() == foreign_key)
     }
 
     /// Sets the lifecycle; panics if its flag column is not Boolean.
@@ -99,8 +125,7 @@ impl EntityMeta {
 
     /// Sets the order column, of any type.
     pub(crate) fn set_order_column(&mut self, column: &'static str) {
-        assert!(self.field(column).is_some(), "the column is in fields_of");
-        self.order_column = Some(column);
+        self.order_column = Some(self.column(column).name);
     }
 
     pub(crate) fn add_unique(&mut self, group: Vec<&'static str>) {
@@ -116,8 +141,7 @@ impl EntityMeta {
         expected: &str,
         fits: impl Fn(FieldKind) -> bool,
     ) {
-        let field = self.field(column).expect("the column is in fields_of");
-        if !fits(field.kind) {
+        if !fits(self.column(column).kind) {
             panic!(
                 "{}: the {role} column {column} must be {expected}",
                 self.name
@@ -138,6 +162,21 @@ impl EntityMeta {
 
     pub(crate) fn set_default(&mut self, column: &'static str, value: Value) {
         self.field_mut(column).default = Some(value);
+    }
+
+    /// Panics if the primary key has several columns, which the key type does not rule out in an
+    /// Entity written by hand. A row would be looked up by the first column alone.
+    pub(crate) fn verify_primary_key(&self) {
+        let keys = self.fields.iter().filter(|f| f.primary_key);
+        let keys: Vec<&str> = keys.map(|f| f.name).collect();
+        if keys.len() > 1 {
+            panic!(
+                "{}: the primary key has {} columns ({}) and must have one",
+                self.name,
+                keys.len(),
+                keys.join(", ")
+            );
+        }
     }
 
     /// Panics if a column has a default that no save would use.

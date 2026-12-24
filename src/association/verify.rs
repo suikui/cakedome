@@ -1,33 +1,13 @@
 //! The checks of a declaration at registration. Each panics, so a misconfiguration surfaces at
 //! startup.
 
-use sea_orm::{EntityTrait, Iterable};
-
-use crate::dome::Dome;
 use crate::key::KeyKind;
 use crate::meta::FieldKind;
 use crate::registry::EntityMeta;
 
-/// `holder` is the entity with the foreign key column: the target, or the join table.
-pub(super) fn require_foreign_key(
-    owner: &EntityMeta,
-    association: &str,
-    holder: &EntityMeta,
-    column: &str,
-) {
-    if holder.field(column).is_none() {
-        panic!(
-            "{}: association {association}: foreign key column {column} does not exist on {}",
-            owner.name, holder.name
-        );
-    }
-}
-
 /// Checks that the foreign key `column` of `holder` has the type of the column it refers to: the
 /// `binding` column of `target`, or its primary key for `None`. `key` is the value type of the
 /// association.
-///
-/// A missing `column` is ignored (checked elsewhere).
 pub(super) fn check_foreign_key_type(
     holder: &EntityMeta,
     column: &str,
@@ -36,11 +16,9 @@ pub(super) fn check_foreign_key_type(
     key: KeyKind,
 ) {
     let table = &holder.name;
-    let field = holder.field(column);
+    let field = holder.column(column);
     let Some(binding) = binding else {
-        if let Some(field) = field
-            && key_kind_of(field.kind) != Some(target.key)
-        {
+        if key_kind_of(field.kind) != Some(target.key) {
             panic!(
                 "{table}.{column}: foreign key column type {} does not match the primary key type {} of the target",
                 field.kind.as_str(),
@@ -49,12 +27,7 @@ pub(super) fn check_foreign_key_type(
         }
         return;
     };
-    let Some(binding_field) = target.field(binding) else {
-        panic!(
-            "{table}.{column}: bindingKey column {}.{binding} does not exist",
-            target.name
-        );
-    };
+    let binding_field = target.column(binding);
     let Some(binding_kind) = key_kind_of(binding_field.kind) else {
         panic!(
             "{table}.{column}: bindingKey column {}.{binding} has type {}, which is not usable as a key (big_integer, uuid, string)",
@@ -70,9 +43,7 @@ pub(super) fn check_foreign_key_type(
             binding_kind.as_str()
         );
     }
-    if let Some(field) = field
-        && key_kind_of(field.kind) != Some(binding_kind)
-    {
+    if key_kind_of(field.kind) != Some(binding_kind) {
         panic!(
             "{table}.{column}: foreign key column type {} does not match bindingKey column {}.{binding} of type {}",
             field.kind.as_str(),
@@ -88,12 +59,5 @@ fn key_kind_of(kind: FieldKind) -> Option<KeyKind> {
         FieldKind::Uuid => Some(KeyKind::Uuid),
         FieldKind::String { .. } => Some(KeyKind::String),
         _ => None,
-    }
-}
-
-pub(super) fn require_single_key<D: Dome>(table: &str, name: &str, what: &str) {
-    let mut keys = <<D::Entity as EntityTrait>::PrimaryKey as Iterable>::iter();
-    if !matches!((keys.next(), keys.next()), (Some(_), None)) {
-        panic!("{table}: the {what} of association {name} must have a single primary key column");
     }
 }

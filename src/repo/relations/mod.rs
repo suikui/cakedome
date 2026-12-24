@@ -36,6 +36,8 @@ pub use has_many::HasManyHandle;
 pub use has_one::HasOneHandle;
 pub use many_to_many::ManyToManyHandle;
 
+use std::collections::HashSet;
+
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, IdenStatic, QueryFilter, Select, Value,
 };
@@ -99,6 +101,17 @@ async fn read_parent<D: Dome>(
         )
         .await?;
     Ok(parent)
+}
+
+// Fails with `Forbidden` if the caller does not see one of the rows `all`, read from the table
+// itself, without telling which or how many are hidden. A row committed between the two reads is
+// only among the ones seen, and is not a hidden one.
+fn require_all_seen<K>(all: &HashSet<K>, seen: impl Fn(&K) -> bool) -> Result<(), RepoError> {
+    if all.iter().all(seen) {
+        Ok(())
+    } else {
+        Err(RepoError::Forbidden)
+    }
 }
 
 fn rows_of_parent<C: Dome>(

@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-    EntityTrait, Schema,
+    EntityTrait, QueryOrder, Schema,
 };
 
 use crate::entities::{
@@ -303,6 +303,18 @@ pub async fn insert_note(
     .insert(db)
     .await
     .unwrap()
+}
+
+/// The bodies of every note, in the order they were added.
+pub async fn note_bodies(db: &DatabaseConnection) -> Vec<String> {
+    customer_notes::Entity::find()
+        .order_by_asc(customer_notes::Column::Id)
+        .all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|note| note.body)
+        .collect()
 }
 
 pub async fn insert_billing(

@@ -61,6 +61,9 @@ All notable changes to this project are documented in this file. The format is b
 - `Registry::verify` accepted an association to a Dome that was not registered when another Dome had the
   same name, such as a second Entity on one table. A save then checked the reference or refused it,
   depending on the order of the declarations. `verify` now panics.
+- `Registry::verify` accepted an Entity written by hand with two primary key columns and the key type of
+  one, unless an association used it, and its rows were looked up by the first column alone. `verify` now
+  panics.
 - A primary key from `Dome::new_key` was not checked as a foreign key, so a row could refer to a missing or
   soft-deleted one. The key is now generated before the validation, and `Dome::validate` sees it too. A
   save that cannot get a key returns `required` before the other errors are looked for.

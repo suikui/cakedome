@@ -13,13 +13,8 @@ pub(super) async fn foreign_key_schemas(
 ) -> Result<Vec<ForeignKeySchema>, RepoError> {
     let mut schemas = Vec::new();
     for field in fields {
-        // The one a save checks. Another belongsTo on the column does not stand in for it.
-        let checked = meta.relations.iter().find(|relation| {
-            relation
-                .reference_check()
-                .is_some_and(|c| c.foreign_key() == field.name)
-        });
-        let Some(relation) = checked else {
+        // Another belongsTo on the column does not stand in for the one a save checks.
+        let Some((relation, _)) = meta.checked_reference(&field.name) else {
             continue;
         };
         // A belongsTo is usable if its foreign key is readable and its target can be viewed.
@@ -123,13 +118,9 @@ async fn shown_column(
     let (Some(meta), Some(ops)) = (registry.meta(dome), registry.ops(dome)) else {
         return Ok(None);
     };
-    let field = match column {
-        Some(name) => meta.field(name),
-        None => meta.primary_field(),
-    };
-    let Some(field) = field else {
+    let Some(name) = column.or_else(|| meta.primary_field().map(|f| f.name)) else {
         return Ok(None);
     };
-    let shown = !field.hidden && ops.column_readable(ctx, field.name).await?;
-    Ok(shown.then(|| field.name.to_string()))
+    let shown = ops.column_shown(ctx, name).await?;
+    Ok(shown.then(|| name.to_string()))
 }

@@ -112,7 +112,7 @@ fn name_defaults_to_the_table_name() {
 }
 
 #[test]
-#[should_panic(expected = "master_products")]
+#[should_panic(expected = "a Dome with the same name is registered twice: master_products")]
 fn registering_two_domes_with_the_same_name_panics() {
     let mut r = common::registry();
     r.add(TenantProducts::new()).conventions();

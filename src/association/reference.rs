@@ -107,7 +107,6 @@ async fn binding_values<D: Dome>(
     column: ColumnOf<D>,
     ids: &[RowId],
 ) -> Result<HashMap<RowId, RowId>, RepoError> {
-    ctx.check_usable()?;
     let ids: Vec<Key<D>> = ids.iter().filter_map(Key::<D>::from_row_id).collect();
     let mut values = HashMap::new();
     for ids in ids.chunks(IN_LIST_MAX) {

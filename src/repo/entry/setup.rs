@@ -31,7 +31,7 @@ impl<E: DomeEntity> Setup<E> {
         let meta = ctx.registry().registered_meta::<D>()?;
         Ok(Self {
             pk: primary_column::<D>(),
-            uniques: resolve_uniques::<E>(&meta.uniques)?,
+            uniques: resolve_uniques::<E>(&meta.uniques),
             soft_delete_column: soft_delete_column::<E>(meta)?,
             modified_column: meta.modified_column.and_then(column_named::<E>),
             created_column: meta.created_column.and_then(column_named::<E>),
@@ -133,7 +133,7 @@ impl<D: Dome> Checked<D> {
     pub(crate) fn set_key(&mut self, column: ColumnOf<D>, value: Value) -> Result<(), RepoError> {
         self.am.try_set(column, value)?;
         self.keys.push(column);
-        self.setup.check_flag(&self.am, WriteMode::Edit)
+        Ok(())
     }
 
     pub(super) fn into_parts(self) -> Parts<D> {

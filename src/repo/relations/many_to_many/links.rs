@@ -14,7 +14,7 @@ use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::marshal::WriteMode;
 use crate::repo::relations::parent::ParentKey;
-use crate::repo::relations::rows_of_parent;
+use crate::repo::relations::{require_all_seen, rows_of_parent};
 use crate::repo::{Checked, KnownRefs, Repo, RepoError};
 use crate::row::{ActiveModelOf, ColumnOf, ModelOf, primary_column, row_key};
 
@@ -105,19 +105,20 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         let Some(parent) = self.parent.value.as_ref() else {
             return Ok(());
         };
-        let all = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
+        let all: HashSet<Key<J>> = rows_of_parent::<J>(self.ctx, self.parent_column, parent)?
             .all(&self.ctx.repo_conn().await?)
-            .await?;
-        let mut ids: Vec<_> = all.iter().filter_map(row_key::<J>).collect();
-        let visible: HashSet<_> = self
+            .await?
+            .iter()
+            .filter_map(row_key::<J>)
+            .collect();
+        let visible: HashSet<Key<J>> = self
             .pairs(parent, None)
             .await?
             .iter()
             .filter_map(row_key::<J>)
             .collect();
-        if ids.len() != all.len() || !ids.iter().all(|id| visible.contains(id)) {
-            return Err(RepoError::Forbidden);
-        }
+        require_all_seen(&all, |id| visible.contains(id))?;
+        let mut ids: Vec<Key<J>> = all.into_iter().collect();
         ids.sort();
         for id in ids {
             self.remove_pair(id, parent, None).await?;
@@ -237,23 +238,18 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
     }
 }
 
-// The first belongsTo registered on `foreign_key` of the join row, which is the one a save checks,
-// if it is to `binding` of `T`. One to another Dome of the same table may let the caller view other
-// rows and is left to the save of each row.
+// The belongsTo that a save of the join row checks for `foreign_key`, if it is to `binding` of `T`.
+// One to another Dome of the same table may let the caller view other rows and is left to the save
+// of each row.
 fn reference_to<J: Dome, T: Dome, K: RowKey>(
     ctx: &Context,
     foreign_key: ColumnOf<J>,
     binding: ColumnOf<T>,
 ) -> Option<&dyn ReferenceCheck> {
-    let relation = ctx
+    let (relation, _) = ctx
         .registry()
-        .relations_of::<J::Entity>()?
-        .iter()
-        .find(|relation| {
-            relation
-                .reference_check()
-                .is_some_and(|check| check.foreign_key() == foreign_key.as_str())
-        })?;
+        .meta_of::<J::Entity>()?
+        .checked_reference(foreign_key.as_str())?;
     let belongs_to = relation.as_any().downcast_ref::<BelongsToOf<J, T, K>>()?;
     (belongs_to.binding_column().as_str() == binding.as_str()).then_some(belongs_to)
 }

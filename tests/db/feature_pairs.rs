@@ -803,6 +803,22 @@ async fn hidden_key_shared_with_the_parent() {
 }
 
 #[tokio::test]
+async fn read_only_key_shared_with_the_parent() {
+    let db = tables().await;
+    insert_nodes(&db, [old_node(1, "a")]).await;
+    let ctx = context(&db, |r| {
+        let columns = ColumnAccess::all().read_only(profiles::Column::NodeId);
+        with_profiles(r, Profiles::with_columns(columns));
+    });
+    let of_node = ctx.repo::<Nodes>().has_one(PROFILE, 1);
+    of_node.insert(new_profile()).await.unwrap();
+
+    // The primary key takes no column permission, and naming the same row writes nothing.
+    let node = ctx.repo::<Profiles>().belongs_to(NODE, 1);
+    assert_eq!(node.select(1).await.unwrap().node_id, 1);
+}
+
+#[tokio::test]
 async fn hidden_columns_still_join_and_filter() {
     use nodes::Column::{Name, Number};
     let db = tables().await;

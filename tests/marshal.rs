@@ -852,6 +852,16 @@ fn decimal_rejects_other_forms_and_too_many_digits() {
     );
 }
 
+#[test]
+fn the_sign_of_a_decimal_is_not_a_digit() {
+    let am = amount_edit(json!({"price": "-12345678.12"})).unwrap();
+    assert_eq!(am.price, Set(Decimal::new(-1_234_567_812, 2)));
+    assert_eq!(
+        amount_err(json!({"price": "-123456789"})),
+        one("price", "max_digits")
+    );
+}
+
 /// `Decimal` holds about 28 digits, fewer than the column.
 #[test]
 fn a_decimal_with_more_digits_than_the_rust_type_holds_is_rejected_not_rounded() {

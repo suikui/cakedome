@@ -3,6 +3,9 @@
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use cakedome::Context;
 use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
@@ -413,4 +416,33 @@ async fn answers_are_reused_across_commits() {
     assert!(ctx.repo::<Granted>().can(Action::Edit).await.unwrap());
 
     assert_eq!(log.take(), ["add", "edit"]);
+}
+
+/// Allows everything while the flag is set.
+struct Switched(Arc<AtomicBool>);
+
+#[async_trait]
+impl Dome for Switched {
+    type Entity = customers::Entity;
+
+    async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[tokio::test]
+async fn a_commit_does_not_replace_an_answer_the_outer_context_already_has() {
+    let db = db().await;
+    let allowed = Arc::new(AtomicBool::new(true));
+    let mut r = registry();
+    r.add(Switched(allowed.clone())).conventions();
+    let ctx = context(&db, user(&[]), r);
+
+    let tx = ctx.begin().await.unwrap();
+    assert!(tx.repo::<Switched>().can(Action::Edit).await.unwrap());
+    allowed.store(false, Ordering::SeqCst);
+    assert!(!ctx.repo::<Switched>().can(Action::Edit).await.unwrap());
+    tx.commit().await.unwrap();
+
+    assert!(!ctx.repo::<Switched>().can(Action::Edit).await.unwrap());
 }

@@ -10,7 +10,7 @@ use crate::dome::Dome;
 use crate::key::{Key, RowId, RowKey};
 use crate::meta::not_deleted;
 use crate::repo::RepoError;
-use crate::repo::relations::rows_of_parent;
+use crate::repo::relations::{require_all_seen, rows_of_parent};
 use crate::row::{IN_LIST_MAX, ModelOf, row_id_of, row_key};
 
 impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
@@ -87,9 +87,7 @@ impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
             .collect())
     }
 
-    // The current pairs, if every pair of the parent is one. Otherwise `Forbidden`, without telling
-    // which or how many are hidden. A pair committed between the two reads is only among the
-    // current ones, and is not a hidden one.
+    // The current pairs, if every pair of the parent is one.
     pub(super) async fn whole_set(&self, parent: &RowId) -> Result<Vec<ModelOf<J>>, RepoError> {
         let all: HashSet<Key<J>> = self
             .all(parent)
@@ -99,9 +97,7 @@ impl<J: Dome, T: Dome, TK: RowKey> Links<'_, J, T, TK> {
             .collect();
         let current = self.current(parent, None).await?;
         let visible: HashSet<Key<J>> = current.iter().filter_map(row_key::<J>).collect();
-        if !all.is_subset(&visible) {
-            return Err(RepoError::Forbidden);
-        }
+        require_all_seen(&all, |id| visible.contains(id))?;
         Ok(current)
     }
 

@@ -13,13 +13,15 @@ use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbBackend};
 
 use crate::backend::runs_on;
 use crate::backend::sqlite::FileDb;
 use crate::common::registry;
 use crate::entities::{customer_notes, customers};
-use crate::support::{context, insert_customer, insert_note, raw_customer, rename, user};
+use crate::support::{
+    context, insert_customer, insert_note, note_bodies, raw_customer, rename, user,
+};
 
 type Customers = PlainDome<customers::Entity>;
 
@@ -223,18 +225,6 @@ impl Dome for NotedCustomers {
 
 type Notes = PlainDome<customer_notes::Entity>;
 
-async fn note_bodies(db: &sea_orm::DatabaseConnection, customer: i64) -> Vec<String> {
-    customer_notes::Entity::find()
-        .filter(customer_notes::Column::CustomerId.eq(customer))
-        .order_by_asc(customer_notes::Column::Id)
-        .all(db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|note| note.body)
-        .collect()
-}
-
 /// The delete does not wait for the other transaction; it fails when it cannot take the write lock,
 /// and deletes nothing.
 #[tokio::test]
@@ -276,7 +266,7 @@ async fn a_delete_all_racing_an_uncommitted_child_fails_and_deletes_nothing() {
     deleting.rollback().await.unwrap();
     adding.commit().await.unwrap();
 
-    assert_eq!(note_bodies(db, customer.id).await, ["a", "b", "追加"]);
+    assert_eq!(note_bodies(db).await, ["a", "b", "追加"]);
 }
 
 #[tokio::test]
@@ -294,4 +284,32 @@ async fn begin_with_is_an_error_on_sqlite_and_begin_still_works() {
     plain.commit().await.unwrap();
 
     assert!(with_level.is_err());
+}
+
+/// SQLite ends the whole transaction on some errors, and sqlx reports the rollback of the savepoint
+/// as done all the same. What follows would be written outside any transaction.
+#[tokio::test]
+async fn a_savepoint_in_which_sqlite_ended_the_transaction_fails_the_outer_one() {
+    if !runs_on(&[DbBackend::Sqlite]) {
+        return;
+    }
+    let db = crate::support::db().await;
+    let row = insert_customer(&db, "row", true).await;
+    let ctx = context(&db, user(ALL), full_registry());
+    let tx = ctx.begin().await.unwrap();
+    let customers = tx.repo::<Customers>();
+    customers.save(rename(row.id, "undone")).await.unwrap();
+
+    let savepoint = tx.begin().await.unwrap();
+    let ends = format!("INSERT OR ROLLBACK INTO customers (id) VALUES ({})", row.id);
+    let ended = savepoint.conn().execute_unprepared(&ends).await;
+    assert!(ended.is_err());
+    savepoint.rollback().await.unwrap();
+
+    let later = customers.save(rename(row.id, "later")).await;
+    assert!(matches!(later, Err(RepoError::Db(_))), "{later:?}");
+    drop(customers);
+    assert!(tx.commit().await.is_err());
+    let name = raw_customer(&db, row.id).await.map(|c| c.name);
+    assert_eq!(name.as_deref(), Some("row"));
 }

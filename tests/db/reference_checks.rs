@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, FinderFuture, HasManyOf, LoadQuery};
 use cakedome::dome::{Dome, DomeConfig};
+use cakedome::marshal::WriteMode;
 use cakedome::policy::Action;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
@@ -17,7 +18,7 @@ use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait};
 
 use crate::common::registry;
 use crate::entities::{customers, orders};
-use crate::support::{context, db, insert_customer, user};
+use crate::support::{context, db, insert_customer, insert_order, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -253,4 +254,60 @@ async fn an_association_of_the_parent_adds_no_check_to_a_save_of_the_child() {
         .unwrap();
 
     assert_eq!(customer_ids(&db).await, [999]);
+}
+
+/// Orders whose `before_save` writes the customer of the current row again.
+struct SameCustomerOrders;
+
+#[async_trait]
+impl Dome for SameCustomerOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        t.conventions()
+            .association(BelongsToOf::<Self, Customers>::new(
+                "customer",
+                orders::Column::CustomerId,
+            ))
+    }
+
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        am: &mut orders::ActiveModel,
+        _mode: WriteMode,
+        before: Option<&orders::Model>,
+    ) -> Result<(), RepoError> {
+        if let Some(before) = before {
+            am.customer_id = Set(before.customer_id);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_hook_can_write_the_current_reference_to_a_row_no_longer_selectable() {
+    let db = db().await;
+    let (ctx, _calls) = counted_context(&db, SameCustomerOrders);
+    for (name, active) in [("削除済み", false), ("secret", true)] {
+        let customer = insert_customer(&db, name, active).await;
+        let order = insert_order(&db, customer.id, "注文").await;
+        let changes = orders::ActiveModel {
+            title: Set("変更".to_string()),
+            ..Default::default()
+        };
+
+        let updated = ctx
+            .repo::<SameCustomerOrders>()
+            .update(order.id, changes)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (updated.title.as_str(), updated.customer_id),
+            ("変更", customer.id)
+        );
+    }
 }
