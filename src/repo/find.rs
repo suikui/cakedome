@@ -1,4 +1,4 @@
-//! `Find`, a query builder that checks the permissions when `all` or `count` runs.
+//! `Find`, a query builder that checks the permissions when it runs.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -24,9 +24,10 @@ use crate::row::primary_column;
 
 /// A query over a Dome's rows, created by `Repo::find`.
 ///
-/// Nothing is read until `all` or `count`, which check `can(View)` and add `row_access(View)`.
-/// Callers cannot remove that condition. For soft delete they also leave out the deleted rows,
-/// unless `with_deleted` or `only_deleted` asks for them.
+/// Nothing is read until `all`, `first`, `count` or a page of `chunk_by_id`. They, and `subquery`,
+/// check `can(View)` and add `row_access(View)`, a condition that callers cannot remove. For soft
+/// delete they also leave out the deleted rows, unless `with_deleted` or `only_deleted` asks for
+/// them.
 ///
 /// The checks run in this order, and the first to fail is returned: mistakes in the code
 /// (`NotRegistered`, `Usage`), a failed transaction (`Db`), `can(View)` of this Dome (`Forbidden`),

@@ -654,3 +654,80 @@ async fn guide_confirmation_example_runs() {
     assert!(matches!(confirmed, Added::Saved(_)), "{confirmed:?}");
     assert_eq!(count().await, 2);
 }
+
+/// Items that stay with their order.
+struct FixedItemsDome;
+
+#[async_trait]
+impl Dome for FixedItemsDome {
+    type Entity = order_items::Entity;
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<AppUser>().is_some())
+    }
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
+        Ok(ColumnAccess::all().read_only(order_items::Column::OrderId))
+    }
+}
+
+struct ItemizedOrdersDome;
+
+impl ItemizedOrdersDome {
+    const ITEMS: HasManyOf<Self, FixedItemsDome> =
+        HasManyOf::new("items", order_items::Column::OrderId);
+}
+
+#[async_trait]
+impl Dome for ItemizedOrdersDome {
+    type Entity = orders::Entity;
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.association(Self::ITEMS)
+    }
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<AppUser>().is_some())
+    }
+}
+
+#[tokio::test]
+async fn guide_child_from_request_data_runs() {
+    let db = support::db().await;
+    let mut registry = Registry::new();
+    tracked(
+        registry.add(FixedItemsDome),
+        order_items::Column::IsActive,
+        order_items::Column::Created,
+        order_items::Column::Modified,
+    );
+    registry.add(ItemizedOrdersDome);
+    registry.verify();
+    let ctx = Context::new(db.clone(), Arc::new(registry)).with_extension(AppUser {
+        id: 1,
+        admin: false,
+    });
+    let order = support::insert_order_of_new_customer(&db, "First").await;
+    let items = ctx.repo::<FixedItemsDome>();
+    let orders = ctx.repo::<ItemizedOrdersDome>();
+    let of_order = orders.has_many(ItemizedOrdersDome::ITEMS, order.id);
+
+    let mut columns = common::columns(json!({"name": "Pen", "seq": 1}));
+    let am = items.patch(None, &columns).await.unwrap();
+    let item = of_order.insert(am).await.unwrap();
+    assert_eq!((item.order_id, item.name.as_str()), (order.id, "Pen"));
+
+    columns.insert("name".into(), json!("Pencil"));
+    let am = items.patch(Some(item.id), &columns).await.unwrap();
+    let item = of_order.update(item.id, am).await.unwrap();
+    assert_eq!((item.order_id, item.name.as_str()), (order.id, "Pencil"));
+
+    columns.insert("order_id".into(), json!(order.id));
+    match items.patch(None, &columns).await {
+        Err(RepoError::Validation(errors)) => assert_eq!(errors.0["order_id"][0].code, "read_only"),
+        other => panic!("{other:?}"),
+    }
+}

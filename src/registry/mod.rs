@@ -269,10 +269,10 @@ impl Registry {
     ///
     /// It does not use the DB.
     pub fn verify(&self) {
-        for entry in self.entries.values() {
-            entry.meta.verify_defaults();
-            for relation in &entry.meta.relations {
-                relation.verify(&entry.meta, self);
+        for meta in self.metas_in_order() {
+            meta.verify_defaults();
+            for relation in &meta.relations {
+                relation.verify(meta, self);
             }
         }
         self.check_written_keys();

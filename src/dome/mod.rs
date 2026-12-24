@@ -205,17 +205,21 @@ pub trait Dome: Send + Sync + 'static {
     ///
     /// An association is usable when the target's `can(View)` (and the join table's, for
     /// many-to-many) is true and, for belongsTo, the foreign key column is readable here.
+    ///
+    /// The foreign keys that `insert` of a hasMany or hasOne, `attach` and `sync` set need no
+    /// permission here. With such a column `read_only`, rows are added to a parent but not moved to
+    /// another one.
     async fn column_access(&self, _ctx: &Context) -> Result<ColumnAccess<Self::Entity>, RepoError> {
         Ok(ColumnAccess::all())
     }
 
     /// Adds conditions and ordering before rows are read. Does nothing by default.
     ///
-    /// Called by `Find::all`, `count` and `subquery`, `Repo::get`, and before the current row
-    /// is read for an update or touch (`query.action()` is `Edit`) and for a delete or restore
+    /// Called by `Find::all`, `first`, `count` and `subquery`, `Repo::get`, and before the current
+    /// row is read for an update or touch (`query.action()` is `Edit`) and for a delete or restore
     /// (`Delete`). Conditions are ANDed and cannot remove `row_access`, soft delete or caller
-    /// conditions; ordering is appended after the caller's and used by `all` only. It cannot change
-    /// columns or joins.
+    /// conditions; ordering is appended after the caller's and used by `all` and `first` only. It
+    /// cannot change columns or joins.
     ///
     /// `primary` is false when the ORM itself reads an association target (contain, filters across
     /// associations, belongsTo checks, the current children and join rows of an association

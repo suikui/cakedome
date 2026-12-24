@@ -120,7 +120,8 @@ impl<E: EntityTrait> ColumnAccess<E> {
     }
 
     /// Makes `column` readable but not writable (neither `insertable` nor `updatable` in the schema,
-    /// `read_only` on input).
+    /// `read_only` on input, `Forbidden` when the code saves it). An association operation still
+    /// sets it as the foreign key of a row it adds.
     pub fn read_only(mut self, column: E::Column) -> Self {
         self.rule_mut(column).writable = false;
         self

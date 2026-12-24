@@ -34,15 +34,22 @@ use serde::Serialize;
 use crate::marshal::{FieldError, FieldErrors};
 use crate::messages::Messages;
 
+/// Why an operation of a `Repo` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RepoError {
+    /// The permissions of a Dome refuse the operation, a column to write or an association it uses,
+    /// or a hook does.
     #[error("forbidden")]
     Forbidden,
+    /// The row does not exist, is soft-deleted or is outside `row_access` or `before_find`.
     #[error("not found")]
     NotFound,
+    /// The Dome, by its name, is not in the `Registry`: a mistake in the code.
     #[error("entity is not registered: {0}")]
     NotRegistered(String),
+    /// The code set a column that only cakedome sets: the soft-delete flag, another primary key on an
+    /// update, or a foreign key that an association operation sets.
     #[error("column is managed by the repo and cannot be set: {0}")]
     ManagedColumn(String),
     /// A foreign key constraint of the database stopped a physical delete (`delete`, `purge`).
@@ -57,7 +64,9 @@ pub enum RepoError {
     /// Errors of the whole association are a `Validation` instead.
     #[error("invalid input")]
     IndexedValidation {
+        /// The name of the association.
         association: &'static str,
+        /// The errors, each with the position of its input.
         errors: Vec<IndexedFieldError>,
     },
     /// The row does not meet the condition of `save_if`.

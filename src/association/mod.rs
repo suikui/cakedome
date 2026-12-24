@@ -211,7 +211,7 @@ pub trait Association: sealed::Sealed + Send + Sync + fmt::Debug + 'static {
     /// Name used in `contain` and as the JSON key.
     fn name(&self) -> &'static str;
 
-    /// Registered name of the target (its table name).
+    /// The name of the target's Dome (`Dome::dome_name`), by default its table name.
     fn target(&self) -> &'static str;
 
     /// Returns a value snapshot of the association.

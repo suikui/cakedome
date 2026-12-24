@@ -85,7 +85,8 @@ where
     C: Dome,
     K: RowKey,
 {
-    /// Inserts one child with the parent's value in the foreign key and returns it.
+    /// Inserts one child with the parent's value in the foreign key and returns it. The caller needs
+    /// no permission to write that column.
     ///
     /// A NULL parent `binding_key` value is `invalid` under `name`. Validation error keys of the
     /// child have no prefix.

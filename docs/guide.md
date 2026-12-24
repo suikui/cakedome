@@ -30,11 +30,11 @@ Associations are declared on the Domes instead.
 
 ## 1. Setup
 
-The examples use the 0.3 API.
+The examples use the 0.4 API.
 
 ```toml
 [dependencies]
-cakedome = "0.3"
+cakedome = "0.4"
 sea-orm = { version = "2.0", features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
 ```
 
@@ -328,7 +328,7 @@ Other settings in `initialize`:
 | Method | Purpose |
 |---|---|
 | `default(column, json)` | A fixed default for a column an add leaves out, through `patch` or from code, if the caller can write it. A column the caller cannot write stays unset: fill it in `before_save` or with a database default. `Registry::verify` panics on a default for the primary key, a creation or update time or the soft-delete flag, which would never be used |
-| `hidden(column)` | Never read, written or shown |
+| `hidden(column)` | Not in the JSON of a row or the schema, and refused by `patch`, for every user, such as a password hash. Your code still reads and writes it |
 | `unique([columns])` | Unique checks |
 | `virtual_field(field, \|f\| f.value(..))` | A value computed per row for the JSON output (below) |
 
@@ -408,7 +408,7 @@ in every hook.
 |---|---|---|
 | `can(ctx, action)` | none: a Dome without it does not compile | whether the action is allowed at all |
 | `row_access(ctx, action)` | all rows | which existing rows can be seen, edited or deleted (a SQL condition) |
-| `column_access(ctx)` | all columns | readable and writable columns, and columns hidden per row |
+| `column_access(ctx)` | all columns | the columns that can be read and written, the same for every row |
 
 These methods go in the same `impl Dome for OrdersDome` as section 3:
 
@@ -632,8 +632,8 @@ let order = orders
 `save` inserts or updates, checks the permissions, runs `before_save`, then `validate`, unique
 and reference checks on the values it will write, and `after_save`, and sets `created`,
 `modified` and the soft-delete flag. A `created` or `modified` that `am` gives is saved instead of the
-current time, as when you import old rows; the flag is `ManagedColumn`. Errors are `RepoError`: `Validation(errors)`,
-`Forbidden`, `NotFound`, `Duplicate` and so on ([Errors](#errors)).
+current time, as when you import old rows, cut to microseconds; the flag is `ManagedColumn`. Errors are
+`RepoError`: `Validation(errors)`, `Forbidden`, `NotFound`, `Duplicate` and so on ([Errors](#errors)).
 
 **An update writes only the values that differ from the current row**, whether it is `save`, `update`,
 `save_if` or an association operation. It checks every column you set against the column access, also
@@ -1001,6 +1001,8 @@ let order = orders.restore(42).await?;
 - It needs the same permissions as `delete`: whoever may delete an order may bring it back. A row that is
   not deleted is `NotFound`. Of two restores at the same time one succeeds and the other is `NotFound`,
   as with `delete`.
+- Where the primary key of a hasOne row is also its foreign key, bring the deleted row back with
+  `restore`. The key is still taken, so `insert` cannot add another one.
 - If another row took a value of a `unique` group in the meantime, such as the code of the order, it is a
   `Validation` error with the code `unique`, and the row stays deleted.
 - It runs `before_restore` and `after_restore`, not the hooks of a save, `validate` or the check of the
@@ -1077,9 +1079,33 @@ of [section 7](#7-writing), after the row and in the same transaction if they be
 name of an association or of no column is an `unknown` field error, and `modified` is `read_only`, so
 nothing the client sends is dropped silently.
 
-Dates and times outside the years 1 to 9999 (in UTC) and strings or JSON with a NUL character are a
-`type` error, since not every database can store them. Values you set in Rust are not checked for
-this.
+Dates and times outside the years 1 to 9999 (in UTC), the leap second `23:59:60` and strings or JSON
+with a NUL character are a `type` error, since not every database can store them. So is a decimal with
+more digits than the Rust type `Decimal` holds (about 28), which is not rounded. Values you set in Rust
+are not checked for this.
+
+**A child from request data.** `insert` of a hasMany or hasOne sets the foreign key itself, so make that
+column `read_only` in the Dome of the child. `patch` then does not ask for it, and refuses it in the
+request:
+
+```rust
+// in the Dome of the items
+async fn column_access(
+    &self,
+    _ctx: &Context,
+) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
+    Ok(ColumnAccess::all().read_only(order_items::Column::OrderId))
+}
+
+// where the request is saved
+let am = ctx.repo::<OrderItemsDome>().patch(None, &columns).await?; // without `order_id`
+let item = orders.has_many(OrdersDome::ITEMS, order.id).insert(am).await?;
+```
+
+If the user may write the foreign key, `patch` requires it (unless it may be NULL), and passing it on to
+`insert` of the association is a `ManagedColumn`. Save such a row with its own Repo,
+`ctx.repo::<OrderItemsDome>()`, and declare the belongsTo to the parent on its Dome, so that the save
+checks the parent.
 
 A column the user may not write is refused even when the hook would overwrite it:
 `read_only` for a read-only column and `unknown` for a hidden one. If the form sends only unchanged

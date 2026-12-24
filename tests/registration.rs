@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use crate::common::Conventions;
 use crate::common::PlainDome;
 
@@ -16,6 +18,7 @@ use cakedome::meta::FieldKind;
 use cakedome::registry::Registry;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition};
+use serde_json::json;
 
 mod lines {
     use sea_orm::entity::prelude::*;
@@ -1071,4 +1074,21 @@ fn a_target_whose_primary_key_is_not_id_registers() {
     r.add(PlainDome::<coded_targets::Entity>::new())
         .conventions();
     r.verify();
+}
+
+#[test]
+fn verify_reports_the_mistake_of_the_dome_registered_first() {
+    for _ in 0..20 {
+        let mut r = common::registry();
+        r.add(Posts::new()).default(posts::Column::Id, json!(1));
+        r.add(Accounts::new())
+            .default(accounts::Column::Id, json!(1));
+        r.add(PlainDome::<coded_refs::Entity>::new())
+            .default(coded_refs::Column::Id, json!(1));
+        let panic = catch_unwind(AssertUnwindSafe(|| r.verify())).unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<String>().unwrap(),
+            "posts: column id is the primary key and takes no default"
+        );
+    }
 }

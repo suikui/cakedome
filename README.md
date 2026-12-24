@@ -60,8 +60,8 @@ cakedome does:
   transactions (savepoints when nested).
 - Loads and filters across associations, and runs the association operations the application
   chooses, checking ownership and permissions.
-- Turns request data into ActiveModels (type and length checks, unique and reference checks) and
-  rows into JSON.
+- Turns request data into ActiveModels (type and length checks) and rows into JSON, and checks unique
+  groups and references on every save.
 - Checks the registrations at startup (column and Rust types, association keys), and each
   default `contain` path when it is used.
 

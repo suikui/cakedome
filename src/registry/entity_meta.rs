@@ -19,7 +19,8 @@ use crate::meta::{
 /// `DomeConfig` sets it during registration (`Dome::initialize`); it is read-only afterwards.
 #[derive(Debug, Clone)]
 pub struct EntityMeta {
-    /// The table name (such as `"customers"`), used to find an entity by name.
+    /// The name of the Dome (`Dome::dome_name`), by default the table name. `Registry::meta` finds
+    /// an entity by it.
     pub name: String,
     /// The kind of the primary key.
     pub key: KeyKind,

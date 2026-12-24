@@ -18,6 +18,7 @@ pub enum ChangeKind {
 }
 
 impl ChangeKind {
+    /// Returns the lowercase name, such as `"add"`.
     pub fn as_str(&self) -> &'static str {
         match self {
             ChangeKind::Add => "add",

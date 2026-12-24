@@ -62,7 +62,8 @@ where
     C: Dome,
     K: RowKey,
 {
-    /// Inserts the row with the parent's value in the foreign key and returns it.
+    /// Inserts the row with the parent's value in the foreign key and returns it. The caller needs no
+    /// permission to write that column.
     ///
     /// A current row is `duplicate` under `name`, and a NULL parent `binding_key` value is
     /// `invalid` under `name`. With a unique index on the foreign key, a row saved at the same time

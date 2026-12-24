@@ -86,6 +86,24 @@ mod amounts {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod wide_amounts {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "wide_amounts")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        #[sea_orm(column_type = "Decimal(Some((38, 10)))")]
+        pub amount: Decimal,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 mod unsized_decimals {
     use sea_orm::entity::prelude::*;
 
@@ -537,6 +555,23 @@ fn years_outside_1_to_9999_are_rejected_after_the_conversion_to_utc() {
     }
 }
 
+/// MySQL refuses the second 60 and PostgreSQL stores the next minute.
+#[test]
+fn a_leap_second_is_rejected() {
+    for at in [
+        "2016-12-31T23:59:60Z",
+        "2016-12-31T23:59:60.5Z",
+        "2017-01-01T08:59:60+09:00",
+    ] {
+        assert_eq!(
+            edit_err(json!({"happened_at": at})),
+            one("happened_at", "type"),
+            "{at}"
+        );
+    }
+    assert!(edit(json!({"happened_at": "2016-12-31T23:59:59.999999999Z"})).is_ok());
+}
+
 /// PostgreSQL stores no NUL in text or JSON.
 #[test]
 fn a_nul_is_rejected_in_strings_and_anywhere_in_json() {
@@ -815,6 +850,43 @@ fn decimal_rejects_other_forms_and_too_many_digits() {
         amount_err(json!({"count": "1.5"})),
         one("count", "decimal_places")
     );
+}
+
+/// `Decimal` holds about 28 digits, fewer than the column.
+#[test]
+fn a_decimal_with_more_digits_than_the_rust_type_holds_is_rejected_not_rounded() {
+    let edit = |amount: &str| {
+        common::patch::<PlainDome<wide_amounts::Entity>>(
+            common::registry_of::<wide_amounts::Entity>(),
+            Some(1),
+            json!({"amount": amount}),
+        )
+    };
+
+    for amount in [
+        "12345678901234567890.1234567899",
+        "-12345678901234567890.1234567899",
+        "9234567890123456789012345678.5",
+    ] {
+        let errors = edit(amount).expect_err("validation fails");
+        assert_eq!(codes(&errors), one("amount", "type"), "{amount}");
+    }
+    let zeros = "0".repeat(40);
+    for (amount, expected) in [
+        (
+            "1234567890123456789.123456789",
+            "1234567890123456789.123456789",
+        ),
+        (
+            "1234567890123456789012345678",
+            "1234567890123456789012345678",
+        ),
+        (format!("{zeros}1.5{zeros}").as_str(), "1.5"),
+        (format!("-7.{zeros}").as_str(), "-7"),
+    ] {
+        let am = edit(amount).unwrap();
+        assert_eq!(am.amount, Set(expected.parse().unwrap()), "{amount}");
+    }
 }
 
 // ---- double ----

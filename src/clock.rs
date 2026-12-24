@@ -1,12 +1,16 @@
-//! The current time.
+//! The times the Repo writes.
 
 use chrono::{DateTime, SubsecRound, Utc};
 
 /// Returns the current UTC time truncated to microseconds.
-///
-/// `DATETIME(6)` rounds on save, so truncating keeps the value equal to what is read back.
 pub fn now() -> DateTime<Utc> {
-    Utc::now().trunc_subsecs(6)
+    to_micros(Utc::now())
+}
+
+/// Truncates to microseconds, the most that PostgreSQL, a `DATETIME(6)` and the JSON of a row hold,
+/// so that the value is equal to what is read back.
+pub fn to_micros(time: DateTime<Utc>) -> DateTime<Utc> {
+    time.trunc_subsecs(6)
 }
 
 #[cfg(test)]

@@ -38,13 +38,13 @@ pub(crate) use setup::Checked;
 /// Reads and writes the rows of Dome `D`'s Entity through its permissions. Created by
 /// `ctx.repo::<D>()`.
 ///
-/// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`.
+/// - Read: `get`, `get_detail`, `find`, `load`, `load_where`, `to_json`, `to_json_one`.
 /// - Input: `patch` converts JSON to the columns to save.
 /// - Write: `save`, `insert`, `update`, `save_if`, `touch`, `delete`, `purge`,
 ///   `restore`.
 /// - Associations, each operation chosen by the caller: `has_many`, `has_one`, `belongs_to`,
 ///   `belongs_to_many`. Run several in one transaction begun with `Context::begin`.
-/// - Authorization: `can`, `column_access`.
+/// - Authorization: `can`, `column_access`, and `schema` with what the caller may read and enter.
 /// - Modes: `option` passes a value to `before_find`.
 pub struct Repo<'c, D: Dome> {
     ctx: &'c Context,
@@ -136,16 +136,16 @@ where
         self.ctx
     }
 
-    /// Starts a query. The permissions are checked when `all` or `count` runs.
+    /// Starts a query. Nothing is checked or read until it runs, such as with `all`, `first` or
+    /// `count`.
     pub fn find(&self) -> Find<'c, D> {
         Find::new(self.ctx, self.options.clone())
     }
 
-    /// Returns one row, checking `can(View)` and `row_access(View)` (and `is_active = TRUE` for
-    /// soft delete).
+    /// Returns one row, checking `can(View)`, `row_access(View)`, soft delete and `before_find`.
     ///
     /// Returns `Forbidden` without permission, and `NotFound` for a missing or deleted row or one
-    /// outside `row_access(View)`.
+    /// that `row_access(View)` or `before_find` leaves out.
     pub async fn get(&self, id: Key<D>) -> Result<E::Model, RepoError> {
         let (_, row) = self
             .open(Action::View, None, id, DeletedRows::Without)

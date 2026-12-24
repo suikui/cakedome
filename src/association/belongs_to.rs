@@ -93,6 +93,7 @@ impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
         AssociationQuery::new(ctx, None, self.finder).await
     }
 
+    /// Returns the name of the association.
     pub const fn name(&self) -> &'static str {
         self.name
     }

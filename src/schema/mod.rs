@@ -36,8 +36,8 @@ pub struct Schema {
     /// What a save checks the foreign keys in `fields` against, in the order of `fields`; at most
     /// one for each column.
     ///
-    /// Left out, but still checked by a save: one whose own column is hidden from the caller in some
-    /// rows, whose target the caller cannot view or whose target column is hidden from the caller.
+    /// Left out, but still checked by a save: one whose target the caller cannot view or whose target
+    /// column is hidden from the caller.
     pub foreign_keys: Vec<ForeignKeySchema>,
     /// Every association the caller can use (see `Dome::column_access`), in registration order.
     /// Empty without `can(View)`.

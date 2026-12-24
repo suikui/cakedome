@@ -135,15 +135,17 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Sets the creation time column, filled by the Repo on insert. A value `before_save` sets is
-    /// saved instead, also on update. Panics if it is not DateTime; the last call wins.
+    /// Sets the creation time column, filled by the Repo on insert. A value that the caller or
+    /// `before_save` sets is saved instead, cut to microseconds, also on update. Panics if it is not
+    /// DateTime; the last call wins.
     pub fn created_column(mut self, column: E::Column) -> Self {
         self.meta().set_created_column(column.as_str());
         self
     }
 
-    /// Sets the update time column, filled by the Repo unless `before_save` sets it. Panics if it
-    /// is not DateTime; the last call wins.
+    /// Sets the update time column, filled by the Repo unless the caller changes it or `before_save`
+    /// sets it; such a value is cut to microseconds. Panics if it is not DateTime; the last call
+    /// wins.
     pub fn modified_column(mut self, column: E::Column) -> Self {
         self.meta().set_modified_column(column.as_str());
         self
@@ -183,7 +185,9 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Hides a column: it is treated as nonexistent, never read, written or shown in the schema.
+    /// Hides a column, such as a password hash, from every user: it is not in the JSON of a row, the
+    /// schema or what observers get, and `Repo::patch` refuses it as `unknown`. The code of the
+    /// application reads it from the Model and writes it in an ActiveModel like any other column.
     pub fn hidden(mut self, column: E::Column) -> Self {
         self.meta().field_mut(column.as_str()).hidden = true;
         self
@@ -193,7 +197,8 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// `ManyToManyOf`).
     ///
     /// A declaration of another entity than `E` fails to compile. Panics, naming the association,
-    /// if the name equals a column, registered virtual field or registered association.
+    /// if the name is reserved (`_joinData`) or equals a column, registered virtual field or
+    /// registered association.
     /// `Registry::verify` checks that the referenced primary key is a single column, that targets
     /// and join tables are registered and that foreign key columns exist.
     ///
@@ -264,6 +269,9 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     fn check_association_name(&mut self, name: &str) {
         let table = self.meta().name.clone();
+        if name == JOIN_DATA_KEY {
+            panic!("{table}: association name {name} is reserved");
+        }
         if column_named::<E>(name).is_some() {
             panic!("{table}: association name {name} is the same as a column name");
         }

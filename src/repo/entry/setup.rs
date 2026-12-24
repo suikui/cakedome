@@ -1,6 +1,7 @@
 //! What a write settles without the DB: the columns the settings of the table name, and the input
 //! checked against them.
 
+use chrono::{DateTime, Utc};
 use sea_orm::sea_query::ValueType;
 use sea_orm::{ActiveModelTrait, ActiveValue, EntityTrait, IdenStatic, Value};
 
@@ -46,8 +47,8 @@ impl<E: DomeEntity> Setup<E> {
         }
     }
 
-    // Sets the columns the write itself fills: the times, unless the caller or a hook wrote them,
-    // and the soft delete flag.
+    // Sets the columns the write itself fills: the times, of which one that the caller or a hook
+    // wrote is only cut to microseconds, and the soft delete flag.
     pub(super) fn stamp(&self, am: &mut E::ActiveModel, kind: ChangeKind) -> Result<(), RepoError> {
         let (mode, active) = match kind {
             ChangeKind::Add => (WriteMode::Add, Some(true)),
@@ -55,11 +56,20 @@ impl<E: DomeEntity> Setup<E> {
             ChangeKind::Delete => (WriteMode::Edit, Some(false)),
             ChangeKind::Restore => (WriteMode::Edit, Some(true)),
         };
-        let created = self.created_column.filter(|_| mode == WriteMode::Add);
-        let now = Value::from(clock::now());
-        for column in [created, self.modified_column].into_iter().flatten() {
-            if !is_written(&am.get(column), mode) {
-                am.try_set(column, now.clone())?;
+        let now = clock::now();
+        for (column, fills) in [
+            (self.created_column, mode == WriteMode::Add),
+            (self.modified_column, true),
+        ] {
+            let Some(column) = column else { continue };
+            let given = am.get(column);
+            let time = if is_written(&given, mode) {
+                time_of(given).map(clock::to_micros)
+            } else {
+                fills.then_some(now)
+            };
+            if let Some(time) = time {
+                am.try_set(column, Value::from(time))?;
             }
         }
         if let (Some(flag), Some(active)) = (self.soft_delete_column, active) {
@@ -134,6 +144,10 @@ impl<D: Dome> Checked<D> {
 
 fn managed<E: EntityTrait>(column: E::Column) -> RepoError {
     RepoError::ManagedColumn(column.as_str().to_string())
+}
+
+fn time_of(value: ActiveValue<Value>) -> Option<DateTime<Utc>> {
+    <Option<DateTime<Utc>> as ValueType>::try_from(value.into_value()?).ok()?
 }
 
 // SeaORM writes `Set` and `Unchanged` on insert, but only `Set` on update.

@@ -37,7 +37,10 @@ where
     ///
     /// A key of `columns` is a column name and nothing else. An application whose requests wrap the
     /// columns or carry more beside them (associated rows, the expected update time) takes them
-    /// apart first: associations have their own operations, and a condition goes to `save_if`.
+    /// apart first: associations have their own operations, and a condition goes to `save_if`. For a
+    /// row that `has_many(..).insert` or `has_one(..).insert` saves, make the foreign key `read_only`
+    /// in `Dome::column_access`: it is then neither required nor accepted here, and the operation sets
+    /// it.
     ///
     /// Checks `can(Add)` or `can(Edit)`, then the column permissions, then converts the values. A
     /// change has its primary key `Set`. A column left out stays as it is on an update. On an
@@ -54,7 +57,8 @@ where
     ///   which ones can be entered.
     /// - `required`: null, or an empty string for a string column, where NULL is not allowed. Where
     ///   it is, the empty string becomes NULL.
-    /// - `type`: a value of the wrong type, or a NUL character in a string or anywhere in json.
+    /// - `type`: a value of the wrong type, a NUL character in a string or anywhere in json, or a
+    ///   decimal with more digits than `Decimal` holds (about 28).
     /// - `max_length`: a string longer than its column, or TEXT over 65,535 bytes.
     /// - `decimal_places`: a fraction longer than `scale`; `max_digits`: an integer part longer than
     ///   `precision - scale`. Nothing is rounded, and trailing zeros do not count.
@@ -64,7 +68,7 @@ where
     /// - Integers: a JSON integer in range. double: any JSON number.
     /// - decimal: `-?[0-9]+(\.[0-9]+)?` as a string or a number.
     /// - Dates: `YYYY-MM-DD`. Datetimes: RFC 3339 with an offset, converted to UTC and truncated to
-    ///   microseconds. The year of both, in UTC, is 1 to 9999.
+    ///   microseconds, but not the leap second 60. The year of both, in UTC, is 1 to 9999.
     /// - UUID: a string of 36 characters with hyphens or 32 without, in any case.
     /// - json: an object or an array.
     pub async fn patch(

@@ -641,6 +641,53 @@ async fn both_times_given_by_the_caller_are_saved_on_insert_and_update() {
     assert_eq!(updated.created, created_at());
 }
 
+/// Every database keeps the same digits, those of the JSON, so that a time shown to a user can be the
+/// condition of the next save.
+#[tokio::test]
+async fn given_times_are_cut_to_microseconds() {
+    let db = db().await;
+    let exact = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+    let cut = DateTime::from_timestamp(1_700_000_000, 123_456_000).unwrap();
+    let by_caller = customers::ActiveModel {
+        created: Set(exact),
+        modified: Set(exact),
+        ..new_customer()
+    };
+    let by_hook = Stamping {
+        created: Some(exact),
+        modified: Some(exact),
+        ..Default::default()
+    };
+    for (dome, am) in [(Stamping::default(), by_caller), (by_hook, new_customer())] {
+        let (ctx, _log) = stamping_context(&db, dome);
+        let repo = ctx.repo::<Stamping>();
+        let added = repo.insert(am.clone()).await.unwrap();
+        assert_eq!((added.created, added.modified), (cut, cut));
+        assert_eq!(repo.get(added.id).await.unwrap(), added);
+
+        let other = insert_customer(&db, "顧客", true).await;
+        let changes = customers::ActiveModel {
+            name: Set("改名".to_string()),
+            ..am
+        };
+        let updated = repo.update(other.id, changes).await.unwrap();
+        assert_eq!((updated.created, updated.modified), (cut, cut));
+
+        let shown = repo.to_json_one(&updated.into()).await.unwrap();
+        let read_at: DateTime<Utc> = shown["modified"].as_str().unwrap().parse().unwrap();
+        repo.save_if(
+            customers::ActiveModel {
+                id: Set(other.id),
+                name: Set("もう一度".to_string()),
+                ..Default::default()
+            },
+            customers::Column::Modified.eq(read_at),
+        )
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_time_set_by_a_hook_replaces_the_one_of_the_caller() {
     let db = db().await;

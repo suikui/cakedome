@@ -41,6 +41,12 @@ All notable changes to this project are documented in this file. The format is b
   never returned and its connection was lost to the pool. Years outside 1 to 9999 (in UTC) are now
   a `type` error, and so is a NUL character in a string or in JSON, which PostgreSQL refused with a
   `Db` error. PostgreSQL and SQLite accepted such years before, and MySQL and SQLite the NUL.
+- `patch` rounded a decimal with more digits than `Decimal` holds (about 28), such as one of a
+  `DECIMAL(38, 10)` column. It is now a `type` error.
+- `patch` accepted the leap second `23:59:60`, which MySQL then refused with a `Db` error, PostgreSQL
+  stored as the next minute and SQLite kept. It is now a `type` error.
+- With more than one mistake in the registration, `Registry::verify` reported another one from run to run.
+  It now checks the Domes in the order they were added.
 - An answer of `can`, `row_access` or `column_access` found inside a transaction was still used
   after the transaction was rolled back. A permission read from rows that the transaction had
   written stayed granted for the rest of the `Context`. Such answers now go away with the rollback of
@@ -107,13 +113,16 @@ All notable changes to this project are documented in this file. The format is b
   like `count` and `exists`. Before, a hasOne could read what a belongsTo had loaded.
 - A `created` or `modified` that the code of the application passes to a save is written as given,
   such as when old rows are imported. Before, it was `ManagedColumn`, and only `before_save` could set
-  it. In the input of `patch` it is still `read_only`.
+  it. In the input of `patch` it is still `read_only`. A given time is cut to microseconds: SQLite kept
+  the nanoseconds, so that a `save_if` with the time from the JSON of the row was always a `Conflict`.
 - `insert` of a hasMany or hasOne, `attach` and `sync` no longer need the child or join Dome to allow
   writing the foreign keys that cakedome sets. A Dome can now make them `read_only`, so that rows are
   added to a parent but not moved. Before, these were `Forbidden`. `nullify`, `select` and `clear`
   still need the permission.
 - **Breaking, and it still compiles**. `Registry::verify` panics on a `DomeConfig::default` for the
   primary key, a creation or update time or the soft-delete flag. Before, it was never used.
+- **Breaking, and it still compiles**. An association named `_joinData` panics at registration, like a
+  virtual field of that name: the JSON of a many-to-many target has its join row under this key.
 - `touch` outside a transaction runs in its own, like a save.
 - `repo::FindWith` is now an alias of `Find` with its third type parameter set. The type is written and
   used as before.
@@ -292,6 +301,7 @@ questions to ask and checks on an HTTP response are up to the application.
 - **Breaking**. `association::RelationCondition`, of which an application could only make an empty
   one, and `association::Arity::CARDINALITY`.
 - **Breaking**. The features `test-postgres` and `test-mysql`, which only built cakedome's own tests.
+- The message `not_found`, which cakedome no longer used.
 
 ## [0.3.0] - 2026-12-20
 

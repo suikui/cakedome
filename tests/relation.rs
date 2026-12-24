@@ -424,6 +424,15 @@ fn an_association_named_as_a_column_panics() {
         ));
 }
 
+/// The JSON of a many-to-many target has its join row under this key.
+#[test]
+#[should_panic(expected = "colors: association name _joinData is reserved")]
+fn an_association_named_join_data_panics() {
+    const ITEMS: HasManyOf<Colors, Items> = HasManyOf::new("_joinData", items::Column::ColorId);
+    let mut r = common::registry();
+    r.add(Colors::new()).conventions().association(ITEMS);
+}
+
 // Associations are declared as constants carrying all relation info. Type mismatches are
 // compile errors; these tests cover what a declaration registers.
 

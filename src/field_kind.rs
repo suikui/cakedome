@@ -1,7 +1,7 @@
 //! `FieldKind` and everything that differs by kind: the name, the column types, the Rust value and
 //! its conversion from and to JSON. A new kind is added in this file alone.
 
-use chrono::{DateTime, Datelike, NaiveDate, SubsecRound, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, SubsecRound, Timelike, Utc};
 use sea_orm::prelude::Decimal;
 use sea_orm::sea_query::{StringLen, ValueType};
 use sea_orm::{ColumnType, Value};
@@ -216,7 +216,7 @@ pub(crate) fn value_from_json(
             let s = value.as_str().ok_or_else(invalid)?;
             let t = DateTime::parse_from_rfc3339(s).map_err(|_| invalid())?;
             let t = t.with_timezone(&Utc).trunc_subsecs(6);
-            if !storable_year(&t) {
+            if !storable_year(&t) || is_leap_second(&t) {
                 return Err(invalid());
             }
             Ok(Value::from(t))
@@ -251,7 +251,8 @@ pub(crate) fn value_from_json(
                     params([("digits", max_int.into())]),
                 ));
             }
-            let d = s.parse::<Decimal>().map_err(|_| invalid())?;
+            // `parse` rounds a value with more digits than `Decimal` holds.
+            let d = Decimal::from_str_exact(without_trailing_zeros(&s)).map_err(|_| invalid())?;
             Ok(Value::from(d))
         }
     }
@@ -303,8 +304,22 @@ fn decimal_digits(s: &str) -> (usize, usize) {
     )
 }
 
+fn without_trailing_zeros(s: &str) -> &str {
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s
+    }
+}
+
 // MySQL's DATE and DATETIME end at 9999, and a negative year breaks the connection of sqlx-mysql,
 // which cannot encode it.
 fn storable_year(date: &impl Datelike) -> bool {
     (1..=9999).contains(&date.year())
+}
+
+// chrono reads the second 60 as the second 59 with a fraction over 1. MySQL refuses it, and
+// PostgreSQL stores the next minute.
+fn is_leap_second(time: &impl Timelike) -> bool {
+    time.nanosecond() >= 1_000_000_000
 }

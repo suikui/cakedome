@@ -85,13 +85,15 @@ where
     /// Before writing: a NULL parent `binding_key` value is a `Validation` error `invalid` under
     /// `name`, and a new target that is not `selectable` is `invalid_ref` in a
     /// `RepoError::IndexedValidation` with the position of the id in `ids` (counting the ids
-    /// already linked) and no `field`. A new join row gets only the two key columns before its
-    /// Dome's hooks run; its validation errors are in an `IndexedValidation` with the position of
-    /// the id and the column as `field`, one per error.
+    /// already linked) and no `field`. A new join row gets only the two key columns, which the caller
+    /// needs no permission to write, before its Dome's hooks run; its validation errors are in an
+    /// `IndexedValidation` with the position of the id and the column as `field`, one per error.
     ///
     /// A pair hidden by the join Dome's `row_access(View)` or `before_find` is not a current pair,
     /// nor is one that another transaction is adding, so its target gets a second pair. A unique
-    /// index on the parent and target columns refuses that (`Duplicate`).
+    /// index on the parent and target columns refuses that (`Duplicate`). A pair whose target the
+    /// caller cannot select, such as a soft-deleted one, does exist and is left as it is, although
+    /// `sync` refuses that target.
     pub async fn attach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         self.run(async |links| links.attach(ids).await).await
     }

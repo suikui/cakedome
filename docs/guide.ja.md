@@ -29,11 +29,11 @@ Entity は、ふつうの SeaORM の Entity（`DeriveEntityModel`。`Relation` �
 
 ## 1. 準備
 
-このガイドの例は 0.3 の API を使います。
+このガイドの例は 0.4 の API を使います。
 
 ```toml
 [dependencies]
-cakedome = "0.3"
+cakedome = "0.4"
 sea-orm = { version = "2.0", features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
 ```
 
@@ -116,7 +116,7 @@ fn tracked<E: EntityTrait>(
 - 多対多の中間テーブルの、2つのキーの組
 - `unique` で宣言した組
 
-cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、この確かめは削除済みの行を数えないので（組にフラグの列を入れる必要はありません）、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
+cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。`unique` のエラーは、組の先頭の列の名前で返します。利用者に見せない列でも同じです。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、この確かめは削除済みの行を数えないので（組にフラグの列を入れる必要はありません）、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
 
 **外部キー制約。** これも cakedome は作りません。親を削除するときに、子が残っているかも調べません（[7章](#7-書く)）。使われている間は消してはいけない親には、外部キーに制約を付けてください。`ON DELETE` は書きません。既定の `NO ACTION` なら、断られた削除は `RepoError::Restricted` になります。`ON DELETE RESTRICT` でも削除は止まりますが、PostgreSQL と SQLite では SeaORM がそのエラーを見分けられず、`Db` エラーのままです。SQLite が制約を確かめるのは `PRAGMA foreign_keys = ON` のときだけです（sqlx は既定で ON にします）。
 
@@ -277,7 +277,7 @@ belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(
 | メソッド | 用途 |
 |---|---|
 | `default(列, json)` | 追加のときの固定の既定値。`patch` でも Rust のコードからの追加でも、値の無い列のうち、利用者が書ける列にだけ入る。書けない列は入れないままなので、`before_save` か DB の既定値で補う。主キー・作成日時・更新日時・論理削除のフラグの既定値は使われないので、付けると `Registry::verify` が panic する |
-| `hidden(列)` | 読まない・書かない・見せない |
+| `hidden(列)` | どの利用者にも見せない列（パスワードのハッシュなど）。行の JSON と Schema に出さず、`patch` は断る。アプリのコードからは読み書きできる |
 | `unique([列])` | 一意の確かめ |
 | `virtual_field(フィールド, \|f\| f.value(..))` | JSON に出す、行ごとに計算する値（下記） |
 
@@ -343,7 +343,7 @@ e.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
 |---|---|---|
 | `can(ctx, action)` | 無い（書かないとコンパイルエラー） | その操作をしてよいか |
 | `row_access(ctx, action)` | すべての行 | 見る・変える・削除する既存の行（SQL の条件） |
-| `column_access(ctx)` | すべての列 | 読める列・書ける列と、行ごとに隠す列 |
+| `column_access(ctx)` | すべての列 | 読める列・書ける列。どの行でも同じ |
 
 これらは、3章と同じ `impl Dome for OrdersDome` の中に書きます。
 
@@ -529,7 +529,7 @@ let order = orders
     .await?;
 ```
 
-`save` は追加か更新をします。権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。`am` に入れた `created`・`modified` は、今の時刻の代わりにその値で保存します（古いデータの移行など）。有効フラグを入れると `ManagedColumn` です。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです（[エラー](#エラー)）。
+`save` は追加か更新をします。権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。`am` に入れた `created`・`modified` は、今の時刻の代わりにその値で保存します（古いデータの移行など。マイクロ秒より細かい部分は切り捨てます）。有効フラグを入れると `ManagedColumn` です。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです（[エラー](#エラー)）。
 
 **更新は、今の行と違う値だけを書きます。** `save`・`update`・`save_if` と関連の操作のどれでも同じです。入れた列をすべて列の権限で確かめてから（同じ値の列も）、今の行と同じ値を外します。違う列が無ければ、`before_save`・検証・UPDATE・`after_save`・observer のどれも行わず、`modified` も変わりません。更新日時だけを進めるときは `touch(id)` を呼びます。
 
@@ -801,6 +801,7 @@ let order = orders.restore(42).await?;
 ```
 
 - 権限は `delete` と同じです。注文を消せる人は、戻すこともできます。削除されていない行は `NotFound` です。同時に2回戻しても、成功するのは1回だけで、もう一方は `NotFound` です（`delete` も同じ）。
+- 主キーが外部キーを兼ねる hasOne の行は、削除した後も主キーが使われたままなので、`insert` で足し直せません。`restore` で戻してください。
 - 消している間に、`unique` の値（注文のコードなど）を別の行が使っていれば、コード `unique` の `Validation` になり、行は削除されたままです。
 - `before_restore` と `after_restore` を呼びます。保存のフック、`validate`、参照先の確かめは動きません（ほかの列は変わらないため）。`after_delete` で注文の在庫を戻しているなら、`after_restore` でもう一度引き当ててください。
 - 子は戻しません（`delete` も子を消さないため）。アプリが一緒に消したのなら、同じトランザクションで戻してください。どの子を親と一緒に消したかは残らないので、先に消した子と区別するなら、アプリで印を残します。
@@ -860,9 +861,27 @@ let saved = orders
 
 **キーはすべて列の名前です。** 値がどんな形でも、関連や指定とはみなしません。リクエストは、呼ぶ前にアプリが分けます。`patch` には行の列だけを渡し、読んだときの更新日時は `save_if` の条件にします。関連は、行の保存の後に [7章](#7-書く)の操作で保存します。一緒に確定するものは同じトランザクションで呼びます。関連の名前や、列に無い名前は `unknown`、`modified` は `read_only` の項目エラーになるので、送られた値が黙って捨てられることはありません。
 
-年が（UTC で）1〜9999 の外にある日付・日時と、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust のコードで入れた値には、この確かめは働きません。
+年が（UTC で）1〜9999 の外にある日付・日時、うるう秒の `23:59:60`、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust の `Decimal` に入らない桁数（28桁ほどまで）の小数も、丸めずに `type` のエラーにします。Rust のコードで入れた値には、この確かめは働きません。
 
 `patch` のエラーは、`save` と同じ `RepoError` です。断った入力は `Validation(FieldErrors)` になります。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
+
+**リクエストの値から子を足すとき**　hasMany・hasOne の `insert` は、外部キーを自分で入れます。子の Dome で外部キーを `read_only` にしてください。`patch` は外部キーを求めなくなり、リクエストに入っていれば断ります。
+
+```rust
+// 明細の Dome の中
+async fn column_access(
+    &self,
+    _ctx: &Context,
+) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
+    Ok(ColumnAccess::all().read_only(order_items::Column::OrderId))
+}
+
+// リクエストを保存する所
+let am = ctx.repo::<OrderItemsDome>().patch(None, &columns).await?; // `order_id` は入れない
+let item = orders.has_many(OrdersDome::ITEMS, order.id).insert(am).await?;
+```
+
+利用者が外部キーを書ける場合、`patch` はその値を必須にします（NULL を許す列を除く）。それを関連の `insert` に渡すと `ManagedColumn` になります。このような行は、子の Repo（`ctx.repo::<OrderItemsDome>()`）で保存し、親への belongsTo を子の Dome に宣言してください。保存のときに親を確かめます。
 
 書けない列の入力は、フックが上書きする予定でも断ります。読み取り専用の列は `read_only`、隠した列は `unknown` です。フォームが今と同じ値だけを送った場合、更新は何も書きません（[7章](#7-書く)）。
 
