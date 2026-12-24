@@ -9,7 +9,7 @@ use sea_orm::sea_query::{Alias, Expr, ExprTrait, JoinType, Query, SelectStatemen
 use sea_orm::{ConnectionTrait, DbErr, EntityName, ModelTrait, Value as DbValue};
 
 use super::{Loaded, RepoError};
-use crate::association::{Arity, HasOf, resolve};
+use crate::association::{Arity, HasOf, registered_declaration};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::{Key, KeyKind, RowKey};
@@ -34,7 +34,7 @@ impl<D: Dome, T: Dome, K: RowKey, C: Arity> ErasedAggregate<D> for HasOf<D, T, K
         ctx: &Context,
         rows: &[Loaded<ModelOf<D>>],
     ) -> Result<Vec<u64>, RepoError> {
-        let registered = resolve::<D, Self>(ctx, self.name())?;
+        let registered = registered_declaration::<D, Self>(ctx, self.name())?;
         let binding = registered.binding_column();
         let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r.model(), binding)).collect();
         if keys.iter().all(Option::is_none) {

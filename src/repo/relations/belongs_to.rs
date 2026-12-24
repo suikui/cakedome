@@ -4,7 +4,7 @@
 use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
 
 use crate::association::reference::selectable_row;
-use crate::association::{Association, BelongsToOf, resolve};
+use crate::association::{Association, BelongsToOf, registered_declaration};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
@@ -26,7 +26,7 @@ where
         id: Key<D>,
     ) -> BelongsToHandle<'c, D, T, K> {
         BelongsToHandle {
-            handle: self.with_context(self.context()),
+            repo: self.with_context(self.context()),
             association,
             id,
         }
@@ -43,7 +43,7 @@ where
 /// check of a save included, which applies no `finder`), hooks and observers apply. The target row
 /// is never changed.
 pub struct BelongsToHandle<'c, D: Dome, T: Dome, K: RowKey> {
-    handle: Repo<'c, D>,
+    repo: Repo<'c, D>,
     association: BelongsToOf<D, T, K>,
     id: Key<D>,
 }
@@ -64,7 +64,7 @@ where
     /// that of another association on the same foreign key. A foreign key that is also the primary
     /// key cannot be changed: a target with another value is `ManagedColumn`.
     pub async fn select(&self, target: Key<T>) -> Result<ModelOf<D>, RepoError> {
-        self.handle
+        self.repo
             .write(async |repo| {
                 authorize::<D>(repo.context(), Action::Edit).await?;
                 let reference = Reference::open(repo.context(), self.association).await?;
@@ -80,7 +80,7 @@ where
     /// Sets the row's foreign key to NULL and returns the row. Writes nothing if it is already
     /// NULL. A foreign key that is not nullable is `required` under `name`.
     pub async fn clear(&self) -> Result<ModelOf<D>, RepoError> {
-        self.handle
+        self.repo
             .write(async |repo| {
                 authorize::<D>(repo.context(), Action::Edit).await?;
                 let reference = Reference::open(repo.context(), self.association).await?;
@@ -118,7 +118,8 @@ struct Reference<'a, D: Dome, T: Dome, K: RowKey> {
 
 impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
     async fn open(ctx: &'a Context, association: BelongsToOf<D, T, K>) -> Result<Self, RepoError> {
-        let association = resolve::<D, BelongsToOf<D, T, K>>(ctx, association.name())?;
+        let association =
+            registered_declaration::<D, BelongsToOf<D, T, K>>(ctx, association.name())?;
         if !Association::usable(association, ctx).await? {
             return Err(RepoError::Forbidden);
         }

@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use super::declaration::{Marker, sort_names};
 use super::keys::WrittenKey;
 use super::load::{Linked, Targets, read_in_parts, read_target};
-use super::lookup::resolve;
+use super::lookup::registered_declaration;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
 use super::sealed::Sealed;
@@ -326,7 +326,7 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Loadable<S>
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
     ) -> Result<Targets<K, ModelOf<T>>, RepoError> {
-        let registered = resolve::<S, Self>(ctx, self.name)?;
+        let registered = registered_declaration::<S, Self>(ctx, self.name)?;
         if rows.is_empty() {
             return Ok(Targets::empty());
         }

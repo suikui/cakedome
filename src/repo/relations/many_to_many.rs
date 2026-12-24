@@ -43,7 +43,7 @@ where
         parent_id: Key<D>,
     ) -> ManyToManyHandle<'c, D, J, T, K, TK> {
         ManyToManyHandle {
-            handle: self.with_context(self.context()),
+            repo: self.with_context(self.context()),
             association,
             parent_id,
         }
@@ -63,7 +63,7 @@ where
 /// `before_find` whose target is within the target Dome's `row_access(View)` and `before_find`. A
 /// pair whose target is missing or soft-deleted is not a pair of the association.
 pub struct ManyToManyHandle<'c, D: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> {
-    handle: Repo<'c, D>,
+    repo: Repo<'c, D>,
     association: ManyToManyOf<D, J, T, K, TK>,
     parent_id: Key<D>,
 }
@@ -160,7 +160,7 @@ where
         &self,
         op: impl AsyncFnOnce(Links<'_, J, T, TK>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
-        self.handle
+        self.repo
             .write(async |repo| {
                 let parent = repo.get(self.parent_id.clone()).await?;
                 op(Links::open(repo.context(), self.association, &parent).await?).await

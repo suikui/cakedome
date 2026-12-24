@@ -12,7 +12,7 @@ use sea_orm::{
 use super::before_find::run_before_find;
 use super::guard::{authorize, base_condition};
 use super::{FindOptions, RepoError};
-use crate::association::{Arity, Association, HasManyOf, HasOf, Loadable, registered};
+use crate::association::{Arity, Association, HasManyOf, HasOf, Loadable, registered_association};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::RowKey;
@@ -212,7 +212,7 @@ where
         condition: Condition,
         exists: bool,
     ) -> Self {
-        match registered::<D, A>(self.ctx, association.name()) {
+        match registered_association::<D, A>(self.ctx, association.name()) {
             Ok(association) => self.relations.push(RelationMatch {
                 association,
                 condition,

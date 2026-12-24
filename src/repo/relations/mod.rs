@@ -35,7 +35,7 @@ pub use many_to_many::ManyToManyHandle;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Select, Value};
 
 use super::RepoError;
-use crate::association::{Association, resolve};
+use crate::association::{Association, registered_declaration};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::key::RowId;
@@ -53,7 +53,7 @@ async fn writable<'c, D: Dome, A: Association>(
     ctx: &'c Context,
     name: &str,
 ) -> Result<&'c A, RepoError> {
-    let registered = resolve::<D, A>(ctx, name)?;
+    let registered = registered_declaration::<D, A>(ctx, name)?;
     let info = Association::info(registered);
     if info.filtered || info.finder {
         return Err(not_writable::<D>(name));

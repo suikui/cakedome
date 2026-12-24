@@ -11,7 +11,7 @@ use super::contain::{Containable, ErasedContain, load_all, validate_all};
 use super::default_contain::default_contains;
 use super::{Find, Loaded, RepoError};
 use crate::association::Association;
-use crate::association::{Arity, HasManyOf, HasOf, Loadable, registered};
+use crate::association::{Arity, HasManyOf, HasOf, Loadable, registered_association};
 use crate::dome::{Dome, DomeEntity};
 use crate::key::RowKey;
 
@@ -97,7 +97,7 @@ where
         {
             Some(index) => index,
             None => {
-                match registered::<D, HasOf<D, T, K, C>>(self.find.ctx, name) {
+                match registered_association::<D, HasOf<D, T, K, C>>(self.find.ctx, name) {
                     Ok(association) => self.find.aggregated.push(association),
                     Err(error) => {
                         self.find.relation_error.get_or_insert(error);

@@ -8,7 +8,7 @@ use crate::context::Context;
 use crate::dome::Dome;
 use crate::repo::RepoError;
 
-pub(crate) fn resolve<'c, S: Dome, A: Association>(
+pub(crate) fn registered_declaration<'c, S: Dome, A: Association>(
     ctx: &'c Context,
     name: &str,
 ) -> Result<&'c A, RepoError> {
@@ -18,8 +18,8 @@ pub(crate) fn resolve<'c, S: Dome, A: Association>(
         .ok_or_else(|| mismatch::<S>(name, "the kind or type differs"))
 }
 
-/// Same checks as `resolve`, returning the registered association itself.
-pub(crate) fn registered<S: Dome, A: Association>(
+/// Same checks as `registered_declaration`, returning the registered association itself.
+pub(crate) fn registered_association<S: Dome, A: Association>(
     ctx: &Context,
     name: &str,
 ) -> Result<Arc<dyn Association>, RepoError> {

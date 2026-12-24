@@ -51,7 +51,7 @@ where
         parent_id: Key<D>,
     ) -> HasManyHandle<'c, D, C, K> {
         HasManyHandle {
-            handle: self.with_context(self.context()),
+            repo: self.with_context(self.context()),
             association,
             parent_id,
         }
@@ -70,7 +70,7 @@ where
 /// the child Dome's `row_access(View)` and `before_find`. A child of another parent is
 /// `NotFound`.
 pub struct HasManyHandle<'c, D: Dome, C: Dome, K: RowKey> {
-    handle: Repo<'c, D>,
+    repo: Repo<'c, D>,
     association: HasManyOf<D, C, K>,
     parent_id: Key<D>,
 }
@@ -142,6 +142,6 @@ where
         &self,
         op: impl AsyncFnOnce(Children<'_, C>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
-        run_on_children(&self.handle, self.association, &self.parent_id, op).await
+        run_on_children(&self.repo, self.association, &self.parent_id, op).await
     }
 }

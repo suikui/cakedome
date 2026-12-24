@@ -17,7 +17,7 @@ use crate::key::Key;
 use crate::marshal::to_json;
 use crate::policy::{ColumnAccess, resolve};
 use crate::registry::EntityMeta;
-use crate::repo::{JoinRow, Loaded, RepoError, registered};
+use crate::repo::{JoinRow, Loaded, RepoError, registered_dome};
 use crate::row::{IN_LIST_MAX, primary_column, row_key};
 
 /// The key of the join table row on target rows of a many-to-many.
@@ -57,7 +57,7 @@ where
 {
     fn of(ctx: &Context) -> Result<Self, RepoError> {
         Ok(Self {
-            dome: registered::<D>(ctx)?,
+            dome: registered_dome::<D>(ctx)?,
         })
     }
 

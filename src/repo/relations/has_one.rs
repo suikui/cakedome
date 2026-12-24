@@ -26,7 +26,7 @@ where
         parent_id: Key<D>,
     ) -> HasOneHandle<'c, D, C, K> {
         HasOneHandle {
-            handle: self.with_context(self.context()),
+            repo: self.with_context(self.context()),
             association,
             parent_id,
         }
@@ -49,7 +49,7 @@ where
 /// `Forbidden`. `update`, `delete` and `nullify` then read the row again and are `NotFound` if it
 /// is no longer the parent's.
 pub struct HasOneHandle<'c, D: Dome, C: Dome, K: RowKey> {
-    handle: Repo<'c, D>,
+    repo: Repo<'c, D>,
     association: HasOneOf<D, C, K>,
     parent_id: Key<D>,
 }
@@ -120,7 +120,7 @@ where
         &self,
         op: impl AsyncFnOnce(Children<'_, C>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
-        run_on_children(&self.handle, self.association, &self.parent_id, op).await
+        run_on_children(&self.repo, self.association, &self.parent_id, op).await
     }
 }
 

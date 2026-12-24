@@ -29,7 +29,7 @@ impl<D: Dome> Guard<D> {
     }
 }
 
-pub(crate) fn registered<D: Dome>(ctx: &Context) -> Result<Arc<D>, RepoError> {
+pub(crate) fn registered_dome<D: Dome>(ctx: &Context) -> Result<Arc<D>, RepoError> {
     ctx.registry()
         .dome::<D>()
         .ok_or_else(|| RepoError::NotRegistered(<D as Dome>::dome_name().to_string()))
@@ -41,7 +41,7 @@ pub(super) async fn authorize<D: Dome>(
     ctx: &Context,
     action: Action,
 ) -> Result<Guard<D>, RepoError> {
-    let dome = registered::<D>(ctx)?;
+    let dome = registered_dome::<D>(ctx)?;
     ctx.check_usable()?;
     if !resolve::can(ctx, &*dome, action).await? {
         return Err(RepoError::Forbidden);

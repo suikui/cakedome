@@ -17,17 +17,16 @@ use crate::row::{ActiveModelOf, ColumnOf, ModelOf, check_key, primary_column, ro
 // Runs `op` on the registered declaration of a hasMany or hasOne in the transaction that reads the
 // parent.
 pub(super) async fn run_on_children<D: Dome, C: Dome, K: RowKey, A: Arity, R>(
-    handle: &Repo<'_, D>,
+    repo: &Repo<'_, D>,
     association: HasOf<D, C, K, A>,
     parent_id: &Key<D>,
     op: impl AsyncFnOnce(Children<'_, C>) -> Result<R, RepoError>,
 ) -> Result<R, RepoError> {
-    handle
-        .write(async |repo| {
-            let parent = repo.get(parent_id.clone()).await?;
-            op(Children::open(repo.context(), association, &parent).await?).await
-        })
-        .await
+    repo.write(async |repo| {
+        let parent = repo.get(parent_id.clone()).await?;
+        op(Children::open(repo.context(), association, &parent).await?).await
+    })
+    .await
 }
 
 // The registered declaration of a hasMany or hasOne, with the parent's value of its binding
@@ -55,7 +54,7 @@ impl<'a, C: Dome> Children<'a, C> {
         })
     }
 
-    fn handle(&self) -> Repo<'a, C> {
+    fn repo(&self) -> Repo<'a, C> {
         self.ctx.repo::<C>()
     }
 
@@ -75,12 +74,12 @@ impl<'a, C: Dome> Children<'a, C> {
         check_key::<C>(&changes, &key)?;
         self.require_child(&id).await?;
         changes.try_set(self.pk, key)?;
-        self.handle().update_row(changes, None).await
+        self.repo().update_row(changes, None).await
     }
 
     pub(super) async fn delete(&self, id: Key<C>) -> Result<(), RepoError> {
         self.require_child(&id).await?;
-        self.handle().remove_row(id, Removal::Delete).await
+        self.repo().remove_row(id, Removal::Delete).await
     }
 
     pub(super) async fn delete_all(&self) -> Result<(), RepoError> {
@@ -92,7 +91,7 @@ impl<'a, C: Dome> Children<'a, C> {
             return Ok(());
         }
         ids.sort();
-        let child = self.handle();
+        let child = self.repo();
         let member = [(self.fk, parent)];
         for id in ids {
             child
@@ -121,7 +120,7 @@ impl<'a, C: Dome> Children<'a, C> {
         mut am: ActiveModelOf<C>,
     ) -> Result<ModelOf<C>, RepoError> {
         am.try_set(self.fk, Value::from(parent))?;
-        self.handle().insert_row(am, &KnownRefs::default()).await
+        self.repo().insert_row(am, &KnownRefs::default()).await
     }
 
     // The children within the child Dome's `row_access(View)` and `before_find`. `only` narrows
@@ -132,7 +131,7 @@ impl<'a, C: Dome> Children<'a, C> {
         only: Option<&[Key<C>]>,
     ) -> Result<HashMap<Key<C>, ModelOf<C>>, RepoError> {
         let mut find = self
-            .handle()
+            .repo()
             .find()
             .for_association()
             .filter(self.fk.eq(Value::from(parent)));
@@ -186,7 +185,7 @@ impl<'a, C: Dome> Children<'a, C> {
         let mut am = <ActiveModelOf<C> as ActiveModelTrait>::default();
         am.try_set(self.pk, id.into())?;
         am.try_set(self.fk, Value::from(parent).as_null())?;
-        self.handle().update_row(am, None).await?;
+        self.repo().update_row(am, None).await?;
         Ok(())
     }
 }

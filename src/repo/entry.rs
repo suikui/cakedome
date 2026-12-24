@@ -9,14 +9,14 @@ use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, Condition, QueryFilter
 use serde_json::Value as Json;
 
 use super::before_find::run_before_find;
-use super::guard::{Guard, authorize, registered, scoped_condition};
+use super::guard::{Guard, authorize, registered_dome, scoped_condition};
 use super::{Find, FindOptions, Loaded, RepoError};
 use crate::association::{LoadQuery, Loadable};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::json::loaded_to_json;
 use crate::key::Key;
-use crate::policy::resolve as policy_resolve;
+use crate::policy::resolve;
 use crate::policy::{Action, ColumnAccess};
 use crate::row::{check_key, primary_column};
 
@@ -84,7 +84,7 @@ where
         &self,
         op: impl AsyncFnOnce(Repo<'_, D>) -> Result<R, RepoError>,
     ) -> Result<R, RepoError> {
-        registered::<D>(self.ctx)?;
+        registered_dome::<D>(self.ctx)?;
         let tx = self.ctx.begin_write().await?;
         let result = op(self.with_context(&tx)).await;
         tx.finish(result).await
@@ -339,7 +339,7 @@ where
         am: E::ActiveModel,
         condition: impl IntoCondition,
     ) -> Result<E::Model, RepoError> {
-        registered::<D>(self.ctx)?;
+        registered_dome::<D>(self.ctx)?;
         if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
             return Err(RepoError::custom("save_if only supports updates"));
         }
@@ -352,8 +352,8 @@ where
     ///
     /// Returns `NotRegistered` if the Dome is not registered.
     pub async fn can(&self, action: Action) -> Result<bool, RepoError> {
-        let dome = registered::<D>(self.ctx)?;
-        policy_resolve::can(self.ctx, &*dome, action).await
+        let dome = registered_dome::<D>(self.ctx)?;
+        resolve::can(self.ctx, &*dome, action).await
     }
 
     /// Returns the readable and writable columns and the per-row hiding conditions
@@ -361,8 +361,8 @@ where
     ///
     /// Returns `NotRegistered` if the Dome is not registered.
     pub async fn column_access(&self) -> Result<Arc<ColumnAccess<E>>, RepoError> {
-        let dome = registered::<D>(self.ctx)?;
-        policy_resolve::column_access(self.ctx, &*dome).await
+        let dome = registered_dome::<D>(self.ctx)?;
+        resolve::column_access(self.ctx, &*dome).await
     }
 
     /// Converts rows to JSON as the caller may see them.

@@ -12,7 +12,7 @@ use serde_json::Value as Json;
 use super::declaration::{Marker, sort_names};
 use super::keys::WrittenKey;
 use super::load::{Targets, read_target};
-use super::lookup::resolve;
+use super::lookup::registered_declaration;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
 use super::sealed::Sealed;
@@ -269,7 +269,7 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> Loadable<S> for HasOf<S, T, K, C> {
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
     ) -> Result<Targets<K, ModelOf<T>>, RepoError> {
-        let registered = resolve::<S, Self>(ctx, self.name)?;
+        let registered = registered_declaration::<S, Self>(ctx, self.name)?;
         let foreign_key = registered.foreign_key();
         let parent_column = registered.binding_column();
         if rows.is_empty() {

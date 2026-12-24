@@ -137,7 +137,7 @@ pub use has::{HasManyOf, HasOf, HasOneOf};
 pub(crate) use keys::{ReferenceCheck, WrittenKey};
 pub use load::Loadable;
 pub(crate) use load::Targets;
-pub(crate) use lookup::{registered, resolve};
+pub(crate) use lookup::{registered_association, registered_declaration};
 pub use many_to_many::ManyToManyOf;
 pub use query::LoadQuery;
 
