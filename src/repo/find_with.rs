@@ -7,7 +7,7 @@ use std::sync::Arc;
 use sea_orm::sea_query::IntoCondition;
 
 use super::aggregate::Aggregate;
-use super::contain::{Containable, ErasedContain, Slot, load_all, validate_all};
+use super::contain::{Containable, ErasedContain, load_all, validate_all};
 use super::default_contain::default_contains;
 use super::{Find, Loaded, RepoError};
 use crate::association::Association;
@@ -47,7 +47,7 @@ where
 
     /// Adds an association to contain.
     pub fn contain<A: Containable<D>>(mut self, association: A) -> Self {
-        self.contains.push(Arc::new(Slot(association)));
+        self.contains.push(association.into_contain());
         self
     }
 
@@ -170,13 +170,8 @@ where
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let handle = ctx.repo::<D>();
-        let mut rows = load_all(
-            &handle,
-            &contains,
-            rows.into_iter().map(Loaded::new).collect(),
-        )
-        .await?;
+        let rows = rows.into_iter().map(Loaded::new).collect();
+        let mut rows = load_all(ctx, &contains, rows).await?;
         for aggregate in &self.aggregates {
             let counts = aggregate.aggregate.counts(ctx, &rows).await?;
             for (row, count) in rows.iter_mut().zip(counts) {

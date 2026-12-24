@@ -8,24 +8,27 @@ use std::marker::PhantomData;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, IdenStatic};
+use serde_json::Value as Json;
 
 use super::declaration::{Marker, sort_names};
 use super::keys::WrittenKey;
-use super::load::{first_by_key, read_in_parts, read_target};
+use super::load::{Linked, Targets, read_in_parts, read_target};
 use super::lookup::resolve;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
 use super::sealed::Sealed;
 use super::verify::{check_foreign_key_type, require_foreign_key, require_single_key};
 use super::{
-    Association, Declaration, Finder, LoadQuery, Loadable, RelationInfo, RelationKind, SortOrder,
+    Arity, Association, Declaration, Finder, LoadQuery, Loadable, Many, RelationInfo, RelationKind,
+    SortOrder,
 };
 use crate::context::Context;
 use crate::dome::Dome;
+use crate::json::related_json;
 use crate::key::{Key, RowKey};
 use crate::meta::default_order;
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoError, typed_contain};
+use crate::repo::{ContainTree, JoinRow, RepoError, contain_tree};
 use crate::row::{ColumnOf, ModelOf, key_value, primary_column, unique};
 
 /// A typed many-to-many declaration through a join table.
@@ -206,8 +209,6 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Sealed for ManyToManyOf<S
 
 impl<E: EntityTrait, S: Dome<Entity = E>, J: Dome, T: Dome, K: RowKey, TK: RowKey> Declaration<E>
     for ManyToManyOf<S, J, T, K, TK>
-where
-    <J::Entity as EntityTrait>::Column: Send + Sync,
 {
 }
 
@@ -215,9 +216,8 @@ where
 /// keys (`foreign_key` to this entity, `target_foreign_key` to the target). Viewing the
 /// association needs view permission on the target and on `through`.
 #[async_trait]
-impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Association for ManyToManyOf<S, J, T, K, TK>
-where
-    <J::Entity as EntityTrait>::Column: Send + Sync,
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Association
+    for ManyToManyOf<S, J, T, K, TK>
 {
     fn name(&self) -> &'static str {
         self.name
@@ -282,8 +282,19 @@ where
         Ok(Condition::all().add(self.binding_column().in_subquery(links)))
     }
 
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        typed_contain::<S, _>(*self)
+    fn contain_tree(
+        &self,
+        children: &ContainTree,
+    ) -> Result<Box<dyn Any + Send + Sync>, RepoError> {
+        contain_tree::<S, _>(*self, children)
+    }
+
+    async fn related_json(
+        &self,
+        ctx: &Context,
+        values: &[&(dyn Any + Send + Sync)],
+    ) -> Result<Vec<Json>, RepoError> {
+        related_json::<T>(ctx, self.name, RelationKind::ManyToMany, values).await
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -302,140 +313,109 @@ where
 }
 
 #[async_trait]
-impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Loadable<S> for ManyToManyOf<S, J, T, K, TK>
-where
-    <J::Entity as EntityTrait>::Column: Send + Sync,
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Loadable<S>
+    for ManyToManyOf<S, J, T, K, TK>
 {
     type Output = HashMap<K, Vec<ModelOf<T>>>;
     type Target = T;
+    type Key = K;
 
-    async fn load(
-        self,
-        handle: &Repo<'_, S>,
+    async fn read(
+        &self,
+        ctx: &Context,
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
-    ) -> Result<Self::Output, RepoError> {
-        Ok(self
-            .load_linked(handle, rows, query)
-            .await?
-            .into_iter()
-            .map(|(parent, pairs)| (parent, pairs.into_iter().map(|(t, _)| t).collect()))
-            .collect())
-    }
-}
-
-pub(crate) type Linked<T, J> = (ModelOf<T>, ModelOf<J>);
-
-impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK>
-where
-    <J::Entity as EntityTrait>::Column: Send + Sync,
-{
-    /// Loads like `load` but returns each target with the join table row of its pair with that
-    /// parent (`_joinData`). A target shared by several parents appears once per parent.
-    pub(crate) async fn load_linked(
-        self,
-        handle: &Repo<'_, S>,
-        rows: &[ModelOf<S>],
-        query: LoadQuery<T>,
-    ) -> Result<HashMap<K, Vec<Linked<T, J>>>, RepoError> {
-        let ctx = handle.context();
-        let registered = resolve::<S, ManyToManyOf<S, J, T, K, TK>>(ctx, self.name)?;
-        let (parent_column, target_column) =
-            (registered.foreign_key(), registered.target_foreign_key());
-        let (own_column, pk) = (
-            registered.binding_column(),
-            registered.target_binding_column(),
-        );
+    ) -> Result<Targets<K, ModelOf<T>>, RepoError> {
+        let registered = resolve::<S, Self>(ctx, self.name)?;
         if rows.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Targets::empty());
         }
 
         let query = registered.read_query(ctx).await?.merge_into(query);
-        let parents: Vec<K> = rows
-            .iter()
-            .filter_map(|r| key_value::<K, _>(r, own_column))
-            .collect();
-        let links = read_in_parts::<J, _>(
-            ctx,
-            parent_column,
-            &unique(parents.iter().cloned()),
-            None,
-            default_order::<J::Entity>(ctx.registry().registered_meta::<J>()?),
-        )
-        .await?;
-        let pairs: Vec<(K, TK)> = links
-            .iter()
-            .filter_map(|link| {
-                Some((
-                    key_value(link, parent_column)?,
-                    key_value(link, target_column)?,
-                ))
-            })
-            .collect();
-        let target_ids = unique(pairs.iter().map(|(_, t)| t.clone()));
-        let mut links_by_parent: HashMap<K, Vec<TK>> = HashMap::new();
-        for (parent, target) in pairs {
-            links_by_parent.entry(parent).or_default().push(target);
-        }
-        // Pair to join table row; the first row wins if a pair is duplicated.
-        let link_of = first_by_key(links, |link| {
-            Some((
-                key_value::<K, _>(link, parent_column)?,
-                key_value::<TK, _>(link, target_column)?,
-            ))
-        });
+        let own_column = registered.binding_column();
+        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, own_column)).collect();
+        let ids = unique(keys.iter().flatten().cloned());
+        let links = registered.read_links(ctx, &ids).await?;
         let ordered = !query.orders.is_empty();
-        // An explicit order compares the targets with each other, so they are read in one query.
-        let read = read_target::<T, _>(ctx, pk, &target_ids, query, !ordered).await?;
-        let position: HashMap<TK, usize> = read
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| key_value(m, pk).map(|id| (id, i)))
-            .collect();
-        let found = first_by_key(read, |m| key_value::<TK, _>(m, pk));
-        // With an explicit order, targets follow the target-side order; otherwise the join table order.
-        let position = ordered.then_some(&position);
-        let grouped: HashMap<K, Vec<Linked<T, J>>> = parents
-            .iter()
-            .map(|parent| {
-                let ids = link_order(
-                    &links_by_parent,
-                    parent,
-                    |id| found.contains_key(id),
-                    position,
-                );
-                let models = ids
-                    .iter()
-                    .filter_map(|id| {
-                        let target = found.get(id)?.clone();
-                        let link = link_of.get(&(parent.clone(), id.clone()))?.clone();
-                        Some((target, link))
-                    })
-                    .collect();
-                (parent.clone(), models)
-            })
-            .collect();
-        Ok(grouped)
+        let targets = registered.read_linked(ctx, &links, query, ordered).await?;
+        let by_key = by_parent(links, &targets, ordered);
+        Ok(Targets { keys, by_key })
+    }
+
+    fn output(targets: Targets<K, ModelOf<T>>) -> Self::Output {
+        Many::grouped(targets)
     }
 }
 
-/// Orders the targets of `parent` for a many-to-many load.
-/// - `links`: parent id to target ids in join-table order
-/// - `readable`: whether a target may be shown (others are dropped)
-/// - `position`: `Some` re-sorts by read order (association order, then default order); `None`
-///   keeps the join-table order
-fn link_order<P: RowKey, T: RowKey>(
-    links: &HashMap<P, Vec<T>>,
-    parent: &P,
-    readable: impl Fn(&T) -> bool,
-    position: Option<&HashMap<T, usize>>,
-) -> Vec<T> {
-    let mut ids: Vec<T> = links
-        .get(parent)
-        .map(|ids| ids.iter().filter(|id| readable(id)).cloned().collect())
-        .unwrap_or_default();
-    if let Some(position) = position {
-        ids.sort_by_key(|id| position.get(id).copied());
+/// A join table row: the value of the parent, that of the target and the row itself.
+type Link<K, TK> = (K, TK, JoinRow);
+
+impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, TK> {
+    /// Reads the links of `parents` in the join table's default order, without those that hold a
+    /// NULL. A pair in two rows is there twice, each time with the first row.
+    async fn read_links(
+        &self,
+        ctx: &Context,
+        parents: &[K],
+    ) -> Result<Vec<Link<K, TK>>, RepoError> {
+        let order = default_order::<J::Entity>(ctx.registry().registered_meta::<J>()?);
+        let rows = read_in_parts::<J, _>(ctx, self.foreign_key, parents, None, order).await?;
+        let mut first: HashMap<(K, TK), JoinRow> = HashMap::new();
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let parent: K = key_value(&row, self.foreign_key)?;
+                let target: TK = key_value(&row, self.target_foreign_key)?;
+                let join = first
+                    .entry((parent.clone(), target.clone()))
+                    .or_insert_with(|| JoinRow::of::<J>(row))
+                    .clone();
+                Some((parent, target, join))
+            })
+            .collect())
     }
-    ids
+
+    /// Reads the targets of `links` by their value, each with its position in read order. Of two
+    /// targets with one value, the first is used.
+    async fn read_linked(
+        &self,
+        ctx: &Context,
+        links: &[Link<K, TK>],
+        query: LoadQuery<T>,
+        ordered: bool,
+    ) -> Result<HashMap<TK, (usize, ModelOf<T>)>, RepoError> {
+        let column = self.target_binding_column();
+        let ids = unique(links.iter().map(|(_, target, _)| target.clone()));
+        // An explicit order compares the targets with each other, so they are read in one query.
+        let found = read_target::<T, _>(ctx, column, &ids, query, !ordered).await?;
+        let mut targets = HashMap::new();
+        for (position, target) in found.into_iter().enumerate() {
+            if let Some(id) = key_value(&target, column) {
+                targets.entry(id).or_insert((position, target));
+            }
+        }
+        Ok(targets)
+    }
+}
+
+/// The targets of each parent, in the order of `links` or, if `ordered`, in read order. A link
+/// whose target was not read is dropped.
+fn by_parent<K: RowKey, TK: RowKey, M: Clone>(
+    mut links: Vec<Link<K, TK>>,
+    targets: &HashMap<TK, (usize, M)>,
+    ordered: bool,
+) -> HashMap<K, Vec<Linked<M>>> {
+    if ordered {
+        links.sort_by_key(|(_, id, _)| targets.get(id).map(|(position, _)| *position));
+    }
+    let mut by_parent: HashMap<K, Vec<Linked<M>>> = HashMap::new();
+    for (parent, id, join) in links {
+        if let Some((_, target)) = targets.get(&id) {
+            by_parent.entry(parent).or_default().push(Linked {
+                target: target.clone(),
+                join: Some(join),
+            });
+        }
+    }
+    by_parent
 }

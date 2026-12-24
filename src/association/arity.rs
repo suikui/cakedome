@@ -2,9 +2,10 @@
 //! load.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use super::RelationKind;
-use super::load::first_by_key;
+use super::load::Targets;
 use crate::key::RowKey;
 
 mod sealed {
@@ -27,26 +28,23 @@ pub trait Arity: sealed::Sealed + Copy + Send + Sync + 'static {
     const KIND: RelationKind;
     const NAME: &'static str;
 
-    /// Result shape of `Loadable::load`: parent value to children (`Many`) or to one row (`One`).
+    /// Result shape of `Repo::load`: parent value to children (`Many`) or to one row (`One`).
     type Grouped<K: RowKey, M: Send>: Send;
 
-    /// Groups the rows `found` by parent value. `Many` seeds every parent with an empty list;
-    /// `One` keeps the first row per parent.
-    fn group<K: RowKey, M: Send>(
-        parents: &[K],
-        found: Vec<M>,
-        key_of: impl Fn(&M) -> Option<K>,
-    ) -> Self::Grouped<K, M>;
-
-    fn rows_of<K: RowKey, M: Clone + Send>(grouped: &Self::Grouped<K, M>, key: &K) -> Vec<M>;
+    /// The targets by value. `Many` has an entry for the value of each row, empty without a target,
+    /// and none for another value; `One` has the first target of each value read.
+    #[doc(hidden)]
+    fn grouped<K: RowKey, M: Send>(targets: Targets<K, M>) -> Self::Grouped<K, M>;
 
     /// Value stored in `Loaded`: `Vec<X>` for `Many`, `Option<X>` for `One`.
     type Value<X: Send + Sync + 'static>: Send + Sync + 'static;
     /// Type returned by `related`: `&[X]` for `Many`, `Option<&X>` for `One`.
     type Ref<'a, X: Send + Sync + 'static>;
 
+    #[doc(hidden)]
     fn collect<X: Send + Sync + 'static>(rows: Vec<X>) -> Self::Value<X>;
 
+    #[doc(hidden)]
     fn pick<X: Send + Sync + 'static>(value: &Self::Value<X>) -> Self::Ref<'_, X>;
 }
 
@@ -56,25 +54,16 @@ impl Arity for Many {
 
     type Grouped<K: RowKey, M: Send> = HashMap<K, Vec<M>>;
 
-    fn group<K: RowKey, M: Send>(
-        parents: &[K],
-        found: Vec<M>,
-        key_of: impl Fn(&M) -> Option<K>,
-    ) -> Self::Grouped<K, M> {
-        let mut grouped: HashMap<K, Vec<M>> =
-            parents.iter().map(|id| (id.clone(), Vec::new())).collect();
-        for m in found {
-            if let Some(parent) = key_of(&m)
-                && let Some(list) = grouped.get_mut(&parent)
-            {
-                list.push(m);
+    fn grouped<K: RowKey, M: Send>(targets: Targets<K, M>) -> Self::Grouped<K, M> {
+        let Targets { keys, mut by_key } = targets;
+        let mut grouped = HashMap::new();
+        for key in keys.into_iter().flatten() {
+            if let Entry::Vacant(entry) = grouped.entry(key) {
+                let found = by_key.remove(entry.key()).unwrap_or_default();
+                entry.insert(found.into_iter().map(|l| l.target).collect());
             }
         }
         grouped
-    }
-
-    fn rows_of<K: RowKey, M: Clone + Send>(grouped: &Self::Grouped<K, M>, key: &K) -> Vec<M> {
-        grouped.get(key).cloned().unwrap_or_default()
     }
 
     type Value<X: Send + Sync + 'static> = Vec<X>;
@@ -95,16 +84,12 @@ impl Arity for One {
 
     type Grouped<K: RowKey, M: Send> = HashMap<K, M>;
 
-    fn group<K: RowKey, M: Send>(
-        _parents: &[K],
-        found: Vec<M>,
-        key_of: impl Fn(&M) -> Option<K>,
-    ) -> Self::Grouped<K, M> {
-        first_by_key(found, key_of)
-    }
-
-    fn rows_of<K: RowKey, M: Clone + Send>(grouped: &Self::Grouped<K, M>, key: &K) -> Vec<M> {
-        grouped.get(key).cloned().into_iter().collect()
+    fn grouped<K: RowKey, M: Send>(targets: Targets<K, M>) -> Self::Grouped<K, M> {
+        targets
+            .by_key
+            .into_iter()
+            .filter_map(|(key, found)| Some((key, found.into_iter().next()?.target)))
+            .collect()
     }
 
     type Value<X: Send + Sync + 'static> = Option<X>;

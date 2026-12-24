@@ -42,6 +42,7 @@ mod policy_matrix;
 mod primary_key_names;
 mod purge;
 mod read;
+mod read_targets;
 mod reference_checks;
 mod relation_aggregates;
 mod relation_delete;

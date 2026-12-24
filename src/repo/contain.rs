@@ -4,221 +4,62 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use sea_orm::EntityTrait;
 use sea_orm::prelude::async_trait::async_trait;
 
-use super::{Loaded, Related, Repo, RepoError};
+use super::{Loaded, Related, RepoError};
 use crate::association::sealed::Sealed;
-use crate::association::{Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, resolve};
+use crate::association::{Arity, BelongsToOf, HasOf, LoadQuery, Loadable, ManyToManyOf, Targets};
+use crate::context::Context;
 use crate::dome::Dome;
-use crate::json::json_join_of;
 use crate::key::RowKey;
-use crate::row::{ColumnOf, ModelOf, key_value};
+use crate::row::ModelOf;
 
 type Value = Box<dyn Any + Send + Sync>;
 
 /// An association declaration that `contain` accepts. Sealed: cannot be implemented outside
 /// cakedome.
-///
-/// Values are built in the order `fetch`, `fetch_loaded`, `assemble`. A nested contain (`With`)
-/// hands the target rows of all parents to its children between `fetch_loaded` and `assemble`.
-#[async_trait]
-pub trait Containable<D: Dome>:
-    Sealed + Loadable<D> + Related<ModelOf<D>> + Clone + 'static
-{
-    /// Returns the target Models per row, in the order of `rows` (belongsTo has zero or one).
-    async fn fetch(
-        self,
-        handle: &Repo<'_, D>,
-        rows: &[ModelOf<D>],
-        query: LoadQuery<Self::Target>,
-    ) -> Result<Vec<Vec<ModelOf<Self::Target>>>, RepoError>;
+pub trait Containable<S: Dome>: Loadable<S> + Related<ModelOf<S>> + Clone + 'static {
+    /// The value `related` picks from, made of the targets of one row.
+    #[doc(hidden)]
+    fn assemble(targets: Vec<Loaded<ModelOf<Self::Target>>>) -> Self::Value;
 
-    /// Returns the target `Loaded` per row. The default wraps the `fetch` Models; many-to-many
-    /// overrides it to attach the join row (`Loaded::join_data`).
-    async fn fetch_loaded(
-        self,
-        handle: &Repo<'_, D>,
-        rows: &[ModelOf<D>],
-        query: LoadQuery<Self::Target>,
-    ) -> Result<Vec<Vec<Loaded<ModelOf<Self::Target>>>>, RepoError> {
-        Ok(self
-            .fetch(handle, rows, query)
-            .await?
-            .into_iter()
-            .map(wrap)
-            .collect())
-    }
-
-    /// Boxes the target `Loaded` rows as `Related::Value` per row.
-    ///
-    /// The shape follows the kind: `Option<Loaded<T>>` for belongsTo and hasOne, `Vec<Loaded<T>>`
-    /// for hasMany and many-to-many.
-    fn assemble(rows: Vec<Vec<Loaded<ModelOf<Self::Target>>>>) -> Vec<Value>;
-
-    /// Checks for duplicate child names before any read.
-    fn validate(&self) -> Result<(), RepoError> {
-        Ok(())
-    }
-
-    /// Returns the boxed `Related::Value` per row, in the order of `rows`.
-    async fn values(
-        self,
-        handle: &Repo<'_, D>,
-        rows: &[ModelOf<D>],
-    ) -> Result<Vec<Value>, RepoError> {
-        let targets = self.fetch_loaded(handle, rows, LoadQuery::new()).await?;
-        Ok(Self::assemble(targets))
+    #[doc(hidden)]
+    fn into_contain(self) -> Arc<dyn ErasedContain<S>> {
+        Arc::new(With::<Self, Self::Target>::new(self))
     }
 }
 
-fn wrap<M>(models: Vec<M>) -> Vec<Loaded<M>> {
-    models.into_iter().map(Loaded::new).collect()
-}
-
-// Returns, for each of `rows`, the targets that `targets` picks for the value of `column`; none for
-// a NULL.
-fn per_row<S: Dome, K: RowKey, R>(
-    rows: &[ModelOf<S>],
-    column: ColumnOf<S>,
-    targets: impl Fn(&K) -> Vec<R>,
-) -> Vec<Vec<R>> {
-    rows.iter()
-        .map(|row| key_value(row, column).map_or_else(Vec::new, |key| targets(&key)))
-        .collect()
-}
-
-fn boxed<V: Send + Sync + 'static>(v: V) -> Value {
-    Box::new(v)
-}
-
-fn assemble_many<M: Send + Sync + 'static>(rows: Vec<Vec<Loaded<M>>>) -> Vec<Value> {
-    rows.into_iter().map(boxed).collect()
-}
-
-#[async_trait]
-impl<S: Dome, T: Dome, K: RowKey> Containable<S> for BelongsToOf<S, T, K>
-where
-    <S::Entity as EntityTrait>::Column: Send + Sync,
-{
-    async fn fetch(
-        self,
-        handle: &Repo<'_, S>,
-        rows: &[ModelOf<S>],
-        query: LoadQuery<T>,
-    ) -> Result<Vec<Vec<ModelOf<T>>>, RepoError> {
-        let column = resolve::<S, Self>(handle.context(), self.name())?.foreign_key();
-        let found = self.load(handle, rows, query).await?;
-        Ok(per_row::<S, K, _>(rows, column, |key| {
-            found.get(key).cloned().into_iter().collect()
-        }))
-    }
-
-    fn assemble(rows: Vec<Vec<Loaded<ModelOf<T>>>>) -> Vec<Value> {
-        rows.into_iter()
-            .map(|r| boxed(r.into_iter().next()))
-            .collect()
+impl<S: Dome, T: Dome, K: RowKey> Containable<S> for BelongsToOf<S, T, K> {
+    fn assemble(targets: Vec<Loaded<ModelOf<T>>>) -> Self::Value {
+        targets.into_iter().next()
     }
 }
 
-#[async_trait]
-impl<S: Dome, T: Dome, K: RowKey, C: Arity> Containable<S> for HasOf<S, T, K, C>
-where
-    <T::Entity as EntityTrait>::Column: Send + Sync,
-{
-    async fn fetch(
-        self,
-        handle: &Repo<'_, S>,
-        rows: &[ModelOf<S>],
-        query: LoadQuery<T>,
-    ) -> Result<Vec<Vec<ModelOf<T>>>, RepoError> {
-        let column = resolve::<S, Self>(handle.context(), self.name())?.binding_column();
-        let found = self.load(handle, rows, query).await?;
-        Ok(per_row::<S, K, _>(rows, column, |key| {
-            C::rows_of(&found, key)
-        }))
-    }
-
-    fn assemble(rows: Vec<Vec<Loaded<ModelOf<T>>>>) -> Vec<Value> {
-        rows.into_iter().map(|r| boxed(C::collect(r))).collect()
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Containable<S> for HasOf<S, T, K, C> {
+    fn assemble(targets: Vec<Loaded<ModelOf<T>>>) -> Self::Value {
+        C::collect(targets)
     }
 }
 
-#[async_trait]
 impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Containable<S>
     for ManyToManyOf<S, J, T, K, TK>
-where
-    <J::Entity as EntityTrait>::Column: Send + Sync,
 {
-    async fn fetch(
-        self,
-        handle: &Repo<'_, S>,
-        rows: &[ModelOf<S>],
-        query: LoadQuery<T>,
-    ) -> Result<Vec<Vec<ModelOf<T>>>, RepoError> {
-        let column = resolve::<S, Self>(handle.context(), self.name())?.binding_column();
-        let found = self.load(handle, rows, query).await?;
-        Ok(per_row::<S, K, _>(rows, column, |key| {
-            found.get(key).cloned().unwrap_or_default()
-        }))
-    }
-
-    async fn fetch_loaded(
-        self,
-        handle: &Repo<'_, S>,
-        rows: &[ModelOf<S>],
-        query: LoadQuery<T>,
-    ) -> Result<Vec<Vec<Loaded<ModelOf<T>>>>, RepoError> {
-        let column = resolve::<S, Self>(handle.context(), self.name())?.binding_column();
-        let found = self.load_linked(handle, rows, query).await?;
-        Ok(per_row::<S, K, _>(rows, column, |key| {
-            let pairs = found.get(key).cloned().unwrap_or_default();
-            pairs
-                .into_iter()
-                .map(|(target, link)| {
-                    Loaded::new(target).with_join(Box::new(link), json_join_of::<J>)
-                })
-                .collect()
-        }))
-    }
-
-    fn assemble(rows: Vec<Vec<Loaded<ModelOf<T>>>>) -> Vec<Value> {
-        assemble_many(rows)
+    fn assemble(targets: Vec<Loaded<ModelOf<T>>>) -> Self::Value {
+        targets
     }
 }
 
+/// A contain of `S` with its target erased. `pub` for the hidden methods of `Containable`; the module
+/// is private.
 #[async_trait]
-pub(crate) trait ErasedContain<D: Dome>: Send + Sync {
+pub trait ErasedContain<S: Dome>: Send + Sync {
     fn name(&self) -> &'static str;
 
+    /// Checks for duplicate child names before any read.
     fn validate(&self) -> Result<(), RepoError>;
 
-    async fn values(
-        &self,
-        handle: &Repo<'_, D>,
-        rows: &[ModelOf<D>],
-    ) -> Result<Vec<Value>, RepoError>;
-}
-
-pub(crate) struct Slot<A>(pub(super) A);
-
-#[async_trait]
-impl<D: Dome, A: Containable<D>> ErasedContain<D> for Slot<A> {
-    fn name(&self) -> &'static str {
-        Related::<ModelOf<D>>::name(&self.0)
-    }
-
-    fn validate(&self) -> Result<(), RepoError> {
-        Containable::<D>::validate(&self.0)
-    }
-
-    async fn values(
-        &self,
-        handle: &Repo<'_, D>,
-        rows: &[ModelOf<D>],
-    ) -> Result<Vec<Value>, RepoError> {
-        Containable::values(self.0.clone(), handle, rows).await
-    }
+    /// Returns the boxed `Related::Value` per row, in the order of `rows`.
+    async fn values(&self, ctx: &Context, rows: &[ModelOf<S>]) -> Result<Vec<Value>, RepoError>;
 }
 
 pub(super) fn validate_all<D: Dome>(
@@ -239,14 +80,14 @@ pub(super) fn validate_all<D: Dome>(
 
 // Keeps the join rows already on `rows`.
 pub(super) async fn load_all<D: Dome>(
-    handle: &Repo<'_, D>,
+    ctx: &Context,
     contains: &[Arc<dyn ErasedContain<D>>],
     rows: Vec<Loaded<ModelOf<D>>>,
 ) -> Result<Vec<Loaded<ModelOf<D>>>, RepoError> {
     let models: Vec<ModelOf<D>> = rows.iter().map(|l| l.model().clone()).collect();
     let mut columns = Vec::new();
     for c in contains {
-        columns.push((c.name(), c.values(handle, &models).await?.into_iter()));
+        columns.push((c.name(), c.values(ctx, &models).await?.into_iter()));
     }
     Ok(rows
         .into_iter()
@@ -298,7 +139,7 @@ impl<A, T: Dome> With<A, T> {
 
     /// Adds a child contain.
     pub fn with<B: Containable<T>>(mut self, child: B) -> Self {
-        self.children.push(Arc::new(Slot(child)));
+        self.children.push(child.into_contain());
         self
     }
 }
@@ -355,80 +196,74 @@ impl<M, A: Related<M>, T: Dome> Related<M> for With<A, T> {
 }
 
 #[async_trait]
-impl<S: Dome, T: Dome, A: Loadable<S, Target = T>> Loadable<S> for With<A, T>
-where
-    <T::Entity as EntityTrait>::Column: Send + Sync,
-{
+impl<S: Dome, T: Dome, A: Loadable<S, Target = T>> Loadable<S> for With<A, T> {
     type Output = A::Output;
     type Target = T;
+    type Key = A::Key;
 
-    async fn load(
-        self,
-        handle: &Repo<'_, S>,
+    async fn read(
+        &self,
+        ctx: &Context,
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
-    ) -> Result<Self::Output, RepoError> {
+    ) -> Result<Targets<A::Key, ModelOf<T>>, RepoError> {
         // `load` returns only target Models, so `.with()` children are not read; use `contain`.
-        self.inner.load(handle, rows, self.query.merge(query)).await
+        let query = self.query.clone().merge(query);
+        self.inner.read(ctx, rows, query).await
+    }
+
+    fn output(targets: Targets<A::Key, ModelOf<T>>) -> A::Output {
+        A::output(targets)
+    }
+}
+
+impl<S: Dome, T: Dome, A: Containable<S, Target = T>> Containable<S> for With<A, T> {
+    fn assemble(targets: Vec<Loaded<ModelOf<T>>>) -> Self::Value {
+        A::assemble(targets)
+    }
+
+    fn into_contain(self) -> Arc<dyn ErasedContain<S>> {
+        Arc::new(self)
     }
 }
 
 #[async_trait]
-impl<S: Dome, T: Dome, A> Containable<S> for With<A, T>
-where
-    A: Containable<S> + Loadable<S, Target = T>,
-    <T::Entity as EntityTrait>::Column: Send + Sync,
-{
-    async fn fetch(
-        self,
-        handle: &Repo<'_, S>,
-        rows: &[ModelOf<S>],
-        query: LoadQuery<T>,
-    ) -> Result<Vec<Vec<ModelOf<T>>>, RepoError> {
-        self.inner
-            .fetch(handle, rows, self.query.merge(query))
-            .await
-    }
-
-    async fn fetch_loaded(
-        self,
-        handle: &Repo<'_, S>,
-        rows: &[ModelOf<S>],
-        query: LoadQuery<T>,
-    ) -> Result<Vec<Vec<Loaded<ModelOf<T>>>>, RepoError> {
-        self.inner
-            .fetch_loaded(handle, rows, self.query.merge(query))
-            .await
-    }
-
-    fn assemble(rows: Vec<Vec<Loaded<ModelOf<T>>>>) -> Vec<Value> {
-        A::assemble(rows)
+impl<S: Dome, T: Dome, A: Containable<S, Target = T>> ErasedContain<S> for With<A, T> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
     }
 
     fn validate(&self) -> Result<(), RepoError> {
-        self.inner.validate()?;
         validate_all(&self.children)
     }
 
-    async fn values(
-        self,
-        handle: &Repo<'_, S>,
-        rows: &[ModelOf<S>],
-    ) -> Result<Vec<Value>, RepoError> {
-        let per_row = self.inner.fetch_loaded(handle, rows, self.query).await?;
-        let sizes: Vec<usize> = per_row.iter().map(Vec::len).collect();
-        let models: Vec<Loaded<ModelOf<T>>> = per_row.into_iter().flatten().collect();
-        let flat = if models.is_empty() {
-            Vec::new()
-        } else {
-            let child_handle = handle.context().repo::<T>();
-            load_all(&child_handle, &self.children, models).await?
-        };
-        let mut flat = flat.into_iter();
-        let grouped = sizes
+    async fn values(&self, ctx: &Context, rows: &[ModelOf<S>]) -> Result<Vec<Value>, RepoError> {
+        let targets = self.inner.read(ctx, rows, self.query.clone()).await?;
+        let mut per_row = targets.per_row();
+        if !self.children.is_empty() {
+            per_row = load_children(ctx, &self.children, per_row).await?;
+        }
+        Ok(per_row
             .into_iter()
-            .map(|n| flat.by_ref().take(n).collect())
-            .collect();
-        Ok(A::assemble(grouped))
+            .map(|targets| Box::new(A::assemble(targets)) as Value)
+            .collect())
     }
+}
+
+/// Attaches `children` to the targets of all rows at once, so that each is read once.
+async fn load_children<T: Dome>(
+    ctx: &Context,
+    children: &[Arc<dyn ErasedContain<T>>],
+    per_row: Vec<Vec<Loaded<ModelOf<T>>>>,
+) -> Result<Vec<Vec<Loaded<ModelOf<T>>>>, RepoError> {
+    let sizes: Vec<usize> = per_row.iter().map(Vec::len).collect();
+    let mut targets: Vec<_> = per_row.into_iter().flatten().collect();
+    if !targets.is_empty() {
+        targets = load_all(ctx, children, targets).await?;
+    }
+    let mut targets = targets.into_iter();
+    Ok(sizes
+        .into_iter()
+        .map(|n| targets.by_ref().take(n).collect())
+        .collect())
 }

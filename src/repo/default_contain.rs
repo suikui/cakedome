@@ -1,24 +1,25 @@
 //! The contains of `Dome::default_contain`, which names its associations.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use super::RepoError;
-use super::contain::ErasedContain;
-use super::contain_by_name::typed_decl_of;
+use super::contain::{Containable, ErasedContain, With};
 use crate::association::Association;
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::registry::EntityMeta;
 
-/// A tree of associations to include; one node per name on each level, in first-seen order.
+/// A tree of associations to include; one node per name on each level, in first-seen order. `pub` for
+/// the hidden methods of `Association`; the module is private.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ContainTree {
-    pub(super) nodes: Vec<ContainNode>,
+pub struct ContainTree {
+    nodes: Vec<ContainNode>,
 }
 
 /// One association in the tree and the associations to include from its target rows.
 #[derive(Clone, Debug)]
-pub(super) struct ContainNode {
+struct ContainNode {
     relation: Arc<dyn Association>,
     children: ContainTree,
 }
@@ -58,21 +59,33 @@ pub(super) async fn default_contains<D: Dome>(
     build_contains::<D>(&default_contain_tree(ctx, meta).await?)
 }
 
-pub(super) fn build_contains<D: Dome>(
+fn build_contains<D: Dome>(
     tree: &ContainTree,
 ) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
     tree.nodes
         .iter()
         .map(|node| {
-            let decl = typed_decl_of::<D>(node.relation.as_ref()).ok_or_else(|| {
-                RepoError::custom(format!(
+            let contain = node.relation.contain_tree(&node.children)?;
+            match contain.downcast::<Arc<dyn ErasedContain<D>>>() {
+                Ok(contain) => Ok(*contain),
+                Err(_) => Err(RepoError::custom(format!(
                     "cannot look up the typed declaration of association {} (the registered Dome type differs from the declaration)",
                     node.relation.name()
-                ))
-            })?;
-            decl.build(&node.children)
+                ))),
+            }
         })
         .collect()
+}
+
+/// `Association::contain_tree` of `declaration`.
+pub(crate) fn contain_tree<S: Dome, A: Containable<S>>(
+    declaration: A,
+    children: &ContainTree,
+) -> Result<Box<dyn Any + Send + Sync>, RepoError> {
+    let mut with = With::<A, A::Target>::new(declaration);
+    with.children = build_contains::<A::Target>(children)?;
+    let contain: Arc<dyn ErasedContain<S>> = Arc::new(with);
+    Ok(Box::new(contain))
 }
 
 /// Follows a path level by level and returns the associations found, up to the first level that is

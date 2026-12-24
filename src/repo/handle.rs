@@ -105,7 +105,7 @@ where
         Ok(Condition::all().add(scope).add(found))
     }
 
-    /// Returns the Context, so `Loadable::load` can read targets in the same Context.
+    /// Returns the Context, so other Domes can be read and written in the same Context.
     pub(crate) fn context(&self) -> &'c Context {
         self.ctx
     }
@@ -214,7 +214,10 @@ where
         A: Loadable<D>,
         F: FnOnce(LoadQuery<A::Target>) -> LoadQuery<A::Target>,
     {
-        association.load(self, rows, query(LoadQuery::new())).await
+        let targets = association
+            .read(self.ctx, rows, query(LoadQuery::new()))
+            .await?;
+        Ok(A::output(targets))
     }
 
     /// Inserts or updates a row and returns the saved row. A `NotSet` primary key inserts; `Set` or

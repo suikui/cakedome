@@ -136,6 +136,7 @@ pub use declaration::{Declaration, Finder, FinderFuture, SortOrder};
 pub use has::{HasManyOf, HasOf, HasOneOf};
 pub(crate) use keys::{ReferenceCheck, WrittenKey};
 pub use load::Loadable;
+pub(crate) use load::Targets;
 pub(crate) use lookup::{registered, resolve};
 pub use many_to_many::ManyToManyOf;
 pub use query::LoadQuery;
@@ -145,10 +146,11 @@ use std::fmt;
 
 use sea_orm::Condition;
 use sea_orm::prelude::async_trait::async_trait;
+use serde_json::Value as Json;
 
 use crate::context::Context;
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::RepoError;
+use crate::repo::{ContainTree, RepoError};
 
 pub(crate) mod sealed {
     pub trait Sealed {}
@@ -244,9 +246,19 @@ pub trait Association: sealed::Sealed + Send + Sync + fmt::Debug + 'static {
         target: Condition,
     ) -> Result<Condition, RepoError>;
 
-    /// Builds the typed contain, boxed as `Arc<dyn TypedDecl<S>>`; the caller downcasts it.
+    /// The contain of this association with the associations of `children` nested: an
+    /// `Arc<dyn ErasedContain<S>>`, which the caller downcasts.
     #[doc(hidden)]
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync>;
+    fn contain_tree(&self, children: &ContainTree)
+    -> Result<Box<dyn Any + Send + Sync>, RepoError>;
+
+    /// The JSON of what `contain` attached to each row: an object or null, or an array.
+    #[doc(hidden)]
+    async fn related_json(
+        &self,
+        ctx: &Context,
+        values: &[&(dyn Any + Send + Sync)],
+    ) -> Result<Vec<Json>, RepoError>;
 
     /// Returns the declaration as `Any`, so it can be downcast to its concrete type.
     #[doc(hidden)]

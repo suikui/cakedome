@@ -7,36 +7,21 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 use serde_json::{Map, Value as Json};
 
-use crate::association::Association;
+use crate::association::RelationKind;
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
 use crate::marshal::to_json;
 use crate::policy::{ColumnAccess, resolve};
 use crate::registry::EntityMeta;
-use crate::repo::{JoinJson, Loaded, RepoError, registered, typed_decl_of};
+use crate::repo::{JoinRow, Loaded, RepoError, registered};
 use crate::row::{IN_LIST_MAX, primary_column, row_key};
 
 /// The key of the join table row on target rows of a many-to-many.
 pub(crate) const JOIN_DATA_KEY: &str = "_joinData";
-
-#[async_trait]
-pub(crate) trait JsonTarget: Send + Sync {
-    /// Converts typed target rows to JSON. `values` holds, per parent row, an
-    /// `Option<Loaded<Model>>` (belongsTo) or `Vec<Loaded<Model>>` (hasMany, many-to-many),
-    /// type-erased. Returns, per parent row, an object or null (belongsTo) or an array; rows are
-    /// `data_json` and the readable virtual fields.
-    async fn related_json(
-        &self,
-        ctx: &Context,
-        relation: &dyn Association,
-        values: &[&(dyn Any + Send + Sync)],
-    ) -> Result<Vec<Json>, RepoError>;
-}
 
 /// For columns with `read_where`, the ids of the rows where the column is readable (column name to
 /// ids).
@@ -60,8 +45,8 @@ impl<D: Dome> Readability<D> {
     }
 }
 
-/// The JSON conversion for Dome `D`, used from outside only as `dyn JsonTarget`.
-pub(crate) struct JsonFor<D: Dome> {
+/// The JSON conversion for Dome `D`.
+struct JsonFor<D: Dome> {
     dome: Arc<D>,
 }
 
@@ -70,7 +55,7 @@ where
     D: Dome<Entity = E>,
     E: DomeEntity,
 {
-    pub(crate) fn of(ctx: &Context) -> Result<Self, RepoError> {
+    fn of(ctx: &Context) -> Result<Self, RepoError> {
         Ok(Self {
             dome: registered::<D>(ctx)?,
         })
@@ -158,23 +143,22 @@ where
         })
     }
 
+    /// The target rows of all `values` (see `related_json`), and how many each value holds.
     fn flatten<'v>(
-        &self,
-        relation: &dyn Association,
+        name: &str,
+        single: bool,
         values: &[&'v (dyn Any + Send + Sync)],
     ) -> Result<Flattened<'v, E::Model>, RepoError> {
         let mismatch = || {
             RepoError::custom(format!(
-                "{}: the loaded value of association {} has an unexpected type",
-                <D as Dome>::dome_name(),
-                relation.name()
+                "{}: the loaded value of association {name} has an unexpected type",
+                <D as Dome>::dome_name()
             ))
         };
-        let belongs = relation.info().kind.is_single();
         let mut flat: Vec<&Loaded<E::Model>> = Vec::new();
         let mut sizes: Vec<usize> = Vec::new();
         for value in values {
-            if belongs {
+            if single {
                 let one = value
                     .downcast_ref::<Option<Loaded<E::Model>>>()
                     .ok_or_else(mismatch)?;
@@ -240,14 +224,7 @@ where
                     "association {name} was loaded for only some of the rows"
                 )));
             }
-            let target = typed_decl_of::<D>(relation.as_ref())
-                .ok_or_else(|| {
-                    RepoError::custom(format!(
-                        "cannot look up the typed declaration of association {name}"
-                    ))
-                })?
-                .target_json(ctx)?;
-            let jsons = target.related_json(ctx, relation.as_ref(), &values).await?;
+            let jsons = relation.related_json(ctx, &values).await?;
             for (data, json) in datas.iter_mut().zip(jsons) {
                 data.insert(name.to_string(), json);
             }
@@ -263,17 +240,17 @@ where
         rows: &[&Loaded<E::Model>],
         datas: &mut [Map<String, Json>],
     ) -> Result<(), RepoError> {
-        let present: Vec<(usize, &(dyn Any + Send + Sync), JoinJson)> = rows
+        let present: Vec<(usize, &JoinRow)> = rows
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| Some((i, r.join_raw()?, r.join_json()?)))
+            .filter_map(|(i, r)| Some((i, r.join()?)))
             .collect();
-        let Some((_, _, json)) = present.first() else {
+        let Some((_, first)) = present.first() else {
             return Ok(());
         };
-        let models: Vec<&(dyn Any + Send + Sync)> = present.iter().map(|(_, m, _)| *m).collect();
-        let jsons = json(ctx, &models).await?;
-        for ((index, _, _), json) in present.iter().zip(jsons) {
+        let models: Vec<_> = present.iter().map(|(_, join)| join.row()).collect();
+        let jsons = first.json()(ctx, &models).await?;
+        for ((index, _), json) in present.iter().zip(jsons) {
             datas[*index].insert(JOIN_DATA_KEY.to_string(), json);
         }
         Ok(())
@@ -301,40 +278,35 @@ where
 
 type Flattened<'v, M> = (Vec<&'v Loaded<M>>, Vec<usize>);
 
-#[async_trait]
-impl<D, E> JsonTarget for JsonFor<D>
-where
-    D: Dome<Entity = E>,
-    E: DomeEntity,
-{
-    async fn related_json(
-        &self,
-        ctx: &Context,
-        relation: &dyn Association,
-        values: &[&(dyn Any + Send + Sync)],
-    ) -> Result<Vec<Json>, RepoError> {
-        let belongs = relation.info().kind.is_single();
-        let (flat, sizes) = self.flatten(relation, values)?;
-        let mut datas = self.loaded_rows(ctx, &flat).await?;
-        Self::attach_join_data(ctx, &flat, &mut datas).await?;
-        let mut datas = datas.into_iter();
-        Ok(sizes
-            .into_iter()
-            .map(|n| {
-                if belongs {
-                    // Do not advance for a parent without a target (n == 0), or the next row's
-                    // target is lost.
-                    if n == 1 {
-                        datas.next().map_or(Json::Null, Json::Object)
-                    } else {
-                        Json::Null
-                    }
-                } else {
-                    Json::Array(datas.by_ref().take(n).map(Json::Object).collect())
-                }
-            })
-            .collect())
-    }
+/// Converts what the association `name` attached to each parent row to JSON. `values` holds, per
+/// parent row, an `Option<Loaded<Model>>` (belongsTo, hasOne) or a `Vec<Loaded<Model>>` (hasMany,
+/// many-to-many) of the target `T`, type-erased. Returns, per parent row, an object or null, or an
+/// array; rows are `data_json` and the readable virtual fields.
+pub(crate) async fn related_json<T: Dome>(
+    ctx: &Context,
+    name: &'static str,
+    kind: RelationKind,
+    values: &[&(dyn Any + Send + Sync)],
+) -> Result<Vec<Json>, RepoError> {
+    let target = JsonFor::<T>::of(ctx)?;
+    let single = kind.is_single();
+    let (flat, sizes) = JsonFor::<T>::flatten(name, single, values)?;
+    let mut datas = target.loaded_rows(ctx, &flat).await?;
+    JsonFor::<T>::attach_join_data(ctx, &flat, &mut datas).await?;
+    let mut datas = datas.into_iter().map(Json::Object);
+    Ok(sizes
+        .into_iter()
+        .map(|n| {
+            if !single {
+                Json::Array(datas.by_ref().take(n).collect())
+            } else if n == 1 {
+                datas.next().unwrap_or(Json::Null)
+            } else {
+                // Do not advance for a parent without a target, or the next row's target is lost.
+                Json::Null
+            }
+        })
+        .collect())
 }
 
 pub(crate) async fn loaded_to_json<D: Dome>(

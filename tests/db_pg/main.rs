@@ -80,6 +80,8 @@ mod primary_key_names;
 mod purge;
 #[path = "../db/read.rs"]
 mod read;
+#[path = "../db/read_targets.rs"]
+mod read_targets;
 #[path = "../db/reference_checks.rs"]
 mod reference_checks;
 #[path = "../db/relation_aggregates.rs"]

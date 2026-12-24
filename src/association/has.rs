@@ -7,10 +7,11 @@ use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
+use serde_json::Value as Json;
 
 use super::declaration::{Marker, sort_names};
 use super::keys::WrittenKey;
-use super::load::read_target;
+use super::load::{Targets, read_target};
 use super::lookup::resolve;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
@@ -22,9 +23,10 @@ use super::{
 };
 use crate::context::Context;
 use crate::dome::Dome;
+use crate::json::related_json;
 use crate::key::{Key, RowKey};
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoError, typed_contain};
+use crate::repo::{ContainTree, RepoError, contain_tree};
 use crate::row::{ColumnOf, ModelOf, key_value, primary_column, unique};
 
 /// A typed declaration of an association whose target holds the foreign key (hasMany, hasOne).
@@ -168,16 +170,11 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> Sealed for HasOf<S, T, K, C> {}
 
 impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: RowKey, C: Arity> Declaration<E>
     for HasOf<S, T, K, C>
-where
-    <T::Entity as EntityTrait>::Column: Send + Sync,
 {
 }
 
 #[async_trait]
-impl<S: Dome, T: Dome, K: RowKey, C: Arity> Association for HasOf<S, T, K, C>
-where
-    <T::Entity as EntityTrait>::Column: Send + Sync,
-{
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Association for HasOf<S, T, K, C> {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -230,8 +227,19 @@ where
         Ok(Condition::all().add(self.binding_column().in_subquery(sub)))
     }
 
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        typed_contain::<S, _>(*self)
+    fn contain_tree(
+        &self,
+        children: &ContainTree,
+    ) -> Result<Box<dyn Any + Send + Sync>, RepoError> {
+        contain_tree::<S, _>(*self, children)
+    }
+
+    async fn related_json(
+        &self,
+        ctx: &Context,
+        values: &[&(dyn Any + Send + Sync)],
+    ) -> Result<Vec<Json>, RepoError> {
+        related_json::<T>(ctx, self.name, C::KIND, values).await
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -250,36 +258,37 @@ where
 }
 
 #[async_trait]
-impl<S: Dome, T: Dome, K: RowKey, C: Arity> Loadable<S> for HasOf<S, T, K, C>
-where
-    <T::Entity as EntityTrait>::Column: Send + Sync,
-{
+impl<S: Dome, T: Dome, K: RowKey, C: Arity> Loadable<S> for HasOf<S, T, K, C> {
     type Output = C::Grouped<K, ModelOf<T>>;
     type Target = T;
+    type Key = K;
 
-    async fn load(
-        self,
-        handle: &Repo<'_, S>,
+    async fn read(
+        &self,
+        ctx: &Context,
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
-    ) -> Result<Self::Output, RepoError> {
-        let ctx = handle.context();
-        let registered = resolve::<S, HasOf<S, T, K, C>>(ctx, self.name)?;
+    ) -> Result<Targets<K, ModelOf<T>>, RepoError> {
+        let registered = resolve::<S, Self>(ctx, self.name)?;
         let foreign_key = registered.foreign_key();
         let parent_column = registered.binding_column();
         if rows.is_empty() {
-            return Ok(C::group(&[], Vec::new(), |_: &ModelOf<T>| None));
+            return Ok(Targets::empty());
         }
 
         let query = registered.read_query(ctx).await?.merge_into(query);
-        let parents: Vec<K> = rows
-            .iter()
-            .filter_map(|r| key_value::<K, _>(r, parent_column))
-            .collect();
-        let ids = unique(parents.iter().cloned());
-        let children = read_target::<T, _>(ctx, foreign_key, &ids, query, true).await?;
-        Ok(C::group(&parents, children, |m| {
-            key_value::<K, _>(m, foreign_key)
-        }))
+        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, parent_column)).collect();
+        let ids = unique(keys.iter().flatten().cloned());
+        let found = read_target::<T, _>(ctx, foreign_key, &ids, query, true).await?;
+        let targets = Targets::new(keys, found, |m| key_value(m, foreign_key));
+        Ok(if C::KIND.is_single() {
+            targets.first_only()
+        } else {
+            targets
+        })
+    }
+
+    fn output(targets: Targets<K, ModelOf<T>>) -> Self::Output {
+        C::grouped(targets)
     }
 }

@@ -6,6 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde_json::Value as Json;
 
@@ -14,6 +15,7 @@ use crate::association::sealed::Sealed;
 use crate::association::{Arity, BelongsToOf, HasManyOf, HasOf, ManyToManyOf};
 use crate::context::Context;
 use crate::dome::Dome;
+use crate::json::json_join_of;
 use crate::key::RowKey;
 use crate::row::ModelOf;
 
@@ -22,18 +24,42 @@ type Value = Box<dyn Any + Send + Sync>;
 /// The name and the declaration type of an association given to `with_count` or `with_exists`.
 pub(crate) type AggregateKey = (&'static str, TypeId);
 
-pub(crate) type JoinJson =
+type JoinJson =
     for<'a> fn(
         &'a Context,
         &'a [&'a (dyn Any + Send + Sync)],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Json>, RepoError>> + Send + 'a>>;
 
+/// The join table row a many-to-many target was read through: a Model of the join Dome, type erased,
+/// and the function that turns such rows into JSON.
+#[derive(Clone)]
+pub struct JoinRow {
+    row: Arc<dyn Any + Send + Sync>,
+    json: JoinJson,
+}
+
+impl JoinRow {
+    pub(crate) fn of<J: Dome>(model: ModelOf<J>) -> Self {
+        Self {
+            row: Arc::new(model),
+            json: json_join_of::<J>,
+        }
+    }
+
+    pub(crate) fn row(&self) -> &(dyn Any + Send + Sync) {
+        &*self.row
+    }
+
+    pub(crate) fn json(&self) -> JoinJson {
+        self.json
+    }
+}
+
 /// A row with the associations read by `contain`. Derefs to the Model.
 pub struct Loaded<M> {
     model: M,
     related: HashMap<&'static str, Value>,
-    // The join row (type erased; a `J` Model) of the link a many-to-many contain read.
-    join: Option<(Value, JoinJson)>,
+    join: Option<JoinRow>,
     counts: HashMap<AggregateKey, u64>,
     exists: HashMap<AggregateKey, bool>,
 }
@@ -49,17 +75,13 @@ impl<M> Loaded<M> {
         }
     }
 
-    pub(crate) fn with_join(mut self, join: Value, json: JoinJson) -> Self {
-        self.join = Some((join, json));
+    pub(crate) fn with_join(mut self, join: Option<JoinRow>) -> Self {
+        self.join = join;
         self
     }
 
-    pub(crate) fn join_raw(&self) -> Option<&(dyn Any + Send + Sync)> {
-        self.join.as_ref().map(|(row, _)| &**row)
-    }
-
-    pub(crate) fn join_json(&self) -> Option<JoinJson> {
-        self.join.as_ref().map(|(_, json)| *json)
+    pub(crate) fn join(&self) -> Option<&JoinRow> {
+        self.join.as_ref()
     }
 
     pub(crate) fn attach(&mut self, name: &'static str, value: Value) {
@@ -104,7 +126,7 @@ impl<M> Loaded<M> {
         TK: RowKey,
         M: Is<ModelOf<T>>,
     {
-        self.join.as_ref()?.0.downcast_ref::<ModelOf<J>>()
+        self.join.as_ref()?.row().downcast_ref::<ModelOf<J>>()
     }
 
     /// Returns the contained association, or `NotLoaded` if it was not contained.

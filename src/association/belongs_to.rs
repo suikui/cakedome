@@ -7,21 +7,25 @@ use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
+use serde_json::Value as Json;
 
 use super::keys::{ReferenceCheck, WrittenKey};
-use super::load::{first_by_key, read_target};
+use super::load::{Targets, read_target};
 use super::lookup::resolve;
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::{can_view, selectable, selectable_by};
 use super::sealed::Sealed;
 use super::verify::{check_foreign_key_type, require_single_key};
-use super::{Association, Declaration, Finder, LoadQuery, Loadable, RelationInfo, RelationKind};
+use super::{
+    Arity, Association, Declaration, Finder, LoadQuery, Loadable, One, RelationInfo, RelationKind,
+};
 use crate::context::Context;
 use crate::dome::Dome;
+use crate::json::related_json;
 use crate::key::{Key, RowId, RowKey};
 use crate::policy::resolve::column_access;
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::{Repo, RepoError, typed_contain};
+use crate::repo::{ContainTree, RepoError, contain_tree};
 use crate::row::{ColumnOf, ModelOf, key_value, primary_column, unique};
 
 /// A typed belongsTo declaration: `S` holds the foreign key and points at one row of `T`.
@@ -126,16 +130,11 @@ impl<S: Dome, T: Dome, K: RowKey> Sealed for BelongsToOf<S, T, K> {}
 
 impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: RowKey> Declaration<E>
     for BelongsToOf<S, T, K>
-where
-    <S::Entity as EntityTrait>::Column: Send + Sync,
 {
 }
 
 #[async_trait]
-impl<S: Dome, T: Dome, K: RowKey> Association for BelongsToOf<S, T, K>
-where
-    <S::Entity as EntityTrait>::Column: Send + Sync,
-{
+impl<S: Dome, T: Dome, K: RowKey> Association for BelongsToOf<S, T, K> {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -184,8 +183,19 @@ where
         );
     }
 
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        typed_contain::<S, _>(*self)
+    fn contain_tree(
+        &self,
+        children: &ContainTree,
+    ) -> Result<Box<dyn Any + Send + Sync>, RepoError> {
+        contain_tree::<S, _>(*self, children)
+    }
+
+    async fn related_json(
+        &self,
+        ctx: &Context,
+        values: &[&(dyn Any + Send + Sync)],
+    ) -> Result<Vec<Json>, RepoError> {
+        related_json::<T>(ctx, self.name, RelationKind::BelongsTo, values).await
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -216,10 +226,7 @@ where
 }
 
 #[async_trait]
-impl<S: Dome, T: Dome, K: RowKey> ReferenceCheck for BelongsToOf<S, T, K>
-where
-    <S::Entity as EntityTrait>::Column: Send + Sync,
-{
+impl<S: Dome, T: Dome, K: RowKey> ReferenceCheck for BelongsToOf<S, T, K> {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -237,35 +244,36 @@ where
 }
 
 #[async_trait]
-impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K>
-where
-    <S::Entity as EntityTrait>::Column: Send + Sync,
-{
+impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K> {
     type Output = HashMap<K, ModelOf<T>>;
     type Target = T;
+    type Key = K;
 
-    async fn load(
-        self,
-        handle: &Repo<'_, S>,
+    async fn read(
+        &self,
+        ctx: &Context,
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
-    ) -> Result<Self::Output, RepoError> {
-        let ctx = handle.context();
-        let registered = resolve::<S, BelongsToOf<S, T, K>>(ctx, self.name)?;
+    ) -> Result<Targets<K, ModelOf<T>>, RepoError> {
+        let registered = resolve::<S, Self>(ctx, self.name)?;
         let foreign_key = registered.foreign_key();
         let target_column = registered.binding_column();
         if rows.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Targets::empty());
         }
         if !foreign_key_readable::<S>(ctx, foreign_key.as_str()).await? {
             return Err(RepoError::Forbidden);
         }
 
         let query = registered.association_query(ctx).await?.merge_into(query);
-        let keys: Vec<K> = unique(rows.iter().filter_map(|r| key_value(r, foreign_key)));
-        let found = read_target::<T, _>(ctx, target_column, &keys, query, true).await?;
-        // With several targets for one value, the first in read order is used.
-        Ok(first_by_key(found, |m| key_value::<K, _>(m, target_column)))
+        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(r, foreign_key)).collect();
+        let ids = unique(keys.iter().flatten().cloned());
+        let found = read_target::<T, _>(ctx, target_column, &ids, query, true).await?;
+        Ok(Targets::new(keys, found, |m| key_value(m, target_column)).first_only())
+    }
+
+    fn output(targets: Targets<K, ModelOf<T>>) -> Self::Output {
+        One::grouped(targets)
     }
 }
 
