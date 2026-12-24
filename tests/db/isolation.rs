@@ -12,9 +12,10 @@ use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, EntityTrait, IsolationLevel, QueryFilter,
+    ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, IsolationLevel, QueryFilter,
 };
 
+use crate::backend::runs_on;
 use crate::common::registry;
 use crate::entities::{order_items, orders};
 use crate::support::{Log, context, db, insert_customer, insert_item, insert_order, user};
@@ -119,6 +120,9 @@ async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
 
 #[tokio::test]
 async fn read_committed_sees_a_commit_made_between_the_parents_and_the_aggregate() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     assert_eq!(
         read_with(IsolationLevel::ReadCommitted).await,
         (0, false, vec!["updated:1".to_string()])
@@ -127,6 +131,9 @@ async fn read_committed_sees_a_commit_made_between_the_parents_and_the_aggregate
 
 #[tokio::test]
 async fn repeatable_read_keeps_the_snapshot_of_the_parents() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     assert_eq!(
         read_with(IsolationLevel::RepeatableRead).await,
         (1, true, vec!["updated:1".to_string()])

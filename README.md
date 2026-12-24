@@ -208,13 +208,15 @@ writing, saving request data, hooks and messages.
 
 ## Development
 
-`cargo test` runs the SQLite suite and needs no setup. The PostgreSQL and MySQL suites run the same
-DB tests and are behind features; each test creates its own `cakedome_test_*` schema or database:
+`cargo test` runs the DB tests on SQLite and needs no setup. `CAKEDOME_TEST_DB` runs the same tests on
+PostgreSQL or MySQL, without building them again; each test creates its own `cakedome_test_*` schema
+or database:
 
 ```sh
-CAKEDOME_TEST_PG_URL=postgres://user:pass@localhost:5432/postgres \
-CAKEDOME_TEST_MYSQL_URL=mysql://root:pass@localhost:3306/mysql \
-cargo test --all-features
+CAKEDOME_TEST_DB=postgres CAKEDOME_TEST_PG_URL=postgres://user:pass@localhost:5432/postgres \
+cargo test --test db
+CAKEDOME_TEST_DB=mysql CAKEDOME_TEST_MYSQL_URL=mysql://root:pass@localhost:3306/mysql \
+cargo test --test db
 ```
 
 ## Contributing

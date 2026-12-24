@@ -160,12 +160,13 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
 ## 開発
 
-`cargo test` は SQLite のテストを回し、準備は要りません。PostgreSQL と MySQL のテストは同じ DB のテストを回し、feature を付けたときだけ作ります。テストごとに `cakedome_test_*` のスキーマか DB を作ります。
+`cargo test` は DB のテストを SQLite で回し、準備は要りません。`CAKEDOME_TEST_DB` を付けると、同じテストをビルドし直さずに PostgreSQL か MySQL で回します。テストごとに `cakedome_test_*` のスキーマか DB を作ります。
 
 ```sh
-CAKEDOME_TEST_PG_URL=postgres://user:pass@localhost:5432/postgres \
-CAKEDOME_TEST_MYSQL_URL=mysql://root:pass@localhost:3306/mysql \
-cargo test --all-features
+CAKEDOME_TEST_DB=postgres CAKEDOME_TEST_PG_URL=postgres://user:pass@localhost:5432/postgres \
+cargo test --test db
+CAKEDOME_TEST_DB=mysql CAKEDOME_TEST_MYSQL_URL=mysql://root:pass@localhost:3306/mysql \
+cargo test --test db
 ```
 
 ## Issue と PR

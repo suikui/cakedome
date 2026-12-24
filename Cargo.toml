@@ -25,18 +25,3 @@ tokio = { version = "1", features = ["rt", "sync"] }
 sea-orm = { version = "2.0", default-features = false, features = ["sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 uuid = { version = "1", features = ["v4"] }
-
-[features]
-# Build the PostgreSQL and MySQL test suites (they need CAKEDOME_TEST_PG_URL / CAKEDOME_TEST_MYSQL_URL).
-test-postgres = []
-test-mysql = []
-
-[[test]]
-name = "db_pg"
-path = "tests/db_pg/main.rs"
-required-features = ["test-postgres"]
-
-[[test]]
-name = "db_mysql"
-path = "tests/db_mysql/main.rs"
-required-features = ["test-mysql"]

@@ -1,5 +1,5 @@
 //! Writes that race each other, and the rows that an application locks with `lock_exclusive`
-//! (PostgreSQL, MySQL); the SQLite counterpart is `db/sqlite_only.rs`.
+//! (PostgreSQL, MySQL); the SQLite counterpart is `sqlite_only.rs`.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -16,14 +16,14 @@ use cakedome::{Context, Transaction};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
-    IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend,
+    EntityTrait, IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder,
 };
 use tokio::sync::Barrier;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::backend::db;
+use crate::backend::{db, runs_on};
 use crate::common::registry;
 use crate::entities::{
     customer_billings, customer_notes, customers, master_tags, orders, setting_order_tags,
@@ -47,6 +47,9 @@ fn full_registry() -> cakedome::registry::Registry {
 /// waits and checks the condition again on the committed row.
 #[tokio::test]
 async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = context(&db, user(ALL), full_registry());
@@ -87,6 +90,9 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
 /// A row read with `lock_exclusive` in a transaction holds back another save of it until commit.
 #[tokio::test]
 async fn a_row_read_with_lock_exclusive_holds_back_a_save_until_commit() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = context(&db, user(ALL), full_registry());
@@ -172,6 +178,9 @@ async fn race(
 /// Both saves find the condition true before either writes.
 #[tokio::test]
 async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
 
@@ -259,6 +268,9 @@ async fn lock_customer<D: Dome<Entity = customers::Entity>>(ctx: &Context, id: i
 
 #[tokio::test]
 async fn operations_on_one_parent_do_not_wait_for_each_other() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
@@ -355,6 +367,9 @@ async fn tag_ids_of(db: &sea_orm::DatabaseConnection, order_id: i64) -> Vec<i64>
 /// unless the transaction is READ COMMITTED, the default of PostgreSQL.
 #[tokio::test]
 async fn sync_in_a_read_committed_transaction_sees_pairs_committed_after_its_first_read() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let order = insert_order_of_new_customer(&db, "注文").await;
     let early = insert_tag(&db, "early", true).await;
@@ -382,6 +397,9 @@ async fn sync_in_a_read_committed_transaction_sees_pairs_committed_after_its_fir
 
 #[tokio::test]
 async fn before_delete_sees_a_child_committed_after_the_first_read_of_the_transaction() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
@@ -406,6 +424,9 @@ async fn before_delete_sees_a_child_committed_after_the_first_read_of_the_transa
 /// commits one.
 #[tokio::test]
 async fn a_delete_that_locks_the_parent_first_sees_a_child_added_under_the_same_lock() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = noted_context(&db);
@@ -503,6 +524,9 @@ const DELETE_SOFTLY: &str = "UPDATE customers SET is_active = FALSE";
 
 #[tokio::test]
 async fn a_row_locked_first_does_not_change_between_the_checks_of_an_update_and_the_write() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     for sql in [LOCK_ROWS, DELETE_SOFTLY, "DELETE FROM customers"] {
         let row = insert_customer(&db, "row", true).await;
@@ -531,6 +555,9 @@ async fn a_row_locked_first_does_not_change_between_the_checks_of_an_update_and_
 /// With MySQL's own default, REPEATABLE READ, the row would be read as it was at the first read.
 #[tokio::test]
 async fn an_update_and_a_touch_in_a_read_committed_transaction_check_the_latest_row() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     for (sql, touching) in [
         (LOCK_ROWS, false),
@@ -563,6 +590,9 @@ async fn an_update_and_a_touch_in_a_read_committed_transaction_check_the_latest_
 
 #[tokio::test]
 async fn a_touch_of_a_row_that_another_transaction_deletes_waits_and_is_not_found() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = context(&db, user(ALL), full_registry());
@@ -607,6 +637,9 @@ impl Dome for Counted {
 /// The second transaction reads the row before the first one commits, and its UPDATE waits.
 #[tokio::test]
 async fn a_row_is_soft_deleted_or_restored_by_only_one_of_two_transactions() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     for restoring in [false, true] {
         let row = insert_customer(&db, "row", !restoring).await;
@@ -642,6 +675,9 @@ async fn a_row_is_soft_deleted_or_restored_by_only_one_of_two_transactions() {
 /// An edit that changes no column of the row itself, such as of its children only.
 #[tokio::test]
 async fn of_two_edits_that_only_touch_a_locked_row_the_second_sees_the_new_modified() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let read_at = row.modified;
@@ -717,6 +753,9 @@ impl Dome for Rechecking {
 
 #[tokio::test]
 async fn a_hook_that_locks_the_row_sees_a_change_committed_after_the_row_was_read() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let rechecking = || {
         let mut r = registry();
@@ -805,6 +844,9 @@ async fn wait_for(tx: Transaction, id: i64, how: Waiting) -> AfterWaiting {
 /// victim, so there not even a savepoint keeps what came before it.
 #[tokio::test]
 async fn a_commit_after_an_ignored_deadlock_succeeds_only_if_the_earlier_rows_are_kept() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     for how in [
         Waiting::Touch,
         Waiting::LockedRead,
@@ -833,7 +875,7 @@ async fn a_commit_after_an_ignored_deadlock_succeeds_only_if_the_earlier_rows_ar
             a.failed != b.failed,
             "{how:?}: one of the two is the victim"
         );
-        let on_mysql = db.get_database_backend() == sea_orm::DbBackend::MySql;
+        let on_mysql = db.get_database_backend() == DbBackend::MySql;
         let stored = customers::Entity::find().all(&*db).await.unwrap();
         for (result, name, waited) in [(a, "a", y.id), (b, "b", x.id)] {
             let kept = stored.iter().any(|c| c.name == name);
@@ -949,6 +991,9 @@ fn account_context(db: &DatabaseConnection, billings: Billings) -> Context {
 /// transaction then waits, so two of them end in a deadlock.
 #[tokio::test]
 async fn the_first_rows_of_one_parent_do_not_hold_back_those_of_another() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let tag = insert_tag(&db, "t1", true).await.id;
     let attach = async |ctx: &Context, order: i64| {
@@ -1005,6 +1050,9 @@ async fn add_foreign_keys(db: &DatabaseConnection) {
 /// The database's own check of a foreign key locks the parent only against changes.
 #[tokio::test]
 async fn saving_a_child_and_then_operating_on_its_parent_does_not_deadlock() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     add_foreign_keys(&db).await;
     let customer = insert_customer(&db, "row", true).await.id;
@@ -1039,6 +1087,9 @@ async fn saving_a_child_and_then_operating_on_its_parent_does_not_deadlock() {
 /// that both hold one cannot update it. Each locks the parent first instead.
 #[tokio::test]
 async fn adding_a_child_and_then_updating_the_locked_parent_does_not_deadlock() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     add_foreign_keys(&db).await;
     let customer = insert_customer(&db, "row", true).await.id;
@@ -1065,8 +1116,11 @@ async fn adding_a_child_and_then_updating_the_locked_parent_does_not_deadlock() 
 /// PostgreSQL refuses every row lock to a role that may only read the table.
 #[tokio::test]
 async fn a_save_needs_only_select_on_the_tables_it_refers_to() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
-    if db.get_database_backend() != sea_orm::DbBackend::Postgres {
+    if db.get_database_backend() != DbBackend::Postgres {
         return;
     }
     let customer = insert_customer(&db, "row", true).await.id;
@@ -1103,6 +1157,9 @@ async fn a_save_needs_only_select_on_the_tables_it_refers_to() {
 /// pairs are read.
 #[tokio::test]
 async fn attaching_a_pair_that_another_transaction_is_saving_is_a_duplicate() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let unique = "CREATE UNIQUE INDEX ux_pairs ON setting_order_tags (order_id, tag_id)";
     db.execute_unprepared(unique).await.unwrap();
@@ -1138,6 +1195,9 @@ async fn attaching_a_pair_that_another_transaction_is_saving_is_a_duplicate() {
 /// the two reads is a second row, not a hidden one.
 #[tokio::test]
 async fn a_has_one_row_committed_between_the_two_reads_is_a_duplicate_and_not_forbidden() {
+    if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
+        return;
+    }
     let db = db().await;
     let customer = insert_customer(&db, "row", true).await.id;
     let billings = Billings {

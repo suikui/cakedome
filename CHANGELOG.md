@@ -275,6 +275,7 @@ questions to ask and checks on an HTTP response are up to the application.
   `association::Declaration::register`.
 - **Breaking**. `association::RelationCondition`, of which an application could only make an empty
   one, and `association::Arity::CARDINALITY`.
+- **Breaking**. The features `test-postgres` and `test-mysql`, which only built cakedome's own tests.
 
 ## [0.3.0] - 2026-12-20
 

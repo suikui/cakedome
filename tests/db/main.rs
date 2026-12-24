@@ -1,7 +1,6 @@
-//! DB-backed cakedome tests on in-memory SQLite, a fresh DB per test.
-//! One binary keeps the build to a single pass; `db_pg` and `db_mysql` reuse these files.
+//! DB-backed cakedome tests, a fresh DB per test. One binary runs on every database, so that it is
+//! built once: see `backend` for how to choose.
 
-#[path = "sqlite.rs"]
 mod backend;
 #[path = "../common/mod.rs"]
 mod common;
@@ -28,10 +27,12 @@ mod hook_integrity;
 mod hook_values;
 mod hooks;
 mod indexed_errors;
+mod isolation;
 mod keys;
 mod large_sets;
 mod link_checks;
 mod lookups;
+mod mysql_only;
 mod no_row_locks;
 mod observers;
 mod order_columns;
@@ -57,6 +58,7 @@ mod relation_sets;
 mod relation_single;
 mod relations;
 mod restore;
+mod row_lock;
 mod same_values;
 mod save_if;
 mod save_order;

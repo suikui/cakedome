@@ -1,7 +1,7 @@
 //! The examples of the usage guide, run on SQLite so that they keep compiling.
 
 #![allow(dead_code)]
-#[path = "db/sqlite.rs"]
+#[path = "db/backend/mod.rs"]
 mod backend;
 #[path = "common/mod.rs"]
 mod common;

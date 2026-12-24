@@ -19,13 +19,6 @@ pub async fn db() -> TestDb {
     TestDb::new(connect(options).await, None)
 }
 
-/// An in-memory DB has no name and goes away with its connection.
-pub async fn test_db_exists(_name: &str) -> bool {
-    false
-}
-
-pub async fn drop_test_db(_name: &str) {}
-
 /// File DB with two connections for interleaved-transaction tests; removed on drop.
 pub struct FileDb {
     pub db: DatabaseConnection,

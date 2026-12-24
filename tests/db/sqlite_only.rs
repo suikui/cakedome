@@ -1,4 +1,4 @@
-//! Tests that only hold on SQLite; the row-lock DBs are in `db_pg/row_lock.rs`.
+//! Tests that only hold on SQLite; those of the DBs with row locks are in `row_lock.rs`.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -13,9 +13,10 @@ use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder};
 
-use crate::backend::FileDb;
+use crate::backend::runs_on;
+use crate::backend::sqlite::FileDb;
 use crate::common::registry;
 use crate::entities::{customer_notes, customers};
 use crate::support::{context, insert_customer, insert_note, raw_customer, rename, user};
@@ -35,6 +36,9 @@ fn full_registry() -> cakedome::registry::Registry {
 /// return `Conflict`).
 #[tokio::test]
 async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
+    if !runs_on(&[DbBackend::Sqlite]) {
+        return;
+    }
     let file = FileDb::new().await;
     let db = &file.db;
     let row = insert_customer(db, "row", true).await;
@@ -117,6 +121,9 @@ async fn race(
 /// its condition on the row the first one wrote.
 #[tokio::test]
 async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
+    if !runs_on(&[DbBackend::Sqlite]) {
+        return;
+    }
     let file = FileDb::new().await;
     let db = &file.db;
     let row = insert_customer(db, "row", true).await;
@@ -134,6 +141,9 @@ async fn racing_saves_outside_a_transaction_do_not_both_succeed() {
 
 #[tokio::test]
 async fn a_single_save_waits_for_another_connection_to_commit() {
+    if !runs_on(&[DbBackend::Sqlite]) {
+        return;
+    }
     let file = FileDb::new().await;
     let db = &file.db;
     let row = insert_customer(db, "row", true).await;
@@ -164,6 +174,9 @@ async fn a_single_save_waits_for_another_connection_to_commit() {
 /// With `begin`, both would read the same value and the one that writes second would fail.
 #[tokio::test]
 async fn transactions_of_begin_immediate_read_and_write_one_after_the_other() {
+    if !runs_on(&[DbBackend::Sqlite]) {
+        return;
+    }
     let file = FileDb::new().await;
     let db = &file.db;
     let row = insert_customer(db, "row", true).await;
@@ -226,6 +239,9 @@ async fn note_bodies(db: &sea_orm::DatabaseConnection, customer: i64) -> Vec<Str
 /// and deletes nothing.
 #[tokio::test]
 async fn a_delete_all_racing_an_uncommitted_child_fails_and_deletes_nothing() {
+    if !runs_on(&[DbBackend::Sqlite]) {
+        return;
+    }
     let file = FileDb::new().await;
     let db = &file.db;
     let customer = insert_customer(db, "顧客", true).await;
@@ -265,6 +281,9 @@ async fn a_delete_all_racing_an_uncommitted_child_fails_and_deletes_nothing() {
 
 #[tokio::test]
 async fn begin_with_is_an_error_on_sqlite_and_begin_still_works() {
+    if !runs_on(&[DbBackend::Sqlite]) {
+        return;
+    }
     let db = crate::support::db().await;
     let ctx = context(&db, user(ALL), full_registry());
 
