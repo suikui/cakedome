@@ -320,3 +320,37 @@ async fn a_soft_deleted_row_keeps_its_primary_key() {
 
     assert_eq!(unique_keys(res), ["id"]);
 }
+
+/// The row is not deleted after the save or the restore, so that is the value compared.
+#[tokio::test]
+async fn the_soft_delete_flag_in_a_group_counts_as_not_deleted() {
+    use order_items::Column::{IsActive, Name, OrderId};
+    let db = db().await;
+    let mut r = registry();
+    r.add(Items::new())
+        .conventions()
+        .unique([OrderId, Name, IsActive]);
+    let ctx = context(&db, user(ALL), r);
+    let repo = ctx.repo::<Items>();
+    let new = |name: &str| order_items::ActiveModel {
+        order_id: Set(1),
+        name: Set(name.to_string()),
+        seq: Set(1),
+        ..Default::default()
+    };
+    let deleted = insert_item(&db, 1, "a", false).await;
+
+    // A deleted row does not count.
+    let added = repo.insert(new("a")).await.unwrap();
+    assert_eq!(unique_keys(repo.insert(new("a")).await), ["order_id"]);
+    assert_eq!(unique_keys(repo.restore(deleted.id).await), ["order_id"]);
+    let other = repo.insert(new("b")).await.unwrap();
+    let renamed = order_items::ActiveModel {
+        name: Set("a".to_string()),
+        ..item_edit(other.id)
+    };
+    assert_eq!(unique_keys(repo.save(renamed).await), ["order_id"]);
+
+    repo.delete(added.id).await.unwrap();
+    assert!(repo.restore(deleted.id).await.unwrap().is_active);
+}

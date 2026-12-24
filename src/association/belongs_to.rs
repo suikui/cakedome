@@ -11,7 +11,7 @@ use serde_json::Value as Json;
 
 use super::keys::{ReferenceCheck, WrittenKey};
 use super::load::{Targets, read_target};
-use super::lookup::registered_declaration;
+use super::lookup::{check_association, registered_declaration};
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::{can_view, selectable, selectable_by};
 use super::sealed::Sealed;
@@ -249,6 +249,10 @@ impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K> {
     type Target = T;
     type Key = K;
 
+    async fn check(&self, ctx: &Context) -> Result<(), RepoError> {
+        check_association::<S, Self>(ctx, self.name).await
+    }
+
     async fn read(
         &self,
         ctx: &Context,
@@ -260,9 +264,6 @@ impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K> {
         let target_column = registered.binding_column();
         if rows.is_empty() {
             return Ok(Targets::empty());
-        }
-        if !foreign_key_readable::<S>(ctx, foreign_key.as_str()).await? {
-            return Err(RepoError::Forbidden);
         }
 
         let query = registered.association_query(ctx).await?.merge_into(query);

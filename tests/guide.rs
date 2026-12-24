@@ -339,6 +339,34 @@ async fn insert_all(
     Ok(skipped)
 }
 
+/// Changes only the items of an order, unless someone has changed the order since `read_at`.
+async fn add_item(
+    ctx: &Context,
+    order_id: i64,
+    read_at: DateTimeUtc,
+    item: order_items::ActiveModel,
+) -> Result<order_items::Model, RepoError> {
+    let tx = ctx.begin().await?;
+    let in_tx = tx.repo::<OrdersDome>();
+    let locked = in_tx
+        .find()
+        .filter(orders::Column::Id.eq(order_id))
+        .lock_exclusive()
+        .all()
+        .await?;
+    let current = locked.first().ok_or(RepoError::NotFound)?;
+    if current.modified != read_at {
+        return Err(RepoError::Conflict);
+    }
+    let added = in_tx
+        .has_many(OrdersDome::ITEMS, order_id)
+        .insert(item)
+        .await?;
+    in_tx.touch(order_id).await?;
+    tx.commit().await?;
+    Ok(added)
+}
+
 #[tokio::test]
 async fn guide_examples_run() {
     let db = support::db().await;
@@ -406,6 +434,17 @@ async fn guide_examples_run() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+
+    let read_at = orders.get(order.id).await.unwrap().modified;
+    let washer = order_items::ActiveModel {
+        name: Set("Washer".into()),
+        ..Default::default()
+    };
+    let washer = add_item(&ctx, order.id, read_at, washer).await.unwrap();
+    let late = add_item(&ctx, order.id, read_at, washer.clone().into_active_model()).await;
+    assert!(matches!(late, Err(RepoError::Conflict)), "{late:?}");
+    let items = ctx.repo::<OrderItemsDome>();
+    items.delete(washer.id).await.unwrap();
 
     let names = ["Bolt", "Nut"].map(String::from);
     assert!(insert_all(&ctx, names).await.unwrap().is_empty());

@@ -26,8 +26,11 @@ impl Orders {
         setting_order_tags::Column::TagId,
     );
 
-    /// Not registered: the name of `ITEMS` with another kind.
+    /// Not registered: the names of the associations above with another kind.
     const ONE_ITEM: HasOneOf<Self, Items> = HasOneOf::new("items", order_items::Column::OrderId);
+    const ONE_CUSTOMER: HasOneOf<Self, Customers> =
+        HasOneOf::new("customer", customers::Column::AccountNo);
+    const MANY_TAGS: HasManyOf<Self, Tags> = HasManyOf::new("tags", master_tags::Column::Id);
 }
 
 impl Dome for Orders {
@@ -278,18 +281,30 @@ async fn related_with_a_declaration_of_another_kind_is_not_loaded() {
     let customer = insert_customer(&db, "A", true).await;
     let o = order(&db, customer.id, "注文").await;
     item(&db, o.id, "1", 1).await;
+    let tag = insert_tag(&db, "t", true).await;
+    link(&db, o.id, tag.id, 1, "n").await;
 
     let ctx = shop(&db, Orders);
     let rows: Vec<Loaded<orders::Model>> = ctx
         .repo::<Orders>()
         .find()
         .contain(Orders::ITEMS)
+        .contain(Orders::CUSTOMER)
+        .contain(Orders::TAGS.query(|q| q))
         .all()
         .await
         .unwrap();
-    assert_eq!(rows[0].related(Orders::ITEMS).unwrap().len(), 1);
-    assert_eq!(
-        rows[0].related(Orders::ONE_ITEM).unwrap_err(),
-        NotLoaded { name: "items" }
-    );
+    let row = &rows[0];
+    assert_eq!(row.related(Orders::ITEMS).unwrap().len(), 1);
+    assert_eq!(row.related(Orders::ITEMS.query(|q| q)).unwrap().len(), 1);
+    assert!(row.related(Orders::CUSTOMER).unwrap().is_some());
+    assert_eq!(row.related(Orders::TAGS).unwrap().len(), 1);
+
+    let not_loaded = |name| NotLoaded { name };
+    let one_item = row.related(Orders::ONE_ITEM);
+    assert_eq!(one_item.unwrap_err(), not_loaded("items"));
+    let one_customer = row.related(Orders::ONE_CUSTOMER);
+    assert_eq!(one_customer.unwrap_err(), not_loaded("customer"));
+    let many_tags = row.related(Orders::MANY_TAGS);
+    assert_eq!(many_tags.unwrap_err(), not_loaded("tags"));
 }

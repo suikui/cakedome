@@ -12,7 +12,7 @@ use sea_orm::{
 use super::before_find::run_before_find;
 use super::guard::{DeletedRows, authorize, deleted_flag, scoped_condition};
 use super::{FindOptions, RepoError};
-use crate::association::{Association, Loadable, registered_association};
+use crate::association::{Association, Loadable, registered_association, require_usable};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::policy::Action;
@@ -357,9 +357,7 @@ where
         }
         let guard = authorize::<D>(query.ctx, Action::View).await?;
         for association in &query.aggregated {
-            if !association.usable(query.ctx).await? {
-                return Err(RepoError::Forbidden);
-            }
+            require_usable(query.ctx, &**association).await?;
         }
         let base = scoped_condition(query.ctx, &guard, Action::View, query.deleted).await?;
         let found = run_before_find::<D>(
@@ -395,9 +393,7 @@ where
             condition,
             exists,
         } = relation;
-        if !association.usable(ctx).await? {
-            return Err(RepoError::Forbidden);
-        }
+        require_usable(ctx, &*association).await?;
         let matching = association.matching_condition(ctx, condition).await?;
         if exists {
             return Ok(matching);

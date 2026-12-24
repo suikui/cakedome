@@ -582,6 +582,64 @@ async fn nested_target_needs_view_permission_which_the_system_has() {
     );
 }
 
+/// The answer does not depend on the rows: none, no children, no links, only NULL foreign keys.
+#[tokio::test]
+async fn an_association_the_viewer_may_not_use_is_forbidden_before_any_row_is_read() {
+    let mut db = db().await;
+    let sql = record_sql(&mut db);
+    let patterns = [
+        "entity.orders.*",
+        "entity.order_items.*",
+        "entity.setting_order_tags.*",
+    ];
+    let ctx = ctx_with(&db, &patterns, Setup::default());
+    let (orders, items) = (ctx.repo::<Orders>(), ctx.repo::<Items>());
+    let mut stored: Vec<orders::Model> = Vec::new();
+
+    for step in 0..3 {
+        match step {
+            0 => {}
+            1 => stored.push(order(&db, 1, "o").await),
+            _ => {
+                item(&db, stored[0].id, "i", 1, None, true).await;
+            }
+        }
+        sql.take();
+
+        let customer = orders.find().contain(OrdersDome::CUSTOMER).all().await;
+        assert!(matches!(customer, Err(RepoError::Forbidden)), "{step}");
+        let tags = orders.find().contain(OrdersDome::TAGS).all().await;
+        assert!(matches!(tags, Err(RepoError::Forbidden)), "{step}");
+        let nested = OrdersDome::ITEMS.with(ItemsDome::TAG);
+        let nested = orders.find().contain(nested).all().await;
+        assert!(matches!(nested, Err(RepoError::Forbidden)), "{step}");
+        let tag = items.find().contain(ItemsDome::TAG).all().await;
+        assert!(matches!(tag, Err(RepoError::Forbidden)), "{step}");
+        let loaded = orders.load(&stored, OrdersDome::TAGS).await;
+        assert!(matches!(loaded, Err(RepoError::Forbidden)), "{step}");
+        assert_eq!(sql.take(), Vec::<String>::new(), "{step}");
+
+        let rows = orders.find().contain(OrdersDome::ITEMS).all().await;
+        assert_eq!(rows.unwrap().len(), stored.len());
+        let counted = orders.find().contain(OrdersDome::CUSTOMER).count().await;
+        assert_eq!(counted.unwrap(), stored.len() as u64);
+    }
+}
+
+#[tokio::test]
+async fn containing_an_association_that_is_not_registered_is_an_error_without_rows_too() {
+    const OTHER: HasManyOf<OrdersDome, ItemsDome> =
+        HasManyOf::new("other", order_items::Column::OrderId);
+    let db = db().await;
+    let ctx = ctx(&db);
+
+    let contained = ctx.repo::<Orders>().find().contain(OTHER).all().await;
+    let loaded = ctx.repo::<Orders>().load(&[], OTHER).await;
+
+    assert!(is_usage_error(&contained), "{contained:?}");
+    assert!(is_usage_error(&loaded), "{loaded:?}");
+}
+
 #[tokio::test]
 async fn containing_the_same_association_twice_is_an_error() {
     let db = db().await;

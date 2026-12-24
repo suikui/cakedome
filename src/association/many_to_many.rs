@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use super::declaration::{Marker, sort_names};
 use super::keys::WrittenKey;
 use super::load::{Linked, Targets, read_in_parts, read_target};
-use super::lookup::registered_declaration;
+use super::lookup::{check_association, registered_declaration};
 use super::query::{AssociationQuery, column_subquery};
 use super::reference::can_view;
 use super::sealed::Sealed;
@@ -319,6 +319,10 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Loadable<S>
     type Output = HashMap<K, Vec<ModelOf<T>>>;
     type Target = T;
     type Key = K;
+
+    async fn check(&self, ctx: &Context) -> Result<(), RepoError> {
+        check_association::<S, Self>(ctx, self.name).await
+    }
 
     async fn read(
         &self,

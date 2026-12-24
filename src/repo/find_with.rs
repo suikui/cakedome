@@ -5,7 +5,7 @@ use std::any::TypeId;
 use std::sync::Arc;
 
 use super::aggregate::Aggregate;
-use super::contain::{Containable, ErasedContain, load_all, validate_all};
+use super::contain::{Containable, ErasedContain, check_all, load_all, validate_all};
 use super::default_contain::default_contains;
 use super::{Chunks, Find, Loaded, Plain, RepoError};
 use crate::association::sealed::Sealed;
@@ -77,6 +77,10 @@ where
 
     /// Reads with `association` contained. Conditions, ordering, limits and the like can be set
     /// before or after this.
+    ///
+    /// Before reading any row, `all` fails with `Usage` if the declaration does not match the
+    /// registry, and with `Forbidden` if the association is not usable (see `Dome::column_access`).
+    /// The same goes for every association nested in it.
     pub fn contain<A: Containable<D>>(self, association: A) -> FindWith<'c, D> {
         let mut find = self.contained();
         find.read.contains.push(association.into_contain());
@@ -199,6 +203,7 @@ where
             contains.extend(default_contains::<D>(ctx).await?);
         }
         validate_all(&contains)?;
+        check_all(ctx, &contains).await?;
         let find: Find<'c, D> = Find {
             query,
             error,

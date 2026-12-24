@@ -1,7 +1,7 @@
 //! Authorizes and reads a soft-deleted row as a delete does, then runs the hooks around setting its
 //! flag again. The caller holds the transaction, as for a save.
 
-use sea_orm::{ActiveModelTrait, IntoActiveModel, Value};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, IntoActiveModel, Value};
 
 use super::Repo;
 use crate::clock;
@@ -39,7 +39,12 @@ where
         if let Some(modified) = modified_column::<E>(ctx.registry().registered_meta::<D>()?) {
             am.try_set(modified, Value::from(clock::now()))?;
         }
-        let restored = self.write_update(am, None).await?;
+        // Another transaction may have restored the row since it was read.
+        let still_deleted = Condition::all().add(flag.eq(false));
+        let restored = self
+            .write_update(am, Some(still_deleted))
+            .await?
+            .ok_or(RepoError::NotFound)?;
         guard.dome.after_restore(ctx, &restored).await?;
         self.notify(ctx, ChangeKind::Restore, id, None, Some(&restored))
             .await?;

@@ -31,6 +31,26 @@ pub(crate) fn registered_association<S: Dome, A: Association>(
     }
 }
 
+/// Same checks as `registered_declaration`, and `Forbidden` unless the viewer may use the
+/// association.
+pub(super) async fn check_association<S: Dome, A: Association>(
+    ctx: &Context,
+    name: &str,
+) -> Result<(), RepoError> {
+    require_usable(ctx, registered_declaration::<S, A>(ctx, name)?).await
+}
+
+pub(crate) async fn require_usable(
+    ctx: &Context,
+    association: &dyn Association,
+) -> Result<(), RepoError> {
+    if association.usable(ctx).await? {
+        Ok(())
+    } else {
+        Err(RepoError::Forbidden)
+    }
+}
+
 fn mismatch<S: Dome>(name: &str, reason: &str) -> RepoError {
     RepoError::usage(format!(
         "{}: the declaration of association {name} does not match the registration ({reason})",

@@ -160,10 +160,11 @@ where
     ///
     /// belongsTo returns target id to model (rows with a null foreign key are skipped); hasMany and
     /// many-to-many return parent id to `Vec` in the target's default order. Targets are read
-    /// through their own Dome, so its `can(View)`, `row_access` and soft delete apply. Returns
-    /// `Usage` if the declaration does not match the registry. Returns an empty map without a query
-    /// if `rows` is empty. For belongsTo, the foreign key column must be readable (`Forbidden`
-    /// otherwise).
+    /// through their own Dome, so its `can(View)`, `row_access` and soft delete apply.
+    ///
+    /// Before reading any row, returns `Usage` if the declaration does not match the registry, and
+    /// `Forbidden` if the association is not usable (see `Dome::column_access`), also if `rows` is
+    /// empty. Empty `rows` then give an empty map without a query.
     ///
     /// ```text
     /// let orders = ctx.repo::<OrdersDome>().find().filter(..).all().await?;
@@ -205,6 +206,7 @@ where
         A: Loadable<D>,
         F: FnOnce(LoadQuery<A::Target>) -> LoadQuery<A::Target>,
     {
+        association.check(self.ctx).await?;
         let targets = association
             .read(self.ctx, rows, query(LoadQuery::new()))
             .await?;
@@ -314,6 +316,12 @@ where
     /// table being updated is a `Db` error; check such a rule in `before_save`. SQLx must also report
     /// the rows matched, as it does unless `found_rows(false)` is set.
     ///
+    /// If no value differs, nothing is written: `condition` is then checked only when the row is
+    /// read, and may no longer hold at the commit. Two transactions can both pass it and both
+    /// commit. For an edit that changes only the children, read the row with
+    /// `Find::lock_exclusive` first and compare it, or put a version column that always changes in
+    /// `am`.
+    ///
     /// Runs in one transaction as `save`; see there for SQLite.
     ///
     /// ```text
@@ -377,6 +385,10 @@ where
     /// Sets `modified` to now and returns the updated row, so that the parent shows a change after
     /// only its children changed (a `save_if` on the old `modified` then fails).
     ///
+    /// It does not refuse a concurrent edit: two transactions can both touch the row. To refuse one,
+    /// read the parent with `Find::lock_exclusive` first in the same transaction and compare its
+    /// `modified`.
+    ///
     /// Checks `can(Edit)` and reads the row under `row_access(Edit)` (`NotFound` if missing); skips
     /// `can_write` and `validate`. Writes nothing when there is no `modified` column.
     ///
@@ -439,8 +451,9 @@ where
     /// `before_find` (`NotFound` if missing, and also if it is not deleted), then runs
     /// `before_restore`, which may refuse the row, and checks the unique groups: values another row
     /// has taken since are a `Validation` with the code `unique`. Then it sets `is_active = TRUE`
-    /// and `modified`, and runs `after_restore` and the observers. On a Dome without soft delete it
-    /// is a `Usage` error, before anything is read.
+    /// and `modified`, and runs `after_restore` and the observers. A row that another connection
+    /// restored or purged after it was read is `NotFound`. On a Dome without soft delete it is a
+    /// `Usage` error, before anything is read.
     ///
     /// No other column changes, so the save hooks, `validate` and the check of the belongsTo
     /// targets do not run. Children are neither looked for nor changed, as in `delete`: to restore

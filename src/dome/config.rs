@@ -162,8 +162,8 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// A duplicate becomes a `unique` validation error on the first column. Rows the caller may not
     /// see count. Soft-deleted ones do not, unless the group has the primary key: leave them out of
     /// the index too, or index every row to keep a deleted value from being used again, which a
-    /// save then reports as `Duplicate`. Groups add up; an empty group or one already added is
-    /// ignored.
+    /// save then reports as `Duplicate`. The soft-delete flag need not be in the group; with it, the
+    /// check is the same. Groups add up; an empty group or one already added is ignored.
     pub fn unique(mut self, columns: impl IntoIterator<Item = E::Column>) -> Self {
         let group = columns.into_iter().map(|c| c.as_str()).collect();
         self.meta().add_unique(group);

@@ -67,17 +67,19 @@ where
 
     // The condition a row that breaks each unique group would meet, with the column that gets the
     // error. Groups with a NULL, and on update those that do not change, are left out. A soft-deleted
-    // row does not break a group, except one with the primary key, which it still occupies.
+    // row does not break a group, except one with the primary key, which it still occupies. The soft
+    // delete flag is left out of a group's values: the saved or restored row is not deleted.
     fn unique_conditions(
         setup: &SaveSetup<E>,
         before: Option<&E::Model>,
         am: &E::ActiveModel,
     ) -> Vec<(&'static str, Condition)> {
+        let flag = setup.soft_delete_column.map(|flag| flag.as_str());
         let mut conditions = Vec::new();
         for set in &setup.uniques {
             let mut values = Vec::new();
             let mut changed = before.is_none();
-            for &column in set {
+            for &column in set.iter().filter(|c| Some(c.as_str()) != flag) {
                 let current = before.map(|b| b.get(column));
                 let value = match am.get(column) {
                     ActiveValue::Set(v) => {

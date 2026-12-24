@@ -111,7 +111,11 @@ where
         {
             am.try_set(column, Value::from(clock::now()))?;
         }
-        let model = self.write_update(am, condition).await?;
+        let missing = match condition {
+            Some(_) => RepoError::Conflict,
+            None => RepoError::NotFound,
+        };
+        let model = self.write_update(am, condition).await?.ok_or(missing)?;
         self.finish_save(&guard.dome, &model, Some(&before)).await?;
         Ok(model)
     }
@@ -125,30 +129,31 @@ where
         };
         let mut am = before.into_active_model();
         am.try_set(modified, Value::from(clock::now()))?;
-        self.write_update(am, None).await
+        self.write_update(am, None)
+            .await?
+            .ok_or(RepoError::NotFound)
     }
 
-    // `ActiveModelTrait::update` with `condition` added to the `WHERE`. Finding no row is a
-    // `Conflict` with a `condition` and `NotFound` without one.
+    // `ActiveModelTrait::update` with `condition` added to the `WHERE`. `None` if no row was found.
     pub(super) async fn write_update(
         &self,
         am: E::ActiveModel,
         condition: Option<Condition>,
-    ) -> Result<E::Model, RepoError> {
+    ) -> Result<Option<E::Model>, RepoError> {
         let conn = self.ctx.repo_conn().await?;
         let am = ActiveModelBehavior::before_save(am, &conn, false).await?;
         let mut update = E::update(am).validate()?;
-        let mut missing = RepoError::NotFound;
         if let Some(condition) = condition {
             update = update.filter(condition);
-            missing = RepoError::Conflict;
         }
         let model = match update.exec(&conn).await {
             // `RecordNotFound` when the hooks left no column to set: the row is then only read.
-            Err(DbErr::RecordNotUpdated | DbErr::RecordNotFound(_)) => return Err(missing),
+            Err(DbErr::RecordNotUpdated | DbErr::RecordNotFound(_)) => return Ok(None),
             updated => updated?,
         };
-        Ok(<E::ActiveModel as ActiveModelBehavior>::after_save(model, &conn, false).await?)
+        let model =
+            <E::ActiveModel as ActiveModelBehavior>::after_save(model, &conn, false).await?;
+        Ok(Some(model))
     }
 
     // Runs before any authorization, Hook or DB access.

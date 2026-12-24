@@ -588,6 +588,94 @@ async fn a_touch_of_a_row_that_another_transaction_deletes_waits_and_is_not_foun
     assert!(matches!(touched, Err(RepoError::NotFound)), "{touched:?}");
 }
 
+/// Counts the calls of `after_delete` and `after_restore`.
+struct Counted(Arc<AtomicUsize>);
+
+#[async_trait]
+impl Dome for Counted {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.conventions()
+    }
+
+    async fn after_delete(&self, _: &Context, _: &customers::Model) -> Result<(), RepoError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn after_restore(&self, _: &Context, _: &customers::Model) -> Result<(), RepoError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The second transaction reads the row before the first one commits, and its UPDATE waits.
+#[tokio::test]
+async fn a_row_is_soft_deleted_or_restored_by_only_one_of_two_transactions() {
+    let db = db().await;
+    for restoring in [false, true] {
+        let row = insert_customer(&db, "row", !restoring).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut r = registry();
+        r.add(Counted(calls.clone()));
+        let ctx = system_context(&db, r);
+        let change = async move |tx: &Transaction| {
+            let repo = tx.repo::<Counted>();
+            if restoring {
+                repo.restore(row.id).await.map(|_| ())
+            } else {
+                repo.delete(row.id).await
+            }
+        };
+
+        let first = ctx.begin().await.unwrap();
+        let second = ctx.begin().await.unwrap();
+        change(&first).await.unwrap();
+        let (late, ()) = tokio::join!(change(&second), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            first.commit().await.unwrap();
+        });
+        second.rollback().await.unwrap();
+
+        assert!(matches!(late, Err(RepoError::NotFound)), "{late:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "restoring: {restoring}");
+        let stored = raw_customer(&db, row.id).await.unwrap();
+        assert_eq!(stored.is_active, restoring);
+    }
+}
+
+/// An edit that changes no column of the row itself, such as of its children only.
+#[tokio::test]
+async fn of_two_edits_that_only_touch_a_locked_row_the_second_sees_the_new_modified() {
+    let db = db().await;
+    let row = insert_customer(&db, "row", true).await;
+    let read_at = row.modified;
+    let edit = async move |tx: &Transaction| -> Result<(), RepoError> {
+        let repo = tx.repo::<Customers>();
+        let find = repo.find().filter(customers::Column::Id.eq(row.id));
+        let locked = find.lock_exclusive().all().await?;
+        if locked[0].modified != read_at {
+            return Err(RepoError::Conflict);
+        }
+        repo.touch(row.id).await.map(|_| ())
+    };
+    let ctx = context(&db, user(ALL), full_registry());
+
+    let first = ctx.begin().await.unwrap();
+    let second = ctx.begin().await.unwrap();
+    edit(&first).await.unwrap();
+    let (late, ()) = tokio::join!(edit(&second), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        first.commit().await.unwrap();
+    });
+    second.rollback().await.unwrap();
+
+    assert!(matches!(late, Err(RepoError::Conflict)), "{late:?}");
+}
+
 /// Its hooks lock the row and read it again, and refuse one named "locked".
 struct Rechecking;
 

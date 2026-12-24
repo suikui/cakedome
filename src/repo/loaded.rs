@@ -58,7 +58,8 @@ impl JoinRow {
 /// A row with the associations read by `contain`. Derefs to the Model.
 pub struct Loaded<M> {
     model: M,
-    related: HashMap<&'static str, Value>,
+    /// By name, with the declaration type.
+    related: HashMap<&'static str, (TypeId, Value)>,
     join: Option<JoinRow>,
     counts: HashMap<AggregateKey, u64>,
     exists: HashMap<AggregateKey, bool>,
@@ -84,12 +85,12 @@ impl<M> Loaded<M> {
         self.join.as_ref()
     }
 
-    pub(crate) fn attach(&mut self, name: &'static str, value: Value) {
-        self.related.insert(name, value);
+    pub(crate) fn attach(&mut self, name: &'static str, declaration: TypeId, value: Value) {
+        self.related.insert(name, (declaration, value));
     }
 
     pub(crate) fn related_raw(&self, name: &str) -> Option<&(dyn Any + Send + Sync)> {
-        self.related.get(name).map(|v| &**v)
+        self.related.get(name).map(|(_, value)| &**value)
     }
 
     pub(crate) fn set_count(&mut self, key: AggregateKey, count: u64) {
@@ -129,12 +130,14 @@ impl<M> Loaded<M> {
         self.join.as_ref()?.row().downcast_ref::<ModelOf<J>>()
     }
 
-    /// Returns the contained association, or `NotLoaded` if it was not contained.
+    /// Returns the contained association, or `NotLoaded` if `contain` was not given a declaration
+    /// of the same name and type.
     pub fn related<A: Related<M>>(&self, association: A) -> Result<A::Ref<'_>, NotLoaded> {
         let name = association.name();
         self.related
             .get(name)
-            .and_then(|v| v.downcast_ref::<A::Value>())
+            .filter(|(declaration, _)| *declaration == association.declaration())
+            .and_then(|(_, value)| value.downcast_ref::<A::Value>())
             .map(A::pick)
             .ok_or(NotLoaded { name })
     }
@@ -236,6 +239,10 @@ pub trait Related<M>: Sealed {
 
     fn name(&self) -> &'static str;
 
+    /// The type of the declaration itself, without `With`.
+    #[doc(hidden)]
+    fn declaration(&self) -> TypeId;
+
     /// Converts the stored value to the type `related` returns.
     fn pick(value: &Self::Value) -> Self::Ref<'_>;
 }
@@ -246,6 +253,10 @@ impl<S: Dome, T: Dome, K: RowKey> Related<ModelOf<S>> for BelongsToOf<S, T, K> {
 
     fn name(&self) -> &'static str {
         BelongsToOf::name(self)
+    }
+
+    fn declaration(&self) -> TypeId {
+        TypeId::of::<Self>()
     }
 
     fn pick(value: &Self::Value) -> Self::Ref<'_> {
@@ -261,6 +272,10 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> Related<ModelOf<S>> for HasOf<S, T, 
         HasOf::name(self)
     }
 
+    fn declaration(&self) -> TypeId {
+        TypeId::of::<Self>()
+    }
+
     fn pick(value: &Self::Value) -> Self::Ref<'_> {
         C::pick(value)
     }
@@ -274,6 +289,10 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Related<ModelOf<S>>
 
     fn name(&self) -> &'static str {
         ManyToManyOf::name(self)
+    }
+
+    fn declaration(&self) -> TypeId {
+        TypeId::of::<Self>()
     }
 
     fn pick(value: &Self::Value) -> Self::Ref<'_> {

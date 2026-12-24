@@ -2,7 +2,7 @@
 //! left to the constraints of the database and to `before_delete`. The caller holds the
 //! transaction, as for a save.
 
-use sea_orm::{ActiveModelTrait, DbErr, IntoActiveModel, SqlErr, Value};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DbErr, IntoActiveModel, SqlErr, Value};
 
 use super::Repo;
 use crate::clock;
@@ -88,7 +88,11 @@ where
                 if let Some(modified) = modified_column::<E>(meta) {
                     am.try_set(modified, Value::from(clock::now()))?;
                 }
-                self.write_update(am, None).await?;
+                // Another transaction may have deleted the row since it was read.
+                let not_deleted = Condition::all().add(flag.eq(true));
+                self.write_update(am, Some(not_deleted))
+                    .await?
+                    .ok_or(RepoError::NotFound)?;
             }
             None => {
                 let deleted = E::delete_by_id(id.clone())

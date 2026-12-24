@@ -1,6 +1,6 @@
 //! `Containable` and the nested contain `With`: load the associations of rows and attach them.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -55,8 +55,14 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> Containable<S>
 pub trait ErasedContain<S: Dome>: Send + Sync {
     fn name(&self) -> &'static str;
 
+    /// `Related::declaration`.
+    fn declaration(&self) -> TypeId;
+
     /// Checks for duplicate child names before any read.
     fn validate(&self) -> Result<(), RepoError>;
+
+    /// `Loadable::check` of the association and of its children on every level.
+    async fn check(&self, ctx: &Context) -> Result<(), RepoError>;
 
     /// Returns the boxed `Related::Value` per row, in the order of `rows`.
     async fn values(&self, ctx: &Context, rows: &[ModelOf<S>]) -> Result<Vec<Value>, RepoError>;
@@ -78,6 +84,16 @@ pub(super) fn validate_all<D: Dome>(
     Ok(())
 }
 
+pub(super) async fn check_all<D: Dome>(
+    ctx: &Context,
+    contains: &[Arc<dyn ErasedContain<D>>],
+) -> Result<(), RepoError> {
+    for c in contains {
+        c.check(ctx).await?;
+    }
+    Ok(())
+}
+
 // Keeps the join rows already on `rows`.
 pub(super) async fn load_all<D: Dome>(
     ctx: &Context,
@@ -87,14 +103,15 @@ pub(super) async fn load_all<D: Dome>(
     let models: Vec<ModelOf<D>> = rows.iter().map(|l| l.model().clone()).collect();
     let mut columns = Vec::new();
     for c in contains {
-        columns.push((c.name(), c.values(ctx, &models).await?.into_iter()));
+        let values = c.values(ctx, &models).await?.into_iter();
+        columns.push((c.name(), c.declaration(), values));
     }
     Ok(rows
         .into_iter()
         .map(|mut loaded| {
-            for (name, values) in &mut columns {
+            for (name, declaration, values) in &mut columns {
                 if let Some(v) = values.next() {
-                    loaded.attach(name, v);
+                    loaded.attach(name, *declaration, v);
                 }
             }
             loaded
@@ -190,6 +207,10 @@ impl<M, A: Related<M>, T: Dome> Related<M> for With<A, T> {
         self.inner.name()
     }
 
+    fn declaration(&self) -> TypeId {
+        self.inner.declaration()
+    }
+
     fn pick(value: &Self::Value) -> Self::Ref<'_> {
         A::pick(value)
     }
@@ -200,6 +221,10 @@ impl<S: Dome, T: Dome, A: Loadable<S, Target = T>> Loadable<S> for With<A, T> {
     type Output = A::Output;
     type Target = T;
     type Key = A::Key;
+
+    async fn check(&self, ctx: &Context) -> Result<(), RepoError> {
+        self.inner.check(ctx).await
+    }
 
     async fn read(
         &self,
@@ -233,8 +258,17 @@ impl<S: Dome, T: Dome, A: Containable<S, Target = T>> ErasedContain<S> for With<
         self.inner.name()
     }
 
+    fn declaration(&self) -> TypeId {
+        self.inner.declaration()
+    }
+
     fn validate(&self) -> Result<(), RepoError> {
         validate_all(&self.children)
+    }
+
+    async fn check(&self, ctx: &Context) -> Result<(), RepoError> {
+        self.inner.check(ctx).await?;
+        check_all(ctx, &self.children).await
     }
 
     async fn values(&self, ctx: &Context, rows: &[ModelOf<S>]) -> Result<Vec<Value>, RepoError> {
