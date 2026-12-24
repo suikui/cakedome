@@ -119,7 +119,7 @@ impl<'a, C: Dome> Children<'a, C> {
         parent: &RowId,
         mut am: Checked<C>,
     ) -> Result<ModelOf<C>, RepoError> {
-        am.set(self.fk, Value::from(parent))?;
+        am.set_key(self.fk, Value::from(parent))?;
         self.repo().insert_row(am, &KnownRefs::default()).await
     }
 

@@ -223,10 +223,10 @@ impl<'a, J: Dome, T: Dome, TK: RowKey> Links<'a, J, T, TK> {
         let join = self.join();
         let mut errors = self.input_errors();
         for NewPair { index, value } in adding {
-            let mut am = <ActiveModelOf<J> as ActiveModelTrait>::default();
-            am.try_set(self.parent_column, Value::from(parent))?;
-            am.try_set(self.target_column, Value::from(&value))?;
-            let am = Checked::new(self.ctx, am, WriteMode::Add)?;
+            let none = <ActiveModelOf<J> as ActiveModelTrait>::default();
+            let mut am = Checked::new(self.ctx, none, WriteMode::Add)?;
+            am.set_key(self.parent_column, Value::from(parent))?;
+            am.set_key(self.target_column, Value::from(&value))?;
             match join.insert_row(am, &checked).await {
                 Ok(_) => {}
                 Err(RepoError::Validation(e)) => errors.add_row(index, e),

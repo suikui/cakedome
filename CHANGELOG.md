@@ -108,6 +108,12 @@ All notable changes to this project are documented in this file. The format is b
 - A `created` or `modified` that the code of the application passes to a save is written as given,
   such as when old rows are imported. Before, it was `ManagedColumn`, and only `before_save` could set
   it. In the input of `patch` it is still `read_only`.
+- `insert` of a hasMany or hasOne, `attach` and `sync` no longer need the child or join Dome to allow
+  writing the foreign keys that cakedome sets. A Dome can now make them `read_only`, so that rows are
+  added to a parent but not moved. Before, these were `Forbidden`. `nullify`, `select` and `clear`
+  still need the permission.
+- **Breaking, and it still compiles**. `Registry::verify` panics on a `DomeConfig::default` for the
+  primary key, a creation or update time or the soft-delete flag. Before, it was never used.
 - `touch` outside a transaction runs in its own, like a save.
 - `repo::FindWith` is now an alias of `Find` with its third type parameter set. The type is written and
   used as before.

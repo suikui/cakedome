@@ -1,6 +1,7 @@
 //! Two settings of a Dome used together. Each test names the pair; what a setting does alone is
 //! tested elsewhere.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use cakedome::Context;
@@ -17,7 +18,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend,
     EntityTrait,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::common::{Conventions, columns, registry};
 use crate::support::{TestDb, create_table, db, past};
@@ -627,37 +628,109 @@ async fn unique_with_values_the_caller_did_not_give() {
 }
 
 #[tokio::test]
-async fn default_of_a_primary_key_is_not_used() {
+async fn unique_with_a_hidden_column_names_it() {
+    use nodes::Column::Number;
     let db = tables().await;
-    insert_nodes(&db, [old_node(1, "a")]).await;
-    for (key, expected) in [(Some("made".to_string()), Some("made")), (None, None)] {
-        let ctx = context(&db, |r| {
-            let labels = Labels {
-                key,
-                ..Labels::new()
-            };
-            r.add(labels)
-                .conventions()
-                .default(labels::Column::Id, json!("default"));
-        });
-        let res = ctx.repo::<Labels>().insert(new_label()).await;
-        match expected {
-            Some(id) => assert_eq!(res.unwrap().id, id),
-            None => assert_eq!(codes(res), ["id: required"]),
-        }
+    insert_nodes(&db, family()).await;
+    let ctx = context(&db, |r| {
+        let nodes = Nodes {
+            fill: |am| am.number = Set(Some(5)),
+            ..Nodes::with_columns(ColumnAccess::all().hide(Number))
+        };
+        tree(r, nodes).unique([Number]);
+    });
+
+    let res = ctx.repo::<Nodes>().insert(new_node("new")).await;
+    assert_eq!(codes(res), ["number: unique"]);
+}
+
+/// The panic of `verify` for a default of `column`.
+fn refused_default<E: DomeEntity>(column: E::Column, default: Value) -> String {
+    let mut r = registry();
+    r.add(Table::<E>::new())
+        .conventions()
+        .default(column, default);
+    let panic = catch_unwind(AssertUnwindSafe(|| r.verify())).unwrap_err();
+    *panic.downcast::<String>().unwrap()
+}
+
+/// No save would use it.
+#[test]
+fn default_of_a_primary_key_a_time_or_a_soft_delete_flag_is_refused() {
+    use nodes::Column::{Created, Id, IsActive, Modified};
+    let time = || json!("2020-01-01T00:00:00Z");
+    for (message, expected) in [
+        (
+            refused_default::<nodes::Entity>(IsActive, json!(false)),
+            "nodes: column is_active is set by cakedome",
+        ),
+        (
+            refused_default::<nodes::Entity>(Created, time()),
+            "nodes: column created is set by cakedome",
+        ),
+        (
+            refused_default::<nodes::Entity>(Modified, time()),
+            "nodes: column modified is set by cakedome",
+        ),
+        (
+            refused_default::<nodes::Entity>(Id, json!(1)),
+            "nodes: column id is the primary key",
+        ),
+        (
+            refused_default::<labels::Entity>(labels::Column::Id, json!("a")),
+            "labels: column id is the primary key",
+        ),
+        (
+            refused_default::<profiles::Entity>(profiles::Column::NodeId, json!(1)),
+            "profiles: column node_id is the primary key",
+        ),
+    ] {
+        assert_eq!(message, format!("{expected} and takes no default"));
     }
 
-    let ctx = context(&db, |r| {
-        r.add(Nodes::new()).conventions().association(PROFILE);
-        r.add(Profiles::new())
-            .conventions()
-            .association(NODE)
-            .default(profiles::Column::NodeId, json!(99));
-    });
-    let direct = ctx.repo::<Profiles>().insert(new_profile()).await;
-    assert_eq!(codes(direct), ["node_id: required"]);
-    let of_node = ctx.repo::<Nodes>().has_one(PROFILE, 1);
-    assert_eq!(of_node.insert(new_profile()).await.unwrap().node_id, 1);
+    // Without soft delete the flag is a column like any other.
+    let mut r = registry();
+    r.add(Nodes::new())
+        .conventions()
+        .default(IsActive, json!(true))
+        .hard_delete();
+    r.verify();
+}
+
+/// The Dome of the children keeps them from being moved, not from being added to a parent.
+#[tokio::test]
+async fn unwritable_foreign_key_of_a_child() {
+    use nodes::Column::ParentNumber;
+    for access in [
+        ColumnAccess::all().read_only(ParentNumber),
+        ColumnAccess::all().hide(ParentNumber),
+    ] {
+        let db = tables().await;
+        insert_nodes(&db, family()).await;
+        let ctx = context(&db, |r| {
+            tree(r, Nodes::with_columns(access));
+        });
+        let repo = ctx.repo::<Nodes>();
+        let children = repo.has_many(CHILDREN, 1);
+
+        let added = children.insert(new_node("added")).await.unwrap();
+        assert_eq!(added.parent_number, Some(5));
+        children.update(2, new_node("renamed")).await.unwrap();
+        children.delete(4).await.unwrap();
+
+        let forbidden = |res: Result<(), RepoError>| {
+            assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
+        };
+        forbidden(children.nullify(2).await);
+        forbidden(repo.belongs_to(PARENT, 2).clear().await.map(drop));
+        let given = || nodes::ActiveModel {
+            parent_number: Set(Some(5)),
+            ..new_node("given")
+        };
+        forbidden(repo.insert(given()).await.map(drop));
+        forbidden(repo.update(2, given()).await.map(drop));
+        assert_eq!(raw_node(&db, 2).await.parent_number, Some(5));
+    }
 }
 
 #[tokio::test]

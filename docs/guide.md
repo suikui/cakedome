@@ -137,7 +137,8 @@ when two transactions write at the same time. Add one for
 - the two keys of a many-to-many's join table together,
 - each group of `unique`.
 
-cakedome checks these before it writes, to return an error the user can read. When two
+cakedome checks these before it writes, to return an error the user can read. The `unique` error has
+the name of the first column of the group, even if the user cannot see that column. When two
 transactions pass the check together, the index refuses the later row and the save returns
 `RepoError::Duplicate`; without the index both rows stay. With `soft_delete`, the check does not count
 the deleted rows (the group does not need the flag), so leave them out of the index too: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
@@ -326,7 +327,7 @@ Other settings in `initialize`:
 
 | Method | Purpose |
 |---|---|
-| `default(column, json)` | A fixed default for a column an add leaves out, through `patch` or from code, if the caller can write it. A column the caller cannot write stays unset: fill it in `before_save` or with a database default |
+| `default(column, json)` | A fixed default for a column an add leaves out, through `patch` or from code, if the caller can write it. A column the caller cannot write stays unset: fill it in `before_save` or with a database default. `Registry::verify` panics on a default for the primary key, a creation or update time or the soft-delete flag, which would never be used |
 | `hidden(column)` | Never read, written or shown |
 | `unique([columns])` | Unique checks |
 | `virtual_field(field, \|f\| f.value(..))` | A value computed per row for the JSON output (below) |
@@ -534,6 +535,10 @@ let latest = orders
 let n = orders.find().count().await?;
 ```
 
+Compare a column with a value of its own type. On PostgreSQL write `Id.eq(3_i64)`, not `Id.eq(3)`: the
+latter is an `i32`, for which the connection prepares the statement, and a later read with the same
+SQL and an `i64` can fail with `incorrect binary data format`.
+
 Load associations with `contain` (one `IN` query per association, or one per 30,000 rows) and
 read them with `related`:
 
@@ -688,6 +693,9 @@ below).
   yourself is `ManagedColumn`. A child of another parent is `NotFound`, and a target that cannot be
   selected is `invalid_ref`. A `before_save` of the child or join Dome may still change those keys;
   the row is then validated and saved with its values.
+- To keep rows from being moved to another parent, make the foreign key `read_only` in the
+  `column_access` of the child or join Dome. `insert`, `attach` and `sync` still set it, while
+  `nullify` is `Forbidden`, like `select` and `clear` of a belongsTo.
 - Each child and join row is written through its own Repo, with the permissions, column access,
   validation, hooks and observers of its Dome.
 - belongsTo `select` and `clear` update the row holding the foreign key, with its Edit permission

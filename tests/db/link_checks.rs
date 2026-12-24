@@ -7,7 +7,7 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::{FieldErrors, WriteMode};
-use cakedome::policy::Action;
+use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
@@ -15,6 +15,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
     QueryFilter,
 };
+use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::{master_tags, orders, setting_order_tags};
@@ -395,4 +396,73 @@ async fn a_value_the_target_no_longer_has_is_not_linked() {
     links.attach(vec![kept.id]).await.unwrap();
     let linked: Vec<i64> = pairs_of(&db, order.id).await.iter().map(|p| p.0).collect();
     assert_eq!(linked, [kept.customer_id]);
+}
+
+/// The join rows, whose keys the caller may not write.
+struct FixedLinks;
+
+#[async_trait]
+impl Dome for FixedLinks {
+    type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<setting_order_tags::Entity>, RepoError> {
+        Ok(ColumnAccess::all()
+            .read_only(setting_order_tags::Column::OrderId)
+            .hide(setting_order_tags::Column::TagId))
+    }
+}
+
+struct FixedOrders;
+
+impl FixedOrders {
+    const TAGS: ManyToManyOf<Self, FixedLinks, Tags> = ManyToManyOf::new(
+        "tags",
+        setting_order_tags::Column::OrderId,
+        setting_order_tags::Column::TagId,
+    );
+}
+
+impl Dome for FixedOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::TAGS)
+    }
+}
+
+#[tokio::test]
+async fn attach_and_sync_set_keys_the_caller_may_not_write() {
+    let db = db().await;
+    let order = insert_order_of_new_customer(&db, "注文").await.id;
+    let a = insert_tag(&db, "a", true).await.id;
+    let b = insert_tag(&db, "b", true).await.id;
+    let mut r = registry();
+    r.add(FixedOrders);
+    r.add(FixedLinks)
+        .conventions()
+        .default(setting_order_tags::Column::Seq, json!(0));
+    r.add(Tags).conventions();
+    let ctx = system_context(&db, r);
+    let tags = ctx
+        .repo::<FixedOrders>()
+        .belongs_to_many(FixedOrders::TAGS, order);
+
+    tags.attach(vec![a]).await.unwrap();
+    tags.sync(vec![b]).await.unwrap();
+
+    assert_eq!(pairs_of(&db, order).await, [(b, 0, None)]);
+    let direct = setting_order_tags::ActiveModel {
+        order_id: Set(order),
+        tag_id: Set(a),
+        ..Default::default()
+    };
+    let res = ctx.repo::<FixedLinks>().insert(direct).await;
+    assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
 }

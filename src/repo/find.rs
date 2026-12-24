@@ -221,7 +221,7 @@ where
     /// let rows = tx
     ///     .repo::<ProductsDome>()
     ///     .find()
-    ///     .filter(products::Column::Id.eq(42))
+    ///     .filter(products::Column::Id.eq(42_i64))
     ///     .lock_exclusive()
     ///     .all()
     ///     .await?;

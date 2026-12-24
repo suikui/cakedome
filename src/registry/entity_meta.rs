@@ -139,6 +139,23 @@ impl EntityMeta {
         self.field_mut(column).default = Some(value);
     }
 
+    /// Panics if a column has a default that no save would use.
+    pub(crate) fn verify_defaults(&self) {
+        for field in self.fields.iter().filter(|f| f.default.is_some()) {
+            let reason = if field.primary_key {
+                "is the primary key"
+            } else if field.managed {
+                "is set by cakedome"
+            } else {
+                continue;
+            };
+            panic!(
+                "{}: column {} {reason} and takes no default",
+                self.name, field.name
+            );
+        }
+    }
+
     pub(crate) fn field_mut(&mut self, column: &'static str) -> &mut FieldMeta {
         self.fields
             .iter_mut()

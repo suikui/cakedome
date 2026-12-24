@@ -175,8 +175,9 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// from code (`NotSet`). `before_save` sees it.
     ///
     /// Only for a column the caller can write (`column_access`): fill any other one in
-    /// `before_save` or with a DB default. A primary key gets none. A default that does not fit the
-    /// column makes the add fail with `Validation`.
+    /// `before_save` or with a DB default. A default that does not fit the column makes the add fail
+    /// with `Validation`. `Registry::verify` panics on one for the primary key, a creation or update
+    /// time or the soft-delete flag, which would not be used.
     pub fn default(mut self, column: E::Column, default: Value) -> Self {
         self.meta().set_default(column.as_str(), default);
         self

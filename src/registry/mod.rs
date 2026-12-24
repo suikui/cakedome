@@ -264,9 +264,13 @@ impl Registry {
     /// table, and the belongsTo of one Dome also to the same Dome. A hasMany, hasOne or
     /// many-to-many with a `filter` or `finder` only reads and is not compared.
     ///
+    /// A primary key, a creation or update time and a soft delete flag take no
+    /// `DomeConfig::default`, which no save would use.
+    ///
     /// It does not use the DB.
     pub fn verify(&self) {
         for entry in self.entries.values() {
+            entry.meta.verify_defaults();
             for relation in &entry.meta.relations {
                 relation.verify(&entry.meta, self);
             }

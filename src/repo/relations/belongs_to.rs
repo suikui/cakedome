@@ -113,7 +113,7 @@ where
                 {
                     return Err(RepoError::Forbidden);
                 }
-                changes.set(fk, value(Reference { ctx, association }).await?)?;
+                changes.set_key(fk, value(Reference { ctx, association }).await?)?;
                 changes.check_key(&self.id)?;
                 repo.update_opened(opened, changes, None).await
             })

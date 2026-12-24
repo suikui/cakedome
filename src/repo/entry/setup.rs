@@ -74,6 +74,14 @@ impl<E: DomeEntity> Setup<E> {
 pub(crate) struct Checked<D: Dome> {
     am: ActiveModelOf<D>,
     setup: Setup<D::Entity>,
+    keys: Vec<ColumnOf<D>>,
+}
+
+pub(super) struct Parts<D: Dome> {
+    pub(super) am: ActiveModelOf<D>,
+    pub(super) setup: Setup<D::Entity>,
+    /// The foreign keys that an association operation set, which are no input of the caller.
+    pub(super) keys: Vec<ColumnOf<D>>,
 }
 
 impl<D: Dome> Checked<D> {
@@ -84,7 +92,11 @@ impl<D: Dome> Checked<D> {
     ) -> Result<Self, RepoError> {
         let setup = Setup::of::<D>(ctx)?;
         setup.check_flag(&am, mode)?;
-        Ok(Self { am, setup })
+        Ok(Self {
+            am,
+            setup,
+            keys: Vec::new(),
+        })
     }
 
     /// The primary key given, which names the row to update.
@@ -106,15 +118,17 @@ impl<D: Dome> Checked<D> {
         Ok(())
     }
 
-    /// Sets a column whose value the operation finds only after the checks, such as the foreign key
-    /// of a child.
-    pub(crate) fn set(&mut self, column: ColumnOf<D>, value: Value) -> Result<(), RepoError> {
+    /// Sets a foreign key for an association operation. An insert does not ask whether the caller may
+    /// write that column.
+    pub(crate) fn set_key(&mut self, column: ColumnOf<D>, value: Value) -> Result<(), RepoError> {
         self.am.try_set(column, value)?;
+        self.keys.push(column);
         self.setup.check_flag(&self.am, WriteMode::Edit)
     }
 
-    pub(super) fn into_parts(self) -> (ActiveModelOf<D>, Setup<D::Entity>) {
-        (self.am, self.setup)
+    pub(super) fn into_parts(self) -> Parts<D> {
+        let Self { am, setup, keys } = self;
+        Parts { am, setup, keys }
     }
 }
 

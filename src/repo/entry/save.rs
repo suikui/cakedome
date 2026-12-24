@@ -9,7 +9,7 @@ use sea_orm::{
 };
 
 use super::notify::Written;
-use super::setup::{Checked, Setup, is_written};
+use super::setup::{Checked, Parts, Setup, is_written};
 use super::{Repo, key_of};
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId};
@@ -35,10 +35,15 @@ where
         row: Checked<D>,
         known: &KnownRefs,
     ) -> Result<E::Model, RepoError> {
-        let (mut am, setup) = row.into_parts();
+        let Parts {
+            mut am,
+            setup,
+            mut keys,
+        } = row.into_parts();
         let guard = authorize::<D>(self.ctx, Action::Add).await?;
         let access = guard.column_access(self.ctx).await?;
-        check_writable::<E>(&access, &am, setup.pk, WriteMode::Add)?;
+        keys.push(setup.pk);
+        check_writable::<E>(&access, &am, &keys, WriteMode::Add)?;
         let registry = self.ctx.registry();
         fill_defaults::<E>(
             &registry.registered_meta::<D>()?.fields,
@@ -84,10 +89,10 @@ where
         changes: Checked<D>,
         condition: Option<Condition>,
     ) -> Result<E::Model, RepoError> {
-        let (am, setup) = changes.into_parts();
+        let Parts { am, setup, .. } = changes.into_parts();
         let access = guard.column_access(self.ctx).await?;
         // On the full input: an unwritable column is refused even with its current value.
-        check_writable::<E>(&access, &am, setup.pk, WriteMode::Edit)?;
+        check_writable::<E>(&access, &am, &[setup.pk], WriteMode::Edit)?;
         // Checked again by the UPDATE; here, a conflict that is already known is returned before
         // the hooks and the validation run.
         if let Some(condition) = &condition
@@ -192,17 +197,16 @@ pub(super) fn write_mode<M>(before: Option<&M>) -> WriteMode {
     }
 }
 
+// `keys` need no permission.
 fn check_writable<E: EntityTrait>(
     access: &ColumnAccess<E>,
     am: &E::ActiveModel,
-    pk: E::Column,
+    keys: &[E::Column],
     mode: WriteMode,
 ) -> Result<(), RepoError> {
     for column in E::Column::iter() {
-        if column.as_str() == pk.as_str() || !is_written(&am.get(column), mode) {
-            continue;
-        }
-        if !access.can_write(column) {
+        let is_key = keys.iter().any(|key| key.as_str() == column.as_str());
+        if !is_key && is_written(&am.get(column), mode) && !access.can_write(column) {
             return Err(RepoError::Forbidden);
         }
     }

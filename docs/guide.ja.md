@@ -276,7 +276,7 @@ belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(
 
 | メソッド | 用途 |
 |---|---|
-| `default(列, json)` | 追加のときの固定の既定値。`patch` でも Rust のコードからの追加でも、値の無い列のうち、利用者が書ける列にだけ入る。書けない列は入れないままなので、`before_save` か DB の既定値で補う |
+| `default(列, json)` | 追加のときの固定の既定値。`patch` でも Rust のコードからの追加でも、値の無い列のうち、利用者が書ける列にだけ入る。書けない列は入れないままなので、`before_save` か DB の既定値で補う。主キー・作成日時・更新日時・論理削除のフラグの既定値は使われないので、付けると `Registry::verify` が panic する |
 | `hidden(列)` | 読まない・書かない・見せない |
 | `unique([列])` | 一意の確かめ |
 | `virtual_field(フィールド, \|f\| f.value(..))` | JSON に出す、行ごとに計算する値（下記） |
@@ -455,6 +455,8 @@ let latest = orders
 let n = orders.find().count().await?;
 ```
 
+列は、その列と同じ型の値と比べてください。PostgreSQL では `Id.eq(3)` ではなく `Id.eq(3_i64)` と書きます。`3` は `i32` になり、接続がその型で SQL を準備するため、後で同じ SQL に `i64` を渡した読み取りが `incorrect binary data format` で失敗することがあります。
+
 関連は `contain` で読み（関連ごとに `IN` の1回のクエリ。30,000 行を超えれば、30,000 行ごとに1回）、`related` で取り出します。
 
 ```rust
@@ -568,6 +570,7 @@ tags.attach(vec![tag.id]).await?;
 - 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。親は読むだけで、書くこともロックすることもしません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`save_if`・`touch` を呼びます。
 - 「確定した注文には明細を足せない」のような決まりはアプリが書きます。親のフックは呼ばれないので、明細の Dome の `before_save` かサービスで注文を確かめます。
 - 子の外部キーと、中間テーブルの行の2つのキーは、cakedome が親から入れます。自分で入れると `ManagedColumn` です。別の親の子は `NotFound`、選べない相手は `invalid_ref` になります。子や中間テーブルの Dome の `before_save` は、そのキーを変えられます。そのときは、変えた値で検証して保存します。
+- 行を別の親へ動かせないようにするには、子か中間テーブルの Dome の `column_access` で、外部キーを `read_only` にします。`insert`・`attach`・`sync` は、それでも外部キーを入れられます。`nullify` は、belongsTo の `select`・`clear` と同じく `Forbidden` です。
 - 子と中間テーブルの行は、それぞれの Repo を通して書きます。その Dome の権限・列の権限・検証・フック・observer が働きます。
 - belongsTo の `select`・`clear` は、`update` と同じく、外部キーを持つ行をその行の Edit の権限と列の権限で更新します。相手の行は変えません。
 - `nullify` は子を残し、外部キーを NULL にします。NULL を許さない列なら `required` のエラーで、代わりに子を削除することはしません。
