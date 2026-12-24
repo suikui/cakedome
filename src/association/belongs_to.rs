@@ -277,12 +277,11 @@ impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K> {
     }
 }
 
-/// Whether the viewer may read the foreign key column of `S` in every row: it is not `hidden`,
-/// `column_access` lets it be read and sets no `read_where` on it.
+/// Whether the viewer may read the foreign key column of `S`: it is not `hidden` and
+/// `column_access` lets it be read.
 ///
-/// The target's primary key (or binding key) is the foreign key value, so reading the target in a
-/// row where the foreign key is hidden would reveal it. A foreign key readable only in some rows therefore makes
-/// the association unusable, as one hidden at table level does.
+/// The target's primary key (or binding key) is the foreign key value, so reading the target would
+/// reveal a foreign key that is hidden.
 async fn foreign_key_readable<S: Dome>(
     ctx: &Context,
     foreign_key: &str,
@@ -296,7 +295,5 @@ async fn foreign_key_readable<S: Dome>(
         .meta_of::<S::Entity>()
         .and_then(|m| m.field(foreign_key))
         .is_some_and(|f| f.hidden);
-    Ok(!hidden
-        && access.can_read_named(foreign_key)
-        && access.read_scope_named(foreign_key).is_none())
+    Ok(!hidden && access.can_read_named(foreign_key))
 }

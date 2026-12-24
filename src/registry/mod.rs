@@ -44,7 +44,7 @@ impl DomeType {
 /// What is asked of a registered Dome by its name (`Registry::ops`).
 #[async_trait]
 pub(crate) trait DomeOps: Send + Sync {
-    /// Whether the column `name` is readable at table level.
+    /// Whether the column `name` is readable.
     async fn column_readable(&self, ctx: &Context, name: &str) -> Result<bool, RepoError>;
 
     /// The paths of `Dome::default_contain`, unchecked.

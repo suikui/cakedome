@@ -22,8 +22,7 @@ pub(super) async fn foreign_key_schemas(
         let Some(relation) = checked else {
             continue;
         };
-        // A belongsTo is usable if its foreign key is readable in every row and its target can be
-        // viewed.
+        // A belongsTo is usable if its foreign key is readable and its target can be viewed.
         if !relation.usable(ctx).await? {
             continue;
         }
@@ -114,7 +113,7 @@ async fn join_keys(
 }
 
 /// The name of `column` of the Dome `dome`, or of its primary key for `None`; `None` if the caller
-/// may not know the column. A `read_where` hides values and not the name.
+/// may not know the column.
 async fn shown_column(
     ctx: &Context,
     dome: &str,

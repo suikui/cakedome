@@ -11,11 +11,9 @@ use cakedome::key::KeyKind;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
-use sea_orm::ActiveValue::{NotSet, Set};
+use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IntoActiveModel,
-};
+use sea_orm::{ActiveModelTrait, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders};
@@ -66,38 +64,6 @@ impl Dome for HiddenTagItems {
 
     fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
         vec!["tag"]
-    }
-}
-
-/// Items whose tag is a belongsTo through a foreign key readable only on rows named "public".
-struct RowHiddenTagItems;
-
-impl RowHiddenTagItems {
-    const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
-}
-
-#[async_trait]
-impl Dome for RowHiddenTagItems {
-    type Entity = order_items::Entity;
-
-    crate::common::can_by_user!();
-
-    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
-        e.conventions().association(Self::TAG)
-    }
-
-    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
-        vec!["tag"]
-    }
-
-    async fn column_access(
-        &self,
-        _: &Context,
-    ) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
-        Ok(ColumnAccess::all().read_where(
-            order_items::Column::TagId,
-            Condition::all().add(order_items::Column::Name.eq("public")),
-        ))
     }
 }
 
@@ -208,37 +174,8 @@ async fn a_belongs_to_through_a_hidden_foreign_key_is_not_read() {
     assert!(item.tag_id.is_some());
 }
 
-#[tokio::test]
-async fn a_belongs_to_through_a_foreign_key_hidden_on_some_rows_is_not_used() {
-    let db = db().await;
-    item_with_tag(&db).await;
-    let ctx = context_with(&db, |r| {
-        r.add(Tags::new()).conventions();
-        r.add(RowHiddenTagItems);
-    });
-    let repo = ctx.repo::<RowHiddenTagItems>();
-
-    let schema = repo.schema().await.unwrap();
-    assert!(schema.foreign_keys.is_empty() && schema.relations.is_empty());
-    assert!(schema.fields.iter().any(|f| f.name == "tag_id"));
-
-    let rows = repo.find().contain_default().all().await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].related(RowHiddenTagItems::TAG).is_err());
-    let json = repo.to_json(&rows).await.unwrap();
-    assert!(json[0].get("tag").is_none(), "{json:?}");
-
-    let explicit = repo.find().contain(RowHiddenTagItems::TAG).all().await;
-    assert!(
-        matches!(explicit, Err(RepoError::Forbidden)),
-        "{explicit:?}"
-    );
-}
-
-/// Orders whose primary key and `modified` are unreadable, or readable on "public" rows only.
-struct KeylessOrders {
-    by_row: bool,
-}
+/// Orders whose primary key and `modified` are unreadable.
+struct KeylessOrders;
 
 impl KeylessOrders {
     const ITEMS: HasManyOf<Self, KeylessItems> =
@@ -256,16 +193,9 @@ impl Dome for KeylessOrders {
     }
 
     async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
-        let mut access = ColumnAccess::all();
-        for column in [orders::Column::Id, orders::Column::Modified] {
-            access = if self.by_row {
-                let public = Condition::all().add(orders::Column::Title.eq("public"));
-                access.read_where(column, public)
-            } else {
-                access.hide(column)
-            };
-        }
-        Ok(access)
+        Ok(ColumnAccess::all()
+            .hide(orders::Column::Id)
+            .hide(orders::Column::Modified))
     }
 }
 
@@ -291,31 +221,24 @@ impl Dome for KeylessItems {
 #[tokio::test]
 async fn an_unreadable_primary_key_and_modified_are_not_in_the_json() {
     let db = db().await;
-    let item = item_with_tag(&db).await;
-    let order = orders::Entity::find_by_id(item.order_id).one(&*db).await;
-    let mut public = order.unwrap().unwrap().into_active_model();
-    public.id = NotSet;
-    public.title = Set("public".to_string());
-    public.insert(&*db).await.unwrap();
-    let keys = async |by_row: bool| {
-        let ctx = context_with(&db, |r| {
-            r.add(KeylessOrders { by_row });
-            r.add(KeylessItems).conventions();
-        });
-        let repo = ctx.repo::<KeylessOrders>();
-        let find = repo.find().order_by_asc(orders::Column::Id);
-        let rows = find.contain(KeylessOrders::ITEMS).all().await.unwrap();
-        let json = repo.to_json(&rows).await.unwrap();
-        let item = json[0]["items"][0].as_object().unwrap();
-        assert!(item.contains_key("name"), "{json:?}");
-        assert!(!item.contains_key("id"), "{json:?}");
-        assert!(!item.contains_key("modified"), "{json:?}");
-        let shown = |row: &serde_json::Value| ["id", "modified"].map(|k| row.get(k).is_some());
-        json.iter().map(shown).collect::<Vec<_>>()
-    };
+    item_with_tag(&db).await;
+    let ctx = context_with(&db, |r| {
+        r.add(KeylessOrders);
+        r.add(KeylessItems).conventions();
+    });
+    let repo = ctx.repo::<KeylessOrders>();
+    let find = repo.find().contain(KeylessOrders::ITEMS);
+    let rows = find.all().await.unwrap();
 
-    assert_eq!(keys(false).await, [[false, false], [false, false]]);
-    assert_eq!(keys(true).await, [[false, false], [true, true]]);
+    let json = repo.to_json(&rows).await.unwrap();
+
+    assert!(json[0].get("title").is_some(), "{json:?}");
+    let item = &json[0]["items"][0];
+    assert!(item.get("name").is_some(), "{json:?}");
+    for row in [&json[0], item] {
+        assert!(row.get("id").is_none(), "{json:?}");
+        assert!(row.get("modified").is_none(), "{json:?}");
+    }
 }
 
 /// Items whose foreign key to the order nobody may read: hidden, or by `column_access`.

@@ -10,13 +10,12 @@ use cakedome::association::{
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::key::Key;
 use cakedome::marshal::FieldErrors;
-use cakedome::policy::{Action, ColumnAccess};
+use cakedome::policy::Action;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait,
@@ -377,7 +376,6 @@ async fn patch_sets_the_key_of_an_update_and_needs_a_registered_dome() {
 enum Probe {
     Normal,
     HiddenOnView,
-    UnreadableScope,
 }
 
 struct ProbeCustomers {
@@ -409,19 +407,6 @@ impl Dome for ProbeCustomers {
                 Condition::all().add(customers::Column::Name.ne("hidden"))
             }
             _ => Condition::all(),
-        })
-    }
-
-    async fn column_access(
-        &self,
-        _ctx: &Context,
-    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
-        Ok(match self.probe {
-            Probe::UnreadableScope => ColumnAccess::all().read_where(
-                customers::Column::Email,
-                Condition::all().add(Expr::cust("no_such_column = 1")),
-            ),
-            _ => ColumnAccess::all(),
         })
     }
 }
@@ -458,10 +443,9 @@ async fn stale_save(
 async fn a_conflict_does_not_read_the_row_again() {
     let normal = stale_save(&*db().await, Probe::Normal, "顧客", false).await;
     let hidden = stale_save(&*db().await, Probe::HiddenOnView, "hidden", false).await;
-    let scope = stale_save(&*db().await, Probe::UnreadableScope, "顧客", false).await;
     let dropped = stale_save(&*db().await, Probe::Normal, "顧客", true).await;
 
-    for res in [normal, hidden, scope, dropped] {
+    for res in [normal, hidden, dropped] {
         assert!(matches!(res, Err(RepoError::Conflict)), "{:?}", res.err());
     }
 }

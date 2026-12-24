@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
-use sea_orm::{Condition, EntityTrait, IdenStatic};
+use sea_orm::{EntityTrait, IdenStatic};
 
 use crate::dome::{VirtualField, VirtualType};
 
@@ -50,7 +50,6 @@ impl<E: EntityTrait, T: VirtualType> ReadField<E, VirtualMark> for VirtualField<
 struct Rule {
     readable: bool,
     writable: bool,
-    read_where: Option<Condition>,
 }
 
 impl Default for Rule {
@@ -58,13 +57,12 @@ impl Default for Rule {
         Self {
             readable: true,
             writable: true,
-            read_where: None,
         }
     }
 }
 
-/// The columns the viewer can read and write (table level) and the conditions that hide a column
-/// per row. Returned in one call by `Dome::column_access`.
+/// The columns the viewer can read and write, the same in every row. Returned by
+/// `Dome::column_access`.
 ///
 /// Unrestricted columns are readable and writable. Start from `all()` and add restrictions:
 ///
@@ -72,7 +70,7 @@ impl Default for Rule {
 /// Ok(ColumnAccess::all().hide(Column::CreditLimit).read_only(Column::Note))
 /// ```
 ///
-/// Restrictions on the same column combine (two `read_where` calls are ANDed).
+/// Restrictions on the same column combine.
 pub struct ColumnAccess<E: EntityTrait> {
     rules: HashMap<String, Rule>,
     _entity: PhantomData<fn() -> E>,
@@ -128,20 +126,7 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self
     }
 
-    /// Makes `column` readable only in rows matching `condition`.
-    ///
-    /// The condition (SQL) applies to JSON output, not to the filters and orders of a `Find`. A
-    /// column hidden at table level stays unreadable.
-    pub fn read_where(mut self, column: E::Column, condition: Condition) -> Self {
-        let rule = self.rule_mut(column);
-        rule.read_where = Some(match rule.read_where.take() {
-            Some(old) => Condition::all().add(old).add(condition),
-            None => condition,
-        });
-        self
-    }
-
-    /// Returns whether a column or virtual field is readable at table level.
+    /// Returns whether a column or virtual field is readable.
     pub fn can_read<K>(&self, field: impl ReadField<E, K>) -> bool {
         self.can_read_named(field.field_name())
     }
@@ -149,11 +134,6 @@ impl<E: EntityTrait> ColumnAccess<E> {
     /// Returns whether `column` is writable.
     pub fn can_write(&self, column: E::Column) -> bool {
         self.can_write_named(column.as_str())
-    }
-
-    /// Returns the condition of rows where `column` is readable; `None` means all rows.
-    pub fn read_scope(&self, column: E::Column) -> Option<Condition> {
-        self.read_scope_named(column.as_str())
     }
 
     /// Like `can_read`, by column or virtual field name.
@@ -164,10 +144,5 @@ impl<E: EntityTrait> ColumnAccess<E> {
     /// Like `can_write`, by column name.
     pub(crate) fn can_write_named(&self, name: &str) -> bool {
         self.rules.get(name).is_none_or(|r| r.writable)
-    }
-
-    /// Like `read_scope`, by column name.
-    pub(crate) fn read_scope_named(&self, name: &str) -> Option<Condition> {
-        self.rules.get(name).and_then(|r| r.read_where.clone())
     }
 }

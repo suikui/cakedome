@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::common::{columns, registry};
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
+use crate::relation_edit::record_sql;
 use crate::schema_view::{
     Field, computed, computed_string, field, fields, find_field, names, string,
 };
@@ -633,6 +634,103 @@ async fn a_value_reads_the_db_or_what_the_app_put_on_the_context() {
         .with_extension(ranks);
     assert_eq!(ranks_of(rows(ctx).await), [json!(7), json!(9)]);
     assert_eq!(prefetched.get(), 0);
+}
+
+/// The customer the user of the application is.
+struct Me(i64);
+
+/// Shows the account number of the user's own row only.
+struct OwnAccounts;
+
+impl OwnAccounts {
+    const OWN_ACCOUNT: VirtualField<customers::Entity, Option<i64>> =
+        VirtualField::new("own_account");
+}
+
+fn own_account<'a>(ctx: &'a Context, row: &'a customers::Model) -> VirtualFuture<'a, Option<i64>> {
+    let own = ctx.extension::<Me>().is_some_and(|me| me.0 == row.id);
+    Box::pin(async move { Ok(if own { row.account_no } else { None }) })
+}
+
+#[async_trait]
+impl Dome for OwnAccounts {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(t: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        t.conventions()
+            .virtual_field(Self::OWN_ACCOUNT, |f| f.value(own_account))
+    }
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+        Ok(ColumnAccess::all().hide(customers::Column::AccountNo))
+    }
+}
+
+struct OwnAccountOrders;
+
+impl OwnAccountOrders {
+    const CUSTOMER: BelongsToOf<Self, OwnAccounts> =
+        BelongsToOf::new("customer", orders::Column::CustomerId);
+}
+
+impl Dome for OwnAccountOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(t: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        t.conventions().association(Self::CUSTOMER)
+    }
+}
+
+/// How to show a column in some rows only. It reads no DB, also for contained rows.
+#[tokio::test]
+async fn a_hidden_column_is_shown_in_the_users_own_row_by_a_virtual_field() {
+    let mut db = db().await;
+    let mut ids = Vec::new();
+    for account in [7, 9] {
+        let c = customers::ActiveModel {
+            name: Set("c".to_string()),
+            account_no: Set(Some(account)),
+            is_active: Set(true),
+            created: Set(past()),
+            modified: Set(past()),
+            ..Default::default()
+        }
+        .insert(&*db)
+        .await
+        .unwrap();
+        insert_order(&db, c.id).await;
+        ids.push(c.id);
+    }
+    let sql = record_sql(&mut db);
+    let mut r = registry();
+    r.add(OwnAccounts);
+    r.add(OwnAccountOrders);
+    r.verify();
+    let ctx = context(&db, user(ALL), r).with_extension(Me(ids[1]));
+    let repo = ctx.repo::<OwnAccountOrders>();
+    let rows = repo
+        .find()
+        .contain(OwnAccountOrders::CUSTOMER)
+        .order_by_asc(orders::Column::Id)
+        .all()
+        .await
+        .unwrap();
+    sql.take();
+
+    let json = repo.to_json(&rows).await.unwrap();
+
+    assert!(sql.take().is_empty());
+    for (row, own) in json.iter().zip([Value::Null, json!(9)]) {
+        assert_eq!(row["customer"]["own_account"], own);
+        assert!(row["customer"].get("account_no").is_none(), "{row}");
+    }
 }
 
 fn broken<'a>(_ctx: &'a Context, _row: &'a customers::Model) -> VirtualFuture<'a, String> {

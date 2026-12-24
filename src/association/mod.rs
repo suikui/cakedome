@@ -230,8 +230,8 @@ pub trait Association: sealed::Sealed + Send + Sync + fmt::Debug + 'static {
     /// Returns whether the viewer may use the association.
     ///
     /// Needs `can(View)` on the target (and on the join table for many-to-many); belongsTo also
-    /// needs the foreign key column to be readable in every row. Async because a permission method
-    /// may read the DB.
+    /// needs the foreign key column to be readable. Async because a permission method may read the
+    /// DB.
     #[doc(hidden)]
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError>;
 

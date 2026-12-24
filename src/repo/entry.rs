@@ -347,8 +347,7 @@ where
         resolve::can(self.ctx, &*dome, action).await
     }
 
-    /// Returns the readable and writable columns and the per-row hiding conditions
-    /// (`Dome::column_access`), without checking `can`.
+    /// Returns the readable and writable columns (`Dome::column_access`), without checking `can`.
     ///
     /// Returns `NotRegistered` if the Dome is not registered.
     pub async fn column_access(&self) -> Result<Arc<ColumnAccess<E>>, RepoError> {
@@ -358,9 +357,8 @@ where
 
     /// Converts rows to JSON as the caller may see them.
     ///
-    /// Always omits `hidden` columns and applies `can_read` and `read_scope`. Contained
-    /// associations are nested. Wrap a bare Model with `Loaded::from`. Returns one value per row, in
-    /// order.
+    /// Always omits `hidden` columns and applies `can_read`. Contained associations are nested. Wrap
+    /// a bare Model with `Loaded::from`. Returns one value per row, in order.
     ///
     /// The readable virtual fields of each row, also of contained rows and `_joinData`, are
     /// computed one after another and follow the columns; hidden ones are not computed. A `value`

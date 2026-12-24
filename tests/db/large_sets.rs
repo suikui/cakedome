@@ -9,13 +9,10 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
-use cakedome::policy::ColumnAccess;
 use cakedome::repo::{IndexedFieldError, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
@@ -26,7 +23,6 @@ use crate::support::{db, insert_customer, past, system_context};
 const ROWS: i64 = 33_000;
 const MOST_VALUES: usize = 32_766;
 
-/// The title is readable only in the orders not titled "secret".
 struct Orders;
 
 impl Orders {
@@ -51,13 +47,6 @@ impl Dome for Orders {
             .association(Self::CUSTOMER)
             .association(Self::ITEMS)
             .association(Self::TAGS)
-    }
-
-    async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
-        Ok(ColumnAccess::all().read_where(
-            orders::Column::Title,
-            Condition::all().add(orders::Column::Title.ne("secret")),
-        ))
     }
 }
 
@@ -131,7 +120,7 @@ async fn insert_all<A: ActiveModelTrait>(db: &DatabaseConnection, row: impl Fn(i
     }
 }
 
-/// Orders 1 to `ROWS`, each of the customer with the same id. The last order is titled "secret".
+/// Orders 1 to `ROWS`, each of the customer with the same id.
 async fn insert_orders(db: &DatabaseConnection) {
     insert_all(db, |id| customers::ActiveModel {
         id: Set(id),
@@ -146,7 +135,7 @@ async fn insert_orders(db: &DatabaseConnection) {
     insert_all(db, |id| orders::ActiveModel {
         id: Set(id),
         customer_id: Set(id),
-        title: Set(if id == ROWS { "secret" } else { "open" }.to_string()),
+        title: Set("open".to_string()),
         is_active: Set(true),
         created: Set(past()),
         modified: Set(past()),
@@ -217,7 +206,7 @@ fn all_invalid(result: Result<(), RepoError>) -> bool {
 }
 
 #[tokio::test]
-async fn associations_counts_and_json_of_many_rows_are_read_in_parts() {
+async fn associations_and_counts_of_many_rows_are_read_in_parts() {
     let mut db = db().await;
     insert_orders(&db).await;
     for (order, name) in [(1, "a"), (1, "b"), (ROWS, "c")] {
@@ -250,18 +239,6 @@ async fn associations_counts_and_json_of_many_rows_are_read_in_parts() {
             .collect();
         assert_eq!(names, items, "{id}");
         assert_eq!(row.count(Orders::ITEMS).unwrap(), items.len() as u64);
-    }
-    drop(rows);
-
-    let plain = repo
-        .find()
-        .order_by_asc(orders::Column::Id)
-        .contain_default();
-    let json = repo.to_json(&plain.all().await.unwrap()).await.unwrap();
-    assert_eq!(json.len(), ROWS as usize);
-    for (id, readable) in [(1, true), (ROWS - 1, true), (ROWS, false)] {
-        let title = json[id as usize - 1].get("title");
-        assert_eq!(title.is_some_and(|t| t == "open"), readable, "{id}");
     }
     assert_split(&most);
 }

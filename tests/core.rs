@@ -69,7 +69,6 @@ async fn default_row_access_and_column_access_allow_everything() {
     let access = p.column_access(&ctx).await.unwrap();
     assert!(access.can_read(widgets::Column::Name));
     assert!(access.can_write(widgets::Column::Name));
-    assert!(access.read_scope(widgets::Column::Name).is_none());
 }
 
 #[tokio::test]

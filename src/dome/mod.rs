@@ -192,16 +192,15 @@ pub trait Dome: Send + Sync + 'static {
         Ok(Condition::all())
     }
 
-    /// Returns the readable and writable columns and the per-row hiding conditions; the default
-    /// allows everything (`ColumnAccess::all()`).
+    /// Returns the readable and writable columns, the same for every row; the default allows
+    /// everything (`ColumnAccess::all()`).
     ///
-    /// `read_where` conditions apply to JSON output, not to the filters and orders of a `Find`.
-    /// Output reads the ids matching the condition once and omits the column in other rows. Typed
-    /// Models cannot hide columns, so `get` and `find` return them all.
+    /// To show a value in some rows only, `hide` the column and return the value from an `Option`
+    /// virtual field. Hiding does not restrict the filters and orders of a `Find`. Typed Models
+    /// cannot hide columns, so `get` and `find` return them all.
     ///
     /// An association is usable when the target's `can(View)` (and the join table's, for
-    /// many-to-many) is true and, for belongsTo, the foreign key column is readable here in every
-    /// row.
+    /// many-to-many) is true and, for belongsTo, the foreign key column is readable here.
     async fn column_access(&self, _ctx: &Context) -> Result<ColumnAccess<Self::Entity>, RepoError> {
         Ok(ColumnAccess::all())
     }
@@ -218,8 +217,8 @@ pub trait Dome: Send + Sync + 'static {
     /// associations, belongsTo checks, the current children and join rows of an association
     /// operation). `options` are the values passed with `Repo::option` or `Find::option`.
     ///
-    /// Not applied to unique checks, the reads that make sure an association operation sees every
-    /// row of the parent, or `read_where`.
+    /// Not applied to unique checks or the reads that make sure an association operation sees every
+    /// row of the parent.
     /// Reading another Entity through `ctx.repo` is allowed; reading the same one fails with
     /// `BeforeFindReentered`. It runs once per query, so keep it cheap.
     async fn before_find(

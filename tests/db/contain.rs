@@ -10,7 +10,7 @@ use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::{Containable, Loaded, NotLoaded, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, Set};
 use serde_json::{Value, json};
 
 use crate::common::registry;
@@ -38,19 +38,14 @@ const ALL: &[&str] = &[
 struct Setup {
     /// `customers.email` is unreadable at table level.
     hide_email: bool,
-    /// `customers.email` is readable only for names starting with "公開".
-    email_for_open_names: bool,
     /// `customers.email` is `hidden` in the registration.
     hidden_email_column: bool,
     /// `setting_order_tags.note` is unreadable.
     hide_note: bool,
-    /// `master_tags.name` is unreadable for the tag whose code is "secret".
-    tag_name_unless_secret: bool,
 }
 
-struct TagsDome(Setup);
+struct TagsDome;
 
-#[async_trait]
 impl Dome for TagsDome {
     type Entity = master_tags::Entity;
 
@@ -58,20 +53,6 @@ impl Dome for TagsDome {
 
     fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
         e.conventions()
-    }
-
-    async fn column_access(
-        &self,
-        _ctx: &Context,
-    ) -> Result<ColumnAccess<master_tags::Entity>, RepoError> {
-        let access = ColumnAccess::all();
-        if self.0.tag_name_unless_secret {
-            return Ok(access.read_where(
-                master_tags::Column::Name,
-                Condition::all().add(master_tags::Column::Code.ne("secret")),
-            ));
-        }
-        Ok(access)
     }
 }
 
@@ -158,12 +139,6 @@ impl Dome for CustomersDome {
         if self.0.hide_email {
             access = access.hide(customers::Column::Email);
         }
-        if self.0.email_for_open_names {
-            access = access.read_where(
-                customers::Column::Email,
-                Condition::all().add(customers::Column::Name.starts_with("公開")),
-            );
-        }
         Ok(access)
     }
 }
@@ -205,7 +180,7 @@ type Tags = TagsDome;
 
 fn build_registry(s: Setup) -> Registry {
     let mut r: Registry = registry();
-    r.add(TagsDome(s));
+    r.add(TagsDome);
     r.add(JunctionDome(s)).conventions();
     r.add(ItemsDome);
     r.add(BillingsDome);
@@ -1263,37 +1238,6 @@ async fn unreadable_columns_are_left_out_also_for_the_system() {
         .await
         .unwrap();
     assert!(json.get("email").is_none(), "{json}");
-}
-
-#[tokio::test]
-async fn columns_readable_only_for_matching_rows() {
-    let db = db().await;
-    let open = customer_with_email(&db, "公開A", "a@example.com").await;
-    let closed = customer_with_email(&db, "非公開B", "b@example.com").await;
-    let setup = Setup {
-        email_for_open_names: true,
-        tag_name_unless_secret: true,
-        ..Setup::default()
-    };
-    let ctx = ctx_with(&db, ALL, setup);
-
-    let rows = [Loaded::from(open), Loaded::from(closed)];
-    let jsons = ctx.repo::<Customers>().to_json(&rows).await.unwrap();
-    assert_eq!(jsons[0]["email"], "a@example.com");
-    assert!(jsons[1].get("email").is_none(), "{}", jsons[1]);
-    assert_eq!(jsons[1]["name"], "非公開B");
-
-    let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
-    let shown = insert_tag(&db, "shown", true).await;
-    let secret = insert_tag(&db, "secret", true).await;
-    link(&db, o.id, shown.id, 1, None).await;
-    link(&db, o.id, secret.id, 2, None).await;
-    let row = read_order(&ctx, o.id, OrdersDome::TAGS).await;
-    let json = ctx.repo::<Orders>().to_json_one(&row).await.unwrap();
-    assert_eq!(json["tags"][0]["name"], "shown の名前");
-    assert!(json["tags"][1].get("name").is_none(), "{json}");
-    assert_eq!(json["tags"][1]["id"], secret.id);
 }
 
 #[tokio::test]

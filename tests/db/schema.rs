@@ -13,7 +13,7 @@ use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, ColumnType, Condition, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, ColumnType, DatabaseConnection};
 use serde_json::json;
 
 use crate::common::{columns, registry};
@@ -534,8 +534,7 @@ struct Accounts {
 enum Hide {
     Nothing,
     AccountNo,
-    AccountNoOfSome,
-    OrderKeyOfSome,
+    OrderKey,
     LinkTag,
 }
 
@@ -581,10 +580,6 @@ impl Dome for Accounts {
         let account = customers::Column::AccountNo;
         Ok(match self.hide {
             Hide::AccountNo => ColumnAccess::all().hide(account),
-            Hide::AccountNoOfSome => ColumnAccess::all().read_where(
-                account,
-                Condition::all().add(customers::Column::Name.eq("public")),
-            ),
             _ => ColumnAccess::all(),
         })
     }
@@ -604,10 +599,7 @@ impl Dome for AccountOrders {
 
     async fn column_access(&self, _: &Context) -> Result<ColumnAccess<orders::Entity>, RepoError> {
         Ok(match self.hide {
-            Hide::OrderKeyOfSome => ColumnAccess::all().read_where(
-                orders::Column::CustomerId,
-                Condition::all().add(orders::Column::Title.eq("public")),
-            ),
+            Hide::OrderKey => ColumnAccess::all().hide(orders::Column::CustomerId),
             _ => ColumnAccess::all(),
         })
     }
@@ -652,15 +644,13 @@ async fn a_join_names_its_columns_only_if_all_of_them_may_be_shown() {
     };
     let tags = tags_relation;
 
-    for hide in [Hide::Nothing, Hide::AccountNoOfSome] {
-        let ctx = accounts_context(&db, hide);
-        let schema = ctx.repo::<AccountOrders>().schema().await.unwrap();
-        assert_eq!(relations(&schema), [customer(), tags()]);
-        assert_eq!(
-            foreign_keys(&schema),
-            [("customer_id", "customers", "account_no")]
-        );
-    }
+    let ctx = accounts_context(&db, Hide::Nothing);
+    let schema = ctx.repo::<AccountOrders>().schema().await.unwrap();
+    assert_eq!(relations(&schema), [customer(), tags()]);
+    assert_eq!(
+        foreign_keys(&schema),
+        [("customer_id", "customers", "account_no")]
+    );
 
     let ctx = accounts_context(&db, Hide::AccountNo);
     let schema = ctx.repo::<AccountOrders>().schema().await.unwrap();
@@ -669,18 +659,14 @@ async fn a_join_names_its_columns_only_if_all_of_them_may_be_shown() {
     let schema = ctx.repo::<Accounts>().schema().await.unwrap();
     assert_eq!(relation(&schema, "orders").join, None);
 
-    // The belongsTo cannot be used at all: its foreign key is unreadable in some rows.
-    let ctx = accounts_context(&db, Hide::OrderKeyOfSome);
+    // The belongsTo cannot be used at all: its foreign key is unreadable.
+    let ctx = accounts_context(&db, Hide::OrderKey);
     let schema = ctx.repo::<AccountOrders>().schema().await.unwrap();
     assert_eq!(relations(&schema), [tags()]);
     assert!(schema.foreign_keys.is_empty());
-    assert!(names(&schema.fields).contains(&"customer_id"));
-    // The name of the column is no secret, only its value in some rows is.
+    assert!(!names(&schema.fields).contains(&"customer_id"));
     let schema = ctx.repo::<Accounts>().schema().await.unwrap();
-    assert_eq!(
-        relation(&schema, "orders").join,
-        Some(Join::Direct("account_no", "customer_id"))
-    );
+    assert_eq!(relation(&schema, "orders").join, None);
 
     let ctx = accounts_context(&db, Hide::LinkTag);
     let schema = ctx.repo::<AccountOrders>().schema().await.unwrap();

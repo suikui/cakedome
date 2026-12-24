@@ -1,49 +1,24 @@
 //! Turns rows into JSON that follows column permissions, for `Repo::to_json`. Output columns are
-//! those `ColumnAccess::can_read` allows, and columns with `read_where` only for matching rows. The
-//! readable virtual fields follow the columns, computed per row; hidden ones are not computed. The
-//! associations read by `contain` are nested.
+//! those `ColumnAccess::can_read` allows. The readable virtual fields follow the columns, computed
+//! per row; hidden ones are not computed. The associations read by `contain` are nested. Only
+//! permission methods and virtual fields may read the DB.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+use sea_orm::EntityTrait;
 use serde_json::{Map, Value as Json};
 
 use crate::association::RelationKind;
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
-use crate::key::Key;
 use crate::marshal::to_json;
-use crate::policy::{ColumnAccess, resolve};
+use crate::policy::resolve;
 use crate::registry::EntityMeta;
 use crate::repo::{JoinRow, Loaded, RepoError, registered_dome};
-use crate::row::{IN_LIST_MAX, primary_column, row_key};
 
 /// The key of the join table row on target rows of a many-to-many.
 pub(crate) const JOIN_DATA_KEY: &str = "_joinData";
-
-/// For columns with `read_where`, the ids of the rows where the column is readable (column name to
-/// ids).
-///
-/// Columns without `read_where` are absent and readable in every row. The conditions are SQL, so
-/// one query per such column runs for every 30,000 displayed ids (no N+1), and none for entities
-/// without `read_where`. Columns not readable at table level are not queried.
-struct Readability<D: Dome> {
-    access: Arc<ColumnAccess<D::Entity>>,
-    scoped: HashMap<&'static str, HashSet<Key<D>>>,
-}
-
-impl<D: Dome> Readability<D> {
-    /// Whether the column is readable in row `id`, by the row-level condition only.
-    fn row_readable(&self, column: &str, id: &Key<D>) -> bool {
-        self.scoped.get(column).is_none_or(|ids| ids.contains(id))
-    }
-
-    fn column_readable(&self, column: &str) -> bool {
-        self.access.can_read_named(column)
-    }
-}
 
 /// The JSON conversion for Dome `D`.
 struct JsonFor<D: Dome> {
@@ -63,84 +38,6 @@ where
 
     fn meta<'a>(&self, ctx: &'a Context) -> Result<&'a EntityMeta, RepoError> {
         ctx.registry().registered_meta::<D>()
-    }
-
-    /// Resolves column access (`Dome::column_access`) and reads, per column with `read_where`, which
-    /// of the rows `ids` can read it.
-    ///
-    /// One query `primary key IN (ids) AND read_where` runs per column for every 30,000 rows,
-    /// without permissions as the rows are already readable. No DB read when no column has
-    /// `read_where`.
-    async fn row_readability(
-        &self,
-        ctx: &Context,
-        meta: &EntityMeta,
-        ids: Vec<Key<D>>,
-    ) -> Result<Readability<D>, RepoError> {
-        let access = resolve::column_access(ctx, &*self.dome).await?;
-        let mut scoped: Vec<(&'static str, Condition)> = Vec::new();
-        for f in &meta.fields {
-            if !access.can_read_named(f.name) {
-                continue;
-            }
-            if let Some(condition) = access.read_scope_named(f.name) {
-                scoped.push((f.name, condition));
-            }
-        }
-        let mut readable: HashMap<&'static str, HashSet<Key<D>>> = HashMap::new();
-        if !scoped.is_empty() && !ids.is_empty() {
-            for (name, condition) in scoped {
-                let mut matching = HashSet::new();
-                for ids in ids.chunks(IN_LIST_MAX) {
-                    let rows = E::find()
-                        .filter(primary_column::<D>().is_in(ids.iter().cloned()))
-                        .filter(condition.clone())
-                        .all(&ctx.repo_conn().await?)
-                        .await?;
-                    matching.extend(rows.iter().filter_map(row_key::<D>));
-                }
-                readable.insert(name, matching);
-            }
-        }
-        Ok(Readability {
-            access,
-            scoped: readable,
-        })
-    }
-
-    /// `data_json` of a row and its readable virtual fields, computed one after another in
-    /// registration order; hidden ones are not computed. The first `value` error is returned.
-    async fn row_json(
-        &self,
-        ctx: &Context,
-        meta: &EntityMeta,
-        model: &E::Model,
-        readability: &Readability<D>,
-    ) -> Result<Map<String, Json>, RepoError> {
-        let mut data = self.data_json(meta, model, readability);
-        for field in ctx.registry().virtual_values::<E>() {
-            if readability.column_readable(field.name) {
-                data.insert(field.name.to_string(), field.json(ctx, model).await?);
-            }
-        }
-        Ok(data)
-    }
-
-    /// Returns the `data` of a row: columns readable at table level, and those with `read_where`
-    /// only for matching rows (`readability`). Virtual fields are not included.
-    fn data_json(
-        &self,
-        meta: &EntityMeta,
-        model: &E::Model,
-        readability: &Readability<D>,
-    ) -> Map<String, Json> {
-        let id = row_key::<D>(model);
-        to_json::<E>(&meta.fields, model, |f| {
-            readability.column_readable(f.name)
-                && id
-                    .as_ref()
-                    .is_some_and(|id| readability.row_readable(f.name, id))
-        })
     }
 
     /// The target rows of all `values` (see `related_json`), and how many each value holds.
@@ -175,19 +72,24 @@ where
         Ok((flat, sizes))
     }
 
-    /// `row_json` of each row. Row-level column readability is resolved once for all rows; each
-    /// virtual field is computed once per row, and its `value` error is returned.
+    /// The readable columns of each row, followed by its readable virtual fields, computed one after
+    /// another in registration order. The first `value` error is returned.
     async fn rows_json(
         &self,
         ctx: &Context,
         meta: &EntityMeta,
         models: &[&E::Model],
     ) -> Result<Vec<Map<String, Json>>, RepoError> {
-        let ids: Vec<Key<D>> = models.iter().filter_map(|m| row_key::<D>(m)).collect();
-        let readability = self.row_readability(ctx, meta, ids).await?;
+        let access = resolve::column_access(ctx, &*self.dome).await?;
         let mut datas = Vec::with_capacity(models.len());
         for model in models {
-            datas.push(self.row_json(ctx, meta, model, &readability).await?);
+            let mut data = to_json::<E>(&meta.fields, model, |f| access.can_read_named(f.name));
+            for field in ctx.registry().virtual_values::<E>() {
+                if access.can_read_named(field.name) {
+                    data.insert(field.name.to_string(), field.json(ctx, model).await?);
+                }
+            }
+            datas.push(data);
         }
         Ok(datas)
     }
@@ -232,9 +134,8 @@ where
         Ok(())
     }
 
-    /// Attaches the join table row of each many-to-many target as `_joinData`: the join Dome's
-    /// `data_json` and readable virtual fields (its `column_access` applies). Rows read without a
-    /// join are skipped.
+    /// Attaches the join table row of each many-to-many target as `_joinData`: the `rows_json` of
+    /// the join Dome (its `column_access` applies). Rows read without a join are skipped.
     async fn attach_join_data(
         ctx: &Context,
         rows: &[&Loaded<E::Model>],
@@ -281,7 +182,7 @@ type Flattened<'v, M> = (Vec<&'v Loaded<M>>, Vec<usize>);
 /// Converts what the association `name` attached to each parent row to JSON. `values` holds, per
 /// parent row, an `Option<Loaded<Model>>` (belongsTo, hasOne) or a `Vec<Loaded<Model>>` (hasMany,
 /// many-to-many) of the target `T`, type-erased. Returns, per parent row, an object or null, or an
-/// array; rows are `data_json` and the readable virtual fields.
+/// array; rows are `rows_json`.
 pub(crate) async fn related_json<T: Dome>(
     ctx: &Context,
     name: &'static str,
