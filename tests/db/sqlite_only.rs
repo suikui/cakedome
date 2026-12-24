@@ -11,14 +11,14 @@ use cakedome::association::HasManyOf;
 use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
-use sea_orm::ActiveValue::{Set, Unchanged};
+use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 use crate::backend::FileDb;
 use crate::common::registry;
 use crate::entities::{customer_notes, customers};
-use crate::support::{context, insert_customer, past, raw_customer, user};
+use crate::support::{context, insert_customer, insert_note, raw_customer, rename, user};
 
 type Customers = PlainDome<customers::Entity>;
 
@@ -28,14 +28,6 @@ fn full_registry() -> cakedome::registry::Registry {
     let mut r = registry();
     r.add(Customers::new()).conventions();
     r
-}
-
-fn rename(id: i64, name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        id: Unchanged(id),
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
 }
 
 /// The later save cannot see uncommitted values and passes the `modified` condition, but fails with a
@@ -217,19 +209,6 @@ impl Dome for NotedCustomers {
 }
 
 type Notes = PlainDome<customer_notes::Entity>;
-
-async fn insert_note(db: &sea_orm::DatabaseConnection, customer: i64, body: &str) {
-    customer_notes::ActiveModel {
-        customer_id: Set(Some(customer)),
-        body: Set(body.to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
-}
 
 async fn note_bodies(db: &sea_orm::DatabaseConnection, customer: i64) -> Vec<String> {
     customer_notes::Entity::find()

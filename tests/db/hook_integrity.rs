@@ -23,7 +23,10 @@ use crate::common::registry;
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, order_tag_links, orders,
 };
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
+use crate::support::{
+    Log, context, db, insert_customer, insert_item, insert_note, insert_order_of_new_customer,
+    insert_tag, past, user,
+};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -131,36 +134,6 @@ fn not_moving_pairs() -> MovingPairs {
     }
 }
 
-async fn insert_order(db: &DatabaseConnection, title: &str) -> orders::Model {
-    let customer = insert_customer(db, "顧客", true).await;
-    orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn insert_item(db: &DatabaseConnection, order_id: i64, name: &str) -> order_items::Model {
-    order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(0),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn item_names(db: &DatabaseConnection, order_id: i64) -> Vec<String> {
     order_items::Entity::find()
         .filter(order_items::Column::OrderId.eq(order_id))
@@ -202,8 +175,8 @@ fn assert_managed<T: std::fmt::Debug>(res: Result<T, RepoError>, column: &str) {
 #[tokio::test]
 async fn a_hook_can_move_a_new_child_to_another_parent() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
     let ctx = context(&db, user(ALL), moving(other.id, not_moving_pairs()));
 
     let saved = ctx
@@ -221,9 +194,9 @@ async fn a_hook_can_move_a_new_child_to_another_parent() {
 #[tokio::test]
 async fn a_hook_can_move_an_existing_child_to_another_parent() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
-    let item = insert_item(&db, order.id, "鉛筆").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
+    let item = insert_item(&db, order.id, "鉛筆", 0).await;
     let ctx = context(&db, user(ALL), moving(other.id, not_moving_pairs()));
 
     let changes = order_items::ActiveModel {
@@ -245,8 +218,8 @@ async fn a_hook_can_move_an_existing_child_to_another_parent() {
 #[tokio::test]
 async fn a_parent_a_hook_moves_a_child_to_is_checked_like_any_reference() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let deleted = insert_order(&db, "削除済みの注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let deleted = insert_order_of_new_customer(&db, "削除済みの注文").await;
     orders::ActiveModel {
         id: Set(deleted.id),
         is_active: Set(false),
@@ -277,8 +250,8 @@ async fn a_parent_a_hook_moves_a_child_to_is_checked_like_any_reference() {
 #[tokio::test]
 async fn a_hook_can_point_a_new_pair_at_another_parent_and_target() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
     let tag = insert_tag(&db, "a", true).await;
     let other_tag = insert_tag(&db, "b", true).await;
     let ctx = context(
@@ -348,7 +321,7 @@ impl Dome for TaggedTags {
 #[tokio::test]
 async fn a_hook_that_unsets_the_key_of_a_new_child_saves_it_without_the_parent() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let tag = insert_tag(&db, "a", true).await;
     let mut r = registry();
     r.add(TaggedTags);
@@ -431,16 +404,7 @@ async fn nullify_succeeds_when_a_hook_moves_the_child_instead() {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
     let other = insert_customer(&db, "別の顧客", true).await;
-    let note = customer_notes::ActiveModel {
-        customer_id: Set(Some(customer.id)),
-        body: Set("メモ".to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
+    let note = insert_note(&db, customer.id, "メモ").await;
     let mut r = registry();
     r.add(NotedCustomers);
     r.add(MovingNotes { to: other.id });

@@ -3,8 +3,8 @@
 
 use crate::common::{Conventions, PlainDome, allowed, registry};
 use crate::entities::{master_tags, order_items, orders, setting_order_tags};
-use crate::relation_edit::{indexed, insert_order, pairs_of};
-use crate::support::{context, db, insert_tag, user};
+use crate::relation_edit::{indexed, pairs_of};
+use crate::support::{context, db, insert_order_of_new_customer, insert_tag, user};
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, ManyToManyOf};
@@ -170,7 +170,7 @@ async fn a_hook_refuses_a_new_reference_to_an_inactive_row() {
 #[tokio::test]
 async fn the_join_row_hook_refuses_a_link_to_an_inactive_row() {
     let db = db().await;
-    let order = insert_order(&db, "order").await;
+    let order = insert_order_of_new_customer(&db, "order").await;
     let used = insert_tag(&db, "used", true).await;
     let old = insert_tag(&db, "old", false).await;
     let ctx = tags_context(&db);

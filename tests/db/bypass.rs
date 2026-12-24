@@ -17,7 +17,9 @@ use sea_orm::{ActiveModelTrait, Condition, DatabaseConnection, EntityTrait};
 
 use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, insert_customer, past, system_context, user};
+use crate::support::{
+    Log, context, db, insert_customer, item_row, new_customer, order_row, system_context, user,
+};
 
 fn email_of(am: &customers::ActiveModel) -> Option<String> {
     match &am.email {
@@ -106,13 +108,6 @@ fn guarded(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log) {
     let log = Log::default();
     let r = guarded_registry(&log);
     (context(db, user(patterns), r), log)
-}
-
-fn new_customer(name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
 }
 
 async fn raw_customer(db: &DatabaseConnection, id: i64) -> customers::Model {
@@ -300,30 +295,10 @@ fn setup<P: Dome>(db: &DatabaseConnection, parent: P, refuse_can: bool) -> Setup
 
 async fn insert_order(db: &DatabaseConnection, item_names: &[&str]) -> (orders::Model, Vec<i64>) {
     let c = insert_customer(db, "orderer", true).await;
-    let order = orders::ActiveModel {
-        customer_id: Set(c.id),
-        title: Set("o".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    let order = order_row(c.id, "o").insert(db).await.unwrap();
     let mut ids = Vec::new();
     for name in item_names {
-        let item = order_items::ActiveModel {
-            order_id: Set(order.id),
-            name: Set(name.to_string()),
-            is_active: Set(true),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
+        let item = item_row(order.id, name, 0).insert(db).await.unwrap();
         ids.push(item.id);
     }
     (order, ids)

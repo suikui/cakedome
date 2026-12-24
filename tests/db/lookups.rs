@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{context, db, insert_customer, past, user};
+use crate::support::{context, db, insert_customer, insert_order, item_row, user};
 
 type Tags = PlainDome<master_tags::Entity>;
 type Customers = PlainDome<customers::Entity>;
@@ -106,26 +106,10 @@ const ALL: &[&str] = &[
 async fn order_with_tagged_item(db: &DatabaseConnection) -> (orders::Model, i64) {
     let c = insert_customer(db, "lk_顧客", true).await;
     let tag = tag_named(db, "lk_item_tag", "lk_タグ", true).await;
-    let o = orders::ActiveModel {
-        customer_id: Set(c.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    let o = insert_order(db, c.id, "注文").await;
     order_items::ActiveModel {
-        order_id: Set(o.id),
-        name: Set("明細".to_string()),
         tag_id: Set(Some(tag.id)),
-        seq: Set(0),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(o.id, "明細", 0)
     }
     .insert(db)
     .await

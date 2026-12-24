@@ -17,8 +17,7 @@ use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
 };
 use serde_json::{Map, Value, json};
 
@@ -26,7 +25,9 @@ use crate::common::{columns, registry};
 use crate::entities::{
     customer_billings, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{context, db, insert_customer, insert_tag, past, user};
+use crate::support::{
+    context, db, insert_billing, insert_customer, insert_order, insert_tag, past, raw_order, user,
+};
 
 type Tags = PlainDome<master_tags::Entity>;
 type OrderTags = PlainDome<setting_order_tags::Entity>;
@@ -200,45 +201,6 @@ fn invalid<T>(res: Result<T, RepoError>) -> Vec<(String, &'static str)> {
 
 fn pairs(list: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
     list.iter().map(|(k, c)| (k.to_string(), *c)).collect()
-}
-
-async fn insert_order(db: &DatabaseConnection, customer_id: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn insert_billing(
-    db: &DatabaseConnection,
-    customer_id: i64,
-    name: &str,
-) -> customer_billings::Model {
-    customer_billings::ActiveModel {
-        customer_id: Set(customer_id),
-        billing_name: Set(name.to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn raw_order(db: &DatabaseConnection, id: i64) -> orders::Model {
-    orders::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .unwrap()
-        .expect("order row")
 }
 
 async fn raw_customer(db: &DatabaseConnection, id: i64) -> customers::Model {

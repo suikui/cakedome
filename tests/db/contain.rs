@@ -19,7 +19,8 @@ use crate::entities::{
 };
 use crate::relation_edit::record_sql;
 use crate::support::{
-    context, db, insert_customer, insert_tag, is_usage_error, past, system_context, user,
+    context, customer_row, db, insert_customer, insert_order, insert_tag, is_usage_error, item_row,
+    past, system_context, user,
 };
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
@@ -203,26 +204,8 @@ fn ctx(db: &DatabaseConnection) -> Context {
 
 async fn customer_with_email(db: &DatabaseConnection, name: &str, email: &str) -> customers::Model {
     customers::ActiveModel {
-        name: Set(name.to_string()),
         email: Set(Some(email.to_string())),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn order(db: &DatabaseConnection, customer_id: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..customer_row(name)
     }
     .insert(db)
     .await
@@ -238,14 +221,9 @@ async fn item(
     active: bool,
 ) -> order_items::Model {
     order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
         tag_id: Set(tag_id),
-        seq: Set(seq),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order_id, name, seq)
     }
     .insert(db)
     .await
@@ -290,7 +268,7 @@ async fn full_order(db: &DatabaseConnection, prefix: &str) -> orders::Model {
     let c = insert_customer(db, &format!("{prefix}_顧客"), true).await;
     let t = insert_tag(db, &format!("{prefix}_a"), true).await;
     let u = insert_tag(db, &format!("{prefix}_b"), true).await;
-    let o = order(db, c.id, &format!("{prefix}_注文")).await;
+    let o = insert_order(db, c.id, &format!("{prefix}_注文")).await;
     item(db, o.id, "明細1", 1, Some(t.id), true).await;
     item(db, o.id, "明細2", 2, None, true).await;
     link(db, o.id, u.id, 1, None).await;
@@ -339,7 +317,7 @@ async fn a_query_is_the_same_whichever_side_of_contain_it_is_written_on() {
     let mut db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
     for title in ["a", "b", "c", "d"] {
-        let o = order(&db, c.id, title).await;
+        let o = insert_order(&db, c.id, title).await;
         item(&db, o.id, title, 1, None, true).await;
     }
     let sql = record_sql(&mut db);
@@ -390,7 +368,7 @@ async fn count_and_subquery_after_contain_read_no_association() {
     let mut db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
     for title in ["a", "b", "c"] {
-        let o = order(&db, c.id, title).await;
+        let o = insert_order(&db, c.id, title).await;
         item(&db, o.id, title, 1, None, true).await;
     }
     let sql = record_sql(&mut db);
@@ -432,8 +410,8 @@ async fn nested_belongs_to_attaches_the_tag_and_none_when_absent() {
     let c = insert_customer(&db, "顧客", true).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
-    let o1 = order(&db, c.id, "注文1").await;
-    let o2 = order(&db, c.id, "注文2").await;
+    let o1 = insert_order(&db, c.id, "注文1").await;
+    let o2 = insert_order(&db, c.id, "注文2").await;
     item(&db, o1.id, "明細1", 1, Some(a.id), true).await;
     item(&db, o1.id, "明細2", 2, None, true).await;
     item(&db, o2.id, "明細3", 1, Some(b.id), true).await;
@@ -465,8 +443,8 @@ async fn three_levels_and_two_associations_on_one_level() {
     let c = insert_customer(&db, "顧客", true).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
-    let o1 = order(&db, c.id, "注文1").await;
-    let o2 = order(&db, c.id, "注文2").await;
+    let o1 = insert_order(&db, c.id, "注文1").await;
+    let o2 = insert_order(&db, c.id, "注文2").await;
     item(&db, o1.id, "明細1", 1, Some(a.id), true).await;
     link(&db, o1.id, b.id, 1, None).await;
 
@@ -503,8 +481,8 @@ async fn belongs_to_target_gets_its_own_nested_association() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o1 = order(&db, c.id, "注文1").await;
-    let o2 = order(&db, c.id, "注文2").await;
+    let o1 = insert_order(&db, c.id, "注文1").await;
+    let o2 = insert_order(&db, c.id, "注文2").await;
 
     let rows = ctx
         .repo::<Orders>()
@@ -599,7 +577,7 @@ async fn an_association_the_viewer_may_not_use_is_forbidden_before_any_row_is_re
     for step in 0..3 {
         match step {
             0 => {}
-            1 => stored.push(order(&db, 1, "o").await),
+            1 => stored.push(insert_order(&db, 1, "o").await),
             _ => {
                 item(&db, stored[0].id, "i", 1, None, true).await;
             }
@@ -711,7 +689,7 @@ async fn containing_an_association_that_is_not_registered_is_an_error_without_ro
 async fn a_load_in_a_failed_transaction_is_an_error() {
     let db = db().await;
     let ctx = ctx(&db);
-    let o = order(&db, 1, "o").await;
+    let o = insert_order(&db, 1, "o").await;
     let untagged = item(&db, o.id, "i", 1, None, true).await;
     let tx = ctx.begin().await.unwrap();
     let failed = tx
@@ -1013,7 +991,7 @@ async fn has_many_takes_a_condition_and_an_order() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     item(&db, o.id, "x", 5, None, true).await;
     item(&db, o.id, "y", 1, None, true).await;
     item(&db, o.id, "z", 7, None, true).await;
@@ -1040,7 +1018,7 @@ async fn query_and_with_combine_in_either_order() {
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
     let a = insert_tag(&db, "a", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     item(&db, o.id, "小", 1, Some(a.id), true).await;
     item(&db, o.id, "大", 9, Some(a.id), true).await;
 
@@ -1092,7 +1070,7 @@ async fn query_twice_ands_the_conditions_and_appends_the_order() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     item(&db, o.id, "d", 3, None, true).await;
     item(&db, o.id, "b", 5, None, true).await;
     item(&db, o.id, "a", 8, None, true).await;
@@ -1124,7 +1102,7 @@ async fn a_query_cannot_widen_the_target_row_access() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     item(&db, o.id, "生きている", 1, None, true).await;
     item(&db, o.id, "消した", 2, None, false).await;
 
@@ -1143,7 +1121,7 @@ async fn belongs_to_is_none_when_the_condition_does_not_match() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
 
     let hit = read_order(
         &ctx,
@@ -1167,7 +1145,7 @@ async fn many_to_many_takes_a_condition_and_an_order_over_the_join_order() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
     let d = insert_tag(&db, "c", true).await;
@@ -1202,7 +1180,7 @@ async fn load_applies_the_query_of_the_declaration() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     item(&db, o.id, "a", 2, None, true).await;
     item(&db, o.id, "b", 6, None, true).await;
     item(&db, o.id, "c", 9, None, true).await;
@@ -1237,7 +1215,7 @@ async fn json_of_a_row_with_nested_associations() {
     let c = insert_customer(&db, "顧客A", true).await;
     let a = insert_tag(&db, "a", true).await;
     let b = insert_tag(&db, "b", true).await;
-    let o = order(&db, c.id, "注文1").await;
+    let o = insert_order(&db, c.id, "注文1").await;
     let i1 = item(&db, o.id, "明細1", 1, Some(a.id), true).await;
     let i2 = item(&db, o.id, "明細2", 2, None, true).await;
     let i3 = item(&db, o.id, "明細3", 3, Some(b.id), true).await;
@@ -1411,7 +1389,7 @@ async fn unreadable_columns_are_left_out_also_for_the_system() {
 async fn hidden_columns_are_never_output() {
     let db = db().await;
     let c = customer_with_email(&db, "顧客", "a@example.com").await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     let setup = Setup {
         hidden_email_column: true,
         ..Setup::default()
@@ -1438,8 +1416,8 @@ async fn many_to_many_json_carries_the_join_row_of_each_parent() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o1 = order(&db, c.id, "注文1").await;
-    let o2 = order(&db, c.id, "注文2").await;
+    let o1 = insert_order(&db, c.id, "注文1").await;
+    let o2 = insert_order(&db, c.id, "注文2").await;
     let t = insert_tag(&db, "t", true).await;
     let u = insert_tag(&db, "u", true).await;
     let l1 = link(&db, o1.id, t.id, 1, Some("1 の組")).await;
@@ -1481,7 +1459,7 @@ async fn many_to_many_json_carries_the_join_row_of_each_parent() {
 async fn join_data_follows_the_column_access_of_the_join_table() {
     let db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     let t = insert_tag(&db, "t", true).await;
     link(&db, o.id, t.id, 7, Some("秘密")).await;
     let setup = Setup {
@@ -1504,7 +1482,7 @@ async fn join_data_is_the_join_row_only_when_read_through_the_many_to_many() {
     let db = db().await;
     let ctx = ctx(&db);
     let c = insert_customer(&db, "顧客", true).await;
-    let o = order(&db, c.id, "注文").await;
+    let o = insert_order(&db, c.id, "注文").await;
     let t = insert_tag(&db, "t", true).await;
     let l = link(&db, o.id, t.id, 4, Some("型付き")).await;
 

@@ -5,12 +5,11 @@ use cakedome::Context;
 use cakedome::dome::Dome;
 use cakedome::policy::Action;
 use cakedome::repo::RepoError;
-use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{context, db, user};
+use crate::support::{context, db, new_customer, user};
 
 #[derive(Debug, PartialEq)]
 struct ReadOnly(bool);
@@ -28,13 +27,6 @@ impl Dome for Customers {
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
         let read_only = ctx.extension::<ReadOnly>().is_some_and(|r| r.0);
         Ok(action == Action::View || !read_only)
-    }
-}
-
-fn new_customer(name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        name: Set(name.to_string()),
-        ..Default::default()
     }
 }
 

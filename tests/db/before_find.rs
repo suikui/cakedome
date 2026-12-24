@@ -21,7 +21,10 @@ use serde_json::json;
 
 use crate::common::{columns, registry};
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, system_context, user};
+use crate::support::{
+    Log, context, db, insert_customer, insert_item, insert_order, insert_tag, past, system_context,
+    user,
+};
 
 /// Hides customers named `hidden_*`, recording each operation. `OnlyName` narrows to that name.
 struct Hiding {
@@ -329,35 +332,6 @@ fn taken(calls: &Calls) -> Vec<(Action, bool)> {
     std::mem::take(&mut *calls.lock().unwrap())
 }
 
-async fn bf_order(db: &DatabaseConnection, customer_id: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn bf_item(db: &DatabaseConnection, order_id: i64, name: &str) -> order_items::Model {
-    order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(1),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn customer_created(
     db: &DatabaseConnection,
     name: &str,
@@ -475,8 +449,8 @@ async fn contain_applies_the_target_before_find_as_not_primary() {
     let db = db().await;
     let shown = insert_customer(&db, "a", true).await;
     let hidden = insert_customer(&db, "x_hidden", true).await;
-    let o1 = bf_order(&db, shown.id, "1").await;
-    let o2 = bf_order(&db, hidden.id, "2").await;
+    let o1 = insert_order(&db, shown.id, "1").await;
+    let o2 = insert_order(&db, hidden.id, "2").await;
     let (ctx, calls) = bf_context(&db);
 
     let rows = ctx
@@ -505,8 +479,8 @@ async fn relation_conditions_apply_the_target_before_find_as_not_primary() {
     let db = db().await;
     let shown = insert_customer(&db, "a", true).await;
     let hidden = insert_customer(&db, "x_hidden", true).await;
-    bf_order(&db, shown.id, "1").await;
-    bf_order(&db, hidden.id, "2").await;
+    insert_order(&db, shown.id, "1").await;
+    insert_order(&db, hidden.id, "2").await;
     let (ctx, calls) = bf_context(&db);
     let count_by_name = |name: &'static str| {
         let ctx = &ctx;
@@ -540,7 +514,7 @@ async fn belongs_to_reference_check_applies_the_target_before_find() {
     let db = db().await;
     let shown = insert_customer(&db, "a", true).await;
     let hidden = insert_customer(&db, "x_hidden", true).await;
-    let o = bf_order(&db, shown.id, "1").await;
+    let o = insert_order(&db, shown.id, "1").await;
     let (ctx, calls) = bf_context(&db);
 
     let saved = ctx
@@ -712,7 +686,7 @@ fn new_opt_item(name: &str) -> order_items::ActiveModel {
 async fn an_update_from_patch_reads_the_row_with_the_handle_options() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
-    let o = bf_order(&db, c.id, "mine").await;
+    let o = insert_order(&db, c.id, "mine").await;
     let ctx = opt_context(&db);
     let body = columns(json!({"title": "x"}));
     let other = ctx.repo::<OptOrders>().option(OnlyTitle("other"));
@@ -737,11 +711,11 @@ async fn an_update_from_patch_reads_the_row_with_the_handle_options() {
 async fn deleting_the_children_stops_at_a_hidden_one() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
-    let o = bf_order(&db, c.id, "1").await;
-    let shown = bf_item(&db, o.id, "a").await;
-    let hidden = bf_item(&db, o.id, "x_hidden").await;
-    let plain = bf_order(&db, c.id, "2").await;
-    let only_shown = bf_item(&db, plain.id, "b").await;
+    let o = insert_order(&db, c.id, "1").await;
+    let shown = insert_item(&db, o.id, "a", 1).await;
+    let hidden = insert_item(&db, o.id, "x_hidden", 1).await;
+    let plain = insert_order(&db, c.id, "2").await;
+    let only_shown = insert_item(&db, plain.id, "b", 1).await;
     let (ctx, _) = bf_context(&db);
     let is_active = async |id: i64| {
         order_items::Entity::find_by_id(id)
@@ -776,8 +750,8 @@ async fn deleting_the_children_stops_at_a_hidden_one() {
 async fn association_operations_read_the_parent_with_the_handle_options() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
-    let o = bf_order(&db, c.id, "mine").await;
-    let a = bf_item(&db, o.id, "a").await;
+    let o = insert_order(&db, c.id, "mine").await;
+    let a = insert_item(&db, o.id, "a", 1).await;
     let tag = insert_tag(&db, "t", true).await;
     let ctx = opt_context(&db);
     let other = ctx.repo::<OptOrders>().option(OnlyTitle("other"));
@@ -827,8 +801,8 @@ async fn association_operations_read_the_parent_with_the_handle_options() {
 async fn the_parent_options_do_not_reach_the_children() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
-    let o = bf_order(&db, c.id, "mine").await;
-    let a = bf_item(&db, o.id, "a").await;
+    let o = insert_order(&db, c.id, "mine").await;
+    let a = insert_item(&db, o.id, "a", 1).await;
     let ctx = opt_context(&db);
 
     let items = ctx

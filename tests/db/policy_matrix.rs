@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::common::{columns, registry};
 use crate::entities::{master_tags, order_items, order_tag_links, orders};
-use crate::support::{context, db, insert_tag, past, user};
+use crate::support::{context, db, insert_item, insert_order, insert_tag, user};
 
 type Tags = PlainDome<master_tags::Entity>;
 
@@ -238,29 +238,8 @@ static CASES: AtomicUsize = AtomicUsize::new(0);
 async fn seed(db: &DatabaseConnection) -> Seed {
     let n = CASES.fetch_add(1, Ordering::SeqCst);
     let title = format!("case{n}");
-    let order = orders::ActiveModel {
-        customer_id: Set(1),
-        title: Set(title.clone()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
-    let item = order_items::ActiveModel {
-        order_id: Set(order.id),
-        name: Set("item".to_string()),
-        seq: Set(0),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    let order = insert_order(db, 1, &title).await;
+    let item = insert_item(db, order.id, "item", 0).await;
     let tag_a = insert_tag(db, &format!("{title}a"), true).await.id;
     let tag_b = insert_tag(db, &format!("{title}b"), true).await.id;
     order_tag_links::ActiveModel {

@@ -12,9 +12,8 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, ColumnType, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::orders;
-use crate::relation_edit::insert_order;
 use crate::schema_view::{Field, field};
-use crate::support::{context, create_table, db, user};
+use crate::support::{context, create_table, db, insert_order_of_new_customer, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -91,7 +90,7 @@ fn date(day: u32) -> NaiveDate {
 /// Four deliveries of one order; the first and the third are equal in every ordered column.
 async fn insert_deliveries(db: &DatabaseConnection) -> (i64, Vec<i64>) {
     create_table(db, deliveries::Entity).await;
-    let order = insert_order(db, "注文").await;
+    let order = insert_order_of_new_customer(db, "注文").await;
     let mut ids = Vec::new();
     for (name, position, day) in [("b", 2, 2), ("a", 1, 3), ("b", 2, 2), ("c", 0, 1)] {
         let row = deliveries::ActiveModel {

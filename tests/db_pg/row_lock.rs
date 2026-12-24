@@ -13,7 +13,7 @@ use cakedome::marshal::WriteMode;
 use cakedome::policy::Action;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use cakedome::{Context, Transaction};
-use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
+use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
@@ -28,9 +28,9 @@ use crate::common::registry;
 use crate::entities::{
     customer_billings, customer_notes, customers, master_tags, orders, setting_order_tags,
 };
-use crate::relation_edit::insert_order;
 use crate::support::{
-    context, insert_customer, insert_tag, past, raw_customer, system_context, user,
+    context, insert_customer, insert_order_of_new_customer, insert_tag, past, raw_customer, rename,
+    system_context, user,
 };
 
 type Customers = PlainDome<customers::Entity>;
@@ -41,14 +41,6 @@ fn full_registry() -> cakedome::registry::Registry {
     let mut r = registry();
     r.add(Customers::new()).conventions();
     r
-}
-
-fn rename(id: i64, name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        id: Unchanged(id),
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
 }
 
 /// The second save finds its condition true, as it cannot see the uncommitted row. Its UPDATE then
@@ -364,7 +356,7 @@ async fn tag_ids_of(db: &sea_orm::DatabaseConnection, order_id: i64) -> Vec<i64>
 #[tokio::test]
 async fn sync_in_a_read_committed_transaction_sees_pairs_committed_after_its_first_read() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let early = insert_tag(&db, "early", true).await;
     let ctx = tag_context(&db);
 
@@ -977,7 +969,10 @@ async fn the_first_rows_of_one_parent_do_not_hold_back_those_of_another() {
         savepoint.rollback().await.unwrap();
         one.insert(billing("new")).await.unwrap();
     };
-    let (x, y) = (insert_order(&db, "x").await, insert_order(&db, "y").await);
+    let (x, y) = (
+        insert_order_of_new_customer(&db, "x").await,
+        insert_order_of_new_customer(&db, "y").await,
+    );
 
     let ctx = tag_context(&db);
     let first = ctx.begin().await.unwrap();
@@ -1111,7 +1106,7 @@ async fn attaching_a_pair_that_another_transaction_is_saving_is_a_duplicate() {
     let db = db().await;
     let unique = "CREATE UNIQUE INDEX ux_pairs ON setting_order_tags (order_id, tag_id)";
     db.execute_unprepared(unique).await.unwrap();
-    let order = insert_order(&db, "注文").await.id;
+    let order = insert_order_of_new_customer(&db, "注文").await.id;
     let tag = insert_tag(&db, "t1", true).await.id;
     let ctx = tag_context(&db);
 

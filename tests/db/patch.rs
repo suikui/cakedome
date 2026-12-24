@@ -9,12 +9,12 @@ use cakedome::key::Key;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use sea_orm::prelude::Decimal;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, Set};
 use serde_json::{Value, json};
 
 use crate::common::{columns, registry};
 use crate::entities::{configs, customers, logs, measures, order_items, orders, prices};
-use crate::support::{context, db, insert_customer, past, user};
+use crate::support::{context, db, insert_customer, insert_item, insert_order, past, user};
 
 type Customers = PlainDome<customers::Entity>;
 type Items = PlainDome<order_items::Entity>;
@@ -58,20 +58,6 @@ const ALL: &[&str] = &[
     "entity.customers.*",
 ];
 
-async fn insert_order(db: &DatabaseConnection, customer_id: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 /// The names are columns and nothing else, whatever their values look like.
 #[tokio::test]
 async fn every_key_is_a_column_name() {
@@ -109,18 +95,7 @@ async fn a_false_condition_is_a_conflict_without_reading_the_row_again() {
     let c = insert_customer(&db, "c", true).await;
     let o = insert_order(&db, c.id, "now").await;
     let ctx = context(&db, user(ALL), orders_registry());
-    order_items::ActiveModel {
-        order_id: Set(o.id),
-        name: Set("A".to_string()),
-        seq: Set(1),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
+    insert_item(&db, o.id, "A", 1).await;
     let repo = ctx.repo::<OrdersDome>();
 
     let stale = past() - chrono::Duration::seconds(1);

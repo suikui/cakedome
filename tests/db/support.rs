@@ -6,9 +6,10 @@ use cakedome::Context;
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
 use chrono::{DateTime, TimeZone, Utc};
+use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-    EntityTrait, Schema, Set,
+    EntityTrait, Schema,
 };
 
 use crate::entities::{
@@ -191,17 +192,49 @@ pub fn assert_between(t: DateTime<Utc>, from: DateTime<Utc>, to: DateTime<Utc>) 
     assert!(from <= t && t <= to, "{from} <= {t} <= {to}");
 }
 
+/// A customer to insert directly, with the columns a Repo would fill. `order_row` and `item_row`
+/// are the same for an order and an item; name other columns before `..customer_row(name)`.
+pub fn customer_row(name: &str) -> customers::ActiveModel {
+    customers::ActiveModel {
+        name: Set(name.to_string()),
+        is_active: Set(true),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+}
+
+pub fn order_row(customer_id: i64, title: &str) -> orders::ActiveModel {
+    orders::ActiveModel {
+        customer_id: Set(customer_id),
+        title: Set(title.to_string()),
+        is_active: Set(true),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+}
+
+pub fn item_row(order_id: i64, name: &str, seq: i32) -> order_items::ActiveModel {
+    order_items::ActiveModel {
+        order_id: Set(order_id),
+        name: Set(name.to_string()),
+        seq: Set(seq),
+        is_active: Set(true),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+}
+
 pub async fn insert_customer(
     db: &DatabaseConnection,
     name: &str,
     active: bool,
 ) -> customers::Model {
     customers::ActiveModel {
-        name: Set(name.to_string()),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..customer_row(name)
     }
     .insert(db)
     .await
@@ -220,13 +253,111 @@ pub async fn insert_tag(db: &DatabaseConnection, code: &str, active: bool) -> ma
     .unwrap()
 }
 
+pub async fn insert_order(db: &DatabaseConnection, customer_id: i64, title: &str) -> orders::Model {
+    order_row(customer_id, title).insert(db).await.unwrap()
+}
+
+pub async fn insert_order_of_new_customer(db: &DatabaseConnection, title: &str) -> orders::Model {
+    let customer = insert_customer(db, "顧客", true).await;
+    insert_order(db, customer.id, title).await
+}
+
+pub async fn insert_item(
+    db: &DatabaseConnection,
+    order_id: i64,
+    name: &str,
+    seq: i32,
+) -> order_items::Model {
+    item_row(order_id, name, seq).insert(db).await.unwrap()
+}
+
+pub async fn insert_link(
+    db: &DatabaseConnection,
+    order_id: i64,
+    tag_id: i64,
+    seq: i32,
+) -> setting_order_tags::Model {
+    setting_order_tags::ActiveModel {
+        order_id: Set(order_id),
+        tag_id: Set(tag_id),
+        seq: Set(seq),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+pub async fn insert_note(
+    db: &DatabaseConnection,
+    customer_id: impl Into<Option<i64>>,
+    body: &str,
+) -> customer_notes::Model {
+    customer_notes::ActiveModel {
+        customer_id: Set(customer_id.into()),
+        body: Set(body.to_string()),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+pub async fn insert_billing(
+    db: &DatabaseConnection,
+    customer_id: i64,
+    name: &str,
+) -> customer_billings::Model {
+    customer_billings::ActiveModel {
+        customer_id: Set(customer_id),
+        billing_name: Set(name.to_string()),
+        created: Set(past()),
+        modified: Set(past()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+/// A customer to add through a Repo.
+pub fn new_customer(name: &str) -> customers::ActiveModel {
+    customers::ActiveModel {
+        name: Set(name.to_string()),
+        ..Default::default()
+    }
+}
+
+/// A change of only the name, for a save through a Repo.
+pub fn rename(id: i64, name: &str) -> customers::ActiveModel {
+    customers::ActiveModel {
+        id: Unchanged(id),
+        ..new_customer(name)
+    }
+}
+
 /// The error of a call that cannot work whatever the rows are.
 pub fn is_usage_error<T>(res: &Result<T, RepoError>) -> bool {
-    matches!(res, Err(RepoError::Usage(_)))
+    is_usage_error_with(res, "")
+}
+
+/// Such an error with `text` in its message.
+pub fn is_usage_error_with<T>(res: &Result<T, RepoError>, text: &str) -> bool {
+    matches!(res, Err(RepoError::Usage(message)) if message.contains(text))
 }
 
 pub async fn raw_customer(db: &DatabaseConnection, id: i64) -> Option<customers::Model> {
     customers::Entity::find_by_id(id).one(db).await.unwrap()
+}
+
+pub async fn raw_order(db: &DatabaseConnection, id: i64) -> orders::Model {
+    orders::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[derive(Clone, Default)]

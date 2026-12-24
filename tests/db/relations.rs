@@ -14,7 +14,9 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{context, db, insert_customer, insert_tag, past, user};
+use crate::support::{
+    context, db, insert_customer, insert_link, insert_order, insert_tag, item_row, user,
+};
 
 type Customers = PlainDome<customers::Entity>;
 type Items = PlainDome<order_items::Entity>;
@@ -66,20 +68,6 @@ const ALL: &[&str] = &[
     "entity.customers.*",
 ];
 
-async fn insert_order(db: &DatabaseConnection, customer_id: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn insert_item(
     db: &DatabaseConnection,
     order_id: i64,
@@ -88,29 +76,12 @@ async fn insert_item(
     active: bool,
 ) -> order_items::Model {
     order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(seq),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order_id, name, seq)
     }
     .insert(db)
     .await
     .unwrap()
-}
-
-async fn insert_link(db: &DatabaseConnection, order_id: i64, tag_id: i64, seq: i32) {
-    setting_order_tags::ActiveModel {
-        order_id: Set(order_id),
-        tag_id: Set(tag_id),
-        seq: Set(seq),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
 }
 
 #[tokio::test]

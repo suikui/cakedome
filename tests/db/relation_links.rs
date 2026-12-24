@@ -20,10 +20,11 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_tag_links, orders, setting_order_tags};
-use crate::relation_edit::{
-    Changes, codes, indexed, insert_order, insert_pair, pairs_of, raw_order,
+use crate::relation_edit::{Changes, codes, indexed, insert_pair, pairs_of};
+use crate::support::{
+    Log, context, db, insert_customer, insert_order_of_new_customer, insert_tag,
+    is_usage_error_with, raw_order, user,
 };
-use crate::support::{Log, context, db, insert_customer, insert_tag, user};
 
 struct Orders;
 
@@ -222,10 +223,6 @@ fn note(text: &str) -> setting_order_tags::ActiveModel {
     }
 }
 
-fn is_usage_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(result, Err(RepoError::Usage(m)) if m.contains(text))
-}
-
 async fn tag_count(db: &DatabaseConnection) -> usize {
     master_tags::Entity::find().all(db).await.unwrap().len()
 }
@@ -235,7 +232,7 @@ async fn tag_count(db: &DatabaseConnection) -> usize {
 #[tokio::test]
 async fn detach_deletes_only_the_given_pairs() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (t1, t2, t3) = (
         insert_tag(&db, "t1", true).await,
         insert_tag(&db, "t2", true).await,
@@ -274,7 +271,7 @@ async fn detach_deletes_only_the_given_pairs() {
 #[tokio::test]
 async fn detach_counts_a_repeated_id_once() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
     insert_pair(&db, order.id, t1.id, "memo").await;
@@ -299,7 +296,7 @@ async fn detach_counts_a_repeated_id_once() {
 #[tokio::test]
 async fn sync_makes_the_pairs_match_and_leaves_the_kept_pairs_as_they_are() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (t1, t2, t3) = (
         insert_tag(&db, "t1", true).await,
         insert_tag(&db, "t2", true).await,
@@ -335,8 +332,8 @@ async fn sync_makes_the_pairs_match_and_leaves_the_kept_pairs_as_they_are() {
 #[tokio::test]
 async fn an_empty_sync_detaches_every_pair_of_the_association() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
     let (t1, t2) = (
         insert_tag(&db, "t1", true).await,
         insert_tag(&db, "t2", true).await,
@@ -360,7 +357,7 @@ async fn an_empty_sync_detaches_every_pair_of_the_association() {
 #[tokio::test]
 async fn sync_checks_new_targets_and_counts_a_repeated_id_once() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
     let hidden = insert_tag(&db, "hidden", true).await;
@@ -407,7 +404,7 @@ async fn sync_refuses_while_a_pair_or_its_target_is_hidden() {
         (t1.id, "other_tenant"),
         (hidden.id, "memo"),
     ] {
-        let order = insert_order(&db, "注文").await;
+        let order = insert_order_of_new_customer(&db, "注文").await;
         insert_pair(&db, order.id, target, memo).await;
         let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
         for ids in [vec![t1.id], Vec::new()] {
@@ -423,8 +420,8 @@ async fn sync_refuses_while_a_pair_or_its_target_is_hidden() {
 #[tokio::test]
 async fn update_join_changes_the_pair_of_one_target() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
     let pair = insert_pair(&db, order.id, t1.id, "memo").await;
@@ -492,7 +489,7 @@ async fn update_join_changes_the_pair_of_one_target() {
 #[tokio::test]
 async fn changing_pairs_needs_the_join_table_permissions() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     insert_pair(&db, order.id, t1.id, "memo").await;
 
@@ -587,7 +584,7 @@ async fn links_of(db: &DatabaseConnection, order_id: i64) -> Vec<i64> {
 #[tokio::test]
 async fn pairs_with_a_deleted_or_missing_target_are_not_pairs_of_the_association() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let live = insert_customer(&db, "顧客", true).await;
     let gone = insert_customer(&db, "削除済みの顧客", false).await;
     insert_link(&db, order.id, live.id).await;
@@ -625,8 +622,8 @@ async fn pairs_with_a_deleted_or_missing_target_are_not_pairs_of_the_association
 #[tokio::test]
 async fn a_hook_that_moves_a_pair_away_fails_detach_and_sync() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
     insert_pair(&db, order.id, t1.id, "p1").await;
@@ -637,13 +634,13 @@ async fn a_hook_that_moves_a_pair_away_fails_detach_and_sync() {
 
     *logs.hooks.move_after_delete.lock().unwrap() = Some((p2.id, other.id));
     let res = tags.detach(vec![t1.id, t2.id]).await;
-    assert!(is_usage_error(&res, "left the association"), "{res:?}");
+    assert!(is_usage_error_with(&res, "left the association"), "{res:?}");
     assert_eq!(pairs_of(&db, order.id).await, before);
     assert!(pairs_of(&db, other.id).await.is_empty());
 
     *logs.hooks.move_after_delete.lock().unwrap() = Some((p2.id, other.id));
     let res = tags.sync(Vec::new()).await;
-    assert!(is_usage_error(&res, "left the association"), "{res:?}");
+    assert!(is_usage_error_with(&res, "left the association"), "{res:?}");
     assert_eq!(pairs_of(&db, order.id).await, before);
     assert!(pairs_of(&db, other.id).await.is_empty());
 }
@@ -651,7 +648,7 @@ async fn a_hook_that_moves_a_pair_away_fails_detach_and_sync() {
 #[tokio::test]
 async fn the_system_cannot_attach_a_tag_the_caller_could_not_choose() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let hidden = insert_tag(&db, "hidden", true).await;
     let (ctx, _) = links_context(&db, ALL);
     let (system, _) = links_context_as(&db, User::system());
@@ -670,9 +667,9 @@ async fn the_system_cannot_attach_a_tag_the_caller_could_not_choose() {
 #[tokio::test]
 async fn a_target_binding_key_stores_the_bound_column_in_the_join_row() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_order(&db, "a").await;
-    let b = insert_order(&db, "b").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_order_of_new_customer(&db, "a").await;
+    let b = insert_order_of_new_customer(&db, "b").await;
     let mut r = registry();
     r.add(OrdersByCustomer);
     r.add(OrderTags {

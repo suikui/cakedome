@@ -19,8 +19,8 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, Enti
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders};
 use crate::support::{
-    Log, assert_between, context, db, insert_customer, insert_tag, is_usage_error, past,
-    raw_customer, system_context, user,
+    Log, assert_between, context, db, insert_customer, insert_tag, is_usage_error, item_row,
+    order_row, raw_customer, system_context, user,
 };
 
 type Customers = PlainDome<customers::Entity>;
@@ -168,12 +168,8 @@ fn orders_registry() -> Registry {
 
 async fn insert_order(db: &DatabaseConnection, customer_id: i64, active: bool) -> orders::Model {
     orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set("o".to_string()),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..order_row(customer_id, "o")
     }
     .insert(db)
     .await
@@ -182,13 +178,8 @@ async fn insert_order(db: &DatabaseConnection, customer_id: i64, active: bool) -
 
 async fn insert_item(db: &DatabaseConnection, order_id: i64, name: &str, active: bool) -> i64 {
     order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(1),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order_id, name, 1)
     }
     .insert(db)
     .await

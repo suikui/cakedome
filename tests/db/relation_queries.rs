@@ -17,7 +17,10 @@ use crate::common::registry;
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{Log, context, db, insert_customer, insert_tag, is_usage_error, past, user};
+use crate::support::{
+    Log, context, customer_row, db, insert_customer, insert_link, insert_note, insert_order,
+    insert_tag, is_usage_error, item_row, user,
+};
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -228,20 +231,6 @@ fn setup_as(db: &DatabaseConnection, user: User) -> Setup {
     }
 }
 
-async fn insert_order(db: &DatabaseConnection, customer: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn insert_item(
     db: &DatabaseConnection,
     order: i64,
@@ -250,42 +239,13 @@ async fn insert_item(
     tag: Option<i64>,
 ) -> order_items::Model {
     order_items::ActiveModel {
-        order_id: Set(order),
-        name: Set(name.to_string()),
         tag_id: Set(tag),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order, name, 0)
     }
     .insert(db)
     .await
     .unwrap()
-}
-
-async fn insert_link(db: &DatabaseConnection, order: i64, tag: i64, seq: i32) {
-    setting_order_tags::ActiveModel {
-        order_id: Set(order),
-        tag_id: Set(tag),
-        seq: Set(seq),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
-}
-
-async fn insert_note(db: &DatabaseConnection, customer: Option<i64>, body: &str) {
-    customer_notes::ActiveModel {
-        customer_id: Set(customer),
-        body: Set(body.to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
 }
 
 async fn insert_customer_with_account(
@@ -294,12 +254,8 @@ async fn insert_customer_with_account(
     account_no: Option<i64>,
 ) -> customers::Model {
     customers::ActiveModel {
-        name: Set(name.to_string()),
         account_no: Set(account_no),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..customer_row(name)
     }
     .insert(db)
     .await

@@ -17,7 +17,7 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders};
-use crate::support::{context, db, insert_customer, insert_tag, past, user};
+use crate::support::{context, db, insert_customer, insert_order, insert_tag, item_row, user};
 
 type Tags = PlainDome<master_tags::Entity>;
 
@@ -114,27 +114,11 @@ fn hidden_tag_context(db: &DatabaseConnection) -> Context {
 
 async fn item_with_tag(db: &DatabaseConnection) -> order_items::Model {
     let customer = insert_customer(db, "顧客", true).await;
-    let order = orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    let order = insert_order(db, customer.id, "注文").await;
     let tag = insert_tag(db, "secret", true).await;
     order_items::ActiveModel {
-        order_id: Set(order.id),
-        name: Set("明細".to_string()),
         tag_id: Set(Some(tag.id)),
-        seq: Set(1),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order.id, "明細", 1)
     }
     .insert(db)
     .await

@@ -11,9 +11,8 @@ use cakedome::key::KeyKind;
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::registry::Registry;
 use cakedome::repo::RepoError;
-use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnType, DatabaseConnection};
+use sea_orm::{ColumnType, DatabaseConnection};
 use serde_json::json;
 
 use crate::common::{columns, registry};
@@ -25,7 +24,7 @@ use crate::schema_view::{
     ALL_PERMISSIONS, Field, Join, Relation, entity, field, fields, foreign_keys, id_field, managed,
     names, permissions, relation, relation_names, relations, string,
 };
-use crate::support::{db, insert_customer, is_usage_error, past, user};
+use crate::support::{db, insert_customer, insert_order, is_usage_error, user};
 
 type Billings = PlainDome<customer_billings::Entity>;
 type Tags = PlainDome<master_tags::Entity>;
@@ -212,17 +211,7 @@ async fn what_a_query_contains_does_not_change_it() {
     let db = db().await;
     let ctx = context(&db, ALL);
     let customer = insert_customer(&db, "顧客", true).await;
-    let order = orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
+    let order = insert_order(&db, customer.id, "注文").await;
     let repo = ctx.repo::<OrdersDome>();
 
     let before = repo.schema().await.unwrap();

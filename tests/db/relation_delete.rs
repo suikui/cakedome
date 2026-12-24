@@ -22,11 +22,10 @@ use crate::entities::{
     customer_billings, customer_notes, customers, master_tags, order_items, orders,
     setting_order_tags,
 };
-use crate::relation_edit::{
-    Changes, codes, insert_item, insert_order, insert_pair, items_of, pairs_of, raw_order,
-};
+use crate::relation_edit::{Changes, codes, insert_item_as, insert_pair, items_of, pairs_of};
 use crate::support::{
-    Log, context, create_table, db, insert_customer, insert_tag, past, raw_customer, user,
+    Log, context, create_table, db, insert_billing, insert_customer, insert_note,
+    insert_order_of_new_customer, insert_tag, is_usage_error_with, raw_customer, raw_order, user,
 };
 
 /// Orders: items (soft delete, NOT NULL foreign key) and tags (join rows).
@@ -205,23 +204,6 @@ fn delete_context(db: &DatabaseConnection, patterns: &[&str]) -> Setup {
     }
 }
 
-async fn insert_note(
-    db: &DatabaseConnection,
-    customer_id: i64,
-    body: &str,
-) -> customer_notes::Model {
-    customer_notes::ActiveModel {
-        customer_id: Set(Some(customer_id)),
-        body: Set(body.to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn notes_of(db: &DatabaseConnection) -> Vec<customer_notes::Model> {
     customer_notes::Entity::find()
         .order_by_asc(customer_notes::Column::Id)
@@ -230,29 +212,12 @@ async fn notes_of(db: &DatabaseConnection) -> Vec<customer_notes::Model> {
         .unwrap()
 }
 
-async fn insert_billing(db: &DatabaseConnection, customer_id: i64) -> customer_billings::Model {
-    customer_billings::ActiveModel {
-        customer_id: Set(customer_id),
-        billing_name: Set("請求先".to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn billings_of(db: &DatabaseConnection) -> Vec<customer_billings::Model> {
     customer_billings::Entity::find().all(db).await.unwrap()
 }
 
 async fn tags_left(db: &DatabaseConnection) -> usize {
     master_tags::Entity::find().all(db).await.unwrap().len()
-}
-
-fn is_usage_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(result, Err(RepoError::Usage(m)) if m.contains(text))
 }
 
 /// Deletes the order after deleting its items and detaching its tags, in one transaction.
@@ -277,16 +242,16 @@ async fn a_direct_delete_leaves_the_children_and_the_join_rows() {
     let mut orders_left = Vec::new();
     let mut items = Vec::new();
     for name in ["shown", "secret", "other_tenant"] {
-        let order = insert_order(&db, name).await;
-        items.push(insert_item(&db, order.id, name, true).await);
-        items.push(insert_item(&db, order.id, "gone", false).await);
+        let order = insert_order_of_new_customer(&db, name).await;
+        items.push(insert_item_as(&db, order.id, name, true).await);
+        items.push(insert_item_as(&db, order.id, "gone", false).await);
         orders_left.push(order);
     }
-    let with_tag = insert_order(&db, "タグあり").await;
+    let with_tag = insert_order_of_new_customer(&db, "タグあり").await;
     let tag = insert_tag(&db, "t", true).await;
     insert_pair(&db, with_tag.id, tag.id, "n").await;
     let customer = insert_customer(&db, "顧客", true).await;
-    let billing = insert_billing(&db, customer.id).await;
+    let billing = insert_billing(&db, customer.id, "請求先").await;
     let note = insert_note(&db, customer.id, "memo").await;
     let s = delete_context(&db, ALL);
     let (orders, customers) = (s.ctx.repo::<Orders>(), s.ctx.repo::<Customers>());
@@ -479,17 +444,17 @@ async fn a_save_stopped_by_a_foreign_key_constraint_is_a_db_error() {
 #[tokio::test]
 async fn deleting_the_children_first_deletes_the_parent_and_keeps_the_tags() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
-    let b = insert_item(&db, order.id, "b", true).await;
-    let gone = insert_item(&db, order.id, "gone", false).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
+    let b = insert_item_as(&db, order.id, "b", true).await;
+    let gone = insert_item_as(&db, order.id, "gone", false).await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
     insert_pair(&db, order.id, t1.id, "n1").await;
     insert_pair(&db, order.id, t2.id, "n2").await;
     insert_pair(&db, order.id, t2.id + 1000, "missing").await;
-    let other = insert_order(&db, "別の注文").await;
-    let kept = insert_item(&db, other.id, "kept", true).await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
+    let kept = insert_item_as(&db, other.id, "kept", true).await;
     insert_pair(&db, other.id, t1.id, "kept").await;
     let s = delete_context(&db, ALL);
 
@@ -525,7 +490,7 @@ async fn deleting_the_children_first_deletes_the_parent_and_keeps_the_tags() {
 async fn deleting_a_customer_after_deleting_its_billing_and_nullifying_its_notes() {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
-    insert_billing(&db, customer.id).await;
+    insert_billing(&db, customer.id, "請求先").await;
     let note = insert_note(&db, customer.id, "memo").await;
     let pinned = insert_note(&db, customer.id, "pinned").await;
     let s = delete_context(&db, ALL);
@@ -561,8 +526,8 @@ async fn deleting_a_customer_after_deleting_its_billing_and_nullifying_its_notes
 #[tokio::test]
 async fn the_parent_needs_only_the_delete_permission() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    insert_item(&db, order.id, "a", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    insert_item_as(&db, order.id, "a", true).await;
     let tag = insert_tag(&db, "t", true).await;
     insert_pair(&db, order.id, tag.id, "n").await;
     let patterns = [
@@ -585,8 +550,8 @@ async fn the_parent_needs_only_the_delete_permission() {
 #[tokio::test]
 async fn a_cleanup_needs_the_child_and_join_permissions_and_rolls_back_as_a_whole() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
     let tag = insert_tag(&db, "t", true).await;
     insert_pair(&db, order.id, tag.id, "n").await;
     let pairs = pairs_of(&db, order.id).await;
@@ -631,9 +596,9 @@ async fn a_cleanup_needs_the_child_and_join_permissions_and_rolls_back_as_a_whol
 #[tokio::test]
 async fn a_child_that_refuses_its_delete_rolls_everything_back() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
-    let locked = insert_item(&db, order.id, "locked", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
+    let locked = insert_item_as(&db, order.id, "locked", true).await;
     let s = delete_context(&db, ALL);
 
     let res: Result<(), RepoError> = async {
@@ -656,8 +621,8 @@ async fn a_child_that_refuses_its_delete_rolls_everything_back() {
 #[tokio::test]
 async fn dropping_the_transaction_restores_the_children_and_the_parent() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
     let tag = insert_tag(&db, "t", true).await;
     insert_pair(&db, order.id, tag.id, "n").await;
     let pairs = pairs_of(&db, order.id).await;
@@ -696,16 +661,16 @@ async fn dropping_the_transaction_restores_the_children_and_the_parent() {
 #[tokio::test]
 async fn a_hook_that_moves_a_child_to_another_parent_fails_the_deletion() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
-    let b = insert_item(&db, order.id, "b", true).await;
-    let other = insert_order(&db, "別の注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
+    let b = insert_item_as(&db, order.id, "b", true).await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
     let s = delete_context(&db, ALL);
     *s.moving.lock().unwrap() = Some((b.id, other.id));
 
     let res = delete_order_with_children(&s.ctx, order.id).await;
 
-    assert!(is_usage_error(&res, "left the association"), "{res:?}");
+    assert!(is_usage_error_with(&res, "left the association"), "{res:?}");
     assert_eq!(raw_order(&db, order.id).await, order);
     assert_eq!(items_of(&db, order.id).await, [a, b]);
     assert!(items_of(&db, other.id).await.is_empty());

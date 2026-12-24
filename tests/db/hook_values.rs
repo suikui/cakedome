@@ -13,7 +13,7 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, IntoActiveModel
 
 use crate::common::{Conventions, registry};
 use crate::entities::{order_items, orders};
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
+use crate::support::{Log, context, db, insert_customer, insert_order, insert_tag, item_row, user};
 
 /// `before_save` builds `name` from `tag_id` and `seq`. `validate` refuses seq 99 with that name.
 struct Items(Log);
@@ -78,27 +78,11 @@ fn name_of(tag: Option<i64>, seq: i32) -> String {
 
 async fn setup(db: &DatabaseConnection) -> (Context, Log, order_items::Model) {
     let customer = insert_customer(db, "顧客", true).await;
-    let order = orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    let order = insert_order(db, customer.id, "注文").await;
     let tag = insert_tag(db, "a", true).await;
     let item = order_items::ActiveModel {
-        order_id: Set(order.id),
-        name: Set(name_of(Some(tag.id), 1)),
         tag_id: Set(Some(tag.id)),
-        seq: Set(1),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order.id, &name_of(Some(tag.id), 1), 1)
     }
     .insert(db)
     .await

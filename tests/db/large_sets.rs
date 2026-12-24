@@ -16,7 +16,7 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Pa
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{db, insert_customer, past, system_context};
+use crate::support::{db, insert_customer, insert_item, past, system_context};
 
 /// More than the 32,766 values SQLite takes. PostgreSQL and MySQL take 65,535; the tests check the
 /// number of values on them rather than insert that many rows.
@@ -165,20 +165,6 @@ fn link(order_id: i64, tag_id: i64) -> setting_order_tags::ActiveModel {
     }
 }
 
-async fn insert_item(db: &DatabaseConnection, order_id: i64, name: &str) {
-    order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
-}
-
 /// Records the most values any statement binds from now on.
 fn most_values(db: &mut DatabaseConnection) -> Arc<AtomicUsize> {
     let most = Arc::new(AtomicUsize::new(0));
@@ -210,7 +196,7 @@ async fn associations_and_counts_of_many_rows_are_read_in_parts() {
     let mut db = db().await;
     insert_orders(&db).await;
     for (order, name) in [(1, "a"), (1, "b"), (ROWS, "c")] {
-        insert_item(&db, order, name).await;
+        insert_item(&db, order, name, 0).await;
     }
     let most = most_values(&mut db);
     let ctx = shop(&db);

@@ -21,7 +21,9 @@ use serde_json::json;
 
 use crate::common::{columns, registry};
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, insert_customer, past, raw_customer, user};
+use crate::support::{
+    Log, context, customer_row, db, insert_customer, insert_item, insert_order, raw_customer, user,
+};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -223,12 +225,8 @@ async fn values_from_before_save_are_validated() {
     let db = db().await;
     let c = insert_customer(&db, "a", true).await;
     customers::ActiveModel {
-        name: Set("taken".to_string()),
         email: Set(Some("taken@example.com".to_string())),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..customer_row("taken")
     }
     .insert(&*db)
     .await
@@ -372,29 +370,8 @@ impl Dome for Guarded {
 
 async fn order_with_an_item(db: &DatabaseConnection, title: &str) -> orders::Model {
     let customer = insert_customer(db, "顧客", true).await;
-    let order = orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
-    order_items::ActiveModel {
-        order_id: Set(order.id),
-        name: Set("明細".to_string()),
-        seq: Set(0),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    let order = insert_order(db, customer.id, title).await;
+    insert_item(db, order.id, "明細", 0).await;
     order
 }
 

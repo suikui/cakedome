@@ -15,7 +15,9 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{countries, documents, order_items, orders};
-use crate::support::{context, db, insert_customer, is_usage_error, past, user};
+use crate::support::{
+    context, db, insert_customer, insert_item, insert_order, is_usage_error, user,
+};
 
 const ALL: &[&str] = &[
     "entity.orders.*",
@@ -93,29 +95,9 @@ async fn insert_orders(db: &DatabaseConnection, orders: &[(&str, &[&str])]) -> V
     let c = insert_customer(db, "c", true).await;
     let mut ids = Vec::new();
     for (title, items) in orders {
-        let o = orders::ActiveModel {
-            customer_id: Set(c.id),
-            title: Set(title.to_string()),
-            is_active: Set(true),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
+        let o = insert_order(db, c.id, title).await;
         for name in *items {
-            order_items::ActiveModel {
-                order_id: Set(o.id),
-                name: Set(name.to_string()),
-                is_active: Set(true),
-                created: Set(past()),
-                modified: Set(past()),
-                ..Default::default()
-            }
-            .insert(db)
-            .await
-            .unwrap();
+            insert_item(db, o.id, name, 0).await;
         }
         ids.push(o.id);
     }

@@ -17,7 +17,7 @@ use crate::common::registry;
 use crate::entities::{
     customers, documents, master_tags, notes, order_items, order_tag_links, orders,
 };
-use crate::support::{context, db, insert_customer, insert_tag, past, user};
+use crate::support::{context, db, insert_customer, insert_order, insert_tag, past, user};
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -93,17 +93,7 @@ fn item(name: &str, tag_id: Option<i64>) -> order_items::ActiveModel {
 #[tokio::test]
 async fn a_foreign_key_with_a_binding_key_is_checked_by_the_bound_column() {
     let db = db().await;
-    orders::ActiveModel {
-        customer_id: Set(42),
-        title: Set("order".into()),
-        created: Set(past()),
-        modified: Set(past()),
-        is_active: Set(true),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
+    insert_order(&db, 42, "order").await;
     let mut r = registry();
     r.add(ItemsByCustomer);
     r.add(PlainDome::<orders::Entity>::new()).conventions();
@@ -378,17 +368,7 @@ async fn a_many_to_many_can_contain_an_association_of_its_targets() {
     let db = db().await;
     let c = insert_customer(&db, "顧客", true).await;
     let tag = insert_tag(&db, "nested", true).await;
-    let order = orders::ActiveModel {
-        customer_id: Set(c.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
+    let order = insert_order(&db, c.id, "注文").await;
     order_tag_links::ActiveModel {
         order_id: Set(order.id),
         tag_id: Set(tag.id),

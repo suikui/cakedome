@@ -25,7 +25,10 @@ use crate::common::{columns, registry};
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{context, db, insert_customer, insert_tag, past, system_context, user};
+use crate::support::{
+    context, db, insert_customer, insert_item, insert_link, insert_note, insert_order, insert_tag,
+    order_row, system_context, user,
+};
 
 type Customers = PlainDome<customers::Entity>;
 type Items = PlainDome<order_items::Entity>;
@@ -188,52 +191,15 @@ fn ctx_all_items(db: &DatabaseConnection) -> Context {
 
 async fn new_order(db: &DatabaseConnection, name: &str) -> orders::Model {
     let c = insert_customer(db, &format!("{name}の顧客"), true).await;
-    orders::ActiveModel {
-        customer_id: Set(c.id),
-        title: Set(name.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn item(db: &DatabaseConnection, order_id: i64, name: &str, seq: i32) -> order_items::Model {
-    order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(seq),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn link(db: &DatabaseConnection, order_id: i64, tag_id: i64, seq: i32) {
-    setting_order_tags::ActiveModel {
-        order_id: Set(order_id),
-        tag_id: Set(tag_id),
-        seq: Set(seq),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    insert_order(db, c.id, name).await
 }
 
 /// Items named one / ten / five with seq 1 / 10 / 5.
 async fn order_with_items(db: &DatabaseConnection, name: &str) -> orders::Model {
     let o = new_order(db, name).await;
-    item(db, o.id, "one", 1).await;
-    item(db, o.id, "ten", 10).await;
-    item(db, o.id, "five", 5).await;
+    insert_item(db, o.id, "one", 1).await;
+    insert_item(db, o.id, "ten", 10).await;
+    insert_item(db, o.id, "five", 5).await;
     o
 }
 
@@ -243,9 +209,9 @@ async fn order_with_tags(db: &DatabaseConnection, name: &str) -> orders::Model {
     let a = insert_tag(db, "a", true).await;
     let b = insert_tag(db, "b", false).await;
     let c = insert_tag(db, "c", true).await;
-    link(db, o.id, a.id, 1).await;
-    link(db, o.id, b.id, 2).await;
-    link(db, o.id, c.id, 3).await;
+    insert_link(db, o.id, a.id, 1).await;
+    insert_link(db, o.id, b.id, 2).await;
+    insert_link(db, o.id, c.id, 3).await;
     o
 }
 
@@ -439,9 +405,9 @@ async fn load_applies_the_many_to_many_filter_and_sort() {
 async fn associations_without_a_filter_are_unchanged() {
     let db = db().await;
     let o = order_with_tags(&db, "注文").await;
-    item(&db, o.id, "one", 1).await;
-    item(&db, o.id, "ten", 10).await;
-    item(&db, o.id, "five", 5).await;
+    insert_item(&db, o.id, "one", 1).await;
+    insert_item(&db, o.id, "ten", 10).await;
+    insert_item(&db, o.id, "five", 5).await;
     let ctx = ctx(&db);
 
     let rows = ctx
@@ -621,7 +587,7 @@ async fn has_one_and_many_to_many_apply_the_finder() {
     let db = db().await;
     let o = order_with_items(&db, "注文").await;
     let small = new_order(&db, "小さい注文").await;
-    item(&db, small.id, "小", 3).await;
+    insert_item(&db, small.id, "小", 3).await;
     let tagged = order_with_tags(&db, "タグの注文").await;
     let ctx = ctx(&db);
 
@@ -749,10 +715,10 @@ async fn a_save_does_not_apply_the_finder_of_a_belongs_to() {
 async fn a_filter_and_a_finder_both_narrow_reads() {
     let db = db().await;
     let o = new_order(&db, "注文").await;
-    item(&db, o.id, "a", 1).await;
-    item(&db, o.id, "blocked", 2).await;
-    item(&db, o.id, "big", 20).await;
-    item(&db, o.id, "b", 3).await;
+    insert_item(&db, o.id, "a", 1).await;
+    insert_item(&db, o.id, "blocked", 2).await;
+    insert_item(&db, o.id, "big", 20).await;
+    insert_item(&db, o.id, "b", 3).await;
     let ctx = ctx(&db);
 
     let rows = ctx
@@ -836,26 +802,13 @@ async fn two_parents_read_their_own_children_of_one_foreign_key() {
     let customer = insert_customer(&db, "顧客", true).await;
     orders::ActiveModel {
         id: Set(customer.id),
-        customer_id: Set(customer.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
+        ..order_row(customer.id, "注文")
     }
     .insert(&*db)
     .await
     .unwrap();
     for body in ["customer:a", "order:a", "order:b"] {
-        customer_notes::ActiveModel {
-            customer_id: Set(Some(customer.id)),
-            body: Set(body.to_string()),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
-        }
-        .insert(&*db)
-        .await
-        .unwrap();
+        insert_note(&db, customer.id, body).await;
     }
     let mut r = registry();
     r.add(NotedCustomers);

@@ -18,8 +18,8 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{master_tags, orders, setting_order_tags};
-use crate::relation_edit::{indexed, insert_order, insert_pair, pairs_of, record_sql};
-use crate::support::{db, insert_tag, system_context};
+use crate::relation_edit::{indexed, insert_pair, pairs_of, record_sql};
+use crate::support::{db, insert_order_of_new_customer, insert_tag, system_context};
 
 struct Orders;
 
@@ -153,8 +153,8 @@ fn reads_of(sql: &[String], table: &str) -> usize {
 #[tokio::test]
 async fn the_targets_are_read_once_however_many_are_linked() {
     let mut db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
     let mut tags = Vec::new();
     for i in 0..20 {
         tags.push(insert_tag(&db, &format!("t{i}"), true).await.id);
@@ -184,7 +184,7 @@ async fn the_targets_are_read_once_however_many_are_linked() {
 #[tokio::test]
 async fn each_target_that_cannot_be_linked_is_reported_at_its_position() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let linked = insert_tag(&db, "linked", true).await;
     let free = insert_tag(&db, "free", true).await;
     let hidden = insert_tag(&db, "hidden", true).await;
@@ -207,7 +207,7 @@ async fn each_target_that_cannot_be_linked_is_reported_at_its_position() {
 #[tokio::test]
 async fn a_belongs_to_of_the_join_row_to_another_dome_is_still_checked() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let plain = insert_tag(&db, "plain", true).await;
     let strict = insert_tag(&db, "strict", true).await;
     let ctx = links_context(&db, true);
@@ -286,7 +286,7 @@ impl Dome for OneTagOrders {
 #[tokio::test]
 async fn before_save_of_the_join_dome_runs_for_every_join_row() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let first = insert_tag(&db, "t1", true).await;
     let second = insert_tag(&db, "t2", true).await;
     let mut r = registry();
@@ -375,9 +375,9 @@ impl Dome for PeerLinks {
 #[tokio::test]
 async fn a_value_the_target_no_longer_has_is_not_linked() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let kept = insert_order(&db, "kept").await;
-    let moved = insert_order(&db, "moved").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let kept = insert_order_of_new_customer(&db, "kept").await;
+    let moved = insert_order_of_new_customer(&db, "moved").await;
     let mut r = registry();
     r.add(Peers);
     r.add(PeerLinks);

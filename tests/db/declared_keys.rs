@@ -11,7 +11,7 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders, setting_order_tags};
-use crate::support::{context, db, past, user};
+use crate::support::{context, db, insert_link, item_row, order_row, user};
 
 const ALL: &[&str] = &[
     "entity.orders.*",
@@ -89,11 +89,7 @@ async fn setup(db: &DatabaseConnection) -> cakedome::Context {
     for (id, customer) in [(1, 2), (2, 1)] {
         orders::ActiveModel {
             id: Set(id),
-            customer_id: Set(customer),
-            title: Set(format!("o{id}")),
-            is_active: Set(true),
-            created: Set(past()),
-            modified: Set(past()),
+            ..order_row(customer, &format!("o{id}"))
         }
         .insert(db)
         .await
@@ -101,13 +97,8 @@ async fn setup(db: &DatabaseConnection) -> cakedome::Context {
     }
     for (name, order, tag) in [("x", 1, 2), ("y", 2, 1)] {
         order_items::ActiveModel {
-            order_id: Set(order),
             tag_id: Set(Some(tag)),
-            name: Set(name.to_string()),
-            is_active: Set(true),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
+            ..item_row(order, name, 0)
         }
         .insert(db)
         .await
@@ -123,15 +114,7 @@ async fn setup(db: &DatabaseConnection) -> cakedome::Context {
         .insert(db)
         .await
         .unwrap();
-        setting_order_tags::ActiveModel {
-            order_id: Set(id),
-            tag_id: Set(id),
-            seq: Set(0),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
+        insert_link(db, id, id, 0).await;
     }
     let mut r: Registry = registry();
     r.add(Tags::new()).conventions();

@@ -19,7 +19,10 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{countries, customer_notes, customers, documents, order_items, orders};
-use crate::support::{Log, TestDb, context, db, insert_customer, past, user};
+use crate::support::{
+    Log, TestDb, context, customer_row, db, insert_customer, insert_note, insert_order, item_row,
+    user,
+};
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -286,28 +289,10 @@ async fn bind_counted_db() -> (TestDb, Arc<Mutex<Vec<usize>>>) {
     (db, binds)
 }
 
-async fn insert_order(db: &DatabaseConnection, customer: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn insert_item(db: &DatabaseConnection, order: i64, name: &str, active: bool) {
     order_items::ActiveModel {
-        order_id: Set(order),
-        name: Set(name.to_string()),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order, name, 0)
     }
     .insert(db)
     .await
@@ -611,12 +596,8 @@ async fn the_system_counts_children_within_row_access_and_the_other_conditions()
 async fn null_and_non_key_binding_columns_count_as_no_children() {
     let db = db().await;
     let numbered = customers::ActiveModel {
-        name: Set("numbered".to_string()),
         account_no: Set(Some(42)),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..customer_row("numbered")
     }
     .insert(&*db)
     .await
@@ -630,16 +611,7 @@ async fn null_and_non_key_binding_columns_count_as_no_children() {
         (Some(42), "by number"),
         (None, "orphan"),
     ] {
-        customer_notes::ActiveModel {
-            customer_id: Set(customer),
-            body: Set(body.to_string()),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
-        }
-        .insert(&*db)
-        .await
-        .unwrap();
+        insert_note(&db, customer, body).await;
     }
     let by_id = setup(&db, ALL)
         .ctx

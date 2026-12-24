@@ -12,13 +12,12 @@ use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IsolationLevel,
-    QueryFilter, Set,
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, IsolationLevel, QueryFilter,
 };
 
 use crate::common::registry;
 use crate::entities::{order_items, orders};
-use crate::support::{Log, context, db, insert_customer, past, user};
+use crate::support::{Log, context, db, insert_customer, insert_item, insert_order, user};
 
 /// The item to mark "done" from another connection, and that connection.
 type Interrupt = Arc<Mutex<Option<(DatabaseConnection, i64)>>>;
@@ -80,28 +79,8 @@ impl Dome for OrdersDome {
 async fn read_with(level: IsolationLevel) -> (u64, bool, Vec<String>) {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
-    let order = orders::ActiveModel {
-        customer_id: Set(c.id),
-        title: Set("o".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
-    let item = order_items::ActiveModel {
-        order_id: Set(order.id),
-        name: Set("pending".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
+    let order = insert_order(&db, c.id, "o").await;
+    let item = insert_item(&db, order.id, "pending", 0).await;
     let interrupt: Interrupt = Arc::new(Mutex::new(Some((db.clone(), item.id))));
     let log = Log::default();
     let mut r: Registry = registry();

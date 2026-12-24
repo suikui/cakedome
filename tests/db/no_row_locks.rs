@@ -20,9 +20,10 @@ use crate::common::registry;
 use crate::entities::{
     customer_billings, customer_notes, customers, master_tags, orders, setting_order_tags,
 };
-use crate::relation_edit::{insert_order, record_sql};
+use crate::relation_edit::record_sql;
 use crate::support::{
-    Log, create_table, db, insert_customer, insert_tag, past, raw_customer, system_context,
+    Log, create_table, db, insert_customer, insert_order_of_new_customer, insert_tag, past,
+    raw_customer, system_context,
 };
 
 type Notes = PlainDome<customer_notes::Entity>;
@@ -157,7 +158,7 @@ async fn only_lock_exclusive_locks_rows() {
     let mut db = db().await;
     let customer = insert_customer(&db, "customer", true).await.id;
     let leaving = insert_customer(&db, "leaving", true).await.id;
-    let order = insert_order(&db, "order").await.id;
+    let order = insert_order_of_new_customer(&db, "order").await.id;
     let a = insert_tag(&db, "a", true).await.id;
     let b = insert_tag(&db, "b", true).await.id;
     let sql = record_sql(&mut db);

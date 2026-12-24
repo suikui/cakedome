@@ -25,7 +25,10 @@ use crate::common::registry;
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{Log, context, db, insert_customer, insert_tag, is_usage_error, past, user};
+use crate::support::{
+    Log, context, db, insert_customer, insert_order_of_new_customer, insert_tag, is_usage_error,
+    item_row, raw_order, user,
+};
 
 type Notes = PlainDome<customer_notes::Entity>;
 
@@ -240,35 +243,15 @@ fn edit_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Logs) {
     (context(db, user(patterns), r), logs)
 }
 
-pub(crate) async fn insert_order(db: &DatabaseConnection, title: &str) -> orders::Model {
-    let customer = insert_customer(db, "顧客", true).await;
-    orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-pub(crate) async fn insert_item(
+pub(crate) async fn insert_item_as(
     db: &DatabaseConnection,
     order_id: i64,
     name: &str,
     active: bool,
 ) -> order_items::Model {
     order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(1),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order_id, name, 1)
     }
     .insert(db)
     .await
@@ -301,19 +284,11 @@ pub(crate) fn item(name: &str) -> order_items::ActiveModel {
     }
 }
 
-pub(crate) fn rename(name: &str) -> order_items::ActiveModel {
+pub(crate) fn rename_item(name: &str) -> order_items::ActiveModel {
     order_items::ActiveModel {
         name: Set(name.to_string()),
         ..Default::default()
     }
-}
-
-pub(crate) async fn raw_order(db: &DatabaseConnection, id: i64) -> orders::Model {
-    orders::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .unwrap()
-        .unwrap()
 }
 
 pub(crate) async fn items_of(db: &DatabaseConnection, order_id: i64) -> Vec<order_items::Model> {
@@ -410,7 +385,7 @@ pub(crate) fn indexed(
 #[tokio::test]
 async fn a_transaction_adds_children_and_links_without_writing_the_parent() {
     let mut db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (t1, t2) = (
         insert_tag(&db, "t1", true).await,
         insert_tag(&db, "t2", true).await,
@@ -454,8 +429,8 @@ async fn a_transaction_adds_children_and_links_without_writing_the_parent() {
 #[tokio::test]
 async fn operations_without_changes_write_nothing() {
     let mut db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
     let t1 = insert_tag(&db, "t1", true).await;
     insert_pair(&db, order.id, t1.id, "memo").await;
     let sql = record_sql(&mut db);
@@ -464,7 +439,7 @@ async fn operations_without_changes_write_nothing() {
 
     let same = orders
         .has_many(Orders::ITEMS, order.id)
-        .update(a.id, rename("a"))
+        .update(a.id, rename_item("a"))
         .await
         .unwrap();
     let tags = orders.belongs_to_many(Orders::TAGS, order.id);
@@ -486,7 +461,7 @@ async fn operations_without_changes_write_nothing() {
 #[tokio::test]
 async fn a_transaction_updates_the_parent_only_when_asked() {
     let mut db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let sql = record_sql(&mut db);
     let (ctx, logs) = edit_context(&db, ALL);
 
@@ -525,7 +500,7 @@ async fn a_transaction_updates_the_parent_only_when_asked() {
 #[tokio::test]
 async fn a_missing_or_deleted_parent_is_not_found() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (ctx, _) = edit_context(&db, ALL);
     ctx.repo::<Orders>().delete(order.id).await.unwrap();
 
@@ -543,7 +518,7 @@ async fn a_missing_or_deleted_parent_is_not_found() {
 #[tokio::test]
 async fn children_are_checked_through_their_own_dome() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let no_item_add: Vec<&str> = ALL
         .iter()
         .copied()
@@ -569,16 +544,16 @@ async fn children_are_checked_through_their_own_dome() {
 #[tokio::test]
 async fn update_and_delete_take_only_a_current_child() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
-    let gone = insert_item(&db, order.id, "gone", false).await;
-    let elsewhere = insert_item(&db, other.id, "elsewhere", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
+    let gone = insert_item_as(&db, order.id, "gone", false).await;
+    let elsewhere = insert_item_as(&db, other.id, "elsewhere", true).await;
     let (ctx, logs) = edit_context(&db, ALL);
     let items = ctx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
 
     for id in [elsewhere.id, gone.id, elsewhere.id + 100] {
-        let res = items.update(id, rename("x")).await;
+        let res = items.update(id, rename_item("x")).await;
         assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
         let res = items.delete(id).await;
         assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
@@ -593,9 +568,9 @@ async fn update_and_delete_take_only_a_current_child() {
 #[tokio::test]
 async fn the_foreign_key_is_set_by_the_association_only() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let other = insert_order(&db, "別の注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let other = insert_order_of_new_customer(&db, "別の注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
     let (ctx, _) = edit_context(&db, ALL);
     let items = ctx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
     let moved = |id| order_items::ActiveModel {
@@ -622,14 +597,14 @@ async fn the_foreign_key_is_set_by_the_association_only() {
 #[tokio::test]
 async fn an_update_cannot_name_another_key_in_its_changes() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
-    let b = insert_item(&db, order.id, "b", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
+    let b = insert_item_as(&db, order.id, "b", true).await;
     let (ctx, _) = edit_context(&db, ALL);
     let items = ctx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
     let keyed = |id, name| order_items::ActiveModel {
         id: Set(id),
-        ..rename(name)
+        ..rename_item(name)
     };
 
     let res = items.update(a.id, keyed(b.id, "x")).await;
@@ -651,8 +626,8 @@ async fn an_update_cannot_name_another_key_in_its_changes() {
 #[tokio::test]
 async fn an_insert_with_a_taken_key_never_updates_that_row() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
-    let a = insert_item(&db, order.id, "a", true).await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
+    let a = insert_item_as(&db, order.id, "a", true).await;
     let (ctx, _) = edit_context(&db, ALL);
     let taken = order_items::ActiveModel {
         id: Set(a.id),
@@ -715,7 +690,7 @@ async fn a_binding_key_links_children_and_a_null_one_is_an_error() {
 #[tokio::test]
 async fn attach_adds_only_the_missing_pairs() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (t1, t2) = (
         insert_tag(&db, "t1", true).await,
         insert_tag(&db, "t2", true).await,
@@ -741,7 +716,7 @@ async fn attach_adds_only_the_missing_pairs() {
 #[tokio::test]
 async fn attach_checks_new_targets_and_counts_a_repeated_id_once() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
     let (ctx, _) = edit_context(&db, ALL);
@@ -823,7 +798,7 @@ async fn a_new_parent_takes_its_first_rows_without_edit() {
 #[tokio::test]
 async fn an_error_in_a_transaction_rolls_back_every_operation() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let (ctx, _) = edit_context(&db, ALL);
 
@@ -851,7 +826,7 @@ async fn an_error_in_a_transaction_rolls_back_every_operation() {
 #[tokio::test]
 async fn a_failed_operation_fails_the_transaction_it_is_in() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (ctx, _) = edit_context(&db, ALL);
 
     let tx = ctx.begin().await.unwrap();
@@ -868,7 +843,7 @@ async fn a_failed_operation_fails_the_transaction_it_is_in() {
 #[tokio::test]
 async fn an_outer_rollback_undoes_an_operation() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (ctx, _) = edit_context(&db, ALL);
 
     let tx = ctx.begin().await.unwrap();
@@ -886,7 +861,7 @@ async fn an_outer_rollback_undoes_an_operation() {
 #[tokio::test]
 async fn hooks_read_without_waiting_for_the_operation() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (ctx, logs) = edit_context(&db, ALL);
 
     let run = async {
@@ -912,7 +887,7 @@ async fn hooks_read_without_waiting_for_the_operation() {
 #[tokio::test]
 async fn a_single_operation_runs_in_its_own_transaction() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let (ctx, _) = edit_context(&db, ALL);
     let orders = ctx.repo::<Orders>();
@@ -920,7 +895,7 @@ async fn a_single_operation_runs_in_its_own_transaction() {
 
     let first = items.insert(item("a")).await.unwrap();
     assert_eq!(items_of(&db, order.id).await, std::slice::from_ref(&first));
-    let updated = items.update(first.id, rename("a2")).await.unwrap();
+    let updated = items.update(first.id, rename_item("a2")).await.unwrap();
     assert_eq!(updated.id, first.id);
     let failed = items.insert(item("ng")).await;
     assert_eq!(codes(failed), [("name".to_string(), "ng")]);
@@ -945,7 +920,7 @@ async fn a_read_only_or_unregistered_association_cannot_be_written() {
     const UNREGISTERED: HasManyOf<Orders, Items> =
         HasManyOf::new("unregistered", order_items::Column::OrderId);
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (ctx, _) = edit_context(&db, ALL);
     let orders = ctx.repo::<Orders>();
 

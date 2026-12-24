@@ -19,8 +19,11 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{customer_billings, customer_notes, customers, orders};
-use crate::relation_edit::{Changes, codes, insert_order, raw_order, record_sql, writes};
-use crate::support::{Log, context, db, insert_customer, past, raw_customer, user};
+use crate::relation_edit::{Changes, codes, record_sql, writes};
+use crate::support::{
+    Log, context, db, insert_billing, insert_customer, insert_note, insert_order_of_new_customer,
+    is_usage_error_with, past, raw_customer, raw_order, user,
+};
 
 /// Billing addresses (hard delete, NOT NULL foreign key): `row_access(View)` hides "secret",
 /// `before_find` hides "other_tenant" and `validate` refuses "ng".
@@ -126,23 +129,6 @@ fn billing(name: &str) -> customer_billings::ActiveModel {
     }
 }
 
-async fn insert_billing(
-    db: &DatabaseConnection,
-    customer_id: i64,
-    name: &str,
-) -> customer_billings::Model {
-    customer_billings::ActiveModel {
-        customer_id: Set(customer_id),
-        billing_name: Set(name.to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn billings_of(db: &DatabaseConnection, customer_id: i64) -> Vec<customer_billings::Model> {
     customer_billings::Entity::find()
         .filter(customer_billings::Column::CustomerId.eq(customer_id))
@@ -152,33 +138,12 @@ async fn billings_of(db: &DatabaseConnection, customer_id: i64) -> Vec<customer_
         .unwrap()
 }
 
-async fn insert_note(
-    db: &DatabaseConnection,
-    customer_id: i64,
-    body: &str,
-) -> customer_notes::Model {
-    customer_notes::ActiveModel {
-        customer_id: Set(Some(customer_id)),
-        body: Set(body.to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn note(db: &DatabaseConnection, id: i64) -> customer_notes::Model {
     customer_notes::Entity::find_by_id(id)
         .one(db)
         .await
         .unwrap()
         .unwrap()
-}
-
-fn is_usage_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(result, Err(RepoError::Usage(m)) if m.contains(text))
 }
 
 fn is_forbidden<T: std::fmt::Debug>(result: &Result<T, RepoError>) -> bool {
@@ -234,9 +199,9 @@ async fn the_row_must_be_the_only_one_of_the_parent() {
             ..Default::default()
         })
         .await;
-    assert!(is_usage_error(&res, "more than one row"), "{res:?}");
+    assert!(is_usage_error_with(&res, "more than one row"), "{res:?}");
     let res = note_of.delete().await;
-    assert!(is_usage_error(&res, "more than one row"), "{res:?}");
+    assert!(is_usage_error_with(&res, "more than one row"), "{res:?}");
 }
 
 #[tokio::test]
@@ -481,7 +446,7 @@ fn belongs_context(db: &DatabaseConnection, patterns: &[&str]) -> (Context, Log)
 #[tokio::test]
 async fn select_points_the_parent_at_a_chosen_row() {
     let mut db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let next = insert_customer(&db, "次の顧客", true).await;
     let sql = record_sql(&mut db);
     let (ctx, changes) = belongs_context(&db, ALL);
@@ -504,7 +469,7 @@ async fn select_points_the_parent_at_a_chosen_row() {
 #[tokio::test]
 async fn select_takes_only_a_row_the_association_can_point_at() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let deleted = insert_customer(&db, "削除済み", false).await;
     let secret = insert_customer(&db, "secret", true).await;
     let closed = insert_customer(&db, "closed", true).await;
@@ -554,7 +519,7 @@ async fn select_does_not_change_a_primary_key_that_is_also_the_foreign_key() {
     let db = db().await;
     let mut orders = Vec::new();
     for name in ["1", "2"] {
-        let order = insert_order(&db, name).await;
+        let order = insert_order_of_new_customer(&db, name).await;
         assert_eq!(order.customer_id, order.id);
         orders.push(order);
     }
@@ -661,7 +626,7 @@ async fn clear_sets_a_nullable_key_to_null() {
     let db = db().await;
     let customer = insert_customer(&db, "顧客", true).await;
     let owned = insert_note(&db, customer.id, "メモ").await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let (ctx, changes) = belongs_context(&db, ALL);
     let owner_of = ctx
         .repo::<OwnedNotes>()

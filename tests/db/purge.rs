@@ -16,7 +16,9 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, insert_customer, past, raw_customer, system_context, user};
+use crate::support::{
+    Log, context, db, insert_customer, insert_order, item_row, raw_customer, system_context, user,
+};
 
 type Customers = PlainDome<customers::Entity>;
 type Items = PlainDome<order_items::Entity>;
@@ -90,29 +92,10 @@ fn scoped_registry(log: &Log) -> Registry {
     r
 }
 
-async fn insert_order(db: &DatabaseConnection, customer_id: i64) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set("o".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn insert_item(db: &DatabaseConnection, order_id: i64, active: bool) -> order_items::Model {
     order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set("i".to_string()),
-        seq: Set(1),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order_id, "i", 1)
     }
     .insert(db)
     .await
@@ -192,7 +175,7 @@ async fn the_system_purges_with_the_default_permissions_but_only_within_row_acce
 async fn before_delete_can_refuse_a_delete_and_a_purge_while_children_are_left() {
     let db = db().await;
     let c = insert_customer(&db, "c", true).await;
-    let order = insert_order(&db, c.id).await;
+    let order = insert_order(&db, c.id, "o").await;
     insert_item(&db, order.id, false).await;
     let mut r = registry();
     r.add(Items::new()).conventions();

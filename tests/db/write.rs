@@ -10,7 +10,8 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait};
 use crate::common::registry;
 use crate::entities::{customers, logs, master_tags};
 use crate::support::{
-    assert_between, context, db, insert_customer, insert_tag, past, raw_customer, user,
+    assert_between, context, db, insert_customer, insert_tag, new_customer, past, raw_customer,
+    rename, user,
 };
 
 type Customers = PlainDome<customers::Entity>;
@@ -30,21 +31,6 @@ const ALL: &[&str] = &[
     "entity.master_tags.*",
     "entity.logs.*",
 ];
-
-fn new_customer(name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
-}
-
-fn rename(id: i64, name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        id: Unchanged(id),
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
-}
 
 fn codes(errors: &cakedome::marshal::FieldErrors, field: &str) -> Vec<&'static str> {
     errors.0[field].iter().map(|e| e.code).collect()

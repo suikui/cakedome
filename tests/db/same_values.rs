@@ -23,7 +23,10 @@ use crate::common::registry;
 use crate::entities::setting_order_tags as links;
 use crate::entities::{customer_billings, customers, master_tags, order_items, orders};
 use crate::relation_edit::{record_sql, writes};
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, raw_customer, user};
+use crate::support::{
+    Log, context, db, insert_customer, insert_order_of_new_customer, insert_tag, item_row, past,
+    raw_customer, user,
+};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -211,33 +214,12 @@ fn logged_context(db: &DatabaseConnection) -> (Context, Log) {
     (context(db, user(ALL), r), log)
 }
 
-async fn insert_order(db: &DatabaseConnection) -> orders::Model {
-    let customer = insert_customer(db, "顧客", true).await;
-    orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn insert_tagged_item(db: &DatabaseConnection) -> (orders::Model, order_items::Model) {
-    let order = insert_order(db).await;
+    let order = insert_order_of_new_customer(db, "注文").await;
     let tag = insert_tag(db, "a", true).await;
     let item = order_items::ActiveModel {
-        order_id: Set(order.id),
-        name: Set("鉛筆".to_string()),
         tag_id: Set(Some(tag.id)),
-        seq: Set(0),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order.id, "鉛筆", 0)
     }
     .insert(db)
     .await
@@ -262,7 +244,7 @@ async fn insert_billing(db: &DatabaseConnection) -> (customers::Model, customer_
 }
 
 async fn insert_link(db: &DatabaseConnection) -> (orders::Model, master_tags::Model, links::Model) {
-    let order = insert_order(db).await;
+    let order = insert_order_of_new_customer(db, "注文").await;
     let tag = insert_tag(db, "a", true).await;
     let link = links::ActiveModel {
         order_id: Set(order.id),

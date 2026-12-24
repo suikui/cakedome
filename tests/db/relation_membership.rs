@@ -13,14 +13,15 @@ use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 
 use crate::common::registry;
 use crate::entities::{customer_notes, customers, master_tags, orders, setting_order_tags};
-use crate::relation_edit::{insert_order, record_sql};
-use crate::support::{context, db, insert_customer, insert_tag, past, user};
+use crate::relation_edit::record_sql;
+use crate::support::{
+    context, db, insert_customer, insert_link, insert_note, insert_order_of_new_customer,
+    insert_tag, is_usage_error_with, user,
+};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -185,19 +186,6 @@ fn hooked_context(db: &DatabaseConnection) -> (Context, Hooks) {
     (context(db, user(ALL), r), hooks)
 }
 
-async fn insert_note(db: &DatabaseConnection, customer: i64, body: &str) -> customer_notes::Model {
-    customer_notes::ActiveModel {
-        customer_id: Set(Some(customer)),
-        body: Set(body.to_string()),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn notes_of(db: &DatabaseConnection, customer: i64) -> Vec<String> {
     customer_notes::Entity::find()
         .filter(customer_notes::Column::CustomerId.eq(customer))
@@ -210,18 +198,6 @@ async fn notes_of(db: &DatabaseConnection, customer: i64) -> Vec<String> {
         .collect()
 }
 
-async fn insert_link(db: &DatabaseConnection, order: i64, tag: i64) -> setting_order_tags::Model {
-    setting_order_tags::ActiveModel {
-        order_id: Set(order),
-        tag_id: Set(tag),
-        seq: Set(0),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
 async fn tags_of(db: &DatabaseConnection, order: i64) -> Vec<i64> {
     setting_order_tags::Entity::find()
         .filter(setting_order_tags::Column::OrderId.eq(order))
@@ -232,10 +208,6 @@ async fn tags_of(db: &DatabaseConnection, order: i64) -> Vec<i64> {
         .into_iter()
         .map(|link| link.tag_id)
         .collect()
-}
-
-fn is_usage_error<T: std::fmt::Debug>(res: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(res, Err(RepoError::Usage(e)) if e.contains(text))
 }
 
 /// The SELECT statements that name `table`.
@@ -283,9 +255,9 @@ async fn detaching_reads_each_pair_once() {
     ];
     let mut orders = Vec::new();
     for count in [1, 3, 1, 3, 1, 3] {
-        let order = insert_order(&db, "注文").await;
+        let order = insert_order_of_new_customer(&db, "注文").await;
         for &tag in &tags[..count] {
-            insert_link(&db, order.id, tag).await;
+            insert_link(&db, order.id, tag, 0).await;
         }
         orders.push(order.id);
     }
@@ -384,10 +356,10 @@ async fn a_child_a_hook_adds_does_not_fail_delete_all() {
 #[tokio::test]
 async fn a_pair_a_hook_adds_does_not_fail_the_sync() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
-    insert_link(&db, order.id, t1.id).await;
+    insert_link(&db, order.id, t1.id, 0).await;
     let (ctx, hooks) = hooked_context(&db);
     *hooks.link.lock().unwrap() = Some((order.id, t2.id));
 
@@ -403,12 +375,12 @@ async fn a_pair_a_hook_adds_does_not_fail_the_sync() {
 #[tokio::test]
 async fn a_hook_that_retargets_the_next_pair_fails_detach_and_sync() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let t1 = insert_tag(&db, "t1", true).await;
     let t2 = insert_tag(&db, "t2", true).await;
     let t3 = insert_tag(&db, "t3", true).await;
-    insert_link(&db, order.id, t1.id).await;
-    let p2 = insert_link(&db, order.id, t2.id).await;
+    insert_link(&db, order.id, t1.id, 0).await;
+    let p2 = insert_link(&db, order.id, t2.id, 0).await;
     let (ctx, hooks) = hooked_context(&db);
     let links = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
 
@@ -418,7 +390,7 @@ async fn a_hook_that_retargets_the_next_pair_fails_detach_and_sync() {
     let synced = links.sync(Vec::new()).await;
 
     for res in [detached, synced] {
-        assert!(is_usage_error(&res, "left the association"), "{res:?}");
+        assert!(is_usage_error_with(&res, "left the association"), "{res:?}");
     }
     assert_eq!(tags_of(&db, order.id).await, [t1.id, t2.id]);
 }

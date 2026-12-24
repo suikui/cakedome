@@ -24,7 +24,9 @@ use crate::relation_edit::record_sql;
 use crate::schema_view::{
     Field, computed, computed_string, field, fields, find_field, names, string,
 };
-use crate::support::{context, db, insert_customer, insert_tag, past, user};
+use crate::support::{
+    context, customer_row, db, insert_customer, insert_item, insert_order, insert_tag, user,
+};
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
 const ALL: &[&str] = &["entity.*"];
@@ -198,35 +200,6 @@ fn counted(db: &DatabaseConnection, names: bool) -> (Context, Calls) {
     (ctx, calls)
 }
 
-async fn insert_order(db: &DatabaseConnection, customer_id: i64) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn insert_item(db: &DatabaseConnection, order_id: i64, name: &str, seq: i32) {
-    order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(seq),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
-}
-
 async fn insert_link(
     db: &DatabaseConnection,
     order_id: i64,
@@ -274,7 +247,7 @@ async fn a_visible_virtual_field_is_output_and_computed_once_per_row() {
     let db = db().await;
     let (ctx, calls) = counted(&db, true);
     let c = insert_customer(&db, "山田", true).await;
-    let o = insert_order(&db, c.id).await;
+    let o = insert_order(&db, c.id, "注文").await;
     let caption = caption_of(&c);
 
     let top = customers_json(&ctx).await.unwrap();
@@ -303,7 +276,7 @@ async fn a_hidden_virtual_field_is_not_computed() {
     let db = db().await;
     let (ctx, calls) = counted(&db, false);
     let c = insert_customer(&db, "山田", true).await;
-    let o = insert_order(&db, c.id).await;
+    let o = insert_order(&db, c.id, "注文").await;
 
     let top = customers_json(&ctx).await.unwrap();
     assert_eq!(
@@ -360,7 +333,7 @@ async fn the_children_and_the_join_data_show_the_virtual_fields_of_their_dome() 
     let db = db().await;
     let (ctx, _) = counted(&db, true);
     let c = insert_customer(&db, "山田", true).await;
-    let o = insert_order(&db, c.id).await;
+    let o = insert_order(&db, c.id, "注文").await;
     insert_item(&db, o.id, "ペン", 2).await;
     let tag = insert_tag(&db, "urgent", true).await;
     let link = insert_link(&db, o.id, tag.id, None).await;
@@ -450,12 +423,8 @@ async fn each_type_of_virtual_field_has_its_json_value_and_schema_type() {
     r.verify();
     let ctx = context(&db, user(ALL), r);
     let c = customers::ActiveModel {
-        name: Set("山田".to_string()),
         account_no: Set(Some(123)),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..customer_row("山田")
     }
     .insert(&*db)
     .await
@@ -588,12 +557,8 @@ async fn a_value_reads_the_db_or_what_the_app_put_on_the_context() {
     let mut ids = Vec::new();
     for (name, account) in [("山田", 7), ("佐藤", 9)] {
         let c = customers::ActiveModel {
-            name: Set(name.to_string()),
             account_no: Set(Some(account)),
-            is_active: Set(true),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
+            ..customer_row(name)
         }
         .insert(&*db)
         .await
@@ -695,17 +660,13 @@ async fn a_hidden_column_is_shown_in_the_users_own_row_by_a_virtual_field() {
     let mut ids = Vec::new();
     for account in [7, 9] {
         let c = customers::ActiveModel {
-            name: Set("c".to_string()),
             account_no: Set(Some(account)),
-            is_active: Set(true),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
+            ..customer_row("c")
         }
         .insert(&*db)
         .await
         .unwrap();
-        insert_order(&db, c.id).await;
+        insert_order(&db, c.id, "注文").await;
         ids.push(c.id);
     }
     let sql = record_sql(&mut db);
@@ -784,7 +745,7 @@ async fn an_error_of_a_value_is_returned_for_a_top_row_and_a_target() {
     r.verify();
     let ctx = context(&db, user(ALL), r);
     let c = insert_customer(&db, "山田", true).await;
-    let o = insert_order(&db, c.id).await;
+    let o = insert_order(&db, c.id, "注文").await;
 
     let top = ctx
         .repo::<Failing>()

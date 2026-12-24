@@ -12,7 +12,7 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, Set};
 
 use crate::common::registry;
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
-use crate::support::{db, insert_customer, insert_tag, past, system_context};
+use crate::support::{db, insert_customer, insert_item, insert_order, insert_tag, system_context};
 
 struct Orders;
 
@@ -102,35 +102,6 @@ fn shop<D: Dome<Entity = orders::Entity>>(db: &DatabaseConnection, dome: D) -> C
     system_context(db, r)
 }
 
-async fn order(db: &DatabaseConnection, customer_id: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn item(db: &DatabaseConnection, order_id: i64, name: &str, seq: i32) {
-    order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(seq),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
-}
-
 async fn link(db: &DatabaseConnection, order_id: i64, tag_id: i64, seq: i32, note: &str) {
     setting_order_tags::ActiveModel {
         order_id: Set(order_id),
@@ -153,10 +124,10 @@ async fn a_parent_given_twice_is_loaded_like_one() {
     let db = db().await;
     let customer = insert_customer(&db, "A", true).await;
     let tag = insert_tag(&db, "t", true).await;
-    let o = order(&db, customer.id, "注文").await;
-    let empty = order(&db, customer.id, "明細なし").await;
-    item(&db, o.id, "1", 1).await;
-    item(&db, o.id, "2", 2).await;
+    let o = insert_order(&db, customer.id, "注文").await;
+    let empty = insert_order(&db, customer.id, "明細なし").await;
+    insert_item(&db, o.id, "1", 1).await;
+    insert_item(&db, o.id, "2", 2).await;
     link(&db, o.id, tag.id, 1, "n").await;
     let rows = [o.clone(), empty.clone(), o.clone()];
 
@@ -190,9 +161,9 @@ async fn a_parent_given_twice_is_loaded_like_one() {
 async fn a_has_one_with_two_rows_gives_the_first_in_read_order() {
     let db = db().await;
     let customer = insert_customer(&db, "A", true).await;
-    let o = order(&db, customer.id, "注文").await;
-    item(&db, o.id, "後", 2).await;
-    item(&db, o.id, "先", 1).await;
+    let o = insert_order(&db, customer.id, "注文").await;
+    insert_item(&db, o.id, "後", 2).await;
+    insert_item(&db, o.id, "先", 1).await;
 
     let ctx = shop(&db, OrdersWithOneItem);
     let rows = ctx
@@ -216,7 +187,7 @@ async fn a_pair_in_two_join_rows_gives_the_target_twice_with_the_first_row() {
         insert_tag(&db, "t", true).await,
         insert_tag(&db, "u", true).await,
     );
-    let o = order(&db, customer.id, "注文").await;
+    let o = insert_order(&db, customer.id, "注文").await;
     link(&db, o.id, t.id, 1, "1").await;
     link(&db, o.id, u.id, 2, "2").await;
     link(&db, o.id, t.id, 3, "3").await;
@@ -250,10 +221,10 @@ async fn targets_that_share_a_key_give_the_first_one_at_its_own_place() {
         insert_customer(&db, "B", true).await,
         insert_customer(&db, "C", true).await,
     );
-    let o = order(&db, c.id, "注文").await;
-    order(&db, a.id, "1 A").await;
-    order(&db, b.id, "2 B").await;
-    order(&db, a.id, "3 A").await;
+    let o = insert_order(&db, c.id, "注文").await;
+    insert_order(&db, a.id, "1 A").await;
+    insert_order(&db, b.id, "2 B").await;
+    insert_order(&db, a.id, "3 A").await;
     link(&db, o.id, b.id, 1, "b").await;
     link(&db, o.id, a.id, 2, "a").await;
 
@@ -279,8 +250,8 @@ async fn targets_that_share_a_key_give_the_first_one_at_its_own_place() {
 async fn related_with_a_declaration_of_another_kind_is_not_loaded() {
     let db = db().await;
     let customer = insert_customer(&db, "A", true).await;
-    let o = order(&db, customer.id, "注文").await;
-    item(&db, o.id, "1", 1).await;
+    let o = insert_order(&db, customer.id, "注文").await;
+    insert_item(&db, o.id, "1", 1).await;
     let tag = insert_tag(&db, "t", true).await;
     link(&db, o.id, tag.id, 1, "n").await;
 

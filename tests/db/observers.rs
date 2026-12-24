@@ -15,12 +15,15 @@ use cakedome::dome::Dome;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde_json::{Map, Value, json};
 
 use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
-use crate::support::{Log, context, db, insert_customer, past, system_context, user};
+use crate::support::{
+    Log, context, db, insert_customer, insert_item, insert_order, new_customer, system_context,
+    user,
+};
 
 type Customers = PlainDome<customers::Entity>;
 type Orders = PlainDome<orders::Entity>;
@@ -135,13 +138,6 @@ const ORDERS_ALL: &[&str] = &[
     "entity.order_items.*",
     "entity.customers.*",
 ];
-
-fn new_customer(name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
-}
 
 #[test]
 fn change_kind_names() {
@@ -406,31 +402,10 @@ fn observing_the_same_name_twice_panics() {
 
 async fn order_with_items(db: &DatabaseConnection) -> (orders::Model, Vec<i64>) {
     let c = insert_customer(db, "ob_顧客", true).await;
-    let o = orders::ActiveModel {
-        customer_id: Set(c.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    let o = insert_order(db, c.id, "注文").await;
     let mut ids = Vec::new();
     for name in ["明細1", "明細2"] {
-        let item = order_items::ActiveModel {
-            order_id: Set(o.id),
-            name: Set(name.to_string()),
-            seq: Set(0),
-            is_active: Set(true),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
+        let item = insert_item(db, o.id, name, 0).await;
         ids.push(item.id);
     }
     (o, ids)

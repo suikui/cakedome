@@ -16,8 +16,8 @@ use sea_orm::prelude::async_trait::async_trait;
 
 use crate::common::registry;
 use crate::entities::{master_tags, orders, setting_order_tags};
-use crate::relation_edit::{InputErrors, indexed, insert_order, insert_pair, pairs_of};
-use crate::support::{context, db, insert_tag, user};
+use crate::relation_edit::{InputErrors, indexed, insert_pair, pairs_of};
+use crate::support::{context, db, insert_order_of_new_customer, insert_tag, user};
 
 struct Orders;
 
@@ -100,7 +100,7 @@ fn errors(list: &[(usize, Option<&str>, &'static str)]) -> InputErrors {
 #[tokio::test]
 async fn attach_reports_an_input_by_its_position_counting_the_linked_ones() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let linked = insert_tag(&db, "linked", true).await;
     let free = insert_tag(&db, "free", true).await;
     insert_pair(&db, order.id, linked.id, "memo").await;
@@ -124,7 +124,7 @@ async fn attach_reports_an_input_by_its_position_counting_the_linked_ones() {
 #[tokio::test]
 async fn a_join_row_error_keeps_the_position_and_the_column() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let linked = insert_tag(&db, "linked", true).await;
     let free = insert_tag(&db, "free", true).await;
     let refused = insert_tag(&db, "refused", true).await;
@@ -156,7 +156,7 @@ async fn a_join_row_error_keeps_the_position_and_the_column() {
 #[tokio::test]
 async fn sync_reports_a_repeated_input_once_by_its_first_position() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let linked = insert_tag(&db, "linked", true).await;
     insert_pair(&db, order.id, linked.id, "memo").await;
     let ctx = links_context(&db, 0);

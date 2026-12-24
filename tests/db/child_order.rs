@@ -7,12 +7,11 @@ use cakedome::Context;
 use cakedome::association::{Association, FinderFuture, HasManyOf, LoadQuery, SortOrder};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::repo::Containable;
-use sea_orm::ActiveValue::Set;
-use sea_orm::{ActiveModelTrait, ColumnTrait};
+use sea_orm::ColumnTrait;
 
 use crate::common::registry;
 use crate::entities::{order_items, orders};
-use crate::support::{context, db, insert_customer, past, user};
+use crate::support::{context, db, insert_customer, insert_item, insert_order, user};
 
 type Items = PlainDome<order_items::Entity>;
 
@@ -68,30 +67,9 @@ async fn check<D: Dome<Entity = orders::Entity>, A: Containable<D> + Association
     r.verify();
     let ctx = context(&db, user(&["*"]), r);
     let handle = ctx.repo::<D>();
-    let saved = orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set("注文".to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(&*db)
-    .await
-    .unwrap();
+    let saved = insert_order(&db, customer.id, "注文").await;
     for (seq, name) in [(1, "Z"), (2, "A")] {
-        order_items::ActiveModel {
-            order_id: Set(saved.id),
-            name: Set(name.to_string()),
-            seq: Set(seq),
-            is_active: Set(true),
-            created: Set(past()),
-            modified: Set(past()),
-            ..Default::default()
-        }
-        .insert(&*db)
-        .await
-        .unwrap();
+        insert_item(&db, saved.id, name, seq).await;
     }
 
     let rows = handle

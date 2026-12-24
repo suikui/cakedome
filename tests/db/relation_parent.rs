@@ -19,7 +19,9 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, order_tag_links, orders};
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
+use crate::support::{
+    Log, context, db, insert_customer, insert_item, insert_tag, order_row, raw_order, user,
+};
 
 type Items = PlainDome<order_items::Entity>;
 type OrderTags = PlainDome<order_tag_links::Entity>;
@@ -113,27 +115,8 @@ fn with_children(extra: &[&'static str]) -> Vec<&'static str> {
 async fn insert_order(db: &DatabaseConnection, title: &str, active: bool) -> orders::Model {
     let customer = insert_customer(db, "顧客", true).await;
     orders::ActiveModel {
-        customer_id: Set(customer.id),
-        title: Set(title.to_string()),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn insert_item(db: &DatabaseConnection, order_id: i64, name: &str) -> order_items::Model {
-    order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(0),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..order_row(customer.id, title)
     }
     .insert(db)
     .await
@@ -149,14 +132,6 @@ async fn insert_pair(db: &DatabaseConnection, order_id: i64, tag_id: i64) {
     .insert(db)
     .await
     .unwrap();
-}
-
-async fn raw_order(db: &DatabaseConnection, id: i64) -> orders::Model {
-    orders::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .unwrap()
-        .unwrap()
 }
 
 /// The names of the order's active items, in id order.
@@ -196,8 +171,8 @@ fn new_item(name: &str) -> order_items::ActiveModel {
 async fn children_are_written_with_only_the_parents_view() {
     let db = db().await;
     let order = insert_order(&db, "注文", true).await;
-    let kept = insert_item(&db, order.id, "残す").await;
-    let removed = insert_item(&db, order.id, "消す").await;
+    let kept = insert_item(&db, order.id, "残す", 0).await;
+    let removed = insert_item(&db, order.id, "消す", 0).await;
     let log = Log::default();
     let ctx = context(
         &db,
@@ -274,7 +249,7 @@ async fn a_child_of_another_parent_is_not_found() {
     let db = db().await;
     let mine = insert_order(&db, "注文", true).await;
     let other = insert_order(&db, "別の注文", true).await;
-    let item = insert_item(&db, other.id, "明細").await;
+    let item = insert_item(&db, other.id, "明細", 0).await;
     let ctx = context(
         &db,
         user(&with_children(&["entity.orders.view"])),
@@ -323,7 +298,7 @@ async fn detach_all_removes_every_pair_of_the_parent() {
 async fn a_refused_parent_delete_rolls_back_the_released_children() {
     let db = db().await;
     let order = insert_order(&db, "locked", true).await;
-    insert_item(&db, order.id, "明細").await;
+    insert_item(&db, order.id, "明細", 0).await;
     let tag = insert_tag(&db, "rp_tag", true).await;
     insert_pair(&db, order.id, tag.id).await;
     let log = Log::default();

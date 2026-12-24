@@ -16,15 +16,15 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde_json::json;
 
 use crate::common::{columns, registry};
 use crate::entities::{customers, master_tags, order_items, orders, setting_order_tags};
 use crate::relation_edit::OrderTags;
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
+use crate::support::{
+    Log, context, db, insert_customer, insert_item, insert_order, insert_tag, raw_order, user,
+};
 
 type Tags = PlainDome<master_tags::Entity>;
 type Stamps = Arc<Mutex<Vec<DateTime<Utc>>>>;
@@ -256,48 +256,6 @@ fn updates_of(sql: &[String], table: &str) -> usize {
     sql.iter()
         .filter(|q| q.starts_with("UPDATE") && q.contains(table))
         .count()
-}
-
-async fn insert_order(db: &DatabaseConnection, customer_id: i64, title: &str) -> orders::Model {
-    orders::ActiveModel {
-        customer_id: Set(customer_id),
-        title: Set(title.to_string()),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn insert_item(
-    db: &DatabaseConnection,
-    order_id: i64,
-    name: &str,
-    seq: i32,
-) -> order_items::Model {
-    order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(seq),
-        is_active: Set(true),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
-}
-
-async fn raw_order(db: &DatabaseConnection, id: i64) -> orders::Model {
-    orders::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .unwrap()
-        .unwrap()
 }
 
 async fn item_names(db: &DatabaseConnection, order_id: i64) -> Vec<String> {

@@ -16,8 +16,10 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{master_tags, order_items, orders, setting_order_tags};
-use crate::relation_edit::{insert_order, item, rename};
-use crate::support::{context, db, insert_tag, past, user};
+use crate::relation_edit::{item, rename_item};
+use crate::support::{
+    context, db, insert_link, insert_order_of_new_customer, insert_tag, item_row, user,
+};
 
 type Items = PlainDome<order_items::Entity>;
 type Tags = PlainDome<master_tags::Entity>;
@@ -93,13 +95,8 @@ async fn insert_item(
     active: bool,
 ) -> order_items::Model {
     order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(seq),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order_id, name, seq)
     }
     .insert(db)
     .await
@@ -117,23 +114,6 @@ async fn seqs_of(db: &DatabaseConnection, order_id: i64) -> Vec<(String, i32)> {
         .into_iter()
         .map(|i| (i.name, i.seq))
         .collect()
-}
-
-async fn insert_pair(
-    db: &DatabaseConnection,
-    order_id: i64,
-    tag_id: i64,
-    seq: i32,
-) -> setting_order_tags::Model {
-    setting_order_tags::ActiveModel {
-        order_id: Set(order_id),
-        tag_id: Set(tag_id),
-        seq: Set(seq),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .unwrap()
 }
 
 /// `(tag_id, seq)` of the join rows of the order, by id.
@@ -156,7 +136,7 @@ fn named(rows: &[(&str, i32)]) -> Vec<(String, i32)> {
 #[tokio::test]
 async fn other_operations_keep_the_positions_and_do_not_number_from_the_order_sent() {
     let db = db().await;
-    let order = insert_order(&db, "注文").await;
+    let order = insert_order_of_new_customer(&db, "注文").await;
     let a = insert_item(&db, order.id, "a", 1, true).await;
     let b = insert_item(&db, order.id, "b", 2, true).await;
     let c = insert_item(&db, order.id, "c", 3, true).await;
@@ -164,9 +144,9 @@ async fn other_operations_keep_the_positions_and_do_not_number_from_the_order_se
     let t2 = insert_tag(&db, "t2", true).await;
     let t3 = insert_tag(&db, "t3", true).await;
     let t4 = insert_tag(&db, "t4", true).await;
-    insert_pair(&db, order.id, t1.id, 1).await;
-    insert_pair(&db, order.id, t2.id, 2).await;
-    insert_pair(&db, order.id, t3.id, 3).await;
+    insert_link(&db, order.id, t1.id, 1).await;
+    insert_link(&db, order.id, t2.id, 2).await;
+    insert_link(&db, order.id, t3.id, 3).await;
     let ctx = order_context(&db, ALL);
     let items = ctx.repo::<Orders>().has_many(Orders::ITEMS, order.id);
     let tags = ctx.repo::<Orders>().belongs_to_many(Orders::TAGS, order.id);
@@ -178,7 +158,7 @@ async fn other_operations_keep_the_positions_and_do_not_number_from_the_order_se
         })
         .await
         .unwrap();
-    items.update(a.id, rename("a2")).await.unwrap();
+    items.update(a.id, rename_item("a2")).await.unwrap();
     for id in [d.id, c.id, b.id, a.id] {
         items.update(id, Default::default()).await.unwrap();
     }

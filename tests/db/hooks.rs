@@ -17,7 +17,7 @@ use tokio::time::timeout;
 
 use crate::common::registry;
 use crate::entities::customers;
-use crate::support::{Log, context, db, insert_customer, raw_customer, user};
+use crate::support::{Log, context, db, insert_customer, new_customer, raw_customer, user};
 
 /// Records hook calls.
 /// - `validate` errors on name `ng`.
@@ -128,13 +128,6 @@ fn hooked(db: &DatabaseConnection) -> (Context, Log) {
     r.add(Hooked { log: log.clone() }).conventions();
     r.verify();
     (context(db, user(&["entity.customers.*"]), r), log)
-}
-
-fn new_customer(name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
 }
 
 async fn names(db: &DatabaseConnection) -> Vec<String> {

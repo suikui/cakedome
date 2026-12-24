@@ -13,7 +13,7 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection, IntoActiveModel};
 
 use crate::common::registry;
 use crate::entities::{countries, documents, master_tags, order_items};
-use crate::support::{context, db, insert_tag, past, system_context, user};
+use crate::support::{context, db, insert_tag, item_row, past, system_context, user};
 
 type Tags = PlainDome<master_tags::Entity>;
 type Items = PlainDome<order_items::Entity>;
@@ -54,13 +54,8 @@ async fn insert_item(
     active: bool,
 ) -> order_items::Model {
     order_items::ActiveModel {
-        order_id: Set(order_id),
-        name: Set(name.to_string()),
-        seq: Set(0),
         is_active: Set(active),
-        created: Set(past()),
-        modified: Set(past()),
-        ..Default::default()
+        ..item_row(order_id, name, 0)
     }
     .insert(db)
     .await

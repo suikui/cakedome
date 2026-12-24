@@ -15,7 +15,9 @@ use serde_json::json;
 
 use crate::common::{columns, registry};
 use crate::entities::customers;
-use crate::support::{Log, context, db, insert_customer, past, raw_customer, user};
+use crate::support::{
+    Log, context, db, insert_customer, new_customer, past, raw_customer, rename, user,
+};
 
 /// Nothing but the Entity: every operation needs `entity.customers.<action>`.
 struct Plain;
@@ -131,21 +133,6 @@ async fn grant(ctx: &Context) {
     .insert(&ctx.conn())
     .await
     .unwrap();
-}
-
-fn new_customer(name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
-}
-
-fn rename(id: i64, name: &str) -> customers::ActiveModel {
-    customers::ActiveModel {
-        id: Unchanged(id),
-        name: Set(name.to_string()),
-        ..Default::default()
-    }
 }
 
 #[tokio::test]
