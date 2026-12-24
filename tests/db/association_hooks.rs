@@ -165,10 +165,15 @@ impl Dome for Items {
 
     crate::common::can_by_user!();
 
-    fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, order_items::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if matches!(&input.after.name, Set(name) if name == "bad") {
             errors.add("name", "invalid", "不正");
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -339,7 +344,9 @@ async fn unchanged_patch_checks_the_condition_before_comparing_values() {
     let body = columns(json!({"title": o.title}));
     let am = repo.patch(Some(o.id), &body).await.unwrap();
     let stale = o.modified - chrono::Duration::seconds(1);
-    let result = repo.save_if(am, orders::Column::Modified.eq(stale)).await;
+    let result = repo
+        .update_if(o.id, am, orders::Column::Modified.eq(stale))
+        .await;
     assert!(matches!(result, Err(RepoError::Conflict)), "{result:?}");
     assert!(log.take().is_empty());
 }
@@ -372,10 +379,13 @@ async fn saving_only_the_order_keeps_its_items_and_runs_no_item_hooks() {
     let (ctx, log, _) = hooked_context(&db, Setup::default());
     let repo = ctx.repo::<Orders>();
 
-    repo.save(orders::ActiveModel {
-        title: Set("saved".to_string()),
-        ..order_id_only(o.id)
-    })
+    repo.update(
+        o.id,
+        orders::ActiveModel {
+            title: Set("saved".to_string()),
+            ..order_id_only(o.id)
+        },
+    )
     .await
     .unwrap();
     repo.update(

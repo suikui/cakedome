@@ -69,7 +69,7 @@ pub enum RepoError {
         /// The errors, each with the position of its input.
         errors: Vec<IndexedFieldError>,
     },
-    /// The row does not meet the condition of `save_if`.
+    /// The row does not meet the condition of `update_if`.
     #[error("conflict with another update")]
     Conflict,
     /// A unique constraint was violated, e.g. by a concurrent insert.

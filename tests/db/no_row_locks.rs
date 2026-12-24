@@ -1,5 +1,5 @@
 //! Writes lock no row of their own. They go by the rows that the UPDATE or DELETE itself finds, so a
-//! row that is gone by then is an error, and `save_if` checks its condition there again.
+//! row that is gone by then is an error, and `update_if` checks its condition there again.
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
@@ -165,12 +165,12 @@ async fn only_lock_exclusive_locks_rows() {
     let ctx = shop_context(&db);
 
     let accounts = ctx.repo::<Accounts>();
-    accounts.save(renamed("added")).await.unwrap();
+    accounts.insert(renamed("added")).await.unwrap();
     accounts.update(customer, renamed("updated")).await.unwrap();
     accounts.touch(customer).await.unwrap();
     let named = |name: &str| customers::Column::Name.eq(name);
     accounts
-        .save_if(rename(customer, "checked"), named("updated"))
+        .update_if(customer, rename(customer, "checked"), named("updated"))
         .await
         .unwrap();
     for name in ["patched", "patched again"] {
@@ -179,7 +179,10 @@ async fn only_lock_exclusive_locks_rows() {
         if name == "patched" {
             accounts.update(customer, am).await.unwrap();
         } else {
-            accounts.save_if(am, named("patched")).await.unwrap();
+            accounts
+                .update_if(customer, am, named("patched"))
+                .await
+                .unwrap();
         }
     }
     accounts.delete(leaving).await.unwrap();
@@ -304,14 +307,23 @@ async fn a_row_gone_before_it_is_written_is_not_found_or_a_conflict() {
     let patched = repo.update(row.id, patch().await).await.map(drop);
     let deleted = repo.delete(row.id).await;
     let purged = repo.purge(row.id).await;
-    let saved_if = repo.save_if(rename(row.id, "new"), named()).await.map(drop);
-    let patched_if = repo.save_if(patch().await, named()).await.map(drop);
+    let updated_if = repo
+        .update_if(row.id, rename(row.id, "new"), named())
+        .await
+        .map(drop);
+    let patched_if = repo
+        .update_if(row.id, patch().await, named())
+        .await
+        .map(drop);
 
     assert!(matches!(updated, Err(RepoError::NotFound)), "{updated:?}");
     assert!(matches!(patched, Err(RepoError::NotFound)), "{patched:?}");
     assert!(matches!(deleted, Err(RepoError::NotFound)), "{deleted:?}");
     assert!(matches!(purged, Err(RepoError::NotFound)), "{purged:?}");
-    assert!(matches!(saved_if, Err(RepoError::Conflict)), "{saved_if:?}");
+    assert!(
+        matches!(updated_if, Err(RepoError::Conflict)),
+        "{updated_if:?}"
+    );
     assert!(
         matches!(patched_if, Err(RepoError::Conflict)),
         "{patched_if:?}"
@@ -355,22 +367,30 @@ async fn a_row_gone_before_an_update_without_changes_is_not_found_or_a_conflict(
 
     let updated = repo.update(row.id, renamed("new")).await.map(drop);
     let named = customers::Column::Name.eq("row");
-    let saved_if = repo.save_if(rename(row.id, "new"), named).await.map(drop);
+    let updated_if = repo
+        .update_if(row.id, rename(row.id, "new"), named)
+        .await
+        .map(drop);
 
     assert!(matches!(updated, Err(RepoError::NotFound)), "{updated:?}");
-    assert!(matches!(saved_if, Err(RepoError::Conflict)), "{saved_if:?}");
+    assert!(
+        matches!(updated_if, Err(RepoError::Conflict)),
+        "{updated_if:?}"
+    );
     assert_eq!(raw_customer(&db, row.id).await, Some(row));
 }
 
 #[tokio::test]
-async fn the_condition_of_save_if_is_checked_again_when_the_row_is_written() {
+async fn the_condition_of_update_if_is_checked_again_when_the_row_is_written() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let (ctx, log) = disturbed_context(&db, "UPDATE customers SET account_no = 9");
     let repo = ctx.repo::<Disturbed>();
     let unnumbered = customers::Column::AccountNo.is_null();
 
-    let saved = repo.save_if(rename(row.id, "new"), unnumbered).await;
+    let saved = repo
+        .update_if(row.id, rename(row.id, "new"), unnumbered)
+        .await;
 
     assert!(matches!(saved, Err(RepoError::Conflict)), "{saved:?}");
     assert_eq!(log.take(), ["before"]);
@@ -470,7 +490,7 @@ async fn the_active_model_behavior_of_the_entity_runs_on_every_update() {
         id: Unchanged(id),
         ..changes("c")
     };
-    let saved = repo.save_if(checked, stamped::Column::Name.eq("b"));
+    let saved = repo.update_if(id, checked, stamped::Column::Name.eq("b"));
     assert_eq!(saved.await.unwrap().name, "c!");
     assert_eq!(mark(id).await, "update");
 

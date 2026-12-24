@@ -42,7 +42,7 @@ impl Dome for Customers {
         _primary: bool,
     ) -> Result<(), RepoError> {
         if ctx.extension::<SavesOnFind>().is_some() {
-            ctx.repo::<Self>().save(customer("found")).await?;
+            ctx.repo::<Self>().insert(customer("found")).await?;
         }
         Ok(())
     }
@@ -115,7 +115,7 @@ async fn fail_a_statement(ctx: &Context) {
 }
 
 async fn lose(ctx: &Context) {
-    let lost = ctx.repo::<Customers>().save(customer("lost")).await;
+    let lost = ctx.repo::<Customers>().insert(customer("lost")).await;
     assert!(matches!(lost, Err(RepoError::Forbidden)), "{lost:?}");
 }
 
@@ -148,7 +148,7 @@ async fn a_save_is_an_error_when_a_hook_ignored_a_failed_statement() {
     let db = db().await;
     let ctx = customers_context(&db);
 
-    let saved = ctx.repo::<Customers>().save(customer("careless")).await;
+    let saved = ctx.repo::<Customers>().insert(customer("careless")).await;
 
     assert!(saved.is_err(), "{saved:?}");
     assert!(names(&db).await.is_empty());
@@ -159,7 +159,7 @@ async fn a_commit_after_a_failed_statement_is_an_error() {
     let db = db().await;
     let ctx = customers_context(&db);
     let tx = ctx.begin().await.unwrap();
-    tx.repo::<Customers>().save(customer("a")).await.unwrap();
+    tx.repo::<Customers>().insert(customer("a")).await.unwrap();
     fail_a_statement(&tx).await;
 
     assert!(tx.commit().await.is_err());
@@ -175,7 +175,7 @@ async fn a_transaction_with_a_failed_statement_refuses_further_work() {
     fail_a_statement(&tx).await;
     let repo = tx.repo::<Customers>();
 
-    assert!(repo.save(customer("a")).await.is_err());
+    assert!(repo.insert(customer("a")).await.is_err());
     assert!(repo.find().all().await.is_err());
     assert!(tx.begin().await.is_err());
     let raw = "UPDATE customers SET name = 'raw'";
@@ -190,16 +190,16 @@ async fn a_savepoint_rolled_back_after_a_failure_leaves_the_outer_transaction() 
     let db = db().await;
     let ctx = customers_context(&db);
     let tx = ctx.begin().await.unwrap();
-    tx.repo::<Customers>().save(customer("a")).await.unwrap();
+    tx.repo::<Customers>().insert(customer("a")).await.unwrap();
 
     let inner = tx.begin().await.unwrap();
     let repo = inner.repo::<Customers>();
-    repo.save(customer("undone")).await.unwrap();
+    repo.insert(customer("undone")).await.unwrap();
     fail_a_statement(&inner).await;
-    assert!(repo.save(customer("refused")).await.is_err());
+    assert!(repo.insert(customer("refused")).await.is_err());
     inner.rollback().await.unwrap();
 
-    tx.repo::<Customers>().save(customer("b")).await.unwrap();
+    tx.repo::<Customers>().insert(customer("b")).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(names(&db).await, ["a", "b"]);
 }
@@ -211,7 +211,7 @@ async fn a_failed_savepoint_that_is_not_rolled_back_fails_the_outer_transaction(
         let db = db().await;
         let ctx = customers_context(&db);
         let tx = ctx.begin().await.unwrap();
-        tx.repo::<Customers>().save(customer("a")).await.unwrap();
+        tx.repo::<Customers>().insert(customer("a")).await.unwrap();
         let inner = tx.begin().await.unwrap();
         fail_a_statement(&inner).await;
 
@@ -221,7 +221,7 @@ async fn a_failed_savepoint_that_is_not_rolled_back_fails_the_outer_transaction(
             drop(inner);
         }
 
-        let later = tx.repo::<Customers>().save(customer("later")).await;
+        let later = tx.repo::<Customers>().insert(customer("later")).await;
         assert!(later.is_err(), "{later:?}");
         assert!(tx.commit().await.is_err());
         assert!(names(&db).await.is_empty());
@@ -233,13 +233,13 @@ async fn a_savepoint_dropped_without_a_failure_leaves_the_outer_transaction() {
     let db = db().await;
     let ctx = customers_context(&db);
     let tx = ctx.begin().await.unwrap();
-    tx.repo::<Customers>().save(customer("a")).await.unwrap();
+    tx.repo::<Customers>().insert(customer("a")).await.unwrap();
     let inner = tx.begin().await.unwrap();
-    let undone = inner.repo::<Customers>().save(customer("undone")).await;
+    let undone = inner.repo::<Customers>().insert(customer("undone")).await;
     undone.unwrap();
     drop(inner);
 
-    tx.repo::<Customers>().save(customer("b")).await.unwrap();
+    tx.repo::<Customers>().insert(customer("b")).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(names(&db).await, ["a", "b"]);
 }
@@ -254,10 +254,15 @@ async fn a_lost_transaction_refuses_further_work() {
 
     lose(&inner).await;
 
-    assert!(repo.save(customer("later")).await.is_err());
+    assert!(repo.insert(customer("later")).await.is_err());
     assert!(repo.find().all().await.is_err());
     assert!(inner.commit().await.is_err());
-    assert!(tx.repo::<Customers>().save(customer("last")).await.is_err());
+    assert!(
+        tx.repo::<Customers>()
+            .insert(customer("last"))
+            .await
+            .is_err()
+    );
     assert!(tx.begin().await.is_err());
     assert!(tx.commit().await.is_err());
     assert!(names(&db).await.is_empty());
@@ -271,7 +276,7 @@ async fn a_savepoint_cancelled_while_it_opens_fails_every_level() {
     // The savepoint is rarely open after a single poll. Then there was nothing to cancel.
     for _ in 0..20 {
         let tx = ctx.begin().await.unwrap();
-        tx.repo::<Customers>().save(customer("a")).await.unwrap();
+        tx.repo::<Customers>().insert(customer("a")).await.unwrap();
         let inner = tx.begin().await.unwrap();
         let mut opening = Box::pin(inner.begin());
         let cancelled =
@@ -284,7 +289,7 @@ async fn a_savepoint_cancelled_while_it_opens_fails_every_level() {
         // The rollback of the middle level must not make the outermost one usable again.
         let rolled_back = timeout(Duration::from_secs(5), inner.rollback()).await;
         assert!(rolled_back.is_ok(), "the rollback waits for the savepoint");
-        let later = tx.repo::<Customers>().save(customer("later")).await;
+        let later = tx.repo::<Customers>().insert(customer("later")).await;
         assert!(later.is_err(), "{later:?}");
         assert!(tx.commit().await.is_err());
         assert!(names(&db).await.is_empty());
@@ -299,11 +304,14 @@ async fn begin_immediate_commits_and_rolls_back_like_begin() {
     let ctx = customers_context(&db);
 
     let tx = ctx.begin_immediate().await.unwrap();
-    tx.repo::<Customers>().save(customer("kept")).await.unwrap();
+    tx.repo::<Customers>()
+        .insert(customer("kept"))
+        .await
+        .unwrap();
     let inner = tx.begin_immediate().await.unwrap();
     inner
         .repo::<Customers>()
-        .save(customer("undone"))
+        .insert(customer("undone"))
         .await
         .unwrap();
     inner.rollback().await.unwrap();
@@ -312,7 +320,7 @@ async fn begin_immediate_commits_and_rolls_back_like_begin() {
     let dropped = ctx.begin_immediate().await.unwrap();
     dropped
         .repo::<Customers>()
-        .save(customer("dropped"))
+        .insert(customer("dropped"))
         .await
         .unwrap();
     drop(dropped);
@@ -327,12 +335,12 @@ async fn a_hook_that_ignores_a_lost_transaction_does_not_let_its_row_be_written(
     let doomed = insert_customer(&db, "doomed", true).await;
     let repo = ctx.repo::<Customers>();
 
-    assert!(repo.save(customer("heedless")).await.is_err());
+    assert!(repo.insert(customer("heedless")).await.is_err());
     let renamed = customers::ActiveModel {
         id: Unchanged(doomed.id),
         ..customer("heedless")
     };
-    assert!(repo.save(renamed).await.is_err());
+    assert!(repo.update(doomed.id, renamed).await.is_err());
     assert!(repo.purge(doomed.id).await.is_err());
 
     assert_eq!(names(&db).await, ["doomed"]);
@@ -362,9 +370,9 @@ async fn a_save_waits_for_a_savepoint_in_the_hook_of_an_overlapping_save() {
     let tx = ctx.begin().await.unwrap();
     let repo = tx.repo::<Customers>();
 
-    let (audited, other) = tokio::join!(repo.save(customer("audited")), async {
+    let (audited, other) = tokio::join!(repo.insert(customer("audited")), async {
         tx.extension::<Notify>().unwrap().notified().await;
-        repo.save(customer("other")).await
+        repo.insert(customer("other")).await
     });
 
     audited.unwrap();
@@ -393,7 +401,7 @@ async fn a_hook_cannot_redirect_an_edit_to_another_row() {
 /// Cancels a save while other Repo operations on its transaction are pending.
 async fn cancel_during_reads(tx: &Context, id: i64) {
     let repo = tx.repo::<Customers>();
-    let mut save = Box::pin(repo.save(customer("paused")));
+    let mut save = Box::pin(repo.insert(customer("paused")));
     tokio::select! {
         _ = tx.extension::<Notify>().unwrap().notified() => {}
         result = &mut save => panic!("save finished before cancellation: {result:?}"),
@@ -425,7 +433,7 @@ async fn a_save_cancelled_during_reads_fails_the_transaction_and_frees_the_conne
     let tx = ctx.begin().await.unwrap();
     let row = tx
         .repo::<Customers>()
-        .save(customer("outer"))
+        .insert(customer("outer"))
         .await
         .unwrap();
     // Hold a different connection to check that the next save really commits. The in-memory
@@ -442,7 +450,7 @@ async fn a_save_cancelled_during_reads_fails_the_transaction_and_frees_the_conne
     assert!(names(&db).await.is_empty());
     let next = ctx
         .repo::<Customers>()
-        .save(customer("next"))
+        .insert(customer("next"))
         .await
         .unwrap();
     assert_eq!(names(&db).await, ["next"]);
@@ -478,12 +486,12 @@ async fn a_save_cancelled_at_any_point_fails_its_transaction() {
     for polls in 1..=200 {
         let tx = ctx.begin().await.unwrap();
         let repo = tx.repo::<Customers>();
-        if cancelled_after(polls, repo.save(customer("cancelled"))).await {
-            repo.save(customer("later")).await.unwrap();
+        if cancelled_after(polls, repo.insert(customer("cancelled"))).await {
+            repo.insert(customer("later")).await.unwrap();
             return;
         }
 
-        let later = timeout(Duration::from_secs(5), repo.save(customer("later"))).await;
+        let later = timeout(Duration::from_secs(5), repo.insert(customer("later"))).await;
         let later = later.expect("the later save waits");
         assert!(later.is_err(), "cancelled after {polls} polls: {later:?}");
         assert!(tx.commit().await.is_err(), "cancelled after {polls} polls");

@@ -63,14 +63,15 @@ impl Dome for CheckedLinks {
         Ok(())
     }
 
-    fn validate(
+    async fn validate(
         &self,
         input: &ValidationInput<'_, setting_order_tags::Entity>,
         errors: &mut FieldErrors,
-    ) {
+    ) -> Result<(), RepoError> {
         if input.after.tag_id == Set(self.refused) {
             errors.add("note", "required", "メモが必要");
         }
+        Ok(())
     }
 }
 

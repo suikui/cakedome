@@ -25,13 +25,13 @@ where
     /// (`Forbidden`), then reads the parent row within `row_access(View)`, soft delete and
     /// `before_find` (`NotFound` if missing). The parent's Edit permission, save hooks and observers
     /// are not involved and the parent is not written; to change it as well, call `update`,
-    /// `save_if` or `touch` in the same transaction. Values passed with `option` reach the read of
+    /// `update_if` or `touch` in the same transaction. Values passed with `option` reach the read of
     /// the parent.
     ///
     /// No row is locked, so operations on the same parent do not wait for each other. When the
     /// result depends on their order, as that of `sync` does, or the parent must not be deleted
     /// meanwhile, read the parent with `Find::lock_exclusive` first in the same transaction. On
-    /// SQLite an operation waits for another connection that is writing, or fails, like `save`.
+    /// SQLite an operation waits for another connection that is writing, or fails, like `Repo::update`.
     ///
     /// Put a unique index on the foreign key of a hasOne and on the two keys of a many-to-many: the
     /// second of two rows saved at the same time is then `Duplicate`.

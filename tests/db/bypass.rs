@@ -48,7 +48,11 @@ impl Dome for Guarded {
 
     crate::common::can_by_user!();
 
-    fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, customers::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         self.log.push("validate");
         if let ActiveValue::Set(name) | ActiveValue::Unchanged(name) = &input.after.name
             && name == "ng"
@@ -58,6 +62,7 @@ impl Dome for Guarded {
         if email_of(input.after).is_some_and(|e| e.ends_with("@hook")) {
             errors.add("email", "hook", "フックの値は入力できない");
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -127,12 +132,12 @@ async fn a_system_save_runs_validate_and_every_hook() {
     let ctx = system_context(&db, guarded_registry(&log));
     let repo = ctx.repo::<Guarded>();
 
-    let saved = repo.save(new_customer("u_ok")).await.unwrap();
+    let saved = repo.insert(new_customer("u_ok")).await.unwrap();
 
     assert_eq!(saved.name, "u_ok");
     assert_eq!(log.take(), HOOKS_ON_ADD);
 
-    let refused = repo.save(new_customer("ng")).await;
+    let refused = repo.insert(new_customer("ng")).await;
 
     assert!(
         matches!(refused, Err(RepoError::Validation(_))),
@@ -156,14 +161,14 @@ async fn a_value_set_in_before_save_skips_can_write_but_not_validate() {
 
     let mut typed = new_customer("typed");
     typed.email = Set(Some("typed@hook".to_string()));
-    let checked = repo.save(typed).await;
+    let checked = repo.insert(typed).await;
     assert!(matches!(checked, Err(RepoError::Forbidden)), "{checked:?}");
     assert!(log.take().is_empty());
 
-    assert_refused_email(repo.save(new_customer("derive_ng")).await);
+    assert_refused_email(repo.insert(new_customer("derive_ng")).await);
     assert_eq!(log.take(), ["before_save:add", "validate"]);
 
-    let derived = repo.save(new_customer("derive")).await.unwrap();
+    let derived = repo.insert(new_customer("derive")).await.unwrap();
     assert_eq!(log.take(), HOOKS_ON_ADD);
     assert_eq!(
         raw_customer(&db, derived.id).await.email.as_deref(),
@@ -183,10 +188,10 @@ async fn a_value_set_in_before_save_on_edit_also_skips_can_write_but_not_validat
         ..Default::default()
     };
 
-    assert_refused_email(repo.save(rename("derive_ng")).await);
+    assert_refused_email(repo.update(c.id, rename("derive_ng")).await);
     assert_eq!(raw_customer(&db, c.id).await, c);
 
-    repo.save(rename("derive")).await.unwrap();
+    repo.update(c.id, rename("derive")).await.unwrap();
 
     assert_eq!(
         raw_customer(&db, c.id).await.email.as_deref(),

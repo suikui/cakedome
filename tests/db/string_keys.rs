@@ -559,7 +559,7 @@ async fn keys_that_differ_only_in_case_spaces_or_normalization_are_separate_rows
         id: Unchanged("jp".to_string()),
         name: Set("renamed".to_string()),
     };
-    repo.save(renamed).await.unwrap();
+    repo.update("jp".to_string(), renamed).await.unwrap();
     assert_eq!(repo.get("JP".to_string()).await.unwrap().name, "region JP");
     repo.delete("JP ".to_string()).await.unwrap();
     assert_eq!(
@@ -593,15 +593,11 @@ async fn a_missing_key_is_required_unless_the_dome_assigns_one() {
         name: Set("no id".to_string()),
     };
 
-    for result in [
-        ctx.repo::<Regions>().insert(without_id.clone()).await,
-        ctx.repo::<Regions>().save(without_id).await,
-    ] {
-        assert_eq!(validation(result), one("id", "required"));
-    }
+    let result = ctx.repo::<Regions>().insert(without_id).await;
+    assert_eq!(validation(result), one("id", "required"));
     let shop = ctx
         .repo::<Shops>()
-        .save(shops::ActiveModel {
+        .insert(shops::ActiveModel {
             name: Set("shop".to_string()),
             ..Default::default()
         })
@@ -609,7 +605,7 @@ async fn a_missing_key_is_required_unless_the_dome_assigns_one() {
         .unwrap();
     let seal = ctx
         .repo::<Seals>()
-        .save(seals::ActiveModel {
+        .insert(seals::ActiveModel {
             code: NotSet,
             shop_id: Set(shop.id),
             body: Set("body".to_string()),
@@ -630,7 +626,7 @@ async fn a_typed_write_takes_an_empty_string_key_like_any_other() {
     };
 
     assert_eq!(
-        validation(shops.save(shop.clone()).await),
+        validation(shops.insert(shop.clone()).await),
         one("region_id", "invalid_ref"),
         "no region has this key yet"
     );
@@ -642,7 +638,7 @@ async fn a_typed_write_takes_an_empty_string_key_like_any_other() {
         validation(regions.insert(region("")).await),
         one("id", "unique")
     );
-    let shop = shops.save(shop).await.unwrap();
+    let shop = shops.insert(shop).await.unwrap();
     assert_eq!(shop.region_id.as_deref(), Some(""));
     assert_eq!(all_shops(&db).await, [shop]);
 }
@@ -664,6 +660,7 @@ impl ClosedShops {
         BelongsToOf::new("region", shops::Column::RegionId);
 }
 
+#[async_trait]
 impl Dome for ClosedShops {
     type Entity = shops::Entity;
 
@@ -675,8 +672,13 @@ impl Dome for ClosedShops {
             .unique([shops::Column::RegionId])
     }
 
-    fn validate(&self, _input: &ValidationInput<'_, shops::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        _input: &ValidationInput<'_, shops::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         errors.add("region_id", "closed", "closed");
+        Ok(())
     }
 }
 
@@ -781,14 +783,14 @@ async fn a_binding_key_column_follows_the_exact_key() {
         ..Default::default()
     };
 
-    repo.save(speaking("ja")).await.unwrap();
+    repo.update(shop.id, speaking("ja")).await.unwrap();
     let read = repo.find().contain(Shops::LANGUAGE).all().await.unwrap();
     let target = read[0].related(Shops::LANGUAGE).unwrap().unwrap();
     assert_eq!(target.id, lower.id);
 
     let checked = ctx.repo::<Shops>();
     assert_eq!(
-        validation(checked.save(speaking("Ja")).await),
+        validation(checked.update(shop.id, speaking("Ja")).await),
         one("language_code", "invalid_ref")
     );
 }

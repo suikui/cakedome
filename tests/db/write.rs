@@ -44,7 +44,7 @@ async fn add_sets_created_and_modified_and_makes_the_row_active() {
     let from = Utc::now().trunc_subsecs(6);
     let saved = ctx
         .repo::<Customers>()
-        .save(new_customer("added"))
+        .insert(new_customer("added"))
         .await
         .unwrap();
     let to = Utc::now();
@@ -65,7 +65,7 @@ async fn edit_writes_set_columns_and_modified_only() {
     let from = Utc::now().trunc_subsecs(6);
     let saved = ctx
         .repo::<Customers>()
-        .save(rename(row.id, "after"))
+        .update(row.id, rename(row.id, "after"))
         .await
         .unwrap();
     let to = Utc::now();
@@ -124,7 +124,7 @@ async fn the_soft_delete_flag_cannot_be_set() {
 
     let mut add = new_customer("added");
     add.is_active = Set(true);
-    let res = repo.save(add).await;
+    let res = repo.insert(add).await;
     assert!(
         matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "is_active"),
         "{res:?}"
@@ -135,7 +135,7 @@ async fn the_soft_delete_flag_cannot_be_set() {
         is_active: Set(false),
         ..Default::default()
     };
-    let res = repo.save(edit).await;
+    let res = repo.update(row.id, edit).await;
     assert!(
         matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "is_active"),
         "{res:?}"
@@ -187,7 +187,7 @@ async fn unique_columns_are_checked_before_writing() {
 
     let res = ctx
         .repo::<Tags>()
-        .save(master_tags::ActiveModel {
+        .insert(master_tags::ActiveModel {
             code: Set("dup".to_string()),
             name: Set("2つ目".to_string()),
             is_active: Set(true),
@@ -215,14 +215,14 @@ async fn db_unique_violation_is_duplicate() {
         ..new_customer(name)
     };
 
-    repo.save(with_email("first")).await.unwrap();
-    let res = repo.save(with_email("second")).await;
+    repo.insert(with_email("first")).await.unwrap();
+    let res = repo.insert(with_email("second")).await;
 
     assert!(matches!(res, Err(RepoError::Duplicate)), "{res:?}");
 }
 
 #[tokio::test]
-async fn save_if_rejects_a_stale_modified() {
+async fn update_if_rejects_a_stale_modified() {
     let db = db().await;
     let row = insert_customer(&db, "row", true).await;
     let ctx = context(&db, user(ALL), full_registry());
@@ -232,7 +232,8 @@ async fn save_if_rejects_a_stale_modified() {
     let stale = past() - chrono::Duration::seconds(1);
     let res = savepoint
         .repo::<Customers>()
-        .save_if(
+        .update_if(
+            row.id,
             rename(row.id, "stale"),
             customers::Column::Modified.eq(stale),
         )
@@ -241,7 +242,8 @@ async fn save_if_rejects_a_stale_modified() {
     savepoint.rollback().await.unwrap();
     let saved = tx
         .repo::<Customers>()
-        .save_if(
+        .update_if(
+            row.id,
             rename(row.id, "fresh"),
             customers::Column::Modified.eq(row.modified),
         )
@@ -270,17 +272,20 @@ async fn a_table_without_modified_is_added_and_updated() {
     let repo = ctx.repo::<Logs>();
 
     let added = repo
-        .save(logs::ActiveModel {
+        .insert(logs::ActiveModel {
             message: Set("a".to_string()),
             ..Default::default()
         })
         .await
         .unwrap();
     let updated = repo
-        .save(logs::ActiveModel {
-            id: Unchanged(added.id),
-            message: Set("b".to_string()),
-        })
+        .update(
+            added.id,
+            logs::ActiveModel {
+                id: Unchanged(added.id),
+                message: Set("b".to_string()),
+            },
+        )
         .await
         .unwrap();
 

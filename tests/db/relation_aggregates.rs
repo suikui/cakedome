@@ -689,7 +689,7 @@ async fn a_transaction_counts_its_own_uncommitted_children() {
 
     let tx = s.ctx.begin().await.unwrap();
     tx.repo::<ItemsDome>()
-        .save(order_items::ActiveModel {
+        .insert(order_items::ActiveModel {
             order_id: Set(o.id),
             name: Set("b".to_string()),
             ..Default::default()
@@ -728,7 +728,7 @@ async fn begin_with_inside_a_transaction_is_an_error_and_the_outer_one_goes_on()
     assert!(nested.is_err());
     outer
         .repo::<OrdersDome>()
-        .save(orders::ActiveModel {
+        .insert(orders::ActiveModel {
             customer_id: Set(c.id),
             title: Set("kept".to_string()),
             ..Default::default()

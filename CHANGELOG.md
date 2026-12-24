@@ -31,7 +31,7 @@ All notable changes to this project are documented in this file. The format is b
   It is now an error, like every commit after a failure (see Changed).
 - On SQLite a single save, delete or association operation failed at once with `database is locked`
   when another connection wrote between its read and its write. It now takes the write lock first
-  and waits up to the busy timeout. Two racing `save_if` calls now end in `Conflict`, as on the
+  and waits up to the busy timeout. Two racing `update_if` calls now end in `Conflict`, as on the
   other databases.
 - `contain`, `load`, `with_count`, `with_exists` and the many-to-many operations failed when they had more rows than the database takes as values of one
   statement (32,766 on SQLite, 65,535 on PostgreSQL and MySQL). They now read 30,000 at a time.
@@ -82,8 +82,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - **Breaking, and it still compiles**. **A mistake in the code of the application is `RepoError::Usage`**
   instead of `Db(DbErr::Custom(_))`: an association contained twice, a declaration that is not registered
-  or is read-only, `save_if` for a new row, `related` of an association that was not contained, more than
-  one row in a hasOne, and the like. `Db` is left for the errors of the database and for a transaction
+  or is read-only, `related` of an association that was not contained, more than one row in a hasOne, and
+  the like. `Db` is left for the errors of the database and for a transaction
   that already failed. `Context::begin` and `Transaction::commit` still return a `DbErr`.
 - **Breaking**. `ChangeKind` has a new value `Restore`, for observers that `match` on it. The change has the
   row in `after` and no `before`.
@@ -106,7 +106,7 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking**. Every operation makes its checks in one order: mistakes in the code (`NotRegistered`,
   `Usage`, `ManagedColumn`), a failed transaction (`Db`), `can`, whether the associations it uses are
   usable, the row within `row_access` and `before_find`, the columns to write, then the condition of
-  `save_if` or the target of `select`, the hooks and the validation. When two of them fail, the error can
+  `update_if` or the target of `select`, the hooks and the validation. When two of them fail, the error can
   be another one than before. A wrong declaration in `contain` or `has_many` now comes before a denied
   `can` or a missing row, and a missing row before a target that `belongs_to(..).select` cannot take.
 - **Breaking, and it still compiles**. `load` and `load_where` of a declaration with nested ones
@@ -117,7 +117,7 @@ All notable changes to this project are documented in this file. The format is b
 - A `created` or `modified` that the code of the application passes to a save is written as given,
   such as when old rows are imported. Before, it was `ManagedColumn`, and only `before_save` could set
   it. In the input of `patch` it is still `read_only`. A given time is cut to microseconds: SQLite kept
-  the nanoseconds, so that a `save_if` with the time from the JSON of the row was always a `Conflict`.
+  the nanoseconds, so that an `update_if` with the time from the JSON of the row was always a `Conflict`.
 - `insert` of a hasMany or hasOne, `attach` and `sync` no longer need the child or join Dome to allow
   writing the foreign keys that cakedome sets. A Dome can now make them `read_only`, so that rows are
   added to a parent but not moved. Before, these were `Forbidden`. `nullify`, `select` and `clear`
@@ -137,10 +137,10 @@ All notable changes to this project are documented in this file. The format is b
   now read without one, and operations on the same parent no longer wait for one another. **Where
   another transaction must not change a row between the check and the write, lock it first** with
   `Find::lock_exclusive`, in the transaction or in a hook, as shown in the guide. This includes an edit
-  that changes only the children of a row and moves its `modified` with `touch`: `save_if` writes nothing
+  that changes only the children of a row and moves its `modified` with `touch`: `update_if` writes nothing
   then, and no longer holds back another such edit. On PostgreSQL the
   database role no longer needs `UPDATE` on the tables a save only refers to.
-- `save_if` checks the condition a second time in the `WHERE` of the UPDATE instead of locking the row,
+- `update_if` checks the condition a second time in the `WHERE` of the UPDATE instead of locking the row,
   so of two racing saves with the same version one still ends in `Conflict`.
   `before_save` and the validation may have run by then, and on MySQL the condition cannot read the
   same table in a subquery.
@@ -176,11 +176,16 @@ All notable changes to this project are documented in this file. The format is b
   and `PatchError::Repo(e)` with `e`.
 - **Breaking**. `patch` is a method of `Repo` and returns the `ActiveModel`; `patch.am.note` is now
   `am.note`. Save it like any other: `insert(am)` for a new row, `update(id, am)` for an edit and
-  `save_if(am, condition)` for an edit with a condition. Do not pass a new row to `save`: a string primary
-  key is already set, so it would be taken for an update. **That overwrites a row that has the key**, if the
-  caller may edit it, and is `NotFound` without one. `update` refuses a changed primary key with
+  `update_if(id, am, condition)` for an edit with a condition. Both refuse a changed primary key with
   `ManagedColumn`, where `save_patch` updated the other row.
-- **Breaking, and it still compiles**. **`save`, `update` and `save_if` leave out the values equal to the
+- **Breaking**. `save_if(am, condition)` is now `update_if(id, changes, condition)`. Like `update`, it
+  takes the primary key of the row as its first argument, and a different key in `changes` is
+  `ManagedColumn`.
+- **Breaking**. **`Dome::validate` is async and returns `Result<(), RepoError>`**, so a rule can read the
+  database through `input.ctx`. Its errors are returned together with those of the other checks, where a
+  rule in `before_save` ended the save with its own alone. An `Err` ends the save and is returned as it is.
+  Write `async fn validate(..) -> Result<(), RepoError>` and end it with `Ok(())`.
+- **Breaking, and it still compiles**. **`update` and `update_if` leave out the values equal to the
   current row**, as `save_patch` and the association operations did. An update with only such values
   writes nothing, calls no hook, validation or observer and does not move `modified`. Call `touch(id)` to
   move only the update time.
@@ -217,6 +222,9 @@ All notable changes to this project are documented in this file. The format is b
 cakedome answers which rows, columns, associations and actions a user may use. Names to display,
 questions to ask and checks on an HTTP response are up to the application.
 
+- **Breaking**. `Repo::save`. Use `insert(am)` for a new row and `update(id, changes)` for an existing one.
+  `save` took any row with a primary key for an update, so an add with a key of its own, such as a string
+  one, was `NotFound` or overwrote the row that had the key.
 - **Breaking**. `ColumnAccess::read_where` and `read_scope`, which showed a column in some rows only. `hide`
   the column and add a virtual field that returns its value for those rows and `None` for the others, as
   shown in the guide. The JSON key has another name, and is `null` where it was left out. A belongsTo
@@ -276,14 +284,14 @@ questions to ask and checks on an HTTP response are up to the application.
   `VerifyKeysError`, `RepoError::UnverifiedKeys`, `context::Connection` and the `sqlite` feature.
   Pass the `DatabaseConnection` itself to `Context::new`. The columns still have to compare strings
   exactly, and the guide lists the settings.
-- **Breaking**. The check of string keys on a typed save: `insert`, `save` and `update` no longer refuse
+- **Breaking**. The check of string keys on a typed save: `insert` and `update` no longer refuse
   an empty key (`required`) or one longer than its column (`max_length`), and treat it like any other
   string. `patch` still checks every string column. **Pass user input through `patch`**: for a key set in
   Rust, MySQL and PostgreSQL cut spaces that do not fit without an error.
 - **Breaking**. `DomeConfig::activatable`, `Lifecycle::Activatable` and `RepoError::NotDeletable`. The flag
   is now an ordinary column: a save may refer to an inactive row, `delete` removes the row and an add does
   not fill the flag. **Return `Ok(false)` from `can` for `Action::Delete` where rows must stay**, which
-  refuses `purge` too; refuse inactive rows in `before_save`; and give the flag a `default`. The guide
+  refuses `purge` too; refuse inactive rows in `validate`; and give the flag a `default`. The guide
   shows each.
 - **Breaking**. Values attached to a Dome: `DomeConfig::extension`, `Registry::set_extension`,
   `Registry::extension` and `EntityMeta::extension`. Use a method of your Dome type, or a map of your own

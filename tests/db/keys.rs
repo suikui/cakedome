@@ -9,6 +9,7 @@ use cakedome::repo::RepoError;
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::EntityTrait;
+use sea_orm::prelude::async_trait::async_trait;
 
 use crate::common::registry;
 use crate::entities::{countries, customers, documents, notes, orders};
@@ -36,7 +37,7 @@ async fn uuid_key_is_made_as_v7_and_read_back() {
     let repo = ctx.repo::<Documents>();
 
     let saved = repo
-        .save(documents::ActiveModel {
+        .insert(documents::ActiveModel {
             title: Set("doc".to_string()),
             ..Default::default()
         })
@@ -56,7 +57,7 @@ async fn update_finds_a_uuid_key_and_rejects_another() {
         title: Set(t.to_string()),
         ..Default::default()
     };
-    let saved = repo.save(title("before")).await.unwrap();
+    let saved = repo.insert(title("before")).await.unwrap();
 
     let updated = repo.update(saved.id, title("after")).await.unwrap();
     assert_eq!((updated.id, updated.title.as_str()), (saved.id, "after"));
@@ -166,6 +167,7 @@ impl KeyedOrders {
         BelongsToOf::new("customer", orders::Column::Id);
 }
 
+#[async_trait]
 impl Dome for KeyedOrders {
     type Entity = orders::Entity;
 
@@ -179,10 +181,15 @@ impl Dome for KeyedOrders {
         Some(self.next)
     }
 
-    fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, orders::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if input.after.id != Set(self.next) {
             errors.add("id", "other_key", "The key is not the generated one");
         }
+        Ok(())
     }
 }
 
@@ -203,7 +210,7 @@ async fn a_generated_key_is_validated_like_one_the_caller_sets() {
         r.add(KeyedOrders { next });
         r.verify();
         let ctx = context(&db, user(&["*"]), r);
-        match ctx.repo::<KeyedOrders>().save(order()).await {
+        match ctx.repo::<KeyedOrders>().insert(order()).await {
             Err(RepoError::Validation(errors)) => {
                 let codes: Vec<&str> = errors.0["id"].iter().map(|e| e.code).collect();
                 assert_eq!(codes, ["invalid_ref"], "{next}");
@@ -217,6 +224,6 @@ async fn a_generated_key_is_validated_like_one_the_caller_sets() {
     r.add(PlainDome::<customers::Entity>::new()).conventions();
     r.add(KeyedOrders { next: customer.id });
     let ctx = context(&db, user(&["*"]), r);
-    let saved = ctx.repo::<KeyedOrders>().save(order()).await.unwrap();
+    let saved = ctx.repo::<KeyedOrders>().insert(order()).await.unwrap();
     assert_eq!(saved.id, customer.id);
 }

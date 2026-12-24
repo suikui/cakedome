@@ -675,7 +675,8 @@ async fn given_times_are_cut_to_microseconds() {
 
         let shown = repo.to_json_one(&updated.into()).await.unwrap();
         let read_at: DateTime<Utc> = shown["modified"].as_str().unwrap().parse().unwrap();
-        repo.save_if(
+        repo.update_if(
+            other.id,
             customers::ActiveModel {
                 id: Set(other.id),
                 name: Set("もう一度".to_string()),

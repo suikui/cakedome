@@ -163,13 +163,16 @@ async fn add_edit_delete_pass_the_rows_before_and_after() {
 
     let mut am = new_customer("ob_rows");
     am.email = Set(Some("ob@example.com".to_string()));
-    let added = ctx.repo::<Customers>().save(am).await.unwrap();
+    let added = ctx.repo::<Customers>().insert(am).await.unwrap();
     ctx.repo::<Customers>()
-        .save(customers::ActiveModel {
-            id: Unchanged(added.id),
-            name: Set("変更".to_string()),
-            ..Default::default()
-        })
+        .update(
+            added.id,
+            customers::ActiveModel {
+                id: Unchanged(added.id),
+                name: Set("変更".to_string()),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     ctx.repo::<Customers>()
@@ -226,7 +229,7 @@ async fn observers_run_after_the_dome_hook_in_registration_order() {
 
     let added = ctx
         .repo::<Hooked>()
-        .save(new_customer("ob_order"))
+        .insert(new_customer("ob_order"))
         .await
         .unwrap();
     ctx.repo::<Hooked>().delete(added.id).await.unwrap();
@@ -261,7 +264,7 @@ async fn observer_error_rolls_back_the_save_and_skips_later_observers() {
     let tx = ctx.begin().await.unwrap();
     let err = tx
         .repo::<Customers>()
-        .save(new_customer("ob_fail"))
+        .insert(new_customer("ob_fail"))
         .await
         .unwrap_err();
     assert!(matches!(err, RepoError::Forbidden), "{err:?}");
@@ -292,7 +295,7 @@ async fn an_observer_error_outside_a_transaction_leaves_no_change() {
     let existing = insert_customer(&db, "ob_fail", true).await;
     let repo = ctx.repo::<Customers>();
 
-    let saved = repo.save(new_customer("ob_fail")).await;
+    let saved = repo.insert(new_customer("ob_fail")).await;
     let deleted = repo.delete(existing.id).await;
 
     assert!(matches!(saved, Err(RepoError::Forbidden)), "{saved:?}");
@@ -317,15 +320,18 @@ async fn unchanged_update_is_not_observed() {
 
     let added = ctx
         .repo::<Customers>()
-        .save(new_customer("ob_same"))
+        .insert(new_customer("ob_same"))
         .await
         .unwrap();
     log.take();
     ctx.repo::<Customers>()
-        .save(customers::ActiveModel {
-            id: Unchanged(added.id),
-            ..Default::default()
-        })
+        .update(
+            added.id,
+            customers::ActiveModel {
+                id: Unchanged(added.id),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 
@@ -344,7 +350,7 @@ async fn a_system_save_is_observed() {
 
     let added = ctx
         .repo::<Customers>()
-        .save(new_customer("ob_system"))
+        .insert(new_customer("ob_system"))
         .await
         .unwrap();
 
@@ -368,12 +374,12 @@ async fn an_observer_can_leave_out_a_table_by_its_name() {
 
     let customer = ctx
         .repo::<Customers>()
-        .save(new_customer("ob_skip"))
+        .insert(new_customer("ob_skip"))
         .await
         .unwrap();
     let order = ctx
         .repo::<Orders>()
-        .save(orders::ActiveModel {
+        .insert(orders::ActiveModel {
             customer_id: Set(customer.id),
             title: Set("order".to_string()),
             ..Default::default()

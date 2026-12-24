@@ -21,7 +21,7 @@
 - **JSON の入出力。** リクエストの値を ActiveModel にし、検証のエラーをコードと値（`required`、`max_length {max}` など）で返します。行は、読める列だけの JSON にします。既定の文言は英語で、表を渡せば訳せます。
 - **フックと observer。** `before_find`・`before_save`・`after_save`・`before_delete`・`after_delete`・`before_restore`・`after_restore` と、すべての変更で呼ぶ observer。`before_save` で入れた値も、書く前に検証します。
 - **仮想フィールド。** 2つの列から作る氏名のような、行ごとに計算する値を、Rust の型付きで宣言します。JSON に出します。列と同じく `column_access` に従い、隠したものは計算しません。DB には書きません。
-- **条件付きの保存。** `save_if(am, Column::Version.eq(3))` は、条件が成り立つときだけ保存します。書く瞬間にも条件を確かめます。楽観ロックにも、「下書きの間だけ」のような業務の条件にも使えます。
+- **条件付きの更新。** `update_if(id, changes, Column::Version.eq(3))` は、条件が成り立つときだけ更新します。書く瞬間にも条件を確かめます。楽観ロックにも、「下書きの間だけ」のような業務の条件にも使えます。
 - **SQLite・PostgreSQL・MySQL。** テストは3つすべてで回しています。
 
 ## cakedome がすること・アプリが書くこと
@@ -29,7 +29,7 @@
 cakedome がすること:
 
 - すべての読み書きで権限を確かめます。`can`・`row_access`・`column_access` の答えは、1つの `Context` の中で使い回します。
-- SeaORM で行を読み書きします。論理削除、作成・更新日時、条件付きの保存、トランザクション（入れ子は savepoint）を扱います。
+- SeaORM で行を読み書きします。論理削除、作成・更新日時、条件付きの更新、トランザクション（入れ子は savepoint）を扱います。
 - 関連を読み、関連をまたいで絞り込みます。アプリが選んだ関連の操作を、所属と権限を確かめながら行います。
 - リクエストの値を ActiveModel にし（型・長さの確かめ）、行を JSON にします。一意と参照先は、保存のたびに確かめます。
 - 起動のときに登録（列と Rust の型、関連のキー）を確かめます。既定の `contain` の道のりは、使うときに確かめます。
@@ -119,14 +119,14 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
     let customer = ctx
         .repo::<CustomersDome>()
-        .save(customers::ActiveModel {
+        .insert(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
     let orders = ctx.repo::<OrdersDome>();
     orders
-        .save(orders::ActiveModel {
+        .insert(orders::ActiveModel {
             customer_id: Set(customer.id),
             title: Set("First order".into()),
             ..Default::default()
@@ -155,7 +155,7 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
 ## DB ごとの注意
 
-- MySQL では、日時の列を `DATETIME(6)` にしてください。`TIMESTAMP`・`DATETIME` は秒に丸めるので、`modified` を条件にした `save_if` で、同じ秒の2つの保存を区別できません。分離レベルは READ COMMITTED にしてください（[ガイド](docs/guide.ja.md#1-準備)）。
+- MySQL では、日時の列を `DATETIME(6)` にしてください。`TIMESTAMP`・`DATETIME` は秒に丸めるので、`modified` を条件にした `update_if` で、同じ秒の2つの保存を区別できません。分離レベルは READ COMMITTED にしてください（[ガイド](docs/guide.ja.md#1-準備)）。
 - SQLite には行のロックが無く、DB 全体で1つの書き込みのロックだけがあります。1回の保存・削除は、このロックが空くのを待ちます。読んでから書くトランザクションは `begin_immediate` で始めてください。`begin` だと、別の接続が同時に書いたときに `database is locked` で失敗することがあります。
 
 ## 開発

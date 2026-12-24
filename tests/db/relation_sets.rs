@@ -60,10 +60,15 @@ impl Dome for Items {
 
     crate::common::can_by_user!();
 
-    fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, order_items::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if matches!(&input.after.name, Set(name) if name == "ng") {
             errors.add("name", "ng", "使えない名前");
         }
+        Ok(())
     }
 
     async fn before_find(

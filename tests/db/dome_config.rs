@@ -66,11 +66,14 @@ async fn a_dome_without_settings_manages_no_column_by_its_name() {
     let customer = insert_customer(&db, "顧客", true).await;
     let saved = ctx
         .repo::<PlainDome<customers::Entity>>()
-        .save(customers::ActiveModel {
-            id: Unchanged(customer.id),
-            name: Set("改名".to_string()),
-            ..Default::default()
-        })
+        .update(
+            customer.id,
+            customers::ActiveModel {
+                id: Unchanged(customer.id),
+                name: Set("改名".to_string()),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -199,7 +202,7 @@ async fn an_unregistered_dome_cannot_read_or_write_even_for_the_system() {
         Err(RepoError::NotRegistered(_))
     ));
     assert!(matches!(
-        system.repo::<Tags>().save(new_tag("n")).await,
+        system.repo::<Tags>().insert(new_tag("n")).await,
         Err(RepoError::NotRegistered(_))
     ));
     assert!(matches!(

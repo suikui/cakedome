@@ -42,7 +42,7 @@ enum Fault {
     Missing,
     /// The columns to write are read-only.
     Columns,
-    /// The condition of `save_if` does not hold.
+    /// The condition of `update_if` does not hold.
     Unmet,
     /// The target of `select` does not exist.
     Target,
@@ -164,11 +164,16 @@ impl Dome for Own {
         self.0.call("before_find", BeforeFind)
     }
 
-    fn validate(&self, _input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        _input: &ValidationInput<'_, orders::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         self.0.log.push("validate");
         if self.0.has(Invalid) {
             errors.add("title", "ng", "使えない件名");
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -288,7 +293,7 @@ enum Op {
     Load,
     Insert,
     Update,
-    SaveIf,
+    UpdateIf,
     Touch,
     Delete,
     Purge,
@@ -351,7 +356,7 @@ fn faults(op: Op) -> Vec<Fault> {
             Invalid,
             AfterHook,
         ],
-        SaveIf => vec![
+        UpdateIf => vec![
             Managed,
             Transaction,
             Can,
@@ -645,14 +650,14 @@ async fn call(ctx: &Context, seed: &Seed, op: Op, faults: &[Fault]) -> Result<()
             }
             repo.update(id, am).await.map(drop)
         }
-        SaveIf => {
+        UpdateIf => {
             let mut am = title("変えた注文");
             am.id = Unchanged(id);
             if has(Managed) {
                 am.is_active = Set(false);
             }
             let now = if has(Unmet) { "違う件名" } else { "注文" };
-            repo.save_if(am, orders::Column::Title.eq(now))
+            repo.update_if(id, am, orders::Column::Title.eq(now))
                 .await
                 .map(drop)
         }
@@ -791,7 +796,7 @@ async fn a_read_returns_the_error_of_the_first_check_that_fails() {
 #[tokio::test]
 async fn a_write_returns_the_error_of_the_first_check_that_fails() {
     check(vec![
-        Insert, Update, SaveIf, Touch, Delete, Purge, Restore, Select, Clear,
+        Insert, Update, UpdateIf, Touch, Delete, Purge, Restore, Select, Clear,
     ])
     .await;
 }
@@ -823,7 +828,7 @@ async fn a_write_refused_for_a_mistake_in_the_code_leaves_the_transaction_usable
     let db = db().await;
     let seed = seed(&db).await;
     let mut wrong = Vec::new();
-    let writes = [Insert, Update, SaveIf, Select, Clear];
+    let writes = [Insert, Update, UpdateIf, Select, Clear];
     for op in writes.into_iter().chain(ASSOCIATION_WRITES) {
         for fault in faults(op) {
             if fault > Managed {

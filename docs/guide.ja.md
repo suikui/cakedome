@@ -106,7 +106,7 @@ fn tracked<E: EntityTrait>(
 
 | したいこと | 書き方 |
 |---|---|
-| 無効な行を、新しく選べないようにする | 選ぶ側の行か、中間テーブルの行の `before_save` で確かめる（[3章](#3-dome) の `OrderTagsDome`） |
+| 無効な行を、新しく選べないようにする | 選ぶ側の行か、中間テーブルの行の `validate` で確かめる（[3章](#3-dome) の `OrderTagsDome`） |
 | 行を消させない | `can` で、`Action::Delete` に `Ok(false)` を返す |
 | 新しい行を有効にする | `default(列, json!(true))` |
 
@@ -190,10 +190,15 @@ impl Dome for OrdersDome {
         vec!["customer", "items"]
     }
 
-    fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, orders::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if input.after.title.try_as_ref().is_some_and(|t| t.trim().is_empty()) {
             errors.add("title", "required", "Enter a title");
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -223,7 +228,7 @@ impl Dome for OrderTagsDome {
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
         &self,
-        ctx: &Context,
+        _ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
         mode: WriteMode,
         _before: Option<&setting_order_tags::Model>,
@@ -231,14 +236,24 @@ impl Dome for OrderTagsDome {
         if mode == WriteMode::Add && am.seq.is_not_set() {
             am.seq = Set(i32::MAX);
         }
-        if let Set(tag_id) = am.tag_id {
-            refuse_inactive_tag(ctx, tag_id).await?;
+        Ok(())
+    }
+
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, setting_order_tags::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
+        if let Set(tag_id) = input.after.tag_id
+            && is_inactive_tag(input.ctx, tag_id).await?
+        {
+            errors.add("tag_id", "inactive", "This tag is no longer in use");
         }
         Ok(())
     }
 }
 
-async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
+async fn is_inactive_tag(ctx: &Context, id: i64) -> Result<bool, RepoError> {
     let inactive = ctx
         .repo::<TagsDome>()
         .find()
@@ -246,12 +261,7 @@ async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
         .filter(master_tags::Column::IsActive.eq(false))
         .count()
         .await?;
-    if inactive == 0 {
-        return Ok(());
-    }
-    let mut errors = FieldErrors::default();
-    errors.add("tag_id", "inactive", "This tag is no longer in use");
-    Err(RepoError::Validation(errors))
+    Ok(inactive > 0)
 }
 ```
 
@@ -268,7 +278,7 @@ async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
 
 `filter` と `finder` は読む行を絞り、hasMany・hasOne・多対多の宣言を読み取り専用にします。その宣言を通した操作は、書き込む前に `Usage` エラーになります。書き込むときは、絞り込んだ `bulk_items` とは別に宣言した `items` のように、条件の無い宣言を使います。`sort` は書き込みを制限せず、並び順の列を書くこともありません。
 
-belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(相手)` に効きます。保存のときの参照先の確かめには効きません。保存では、相手の Dome を通して利用者が選べる行かだけを、外部キーの列ごとに1回確かめます。すべての保存で守る決まりは、DB を読むなら `before_save` に、読まないなら `validate` に書きます。関連は、それぞれの Entity の主キーでつなぎます。主キーの列名は問いませんが、1列である必要があります。
+belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(相手)` に効きます。保存のときの参照先の確かめには効きません。保存では、相手の Dome を通して利用者が選べる行かだけを、外部キーの列ごとに1回確かめます。すべての保存で守る決まりは `validate` に書きます。`validate` では DB も読めます。関連は、それぞれの Entity の主キーでつなぎます。主キーの列名は問いませんが、1列である必要があります。
 
 **1つの外部キーが指す先は1つ**　外部キーに書き込める宣言（belongsTo のすべてと、`filter` も `finder` も無い hasMany・hasOne・多対多）は、同じ表の同じ列を指すようにします。違えば `Registry::verify` が panic します。1つの Dome に、同じ外部キーの belongsTo が2つ以上あるときは、相手の Dome も同じにします。参照先の確かめが、その Dome の権限を通るためです。同じ相手を、条件を変えて何通りに読んでもかまいません（`customer` と、`finder` で法人に限った `corporate_customer` など）。`filter` か `finder` のある hasMany・hasOne・多対多は読むだけなので、ほかの宣言と外部キーを共有できます（`comments.kind` で分ける、記事のコメントと写真のコメントなど）。
 
@@ -385,11 +395,102 @@ e.virtual_field(Self::FULL_NAME, |f| f.value(full_name))
 - `can` が偽なら、DB を読まずに `Forbidden` になります。`row_access` の外の行は `NotFound` です。HTTP の応答で 401 と 403 を分けるときは、アプリの利用者を見て決めます。
 - 一覧・件数・1件・関連・集計は、同じ View の条件を使います。追加には既存の行が無いので、`row_access` を使いません。
 - 1行ごとの判定は `before_save`・`before_delete` に書き、`Err(RepoError::Forbidden)` を返します（[9章](#9-フックと-observer)）。
+- `hide`・`hidden` で隠した列は JSON に出ませんが、`get`・`find` が返す Model には入っています（アプリのコードで使えるように）。リクエストには Model のままではなく、`to_json` で返してください。
 - 関連は相手の Dome に従います。相手（多対多なら中間テーブルも）を閲覧でき、belongsTo なら外部キーの列を読めるとき、その関連を使えます。
 - `can`・`row_access`・`column_access` の答えは、1つの `Context` と、そこから始めたトランザクションの中で使い回します。トランザクションや savepoint の中で得た答えは、取り消すと捨てます。`with_extension` で作り直します。フックは行ごとに呼びます。
 - `ctx.repo::<D>().can(action)` と `.column_access()` で、操作をせずに答えだけを読めます（ボタンを出すかどうか、など）。`can(Edit)` は、特定の行を変えられるかまでは答えません。
 
 権限のメソッドを飛ばす方法はありません。シード・バッチ・ログイン前の照会に多くを許すなら、アプリの利用者の型に印（`batch` など）を持たせ、`can` で許します。その印は信頼できるコードだけで付け、利用者から届いた値では付けないでください。ほかのメソッド・フック・検査は、そのときも効きます。
+
+### `row_access` が効く所
+
+`row_access` は、`can` のすぐ後、行を読む前に呼ばれます。返した条件は、行を読む `SELECT` の `WHERE` に入ります。そのため、範囲の外の行は「無い行」と同じ扱いになります。
+
+| 操作 | 使う条件 | 範囲の外の行 |
+|---|---|---|
+| `find`・`count`・`get` | `View` | 結果に入らない。`get` は `NotFound` |
+| `update`・`update_if`・`touch`・`select`・`clear` | `Edit` | `NotFound` |
+| `delete`・`purge`・`restore` | `Delete` | `NotFound` |
+| `insert` | 使わない（行がまだ無いため） | |
+| 関連で読む行 | その行の Dome の `View` | 結果に入らない |
+| 保存で書く外部キーの参照先 | 参照先の Dome の `View` | `invalid_ref` |
+
+- **条件は操作ごとに別々です。** `View` だけを絞ると、一覧に出ない行も、主キーを指定すれば変更・削除できます。同じ範囲にするなら、`action` で分けずに同じ条件を返してください。
+
+  ```rust
+  // `owner_id` の列がある表の例
+  async fn row_access(&self, ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+      let Some(user) = ctx.extension::<AppUser>() else {
+          return Err(RepoError::Forbidden); // 先に `can` が断るので、ここには来ない
+      };
+      Ok(Condition::all().add(Column::OwnerId.eq(user.id)))
+  }
+  ```
+
+- **確かめるのは、変える前の行だけです。** 自分の注文を変えられる利用者は、担当をほかの人に変えることもできます（変えた後は、自分では触れなくなります）。止めるなら、`before_save` で断るか、その列を `read_only` にします。
+- `UPDATE` の文そのものは主キーで行を選びます。読んだ後に別の接続がその行を範囲の外へ動かしても、更新は通ります。困るときは、先に行をロックしてください（[7章](#7-書く)）。
+
+### 条件を書く場所
+
+行を絞る場所は4つあります。誰のための、何の条件かで選びます。
+
+| 条件 | 書く場所 | 効く範囲 |
+|---|---|---|
+| 人によって違う（権限） | `row_access` | その表の読み書きすべて |
+| 誰でも、いつでも同じ | `before_find` | その表を読むときすべてと、更新・削除の前に行を読むとき |
+| ある関連で読むときだけ | 関連の `filter`。利用者や DB の値で変わるなら `finder` | その関連だけ |
+| この画面だけ | 呼ぶ所の `find().filter(..)` | その問い合わせだけ |
+
+```rust
+use cakedome::association::{FinderFuture, LoadQuery};
+use cakedome::repo::{FindOptions, FindQuery};
+
+// 誰でも同じ: 古いシステムの注文は使わない。新しい注文から並べる。
+async fn before_find(
+    &self,
+    _ctx: &Context,
+    query: &mut FindQuery<orders::Entity>,
+    _options: &FindOptions,
+    _primary: bool,
+) -> Result<(), RepoError> {
+    query.filter(orders::Column::Title.not_like("legacy%"));
+    query.order_by_desc(orders::Column::Created);
+    Ok(())
+}
+
+// 1つの関連だけ: 先頭の3件の明細と、この利用者に見せる明細。
+pub const FIRST_ITEMS: HasManyOf<Self, OrderItemsDome> =
+    HasManyOf::new("first_items", order_items::Column::OrderId).filter(first_items);
+pub const SHOWN_ITEMS: HasManyOf<Self, OrderItemsDome> =
+    HasManyOf::new("shown_items", order_items::Column::OrderId).finder(shown_items);
+
+fn first_items() -> Condition {
+    Condition::all().add(order_items::Column::Seq.lte(3))
+}
+
+fn shown_items(
+    ctx: &Context,
+    query: LoadQuery<OrderItemsDome>,
+) -> FinderFuture<'_, OrderItemsDome> {
+    Box::pin(async move {
+        Ok(if is_admin(ctx) {
+            query
+        } else {
+            query.filter(order_items::Column::Name.not_like("internal%"))
+        })
+    })
+}
+
+// 1つの画面だけ: まだ締めていない注文。
+let open = orders
+    .find()
+    .filter(orders::Column::Title.not_like("closed%"))
+    .all()
+    .await?;
+```
+
+- 1つの画面だけの条件を `before_find` に書かないでください。外れた行は、更新も削除もできなくなります（`NotFound`）。
+- `before_find` で付けた並び順は、呼び出し元が指定した並び順の後に付きます。
 
 ## 5. Registry と Context
 
@@ -521,7 +622,7 @@ fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
 
 ```rust
 let order = orders
-    .save(orders::ActiveModel {
+    .insert(orders::ActiveModel {
         customer_id: Set(customer.id),
         title: Set("First".into()),
         ..Default::default()
@@ -529,13 +630,15 @@ let order = orders
     .await?;
 ```
 
-`save` は追加か更新をします。権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。`am` に入れた `created`・`modified` は、今の時刻の代わりにその値で保存します（古いデータの移行など。マイクロ秒より細かい部分は切り捨てます）。有効フラグを入れると `ManagedColumn` です。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです（[エラー](#エラー)）。
+`insert(am)` は行を追加します。主キーを自分で決めた行も `insert` です（文字列の主キーがもう使われていれば `unique` のエラー）。`update(id, changes)` は既にある行を変えます。`changes` の主キーは、入れないか同じ値にします。違う値は `ManagedColumn`、行が無いか範囲の外なら `NotFound` です。追加が更新に変わることは無いので、追加のつもりで既存の行を上書きすることはありません。
 
-**更新は、今の行と違う値だけを書きます。** `save`・`update`・`save_if` と関連の操作のどれでも同じです。入れた列をすべて列の権限で確かめてから（同じ値の列も）、今の行と同じ値を外します。違う列が無ければ、`before_save`・検証・UPDATE・`after_save`・observer のどれも行わず、`modified` も変わりません。更新日時だけを進めるときは `touch(id)` を呼びます。
+どちらも、権限を確かめ、`before_save` を呼び、書く値で `validate`・一意と参照先の確かめを行い、`after_save` を呼びます。`created`・`modified`・有効フラグは cakedome が入れます。自分で入れた `created`・`modified` は、今の時刻の代わりにその値で保存します（古いデータの移行など。マイクロ秒より細かい部分は切り捨てます）。有効フラグを入れると `ManagedColumn` です。エラーは `RepoError` で、`Validation(errors)`・`Forbidden`・`NotFound`・`Duplicate` などです（[エラー](#エラー)）。
+
+**更新は、今の行と違う値だけを書きます。** `update`・`update_if` と関連の操作のどれでも同じです。入れた列をすべて列の権限で確かめてから（同じ値の列も）、今の行と同じ値を外します。違う列が無ければ、`before_save`・検証・UPDATE・`after_save`・observer のどれも行わず、`modified` も変わりません。更新日時だけを進めるときは `touch(id)` を呼びます。
 
 主キーを指定して追加する場合も含め、追加専用の操作は `insert(am)` です。更新専用の `update(id, changes)` では、変更データの主キーは省略するか、同じ値を指定します。違う値は `ManagedColumn`、該当行がない場合や編集範囲外は `NotFound` になります。
 
-関連: `save` は、その行だけを書きます。子・中間テーブルの行・belongsTo の外部キーは、アプリが呼ぶ操作で書きます。操作は1つずつ別のトランザクションで動きます。まとめるときは、トランザクションの Repo で呼びます。
+関連: `insert` と `update` は、その行だけを書きます。子・中間テーブルの行・belongsTo の外部キーは、アプリが呼ぶ操作で書きます。操作は1つずつ別のトランザクションで動きます。まとめるときは、トランザクションの Repo で呼びます。
 
 ```rust
 let item = order_items::ActiveModel {
@@ -567,7 +670,7 @@ tags.attach(vec![tag.id]).await?;
 | 多対多 | `belongs_to_many(A, id)` | `attach(ids)`・`detach(ids)`・`detach_all()`・`sync(ids)`・`update_join(target, changes)` |
 
 - 操作で指定しなかった行は、そのまま残ります。子を削除するのは `delete` と `delete_all` だけです。`sync` が消すのは中間テーブルの行だけで、タグ自体は残ります。
-- 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。親は読むだけで、書くこともロックすることもしません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`save_if`・`touch` を呼びます。
+- 子や中間テーブルの行の操作に要るのは、親の閲覧だけです（`can(View)` と、`row_access(View)` の中の親。満たさなければ `Forbidden`・`NotFound`）。親は読むだけで、書くこともロックすることもしません。親の Edit・保存のフック・`modified` は関わりません。親も変えるときは、同じトランザクションで親の `update`・`update_if`・`touch` を呼びます。
 - 「確定した注文には明細を足せない」のような決まりはアプリが書きます。親のフックは呼ばれないので、明細の Dome の `before_save` かサービスで注文を確かめます。
 - 子の外部キーと、中間テーブルの行の2つのキーは、cakedome が親から入れます。自分で入れると `ManagedColumn` です。別の親の子は `NotFound`、選べない相手は `invalid_ref` になります。子や中間テーブルの Dome の `before_save` は、そのキーを変えられます。そのときは、変えた値で検証して保存します。
 - 行を別の親へ動かせないようにするには、子か中間テーブルの Dome の `column_access` で、外部キーを `read_only` にします。`insert`・`attach`・`sync` は、それでも外部キーを入れられます。`nullify` は、belongsTo の `select`・`clear` と同じく `Forbidden` です。
@@ -584,24 +687,26 @@ tags.attach(vec![tag.id]).await?;
 ```rust
 let tx = ctx.begin().await?;
 let current = tx.repo::<OrdersDome>().get(order.id).await?;
-let mut am = current.clone().into_active_model();
-am.title = Set("Second".into());
+let changes = orders::ActiveModel {
+    title: Set("Second".into()),
+    ..Default::default()
+};
 tx.repo::<OrdersDome>()
-    .save_if(am, orders::Column::Modified.eq(current.modified))
+    .update_if(order.id, changes, orders::Column::Modified.eq(current.modified))
     .await?; // Conflict if someone saved in between
 tx.commit().await?;
 ```
 
-`save_if(am, 条件)` は、行が条件を満たすときだけ更新します。ふだんの権限・`row_access`・列の権限を確かめた後、`before_save` の前に条件を確かめ、書くときにも `UPDATE` の `WHERE` でもう一度確かめます。条件が偽なら `Conflict` で、何も変えません。1回目の確かめは、もう古くなっている保存を、フックや検証の前に断るためのものです。`before_save` が呼ばれた後に `Conflict` になるのは、2回の確かめの間に条件が成り立たなくなったときです（別の接続か、自分のフックがその行を書き換えた）。`save` と `update` は条件を確かめません。
+`update_if(id, changes, 条件)` は、行が条件を満たすときだけ更新します。ふだんの権限・`row_access`・列の権限を確かめた後、`before_save` の前に条件を確かめ、書くときにも `UPDATE` の `WHERE` でもう一度確かめます。条件が偽なら `Conflict` で、何も変えません。1回目の確かめは、もう古くなっている保存を、フックや検証の前に断るためのものです。`before_save` が呼ばれた後に `Conflict` になるのは、2回の確かめの間に条件が成り立たなくなったときです（別の接続か、自分のフックがその行を書き換えた）。`update` は条件を確かめません。
 
 何を防げるかは、条件によって違います。
 
-- **ほかの人の保存を上書きしない**: 保存のたびに変わる値を条件にします。バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `am` に入れる）か、DB から読んだ `modified` です。同じ値を読んだ2つの保存は、片方が `Conflict` になります。ただし、その行の列に違う値が1つも無ければ、`save_if` は条件を確かめるだけで何も書かず、同時の保存を防げません。明細だけを変えるときは、下の手順を使ってください。
+- **ほかの人の保存を上書きしない**: 保存のたびに変わる値を条件にします。バージョンの列（`Column::Version.eq(読んだ値)`。次の番号は `changes` に入れる）か、DB から読んだ `modified` です。同じ値を読んだ2つの保存は、片方が `Conflict` になります。ただし、その行の列に違う値が1つも無ければ、`update_if` は条件を確かめるだけで何も書かず、同時の保存を防げません。明細だけを変えるときは、下の手順を使ってください。
 - **業務の条件**（`Column::Status.eq("draft")` など）: 条件に合わなくなった行を変えないだけです。どちらも下書きのままにする2つの保存は、両方とも成功し、後の方が上書きします。
 
 いくつかの条件は `Condition::all()` でまとめます。
 
-**明細だけを変える保存**では、先に注文をロックし、ロックした行の `modified` を比べます。最後に `touch` で `modified` を進めます。`save_if` の後に `touch` を呼ぶだけでは、同じ `modified` を読んだ2人の保存が両方とも成功し、後の方が上書きします。
+**明細だけを変える保存**では、先に注文をロックし、ロックした行の `modified` を比べます。最後に `touch` で `modified` を進めます。`update_if` の後に `touch` を呼ぶだけでは、同じ `modified` を読んだ2人の保存が両方とも成功し、後の方が上書きします。
 
 ```rust
 let tx = ctx.begin().await?;
@@ -621,9 +726,9 @@ in_tx.touch(order_id).await?;
 tx.commit().await?;
 ```
 
-バージョンの列があれば、ロックの代わりに、毎回 `am` に次の番号を入れて `save_if` を呼ぶ方法もあります。番号は必ず変わるので、書くときにも条件が確かめられます。
+バージョンの列があれば、ロックの代わりに、毎回 `changes` に次の番号を入れて `update_if` を呼ぶ方法もあります。番号は必ず変わるので、書くときにも条件が確かめられます。
 
-MySQL では、更新する表そのものを副問い合わせで読む条件は、`Db` エラー（1093）になります。例えば「この顧客に、ほかに未払いの注文が無い」です。このような決まりは `before_save` で確かめてください。また、SQLx が「条件に合った行の数」を返す既定の設定のまま使ってください（`found_rows(false)` にしない）。
+MySQL では、更新する表そのものを副問い合わせで読む条件は、`Db` エラー（1093）になります。例えば「この顧客に、ほかに未払いの注文が無い」です。このような決まりは `validate` で確かめてください。また、SQLx が「条件に合った行の数」を返す既定の設定のまま使ってください（`found_rows(false)` にしない）。
 
 **cakedome は自分から行をロックしません。必要な所で、自分でロックしてください。** cakedome は、`row_access` の中の行を読み、フックを呼び、主キーで行を書きます。その間に別の接続が行を変えることがあります。それで困る所では、トランザクションの最初に、`find().lock_exclusive()`（`SELECT … FOR UPDATE`）で行を読んでください。ほかのトランザクションの変更は、このトランザクションが終わるまで待ちます。
 
@@ -679,7 +784,7 @@ async fn before_save(
 ロックしないと、別のトランザクションが同時に動いたときに、次のことが起こりえます。
 
 - `row_access` の外に出たばかりの行や、論理削除されたばかりの行の更新が通る。行そのものが消えていれば `NotFound`。
-- フックと observer に渡る「変更前の行」が古い。更新が、別のトランザクションが変えたばかりの値を「今と同じ」と見て書かない（`save`・`update`・`select`・子の `update` など）。`save_if` で条件を付けるか、先にロックすれば防げます。
+- フックと observer に渡る「変更前の行」が古い。更新が、別のトランザクションが変えたばかりの値を「今と同じ」と見て書かない（`update`・`select`・子の `update` など）。`update_if` で条件を付けるか、先にロックすれば防げます。
 - `before_delete` で数えた後に子が増える。子を足している間に、親が論理削除される。外部キー制約が止めるのは、行を消す削除だけです。
 - 同じ親への2つの `sync` の結果が混ざる。
 
@@ -813,7 +918,7 @@ let order = orders.restore(42).await?;
 | `Validation`・`IndexedValidation` | 入力を断った | 422 とエラーの中身 |
 | `Forbidden` | この利用者には許されていない | 403 |
 | `NotFound` | 行が無い、削除済み、利用者の範囲の外 | 404 |
-| `Conflict`・`Duplicate`・`Restricted` | `save_if` の条件が偽、一意索引が値を断った、行がまだ使われている | 409 |
+| `Conflict`・`Duplicate`・`Restricted` | `update_if` の条件が偽、一意索引が値を断った、行がまだ使われている | 409 |
 | `App` | フックが返した、アプリのエラー | アプリが決める |
 | `Db` | DB が文を断った、DB につながらない | 500 |
 | `Usage`・`NotRegistered`・`ManagedColumn`・`BeforeFindReentered` | アプリの間違い。同じ関連を2回 `contain` した、登録していない宣言を使った、など。利用者の入力では起きない | 500。コードを直す |
@@ -848,22 +953,20 @@ let saved = orders.update(order.id, am).await?;
 
 `None` は追加、`Some(id)` は更新です。更新では、主キーを列に含めません（`patch` が `am` に入れます）。送らなかった列はそのまま残り、`null` は NULL にします。
 
-**追加は `insert` で保存してください。** 文字列の主キーは、`patch(None, ..)` が返した `am` にもう入っています。`save` に渡すと更新とみなされます。同じ主キーの行が無ければ `NotFound` ですが、**あって編集もできれば、その行を上書きします**。`insert` なら `unique` のエラーになります。
-
-行が変わっていないときだけ保存するには、`save_if` に条件を渡します。偽なら `Conflict` を返します。行は読み直しません。
+行が変わっていないときだけ保存するには、`update_if` に条件を渡します。偽なら `Conflict` を返します。行は読み直しません。
 
 ```rust
 let am = orders.patch(Some(order.id), &columns).await?;
 let saved = orders
-    .save_if(am, orders::Column::Modified.eq(read_at))
+    .update_if(order.id, am, orders::Column::Modified.eq(read_at))
     .await?;
 ```
 
-**キーはすべて列の名前です。** 値がどんな形でも、関連や指定とはみなしません。リクエストは、呼ぶ前にアプリが分けます。`patch` には行の列だけを渡し、読んだときの更新日時は `save_if` の条件にします。関連は、行の保存の後に [7章](#7-書く)の操作で保存します。一緒に確定するものは同じトランザクションで呼びます。関連の名前や、列に無い名前は `unknown`、`modified` は `read_only` の項目エラーになるので、送られた値が黙って捨てられることはありません。
+**キーはすべて列の名前です。** 値がどんな形でも、関連や指定とはみなしません。リクエストは、呼ぶ前にアプリが分けます。`patch` には行の列だけを渡し、読んだときの更新日時は `update_if` の条件にします。関連は、行の保存の後に [7章](#7-書く)の操作で保存します。一緒に確定するものは同じトランザクションで呼びます。関連の名前や、列に無い名前は `unknown`、`modified` は `read_only` の項目エラーになるので、送られた値が黙って捨てられることはありません。
 
 年が（UTC で）1〜9999 の外にある日付・日時、うるう秒の `23:59:60`、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust の `Decimal` に入らない桁数（28桁ほどまで）の小数も、丸めずに `type` のエラーにします。Rust のコードで入れた値には、この確かめは働きません。
 
-`patch` のエラーは、`save` と同じ `RepoError` です。断った入力は `Validation(FieldErrors)` になります。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
+`patch` のエラーは、`insert` と同じ `RepoError` です。断った入力は `Validation(FieldErrors)` になります。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
 
 **リクエストの値から子を足すとき**　hasMany・hasOne の `insert` は、外部キーを自分で入れます。子の Dome で外部キーを `read_only` にしてください。`patch` は外部キーを求めなくなり、リクエストに入っていれば断ります。
 
@@ -885,7 +988,7 @@ let item = orders.has_many(OrdersDome::ITEMS, order.id).insert(am).await?;
 
 書けない列の入力は、フックが上書きする予定でも断ります。読み取り専用の列は `read_only`、隠した列は `unknown` です。フォームが今と同じ値だけを送った場合、更新は何も書きません（[7章](#7-書く)）。
 
-**保存後に行を再取得するとき**　`save`・`update`・`save_if` が返す行は、すべてのフックが終わった時点で読み直したものではありません。
+**保存後に行を再取得するとき**　`insert`・`update`・`update_if` が返す行は、すべてのフックが終わった時点で読み直したものではありません。
 例えば、同じトランザクションで注文の `update` の後に明細の `after_save` が注文の合計金額を別途更新すると、`update` が返した注文の合計金額や `modified` は古いままです。
 その日時を次の編集の条件に使うと、ほかの人が編集していなくても競合することがあります。
 
@@ -945,11 +1048,13 @@ async fn add_customer(
 1. `can(Add)` または `can(Edit)`。
 2. 更新なら、`row_access(Edit)`・論理削除・`before_find` の中で今の行を読む（無ければ `NotFound`）。
 3. 呼び出し元が書く列を `column_access` で確かめる（今と同じ値でも）。
-4. `save_if` の条件（偽なら `Conflict`）。更新で、どの値も今の行と同じなら、ここで終わる。
+4. `update_if` の条件（偽なら `Conflict`）。更新で、どの値も今の行と同じなら、ここで終わる。
 5. `before_save`。
 6. `validate`・参照先・一意の確かめ。`before_save` が入れた値も対象。
 7. 書き込み。`created`・`modified`・キーは cakedome が入れる。更新では、4 の条件をもう一度確かめる。
 8. `after_save` と observer。
+
+**値を変えるのは `before_save`、確かめるのは `validate` です。** どちらでも DB を読めます。`validate` が足したエラーは、一意と参照先の確かめのエラーと一緒に返るので、利用者は一度に全部を直せます。`before_save` が `Err` を返すと、保存はそこで終わり、ほかのエラーは分かりません。`validate` の `Err` は、入力の誤りではない失敗（DB が読めないなど）のためのもので、そのまま呼び出し元へ返ります。
 
 **更新の `before_save` と `validate` には、行の全部の列が渡ります。** 値が変わる列は `Set`、ほかの列は今の値の入った `Unchanged` です（呼び出し元が入れなかった列も）。値を使うときは、両方を受け取る `try_as_ref` で読みます。`Set` だけを見るのは、その列が変わるかを知りたいときです。
 

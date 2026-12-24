@@ -88,10 +88,15 @@ impl Dome for OrdersDome {
             .association(Self::CUSTOMER)
     }
 
-    fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, orders::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if input.before.is_some_and(|b| b.title == "locked") {
             errors.add("title", "locked", "locked");
         }
+        Ok(())
     }
 
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
@@ -165,7 +170,7 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
     let tx: Transaction = ctx.begin().await.unwrap();
     let customer = tx
         .repo::<Customers>()
-        .save(customers::ActiveModel {
+        .insert(customers::ActiveModel {
             name: Set("c".to_string()),
             ..Default::default()
         })

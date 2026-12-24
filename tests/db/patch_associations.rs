@@ -45,6 +45,7 @@ impl ItemsDome {
         BelongsToOf::new("plain_tag", order_items::Column::TagId);
 }
 
+#[async_trait]
 impl Dome for ItemsDome {
     type Entity = order_items::Entity;
 
@@ -56,10 +57,15 @@ impl Dome for ItemsDome {
             .association(Self::PLAIN_TAG)
     }
 
-    fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, order_items::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if is_ng(&input.after.name) {
             errors.add("name", "ng", "ng");
         }
+        Ok(())
     }
 }
 
@@ -71,14 +77,15 @@ impl Dome for BillingsDome {
 
     crate::common::can_by_user!();
 
-    fn validate(
+    async fn validate(
         &self,
         input: &ValidationInput<'_, customer_billings::Entity>,
         errors: &mut FieldErrors,
-    ) {
+    ) -> Result<(), RepoError> {
         if is_ng(&input.after.billing_name) {
             errors.add("billing_name", "ng", "ng");
         }
+        Ok(())
     }
 }
 
@@ -91,6 +98,7 @@ impl CustomersDome {
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
 }
 
+#[async_trait]
 impl Dome for CustomersDome {
     type Entity = customers::Entity;
 
@@ -102,10 +110,15 @@ impl Dome for CustomersDome {
             .association(Self::BILLING)
     }
 
-    fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, customers::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if is_ng(&input.after.name) {
             errors.add("name", "ng", "ng");
         }
+        Ok(())
     }
 }
 
@@ -397,7 +410,7 @@ async fn stale_save(
             .await
             .unwrap();
     }
-    repo.save_if(am, customers::Column::Modified.eq(stale))
+    repo.update_if(c.id, am, customers::Column::Modified.eq(stale))
         .await
 }
 

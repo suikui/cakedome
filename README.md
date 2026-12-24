@@ -45,7 +45,7 @@ Claude) under the maintainer's direction.
   before they are written.
 - **Virtual fields.** Values computed per row, typed by their Rust type, such as a full name from
   two columns. They are output in JSON and follow `column_access` like columns. A hidden one is not computed, and none is ever written.
-- **Conditional saves.** `save_if(am, Column::Version.eq(3))` saves only while the condition
+- **Conditional updates.** `update_if(id, changes, Column::Version.eq(3))` updates only while the condition
   holds, checked again as the row is written, for optimistic locking or business rules such as "only
   drafts".
 - **SQLite, PostgreSQL and MySQL.** The test suite runs on all three.
@@ -56,7 +56,7 @@ cakedome does:
 
 - Checks the permissions on every read and write, and reuses the answers of `can`, `row_access`
   and `column_access` within a `Context`.
-- Reads and writes rows through SeaORM with soft delete, timestamps, conditional saves and
+- Reads and writes rows through SeaORM with soft delete, timestamps, conditional updates and
   transactions (savepoints when nested).
 - Loads and filters across associations, and runs the association operations the application
   chooses, checking ownership and permissions.
@@ -161,14 +161,14 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
     let customer = ctx
         .repo::<CustomersDome>()
-        .save(customers::ActiveModel {
+        .insert(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
     let orders = ctx.repo::<OrdersDome>();
     orders
-        .save(orders::ActiveModel {
+        .insert(orders::ActiveModel {
             customer_id: Set(customer.id),
             title: Set("First order".into()),
             ..Default::default()
@@ -200,7 +200,7 @@ writing, saving request data, hooks and messages.
 ## Database notes
 
 - On MySQL use `DATETIME(6)` for timestamp columns; `TIMESTAMP` and `DATETIME` round to seconds,
-  so a `save_if` on `modified` cannot tell two saves in the same second apart. Use the isolation
+  so an `update_if` on `modified` cannot tell two saves in the same second apart. Use the isolation
   level READ COMMITTED (see the [guide](docs/guide.md#1-setup)).
 - SQLite has no row locks, only one write lock. A single save or delete waits for it. Begin a
   transaction that reads before it writes with `begin_immediate`; with `begin` it can fail with

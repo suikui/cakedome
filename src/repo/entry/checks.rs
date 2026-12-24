@@ -154,7 +154,8 @@ where
                 after: am,
             },
             &mut errors,
-        );
+        )
+        .await?;
         self.check_references(before, am, known, &mut errors)
             .await?;
         Ok(errors)

@@ -70,11 +70,16 @@ impl Dome for Stamped {
         Ok(())
     }
 
-    fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, customers::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         self.log.push("validate");
         if matches!(input.after.account_no, Set(Some(n)) if n < 0) {
             errors.add("account_no", "negative", "負の口座番号");
         }
+        Ok(())
     }
 
     async fn after_save(
@@ -153,7 +158,7 @@ async fn before_save_runs_before_validation_and_its_values_are_written() {
         ["before_save", "validate", "after_save", "observer"]
     );
 
-    let edited = repo.save(renamed(added.id, "b")).await.unwrap();
+    let edited = repo.update(added.id, renamed(added.id, "b")).await.unwrap();
     assert_eq!((edited.name.as_str(), edited.account_no), ("b", Some(7)));
     assert_eq!(
         log.take(),
@@ -170,14 +175,18 @@ async fn a_read_only_column_from_the_caller_is_refused_before_before_save() {
     let repo = ctx.repo::<Stamped>();
 
     let res = repo
-        .save(customers::ActiveModel {
-            account_no: Set(c.account_no),
-            ..renamed(c.id, "b")
-        })
+        .update(
+            c.id,
+            customers::ActiveModel {
+                account_no: Set(c.account_no),
+                ..renamed(c.id, "b")
+            },
+        )
         .await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     let res = repo
-        .save_if(
+        .update_if(
+            c.id,
             customers::ActiveModel {
                 account_no: Set(Some(7)),
                 ..renamed(c.id, "b")
@@ -212,7 +221,7 @@ async fn a_condition_that_does_not_hold_stops_before_before_save() {
 
     let res = ctx
         .repo::<Stamped>()
-        .save_if(renamed(c.id, "b"), customers::Column::Name.eq("別人"))
+        .update_if(c.id, renamed(c.id, "b"), customers::Column::Name.eq("別人"))
         .await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
@@ -235,10 +244,10 @@ async fn values_from_before_save_are_validated() {
     let ctx = stamped_context(&db, &log);
     let repo = ctx.repo::<Stamped>();
 
-    let res = repo.save(renamed(c.id, "negative")).await;
+    let res = repo.update(c.id, renamed(c.id, "negative")).await;
     assert_eq!(validation(res), [("account_no".to_string(), "negative")]);
     assert_eq!(log.take(), ["before_save", "validate"]);
-    let res = repo.save(renamed(c.id, "dup")).await;
+    let res = repo.update(c.id, renamed(c.id, "dup")).await;
     assert_eq!(validation(res), [("email".to_string(), "unique")]);
     assert_eq!(log.take(), ["before_save", "validate"]);
     assert_eq!(raw_customer(&db, c.id).await, Some(c));
@@ -255,13 +264,16 @@ async fn an_update_that_writes_nothing_runs_no_hook_or_validation() {
     let repo = ctx.repo::<Stamped>();
 
     let saved = repo
-        .save(customers::ActiveModel {
-            id: Unchanged(c.id),
-            ..Default::default()
-        })
+        .update(
+            c.id,
+            customers::ActiveModel {
+                id: Unchanged(c.id),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-    let same = repo.save(renamed(c.id, "a")).await.unwrap();
+    let same = repo.update(c.id, renamed(c.id, "a")).await.unwrap();
 
     assert_eq!((&saved, &same), (&c, &c));
     assert!(log.take().is_empty());

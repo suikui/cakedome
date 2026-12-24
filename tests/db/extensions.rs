@@ -40,7 +40,7 @@ async fn policies_read_application_values_from_the_context() {
 
     assert!(repo.can(Action::View).await.unwrap());
     assert!(!repo.can(Action::Add).await.unwrap());
-    let saved = repo.save(new_customer("a")).await;
+    let saved = repo.insert(new_customer("a")).await;
     assert!(matches!(saved, Err(RepoError::Forbidden)), "{saved:?}");
 }
 
@@ -54,7 +54,7 @@ async fn transactions_see_the_values() {
     let tx = ctx.begin().await.unwrap();
     assert_eq!(tx.extension::<Locale>(), Some(&Locale("ja")));
     tx.repo::<Customers>()
-        .save(new_customer("a"))
+        .insert(new_customer("a"))
         .await
         .unwrap();
     tx.commit().await.unwrap();

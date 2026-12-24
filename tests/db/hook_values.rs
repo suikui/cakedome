@@ -32,12 +32,17 @@ impl Dome for Items {
         t.conventions()
     }
 
-    fn validate(&self, input: &ValidationInput<'_, order_items::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, order_items::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         self.0.push(format!("validate: {}", states(input.after)));
         let (name, seq) = (&input.after.name, &input.after.seq);
         if let (Some(name), Some(99)) = (name.try_as_ref(), seq.try_as_ref()) {
             errors.add("seq", "refused", name);
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -121,9 +126,9 @@ async fn a_hook_computes_from_columns_that_keep_their_value() {
         )
         .await
         .unwrap();
-    let saved = repo.save(with_id(4)).await.unwrap();
+    let saved = repo.update(item.id, with_id(4)).await.unwrap();
     let conditional = repo
-        .save_if(with_id(5), order_items::Column::Seq.eq(4))
+        .update_if(item.id, with_id(5), order_items::Column::Seq.eq(4))
         .await
         .unwrap();
     let child = ctx
@@ -153,9 +158,10 @@ async fn a_model_read_earlier_does_not_bring_its_old_values_to_the_hook() {
     .await
     .unwrap();
 
+    let id = old.id;
     let mut am = old.into_active_model();
     am.seq = Set(2);
-    let saved = repo.save(am).await.unwrap();
+    let saved = repo.update(id, am).await.unwrap();
 
     assert_eq!(saved.tag_id, Some(tag.id));
     assert_eq!(saved.name, name_of(Some(tag.id), 2));

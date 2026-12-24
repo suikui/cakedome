@@ -272,7 +272,7 @@ async fn an_add_from_code_gets_the_defaults_of_the_columns_left_out() {
         email: Set(Some("b@example.com".to_string())),
         ..named("b")
     };
-    let saved = repo.save(other_email).await.unwrap();
+    let saved = repo.insert(other_email).await.unwrap();
 
     assert_eq!(log.take(), ["email set, account_no set"; 2]);
     for (id, email) in [

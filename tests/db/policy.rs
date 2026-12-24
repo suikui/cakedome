@@ -152,7 +152,7 @@ async fn a_dome_with_only_an_entity_checks_the_default_permissions() {
     let res = denied.repo::<Plain>().get(c.id).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     assert_eq!(viewer.repo::<Plain>().get(c.id).await.unwrap(), c);
-    let res = viewer.repo::<Plain>().save(rename(c.id, "b")).await;
+    let res = viewer.repo::<Plain>().update(c.id, rename(c.id, "b")).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     assert_eq!(raw_customer(&db, c.id).await, Some(c));
 }
@@ -184,7 +184,7 @@ async fn an_overridden_can_replaces_the_default() {
     assert_eq!(repo.get(c.id).await.unwrap(), c);
     let res = repo.delete(c.id).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = repo.save(rename(c.id, "b")).await;
+    let res = repo.update(c.id, rename(c.id, "b")).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     assert_eq!(raw_customer(&db, c.id).await, Some(c));
 }
@@ -203,7 +203,7 @@ async fn row_access_limits_reads_updates_and_deletes() {
     assert_eq!(repo.find().all().await.unwrap(), vec![inside]);
     let res = repo.get(outside.id).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
-    let res = repo.save(rename(outside.id, "a_moved")).await;
+    let res = repo.update(outside.id, rename(outside.id, "a_moved")).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     let res = repo.delete(outside.id).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
@@ -220,8 +220,8 @@ async fn before_save_refuses_a_row() {
     let ctx = context(&db, user(&["entity.customers.*"]), r);
     let repo = ctx.repo::<Guarded>();
 
-    let denied = repo.save(rename(locked.id, "a_changed")).await;
-    let allowed = repo.save(rename(open.id, "a_changed")).await;
+    let denied = repo.update(locked.id, rename(locked.id, "a_changed")).await;
+    let allowed = repo.update(open.id, rename(open.id, "a_changed")).await;
 
     assert!(matches!(denied, Err(RepoError::Forbidden)), "{denied:?}");
     assert_eq!(allowed.unwrap().name, "a_changed");
@@ -256,10 +256,13 @@ async fn an_update_that_writes_nothing_skips_before_save() {
 
     let saved = ctx
         .repo::<Guarded>()
-        .save(customers::ActiveModel {
-            id: Unchanged(locked.id),
-            ..Default::default()
-        })
+        .update(
+            locked.id,
+            customers::ActiveModel {
+                id: Unchanged(locked.id),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 
@@ -353,7 +356,7 @@ async fn an_answer_found_in_a_transaction_goes_away_with_a_rollback() {
             tx.rollback().await.unwrap();
         }
 
-        let saved = ctx.repo::<Granted>().save(new_customer("b")).await;
+        let saved = ctx.repo::<Granted>().insert(new_customer("b")).await;
         assert!(matches!(saved, Err(RepoError::Forbidden)), "{saved:?}");
     }
 }
@@ -401,13 +404,19 @@ async fn answers_are_reused_across_commits() {
     grant(&ctx).await;
 
     // Each save outside a transaction runs in one of its own.
-    ctx.repo::<Granted>().save(new_customer("b")).await.unwrap();
-    ctx.repo::<Granted>().save(new_customer("c")).await.unwrap();
+    ctx.repo::<Granted>()
+        .insert(new_customer("b"))
+        .await
+        .unwrap();
+    ctx.repo::<Granted>()
+        .insert(new_customer("c"))
+        .await
+        .unwrap();
     let tx = ctx.begin().await.unwrap();
     let savepoint = tx.begin().await.unwrap();
     savepoint
         .repo::<Granted>()
-        .save(new_customer("d"))
+        .insert(new_customer("d"))
         .await
         .unwrap();
     assert!(savepoint.repo::<Granted>().can(Action::Edit).await.unwrap());

@@ -15,7 +15,7 @@ use cakedome::observer::{Change, ChangeObserver};
 use cakedome::policy::Action;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, Set};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, Set};
 
 use crate::common::registry;
 use crate::entities::{customers, order_items, orders};
@@ -268,11 +268,6 @@ async fn a_mistake_in_the_code_is_a_usage_error() {
     assert!(is_usage_error(&default_path), "{default_path:?}");
     let empty_pages = orders.find().chunk_by_id(0).map(|_| ());
     assert!(is_usage_error(&empty_pages), "{empty_pages:?}");
-    let no_key = ctx
-        .repo::<Customers>()
-        .save_if(renamed("b"), customers::Column::Name.eq("a"))
-        .await;
-    assert!(is_usage_error(&no_key), "{no_key:?}");
 
     let rows = orders.find().contain(Orders::ITEMS).all().await.unwrap();
     let not_contained = rows[0]

@@ -103,7 +103,9 @@ async fn a_false_condition_is_a_conflict_without_reading_the_row_again() {
         .patch(Some(o.id), &columns(json!({"title": "x"})))
         .await
         .unwrap();
-    let res = repo.save_if(am, orders::Column::Modified.eq(stale)).await;
+    let res = repo
+        .update_if(o.id, am, orders::Column::Modified.eq(stale))
+        .await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{:?}", res.err());
     let stored = orders::Entity::find_by_id(o.id)

@@ -126,7 +126,7 @@ the flag means:
 
 | To | Do this |
 |---|---|
-| Refuse a new reference to an inactive row | Check it in `before_save` of the row that refers to it, or of the join row, as `OrderTagsDome` does ([section 3](#3-domes)) |
+| Refuse a new reference to an inactive row | Check it in `validate` of the row that refers to it, or of the join row, as `OrderTagsDome` does ([section 3](#3-domes)) |
 | Never delete the rows | Return `Ok(false)` from `can` for `Action::Delete` |
 | Make new rows active | `default(column, json!(true))` |
 
@@ -226,10 +226,15 @@ impl Dome for OrdersDome {
         vec!["customer", "items"]
     }
 
-    fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, orders::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if input.after.title.try_as_ref().is_some_and(|t| t.trim().is_empty()) {
             errors.add("title", "required", "Enter a title");
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -259,7 +264,7 @@ impl Dome for OrderTagsDome {
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
         &self,
-        ctx: &Context,
+        _ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
         mode: WriteMode,
         _before: Option<&setting_order_tags::Model>,
@@ -267,14 +272,24 @@ impl Dome for OrderTagsDome {
         if mode == WriteMode::Add && am.seq.is_not_set() {
             am.seq = Set(i32::MAX);
         }
-        if let Set(tag_id) = am.tag_id {
-            refuse_inactive_tag(ctx, tag_id).await?;
+        Ok(())
+    }
+
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, setting_order_tags::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
+        if let Set(tag_id) = input.after.tag_id
+            && is_inactive_tag(input.ctx, tag_id).await?
+        {
+            errors.add("tag_id", "inactive", "This tag is no longer in use");
         }
         Ok(())
     }
 }
 
-async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
+async fn is_inactive_tag(ctx: &Context, id: i64) -> Result<bool, RepoError> {
     let inactive = ctx
         .repo::<TagsDome>()
         .find()
@@ -282,12 +297,7 @@ async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
         .filter(master_tags::Column::IsActive.eq(false))
         .count()
         .await?;
-    if inactive == 0 {
-        return Ok(());
-    }
-    let mut errors = FieldErrors::default();
-    errors.add("tag_id", "inactive", "This tag is no longer in use");
-    Err(RepoError::Validation(errors))
+    Ok(inactive > 0)
 }
 ```
 
@@ -311,9 +321,9 @@ restrict writes and never writes the order column.
 
 A belongsTo `finder` applies when the target is read and to `belongs_to(A, id).select(target)`.
 The reference check of a save applies none: it only requires a target the user can select
-through the target's Dome, once per foreign key column. Check a rule every save must follow in
-`before_save` if it reads the database, and in `validate` otherwise. Associations join on each entity's primary key, whatever its column name; it
-must be a single column.
+through the target's Dome, once per foreign key column. A rule every save must follow goes in
+`validate`, which can read the database. Associations join on each entity's primary key, whatever its
+column name; it must be a single column.
 
 **One foreign key, one target.** The declarations that can write a foreign key must refer to the same
 column of the same table, or `Registry::verify` panics: every belongsTo, and the hasMany, hasOne and
@@ -455,6 +465,9 @@ These methods go in the same `impl Dome for OrdersDome` as section 3:
   seen one way and hidden another. `Add` has no existing row, so `row_access` is not used for it.
 - A decision on one row goes in `before_save` or `before_delete`: return `Err(RepoError::Forbidden)`
   ([section 9](#9-hooks-and-observers)).
+- A column hidden with `hide` or `hidden` is left out of the JSON, but it is still in the Model that
+  `get` and `find` return, so that your code can use it. Answer a request with `to_json`, not with the
+  Model.
 - Associations follow the target's Dome: an association is usable when the target (and the join
   table) may be viewed and, for belongsTo, the foreign key column is readable.
 - The answers of `can`, `row_access` and `column_access` are reused within one `Context` and the
@@ -467,6 +480,104 @@ These methods go in the same `impl Dome for OrdersDome` as section 3:
 Nothing skips these methods. If seeds, batches or lookups before login may do more, let your user
 type say so, such as a `batch` flag that `can` allows, and set it only from trusted code, never from a
 value a user sent. The other methods, hooks and checks still apply to it.
+
+### Where `row_access` applies
+
+`row_access` is asked right after `can`, before the row is read. Its condition goes into the `WHERE` of
+that `SELECT`, so a row outside it looks like a row that does not exist:
+
+| Operation | Condition used | A row outside it |
+|---|---|---|
+| `find`, `count`, `get` | `View` | is left out; `get` is `NotFound` |
+| `update`, `update_if`, `touch`, `select`, `clear` | `Edit` | `NotFound` |
+| `delete`, `purge`, `restore` | `Delete` | `NotFound` |
+| `insert` | none, as there is no row yet | |
+| The rows of an association that is read | `View` of their Dome | is left out |
+| The target of a foreign key that a save writes | `View` of its Dome | `invalid_ref` |
+
+- **The conditions of the actions are separate.** If you narrow only `View`, a row that is missing from the
+  list can still be updated and deleted by its primary key. To give them the same range, return the same
+  condition whatever the `action` is:
+
+  ```rust
+  // for a table with an `owner_id`
+  async fn row_access(&self, ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+      let Some(user) = ctx.extension::<AppUser>() else {
+          return Err(RepoError::Forbidden); // not reached: `can` refuses them first
+      };
+      Ok(Condition::all().add(Column::OwnerId.eq(user.id)))
+  }
+  ```
+
+- **Only the row before the change is checked.** A user who may edit their own orders can also hand one to
+  somebody else, after which it is out of their reach. To prevent that, refuse it in `before_save`, or make
+  the column `read_only`.
+- The `UPDATE` itself goes by the primary key. If another connection moves the row out of the range after
+  it was read, the update still goes through. Where that matters, lock the row first
+  ([section 7](#7-writing)).
+
+### Where to write a condition
+
+Four places narrow the rows. Choose by whom and what the condition is for:
+
+| The condition | Write it in | It applies to |
+|---|---|---|
+| differs by user: a permission | `row_access` | every read and write of the table |
+| is the same for everyone, everywhere | `before_find` | every read of the table, and the read before an update or a delete |
+| is for one way of reading an association | `filter` of the association, or `finder` if it depends on the user or the database | that association only |
+| is for one screen | `find().filter(..)` where you call it | that query only |
+
+```rust
+use cakedome::association::{FinderFuture, LoadQuery};
+use cakedome::repo::{FindOptions, FindQuery};
+
+// For everyone: orders of the old system are never used, and new orders come first.
+async fn before_find(
+    &self,
+    _ctx: &Context,
+    query: &mut FindQuery<orders::Entity>,
+    _options: &FindOptions,
+    _primary: bool,
+) -> Result<(), RepoError> {
+    query.filter(orders::Column::Title.not_like("legacy%"));
+    query.order_by_desc(orders::Column::Created);
+    Ok(())
+}
+
+// For one association: the first three items, and the items this user is shown.
+pub const FIRST_ITEMS: HasManyOf<Self, OrderItemsDome> =
+    HasManyOf::new("first_items", order_items::Column::OrderId).filter(first_items);
+pub const SHOWN_ITEMS: HasManyOf<Self, OrderItemsDome> =
+    HasManyOf::new("shown_items", order_items::Column::OrderId).finder(shown_items);
+
+fn first_items() -> Condition {
+    Condition::all().add(order_items::Column::Seq.lte(3))
+}
+
+fn shown_items(
+    ctx: &Context,
+    query: LoadQuery<OrderItemsDome>,
+) -> FinderFuture<'_, OrderItemsDome> {
+    Box::pin(async move {
+        Ok(if is_admin(ctx) {
+            query
+        } else {
+            query.filter(order_items::Column::Name.not_like("internal%"))
+        })
+    })
+}
+
+// For one screen: the orders that are still open.
+let open = orders
+    .find()
+    .filter(orders::Column::Title.not_like("closed%"))
+    .all()
+    .await?;
+```
+
+- Do not write the condition of one screen in `before_find`: the rows it leaves out can no longer be
+  updated or deleted either (`NotFound`).
+- An order given in `before_find` comes after the one the caller gives.
 
 ## 5. Registry and Context
 
@@ -621,7 +732,7 @@ fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
 
 ```rust
 let order = orders
-    .save(orders::ActiveModel {
+    .insert(orders::ActiveModel {
         customer_id: Set(customer.id),
         title: Set("First".into()),
         ..Default::default()
@@ -629,24 +740,24 @@ let order = orders
     .await?;
 ```
 
-`save` inserts or updates, checks the permissions, runs `before_save`, then `validate`, unique
-and reference checks on the values it will write, and `after_save`, and sets `created`,
-`modified` and the soft-delete flag. A `created` or `modified` that `am` gives is saved instead of the
-current time, as when you import old rows, cut to microseconds; the flag is `ManagedColumn`. Errors are
-`RepoError`: `Validation(errors)`, `Forbidden`, `NotFound`, `Duplicate` and so on ([Errors](#errors)).
+`insert(am)` adds a row, also one whose primary key you set. If the key is a string already in use, it is
+a `unique` error. `update(id, changes)` changes an existing row. Leave the primary key in `changes` unset
+or supply the same key: a different one is `ManagedColumn`. A missing or out-of-scope row is `NotFound`.
+Neither turns into the other, so an add never overwrites a row.
 
-**An update writes only the values that differ from the current row**, whether it is `save`, `update`,
-`save_if` or an association operation. It checks every column you set against the column access, also
+Both check the permissions, run `before_save`, then `validate`, unique and reference checks on the values
+they will write, and `after_save`, and set `created`, `modified` and the soft-delete flag. A `created` or
+`modified` that you give is saved instead of the current time, as when you import old rows, cut to
+microseconds; the flag is `ManagedColumn`. Errors are `RepoError`: `Validation(errors)`, `Forbidden`,
+`NotFound`, `Duplicate` and so on ([Errors](#errors)).
+
+**An update writes only the values that differ from the current row**, whether it is `update`,
+`update_if` or an association operation. It checks every column you set against the column access, also
 one equal to the current row, and then leaves out the equal ones. If none differ, nothing more runs:
 no `before_save`, validation, UPDATE, `after_save` or observer, and `modified` stays. To move only the
 update time, call `touch(id)`.
 
-Use `insert(am)` for a new row, including one with a caller-supplied key. Use
-`update(id, changes)` to edit an existing row. Leave the primary key in `changes` unset or
-supply the same key. A different key returns `ManagedColumn`. A missing or out-of-scope
-row returns `NotFound`.
-
-Associations: `save` writes only the row itself. Children, join rows and a belongsTo foreign key
+Associations: `insert` and `update` write only the row itself. Children, join rows and a belongsTo foreign key
 are written by operations the application calls. Each operation runs in its own transaction; to
 run several as one, call them on the Repo of a transaction:
 
@@ -686,7 +797,7 @@ below).
 - An operation on children or join rows needs only the parent's View: `can(View)` and the parent
   within `row_access(View)`, otherwise `Forbidden` or `NotFound`. The parent is only read, neither
   written nor locked: its Edit, its save hooks and its `modified` are not involved. To change the
-  parent as well, call `update`, `save_if` or `touch` on it in the same transaction.
+  parent as well, call `update`, `update_if` or `touch` on it in the same transaction.
 - A rule such as "no items on a confirmed order" belongs to the application: check the order in
   the item Dome's `before_save`, or in your service, since the order's hooks do not run.
 - cakedome sets the child's foreign key and the join row's two keys from the parent; setting them
@@ -720,27 +831,29 @@ Transactions and conditional saves:
 ```rust
 let tx = ctx.begin().await?;
 let current = tx.repo::<OrdersDome>().get(order.id).await?;
-let mut am = current.clone().into_active_model();
-am.title = Set("Second".into());
+let changes = orders::ActiveModel {
+    title: Set("Second".into()),
+    ..Default::default()
+};
 tx.repo::<OrdersDome>()
-    .save_if(am, orders::Column::Modified.eq(current.modified))
+    .update_if(order.id, changes, orders::Column::Modified.eq(current.modified))
     .await?; // Conflict if someone saved in between
 tx.commit().await?;
 ```
 
-`save_if(am, condition)` updates a row only while the condition holds on it. After the usual
+`update_if(id, changes, condition)` updates a row only while the condition holds on it. After the usual
 permission, `row_access` and column checks it checks the condition, before `before_save`, and then
 again in the `WHERE` of the UPDATE. A false condition is `Conflict` and nothing changes. The first
 check refuses a save that is already out of date before any hook or validation runs. `before_save` has
 run only if the condition stops holding between the two checks: another connection wrote the row, or
-your own hook did. `save` and `update` check no condition.
+your own hook did. `update` checks no condition.
 
 What it protects depends on the condition:
 
 - **To not overwrite the save of someone else**, use a value that every save changes: a version column
-  (`Column::Version.eq(read)`, with the next version set in `am`) or the `modified` value read from the
+  (`Column::Version.eq(read)`, with the next version set in `changes`) or the `modified` value read from the
   database. Of two saves that read the same value, one is a `Conflict`. If no column of the row
-  changes, `save_if` checks the condition but writes nothing, and does not hold back a save at the same
+  changes, `update_if` checks the condition but writes nothing, and does not hold back a save at the same
   time. When only the items change, use the steps below.
 - **A business rule** such as `Column::Status.eq("draft")` only keeps the row from changing once the
   rule no longer holds. Two saves that both leave it a draft both succeed, and the later one overwrites.
@@ -748,7 +861,7 @@ What it protects depends on the condition:
 Join several with `Condition::all()`.
 
 **When only the items change**, lock the order first and compare the `modified` of the locked row. Then
-`touch` the order to move `modified`. With only `save_if` and a `touch` after it, two users who read the
+`touch` the order to move `modified`. With only `update_if` and a `touch` after it, two users who read the
 same `modified` both succeed, and the later one overwrites:
 
 ```rust
@@ -769,11 +882,11 @@ in_tx.touch(order_id).await?;
 tx.commit().await?;
 ```
 
-With a version column you can call `save_if` instead of the lock, with the next version set in `am`
+With a version column you can call `update_if` instead of the lock, with the next version set in `changes`
 every time. The version always changes, so the condition is checked again by the write.
 
 On MySQL, a condition with a subquery on the table being updated is a `Db` error (1093), such as "no
-other order of this customer is unpaid": check such a rule in `before_save`. SQLx must also report
+other order of this customer is unpaid": check such a rule in `validate`. SQLx must also report
 the rows matched, as it does unless you set `found_rows(false)`.
 
 **cakedome locks no row on its own; lock where you need it.** It reads the row within `row_access`,
@@ -839,9 +952,9 @@ Without a lock, while another transaction runs at the same time,
 
 - an update can go through on a row that has just left `row_access` or was soft-deleted. If the row
   itself is gone, the write is `NotFound`;
-- the `before` given to hooks and observers can be out of date, and an update (`save`, `update`,
+- the `before` given to hooks and observers can be out of date, and an update (`update`,
   `select`, the `update` of a child and so on) can leave out a value that the other transaction has
-  just changed. A condition with `save_if`, or a lock taken first, prevents it;
+  just changed. A condition with `update_if`, or a lock taken first, prevents it;
 - a child can be added after `before_delete` counted them, and a parent can be soft-deleted while a
   child is added to it. A foreign key constraint stops only physical deletes;
 - two `sync` calls on the same parent can mix their results.
@@ -1019,7 +1132,7 @@ let order = orders.restore(42).await?;
 | `Validation`, `IndexedValidation` | The input is refused | 422 with the errors |
 | `Forbidden` | The user may not do this | 403 |
 | `NotFound` | The row is missing, deleted or out of the user's reach | 404 |
-| `Conflict`, `Duplicate`, `Restricted` | The condition of `save_if` is false, a unique index refuses the value, or the row is still in use | 409 |
+| `Conflict`, `Duplicate`, `Restricted` | The condition of `update_if` is false, a unique index refuses the value, or the row is still in use | 409 |
 | `App` | An error of your own, returned by a hook | up to you |
 | `Db` | The database refused a statement or cannot be reached | 500 |
 | `Usage`, `NotRegistered`, `ManagedColumn`, `BeforeFindReentered` | A mistake in the application, such as an association contained twice or a declaration that is not registered. No input of a user causes it | 500, and fix the code |
@@ -1058,23 +1171,19 @@ let saved = orders.update(order.id, am).await?;
 `None` adds a row and `Some(id)` edits one. On an edit the key is not among the columns (`patch` sets
 it in `am`), an omitted column is kept and a `null` sets NULL.
 
-**Save a new row with `insert`.** The `am` that `patch(None, ..)` returns already has a string primary
-key, so `save` would take it for an update. Without a row of that key it is `NotFound`, but **a row that
-has the key and may be edited is overwritten**. `insert` returns a `unique` error instead.
-
-To save only if the row is unchanged, pass a condition to `save_if`. A false one returns `Conflict`
+To save only if the row is unchanged, pass a condition to `update_if`. A false one returns `Conflict`
 without reading the row again:
 
 ```rust
 let am = orders.patch(Some(order.id), &columns).await?;
 let saved = orders
-    .save_if(am, orders::Column::Modified.eq(read_at))
+    .update_if(order.id, am, orders::Column::Modified.eq(read_at))
     .await?;
 ```
 
 **Every key is a column name.** Whatever a value looks like, `patch` never takes it as an
 association or an option. Take the request apart before the call: pass the columns of the row, turn a
-time of the last read into the condition of `save_if`, and save associations with the operations
+time of the last read into the condition of `update_if`, and save associations with the operations
 of [section 7](#7-writing), after the row and in the same transaction if they belong together. The
 name of an association or of no column is an `unknown` field error, and `modified` is `read_only`, so
 nothing the client sends is dropped silently.
@@ -1111,12 +1220,12 @@ A column the user may not write is refused even when the hook would overwrite it
 `read_only` for a read-only column and `unknown` for a hidden one. If the form sends only unchanged
 values, the update writes nothing ([section 7](#7-writing)).
 
-`patch` returns a `RepoError`, like `save`: `Validation(FieldErrors)` for input that is refused.
+`patch` returns a `RepoError`, like `insert`: `Validation(FieldErrors)` for input that is refused.
 `FieldErrors` serializes as
 `{"title": [{"code": "required", "message": "This field is required"}]}`; errors with values add
 `params` (for example `{"max": 50, "unit": "chars"}`).
 
-**When to reload a row.** The row returned by `save`, `update` or `save_if` is not read again
+**When to reload a row.** The row returned by `insert`, `update` or `update_if` is not read again
 after every hook has run. For example, if an item's `after_save` updates the order total in a separate
 write after the order's `update` in the same transaction, the order it returned still carries the
 old total and `modified`. Using that timestamp as the condition of the next edit can cause a
@@ -1186,13 +1295,18 @@ refuses the soft-delete flag (`ManagedColumn`), whoever the caller is. Then it r
 2. For an update, the current row within `row_access(Edit)`, soft delete and `before_find`
    (`NotFound` otherwise).
 3. `column_access` on the columns the caller writes, even if the value is unchanged.
-4. The condition of `save_if` (`Conflict`). An update then ends here if every value is equal to the
+4. The condition of `update_if` (`Conflict`). An update then ends here if every value is equal to the
    current row.
 5. `before_save`.
 6. `validate`, reference and unique checks, on the values from `before_save` too.
 7. The write, with `created`, `modified` and the key set by cakedome. An UPDATE checks the condition
    of step 4 again.
 8. `after_save` and the observers.
+
+**Change values in `before_save`, check them in `validate`.** Both can read the database. The errors that
+`validate` adds are returned together with those of the unique and reference checks, so the user sees all
+of them at once; an `Err` from `before_save` ends the save there and hides the others. An `Err` from
+`validate` is for a failure that is not a mistake in the input, and is returned as it is.
 
 **On an update, `before_save` and `validate` get the whole row.** A column whose value changes is
 `Set`; every other one is `Unchanged` with its current value, also when the caller left it out. Read a

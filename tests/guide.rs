@@ -13,8 +13,10 @@ mod support;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use cakedome::association::{FinderFuture, LoadQuery};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::prelude::*;
+use cakedome::repo::{FindOptions, FindQuery};
 use cakedome::schema::{FieldSchema, Schema};
 use sea_orm::entity::prelude::*;
 use sea_orm::{Condition, IntoActiveModel, Set};
@@ -99,7 +101,11 @@ impl Dome for OrdersDome {
         vec!["customer", "items"]
     }
 
-    fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, orders::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if input
             .after
             .title
@@ -108,6 +114,7 @@ impl Dome for OrdersDome {
         {
             errors.add("title", "required", "Enter a title");
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -173,7 +180,7 @@ impl Dome for OrdersDome {
     }
 }
 
-async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
+async fn is_inactive_tag(ctx: &Context, id: i64) -> Result<bool, RepoError> {
     let inactive = ctx
         .repo::<TagsDome>()
         .find()
@@ -181,12 +188,7 @@ async fn refuse_inactive_tag(ctx: &Context, id: i64) -> Result<(), RepoError> {
         .filter(master_tags::Column::IsActive.eq(false))
         .count()
         .await?;
-    if inactive == 0 {
-        return Ok(());
-    }
-    let mut errors = FieldErrors::default();
-    errors.add("tag_id", "inactive", "This tag is no longer in use");
-    Err(RepoError::Validation(errors))
+    Ok(inactive > 0)
 }
 
 pub struct OrderTagsDome;
@@ -202,7 +204,7 @@ impl Dome for OrderTagsDome {
     // `attach` and `sync` set only the two foreign keys; a new pair goes last.
     async fn before_save(
         &self,
-        ctx: &Context,
+        _ctx: &Context,
         am: &mut setting_order_tags::ActiveModel,
         mode: WriteMode,
         _before: Option<&setting_order_tags::Model>,
@@ -210,8 +212,18 @@ impl Dome for OrderTagsDome {
         if mode == WriteMode::Add && am.seq.is_not_set() {
             am.seq = Set(i32::MAX);
         }
-        if let Set(tag_id) = am.tag_id {
-            refuse_inactive_tag(ctx, tag_id).await?;
+        Ok(())
+    }
+
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, setting_order_tags::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
+        if let Set(tag_id) = input.after.tag_id
+            && is_inactive_tag(input.ctx, tag_id).await?
+        {
+            errors.add("tag_id", "inactive", "This tag is no longer in use");
         }
         Ok(())
     }
@@ -380,7 +392,7 @@ async fn guide_examples_run() {
 
     let customer = ctx
         .repo::<CustomersDome>()
-        .save(customers::ActiveModel {
+        .insert(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
@@ -390,7 +402,7 @@ async fn guide_examples_run() {
 
     let orders = ctx.repo::<OrdersDome>();
     let order = orders
-        .save(orders::ActiveModel {
+        .insert(orders::ActiveModel {
             customer_id: Set(customer.id),
             title: Set("First".into()),
             ..Default::default()
@@ -427,10 +439,16 @@ async fn guide_examples_run() {
 
     let tx = ctx.begin().await.unwrap();
     let current = tx.repo::<OrdersDome>().get(order.id).await.unwrap();
-    let mut am = current.clone().into_active_model();
-    am.title = Set("Second".into());
+    let changes = orders::ActiveModel {
+        title: Set("Second".into()),
+        ..Default::default()
+    };
     tx.repo::<OrdersDome>()
-        .save_if(am, orders::Column::Modified.eq(current.modified))
+        .update_if(
+            order.id,
+            changes,
+            orders::Column::Modified.eq(current.modified),
+        )
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -497,7 +515,7 @@ async fn guide_examples_run() {
     columns.insert("title".into(), json!("Fourth"));
     let am = orders.patch(Some(order.id), &columns).await.unwrap();
     let saved = orders
-        .save_if(am, orders::Column::Modified.eq(read_at))
+        .update_if(order.id, am, orders::Column::Modified.eq(read_at))
         .await
         .unwrap();
     assert_eq!(saved.title, "Fourth");
@@ -532,7 +550,7 @@ async fn guide_examples_run() {
     in_tx.delete(order.id).await.unwrap();
     tx.commit().await.unwrap();
     let draft = orders
-        .save(orders::ActiveModel {
+        .insert(orders::ActiveModel {
             customer_id: Set(customer.id),
             title: Set("Draft".into()),
             ..Default::default()
@@ -730,4 +748,106 @@ async fn guide_child_from_request_data_runs() {
         Err(RepoError::Validation(errors)) => assert_eq!(errors.0["order_id"][0].code, "read_only"),
         other => panic!("{other:?}"),
     }
+}
+
+/// Conditions by how far they reach: every read, or one association.
+struct ListedOrdersDome;
+
+impl ListedOrdersDome {
+    const ITEMS: HasManyOf<Self, OrderItemsDome> =
+        HasManyOf::new("items", order_items::Column::OrderId);
+    const FIRST_ITEMS: HasManyOf<Self, OrderItemsDome> =
+        HasManyOf::new("first_items", order_items::Column::OrderId).filter(first_items);
+    const SHOWN_ITEMS: HasManyOf<Self, OrderItemsDome> =
+        HasManyOf::new("shown_items", order_items::Column::OrderId).finder(shown_items);
+}
+
+fn first_items() -> Condition {
+    Condition::all().add(order_items::Column::Seq.lte(3))
+}
+
+fn shown_items(
+    ctx: &Context,
+    query: LoadQuery<OrderItemsDome>,
+) -> FinderFuture<'_, OrderItemsDome> {
+    Box::pin(async move {
+        Ok(if is_admin(ctx) {
+            query
+        } else {
+            query.filter(order_items::Column::Name.not_like("internal%"))
+        })
+    })
+}
+
+#[async_trait]
+impl Dome for ListedOrdersDome {
+    type Entity = orders::Entity;
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.association(Self::ITEMS)
+            .association(Self::FIRST_ITEMS)
+            .association(Self::SHOWN_ITEMS)
+    }
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<AppUser>().is_some())
+    }
+
+    async fn before_find(
+        &self,
+        _ctx: &Context,
+        query: &mut FindQuery<orders::Entity>,
+        _options: &FindOptions,
+        _primary: bool,
+    ) -> Result<(), RepoError> {
+        query.filter(orders::Column::Title.not_like("legacy%"));
+        query.order_by_desc(orders::Column::Created);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn guide_places_for_conditions_run() {
+    let db = support::db().await;
+    let mut registry = Registry::new();
+    registry.add(OrderItemsDome::new());
+    registry.add(ListedOrdersDome);
+    registry.verify();
+    let ctx = Context::new(db.clone(), Arc::new(registry)).with_extension(AppUser {
+        id: 1,
+        admin: false,
+    });
+    let customer = support::insert_customer(&db, "Acme", true).await;
+    let legacy = support::insert_order(&db, customer.id, "legacy 1").await;
+    let closed = support::insert_order(&db, customer.id, "closed 1").await;
+    let open = support::insert_order(&db, customer.id, "open 1").await;
+    support::insert_item(&db, open.id, "Pen", 1).await;
+    support::insert_item(&db, open.id, "internal", 4).await;
+    support::insert_item(&db, open.id, "Paper", 5).await;
+    let orders = ctx.repo::<ListedOrdersDome>();
+    let rename = || orders::ActiveModel {
+        title: Set("renamed".into()),
+        ..Default::default()
+    };
+
+    let listed = orders
+        .find()
+        .filter(orders::Column::Title.not_like("closed%"))
+        .contain(ListedOrdersDome::ITEMS)
+        .contain(ListedOrdersDome::FIRST_ITEMS)
+        .contain(ListedOrdersDome::SHOWN_ITEMS)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    let row = &listed[0];
+    assert_eq!(row.id, open.id);
+    let count = |items: HasManyOf<_, _>| row.related(items).unwrap().len();
+    assert_eq!(count(ListedOrdersDome::ITEMS), 3);
+    assert_eq!(count(ListedOrdersDome::FIRST_ITEMS), 1);
+    assert_eq!(count(ListedOrdersDome::SHOWN_ITEMS), 2);
+
+    orders.update(closed.id, rename()).await.unwrap();
+    let hidden = orders.update(legacy.id, rename()).await;
+    assert!(matches!(hidden, Err(RepoError::NotFound)), "{hidden:?}");
 }

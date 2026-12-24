@@ -1,4 +1,4 @@
-//! Conditional saves: `save_if` checks the condition after the permission and row_access checks, and
+//! Conditional updates: `update_if` checks the condition after the permission and row_access checks, and
 //! changes nothing when it is false.
 
 use crate::common::User;
@@ -22,7 +22,7 @@ use sea_orm::{
 };
 use serde_json::json;
 
-use crate::support::{Log, context, create_table, db, is_usage_error, past, user};
+use crate::support::{Log, context, create_table, db, past, user};
 
 mod products {
     use sea_orm::entity::prelude::*;
@@ -210,7 +210,7 @@ async fn a_matching_version_saves_once_with_the_usual_hooks() {
 
     let saved = ctx
         .repo::<Products>()
-        .save_if(bumped(row.id, 200, 4), Version.eq(3))
+        .update_if(row.id, bumped(row.id, 200, 4), Version.eq(3))
         .await
         .unwrap();
 
@@ -230,7 +230,7 @@ async fn a_false_condition_is_a_conflict_that_changes_and_calls_nothing() {
 
     let res = ctx
         .repo::<Products>()
-        .save_if(bumped(row.id, 200, 4), Version.eq(2))
+        .update_if(row.id, bumped(row.id, 200, 4), Version.eq(2))
         .await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
@@ -249,9 +249,16 @@ async fn the_condition_is_checked_even_when_nothing_changes() {
     };
 
     for unchanged in [nothing, priced(row.id, row.price)] {
-        let res = repo.save_if(unchanged.clone(), Version.eq(2)).await;
+        let res = repo
+            .update_if(row.id, unchanged.clone(), Version.eq(2))
+            .await;
         assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
-        assert_eq!(repo.save_if(unchanged, Version.eq(3)).await.unwrap(), row);
+        assert_eq!(
+            repo.update_if(row.id, unchanged, Version.eq(3))
+                .await
+                .unwrap(),
+            row
+        );
         assert_eq!(stored(&db, row.id).await, row);
     }
 }
@@ -263,16 +270,23 @@ async fn a_business_condition_allows_later_saves_while_it_holds() {
     let repo = ctx.repo::<Products>();
     let draft = || Status.eq("draft");
 
-    repo.save_if(priced(row.id, 200), draft()).await.unwrap();
-    repo.save_if(priced(row.id, 300), draft()).await.unwrap();
-    repo.save(products::ActiveModel {
-        id: Unchanged(row.id),
-        status: Set("published".to_string()),
-        ..Default::default()
-    })
+    repo.update_if(row.id, priced(row.id, 200), draft())
+        .await
+        .unwrap();
+    repo.update_if(row.id, priced(row.id, 300), draft())
+        .await
+        .unwrap();
+    repo.update(
+        row.id,
+        products::ActiveModel {
+            id: Unchanged(row.id),
+            status: Set("published".to_string()),
+            ..Default::default()
+        },
+    )
     .await
     .unwrap();
-    let res = repo.save_if(priced(row.id, 400), draft()).await;
+    let res = repo.update_if(row.id, priced(row.id, 400), draft()).await;
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
 
     let published_at = |version: i32| {
@@ -280,9 +294,11 @@ async fn a_business_condition_allows_later_saves_while_it_holds() {
             .add(Status.eq("published"))
             .add(Version.eq(version))
     };
-    let res = repo.save_if(priced(row.id, 500), published_at(2)).await;
+    let res = repo
+        .update_if(row.id, priced(row.id, 500), published_at(2))
+        .await;
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
-    repo.save_if(priced(row.id, 600), published_at(3))
+    repo.update_if(row.id, priced(row.id, 600), published_at(3))
         .await
         .unwrap();
     assert_eq!(stored(&db, row.id).await.price, 600);
@@ -295,11 +311,11 @@ async fn the_modified_time_read_from_the_db_can_be_the_condition() {
     let repo = ctx.repo::<Products>();
     let read = repo.get(row.id).await.unwrap();
 
-    repo.save_if(priced(row.id, 200), Modified.eq(read.modified))
+    repo.update_if(row.id, priced(row.id, 200), Modified.eq(read.modified))
         .await
         .unwrap();
     let res = repo
-        .save_if(priced(row.id, 300), Modified.eq(read.modified))
+        .update_if(row.id, priced(row.id, 300), Modified.eq(read.modified))
         .await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
@@ -307,7 +323,7 @@ async fn the_modified_time_read_from_the_db_can_be_the_condition() {
 }
 
 #[tokio::test]
-async fn save_if_only_updates_an_existing_row() {
+async fn update_if_only_updates_an_existing_row() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let repo = ctx.repo::<Products>();
@@ -319,10 +335,10 @@ async fn save_if_only_updates_an_existing_row() {
         ..Default::default()
     };
 
-    let res = repo.save_if(new, Version.eq(1)).await;
-    assert!(is_usage_error(&res), "{res:?}");
-    let res = repo.save_if(priced(row.id + 1, 1), Version.eq(3)).await;
-    assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
+    for missing in [new, priced(row.id + 1, 1)] {
+        let res = repo.update_if(row.id + 1, missing, Version.eq(3)).await;
+        assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
+    }
 
     assert_eq!(products::Entity::find().count(&*db).await.unwrap(), 1);
     assert!(log.take().is_empty());
@@ -334,7 +350,9 @@ async fn rows_outside_row_access_for_edit_are_not_found_whatever_the_condition()
     let (ctx, _log, archived) = setup(&db, "archived", ALL).await;
     let repo = ctx.repo::<Products>();
     for condition in [Version.eq(3), Version.eq(2)] {
-        let res = repo.save_if(priced(archived.id, 200), condition).await;
+        let res = repo
+            .update_if(archived.id, priced(archived.id, 200), condition)
+            .await;
         assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     }
 
@@ -346,7 +364,9 @@ async fn rows_outside_row_access_for_edit_are_not_found_whatever_the_condition()
         .add(IsActive.eq(false))
         .add(IsActive.eq(true));
     for condition in [Condition::all().add(Version.eq(3)), either] {
-        let res = repo.save_if(priced(archived.id, 200), condition).await;
+        let res = repo
+            .update_if(archived.id, priced(archived.id, 200), condition)
+            .await;
         assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     }
     assert_eq!(stored(&db, archived.id).await.price, 100);
@@ -358,16 +378,20 @@ async fn permission_errors_come_before_the_condition_and_before_save_after_it() 
     let (ctx, _log, row) = setup(&db, "draft", &["entity.products.view"]).await;
     let res = ctx
         .repo::<Products>()
-        .save_if(priced(row.id, 200), Version.eq(2))
+        .update_if(row.id, priced(row.id, 200), Version.eq(2))
         .await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
 
     let db = crate::support::db().await;
     let (ctx, log, locked) = setup(&db, "locked", ALL).await;
     let repo = ctx.repo::<Products>();
-    let res = repo.save_if(priced(locked.id, 200), Version.eq(2)).await;
+    let res = repo
+        .update_if(locked.id, priced(locked.id, 200), Version.eq(2))
+        .await;
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
-    let res = repo.save_if(priced(locked.id, 200), Version.eq(3)).await;
+    let res = repo
+        .update_if(locked.id, priced(locked.id, 200), Version.eq(3))
+        .await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     assert!(log.take().is_empty());
     assert_eq!(stored(&db, locked.id).await, locked);
@@ -381,7 +405,7 @@ async fn the_system_keeps_the_condition() {
 
     let res = ctx
         .repo::<Products>()
-        .save_if(priced(row.id, 200), Version.eq(2))
+        .update_if(row.id, priced(row.id, 200), Version.eq(2))
         .await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
@@ -397,7 +421,10 @@ async fn a_failing_after_save_leaves_the_row() {
         ..priced(row.id, 200)
     };
 
-    let res = ctx.repo::<Products>().save_if(failing, Version.eq(3)).await;
+    let res = ctx
+        .repo::<Products>()
+        .update_if(row.id, failing, Version.eq(3))
+        .await;
 
     assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
@@ -422,7 +449,7 @@ async fn racing_saves_of_one_version_do_not_both_succeed() {
         let ctx = context(&db, user(ALL), product_registry(products));
         async move {
             ctx.repo::<Products>()
-                .save_if(bumped(id, price, 4), Version.eq(3))
+                .update_if(id, bumped(id, price, 4), Version.eq(3))
                 .await
                 .map(|m| m.price)
         }
@@ -480,13 +507,13 @@ async fn the_modified_time_is_no_input() {
 }
 
 #[tokio::test]
-async fn save_if_of_a_patch_returns_a_conflict_on_a_false_condition() {
+async fn update_if_of_a_patch_returns_a_conflict_on_a_false_condition() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let repo = ctx.repo::<Products>();
     let am = patch_of(&ctx, row.id, json!({"price": 200})).await;
 
-    let res = repo.save_if(am, Version.eq(2)).await;
+    let res = repo.update_if(row.id, am, Version.eq(2)).await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
@@ -509,7 +536,7 @@ async fn insert_product(db: &DatabaseConnection, version: i32, status: &str) -> 
 }
 
 #[tokio::test]
-async fn update_refuses_a_patch_whose_key_the_app_changed() {
+async fn updates_refuse_a_patch_whose_key_the_app_changed() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let other = insert_product(&db, 5, "draft").await;
@@ -517,19 +544,22 @@ async fn update_refuses_a_patch_whose_key_the_app_changed() {
     let mut am = patch_of(&ctx, row.id, json!({"price": 200})).await;
     am.id = Set(other.id);
 
-    let res = repo.update(row.id, am).await;
-
-    assert!(
-        matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "id"),
-        "{res:?}"
-    );
+    for res in [
+        repo.update(row.id, am.clone()).await,
+        repo.update_if(row.id, am, Version.eq(3)).await,
+    ] {
+        assert!(
+            matches!(&res, Err(RepoError::ManagedColumn(c)) if c == "id"),
+            "{res:?}"
+        );
+    }
     assert_eq!(stored(&db, row.id).await, row);
     assert_eq!(stored(&db, other.id).await, other);
     assert!(log.take().is_empty());
 }
 
 #[tokio::test]
-async fn save_if_checks_the_condition_on_the_row_the_app_set_in_a_patch() {
+async fn update_if_checks_the_condition_on_the_row_the_app_set_in_a_patch() {
     let db = db().await;
     let (ctx, log, row) = setup(&db, "draft", ALL).await;
     let other = insert_product(&db, 5, "draft").await;
@@ -537,7 +567,7 @@ async fn save_if_checks_the_condition_on_the_row_the_app_set_in_a_patch() {
     let mut am = patch_of(&ctx, row.id, json!({"price": 200})).await;
     am.id = Set(other.id);
 
-    let res = repo.save_if(am, Version.eq(3)).await;
+    let res = repo.update_if(other.id, am, Version.eq(3)).await;
 
     assert!(matches!(res, Err(RepoError::Conflict)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);
@@ -554,7 +584,7 @@ async fn a_patch_with_a_changed_key_cannot_reach_a_row_outside_the_edit_scope() 
     let mut am = patch_of(&ctx, row.id, json!({"price": 200})).await;
     am.id = Set(archived.id);
 
-    let res = repo.save(am).await;
+    let res = repo.update(archived.id, am).await;
 
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     assert_eq!(stored(&db, row.id).await, row);

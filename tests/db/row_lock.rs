@@ -57,7 +57,8 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
     let first = ctx.begin().await.unwrap();
     first
         .repo::<Customers>()
-        .save_if(
+        .update_if(
+            row.id,
             rename(row.id, "first"),
             customers::Column::Modified.eq(row.modified),
         )
@@ -69,7 +70,8 @@ async fn a_save_racing_an_uncommitted_save_waits_and_then_conflicts() {
         let tx = racing.begin().await.unwrap();
         let res = tx
             .repo::<Customers>()
-            .save_if(
+            .update_if(
+                row.id,
                 rename(row.id, "second"),
                 customers::Column::Modified.eq(row.modified),
             )
@@ -111,14 +113,14 @@ async fn a_row_read_with_lock_exclusive_holds_back_a_save_until_commit() {
     let second = tokio::spawn(async move {
         racing
             .repo::<Customers>()
-            .save(rename(row.id, "second"))
+            .update(row.id, rename(row.id, "second"))
             .await
             .map(|m| m.name)
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!second.is_finished());
     tx.repo::<Customers>()
-        .save(rename(row.id, "first"))
+        .update(row.id, rename(row.id, "first"))
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -154,7 +156,7 @@ impl Dome for Racing {
     }
 }
 
-/// Runs two `save_if` calls on the same row at once, outside any transaction.
+/// Runs two `update_if` calls on the same row at once, outside any transaction.
 async fn race(
     db: &sea_orm::DatabaseConnection,
     row: &customers::Model,
@@ -167,7 +169,11 @@ async fn race(
         let (id, modified) = (row.id, row.modified);
         async move {
             ctx.repo::<Racing>()
-                .save_if(rename(id, name), customers::Column::Modified.eq(modified))
+                .update_if(
+                    id,
+                    rename(id, name),
+                    customers::Column::Modified.eq(modified),
+                )
                 .await
                 .map(|m| m.name)
         }
@@ -818,7 +824,7 @@ async fn wait_for(tx: Transaction, id: i64, how: Waiting) -> AfterWaiting {
                 name: Set(format!("beside {id}")),
                 ..Default::default()
             };
-            let (touched, _) = tokio::join!(repo.touch(id), repo.save(beside));
+            let (touched, _) = tokio::join!(repo.touch(id), repo.insert(beside));
             touched.is_err()
         }
     };
@@ -854,7 +860,7 @@ async fn a_commit_after_an_ignored_deadlock_succeeds_only_if_the_earlier_rows_ar
                 name: Set(name.to_string()),
                 ..Default::default()
             };
-            repo.save(added).await.unwrap();
+            repo.insert(added).await.unwrap();
             repo.touch(held).await.unwrap();
         }
 
@@ -1053,7 +1059,7 @@ async fn saving_a_child_and_then_operating_on_its_parent_does_not_deadlock() {
             title: Set("注文".to_string()),
             ..Default::default()
         };
-        tx.repo::<AccountOrders>().save(order).await.unwrap();
+        tx.repo::<AccountOrders>().insert(order).await.unwrap();
         both_saved.wait().await;
         let accounts = tx.repo::<Accounts>();
         let notes = accounts.has_many(Accounts::NOTES, customer);
@@ -1134,7 +1140,7 @@ async fn a_save_needs_only_select_on_the_tables_it_refers_to() {
         title: Set("注文".to_string()),
         ..Default::default()
     };
-    let saved = tx.repo::<AccountOrders>().save(order).await;
+    let saved = tx.repo::<AccountOrders>().insert(order).await;
     saved.unwrap();
     let accounts = tx.repo::<Accounts>();
     let notes = accounts.has_many(Accounts::NOTES, customer);

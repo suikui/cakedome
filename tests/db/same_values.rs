@@ -426,7 +426,7 @@ async fn update_join_with_current_values_writes_nothing() {
     assert!(log.take().is_empty());
 }
 
-// ---- save, update and save_if ----
+// ---- update and update_if ----
 
 /// Customers whose `account_no` is read-only. The hooks log the columns they are given.
 struct Contacts(Log);
@@ -468,8 +468,13 @@ impl Dome for Contacts {
         Ok(())
     }
 
-    fn validate(&self, input: &ValidationInput<'_, customers::Entity>, _errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, customers::Entity>,
+        _errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         self.0.push(format!("validate:{}", given(input.after)));
+        Ok(())
     }
 
     async fn after_save(
@@ -506,21 +511,17 @@ fn contacts_context(db: &DatabaseConnection) -> (Context, Log) {
     (context(db, user(ALL), r), log)
 }
 
-/// Runs `save`, `update` and `save_if` in turn with the same columns of the row `id`.
+/// Runs `update` and `update_if` in turn with the same columns of the row `id`.
 async fn each_update(
     ctx: &Context,
     id: i64,
     changes: customers::ActiveModel,
-) -> [Result<customers::Model, RepoError>; 3] {
+) -> [Result<customers::Model, RepoError>; 2] {
     let repo = ctx.repo::<Contacts>();
-    let keyed = customers::ActiveModel {
-        id: Unchanged(id),
-        ..changes.clone()
-    };
+    let condition = customers::Column::Id.eq(id);
     [
-        repo.save(keyed.clone()).await,
-        repo.update(id, changes).await,
-        repo.save_if(keyed, customers::Column::Id.eq(id)).await,
+        repo.update(id, changes.clone()).await,
+        repo.update_if(id, changes, condition).await,
     ]
 }
 
@@ -559,12 +560,12 @@ async fn an_update_gives_the_hooks_and_the_database_only_the_columns_that_differ
         ..Default::default()
     };
 
-    repo.save(with_email("a@example.com")).await.unwrap();
     repo.update(row.id, with_email("b@example.com"))
         .await
         .unwrap();
     let last = repo
-        .save_if(
+        .update_if(
+            row.id,
             with_email("c@example.com"),
             customers::Column::Email.eq("b@example.com"),
         )
@@ -579,10 +580,10 @@ async fn an_update_gives_the_hooks_and_the_database_only_the_columns_that_differ
         "after_save",
         "observer",
     ];
-    assert_eq!(log.take(), once.repeat(3));
+    assert_eq!(log.take(), once.repeat(2));
     let sql = sql.take();
     let updates = writes(&sql);
-    assert_eq!(updates.len(), 3, "{updates:?}");
+    assert_eq!(updates.len(), 2, "{updates:?}");
     for update in updates {
         let assignments = update.split(" WHERE ").next().unwrap();
         assert!(assignments.contains("email"), "{update}");

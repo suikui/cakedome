@@ -206,11 +206,9 @@ enum Op {
     Columns,
     // The writes of the row itself.
     Insert,
-    SaveNew,
     PatchNew,
     Update,
-    SaveOld,
-    SaveIf,
+    UpdateIf,
     PatchOld,
     Touch,
     Delete,
@@ -270,9 +268,8 @@ const READS: [Op; 28] = [
     Columns,
 ];
 
-const WRITES: [Op; 13] = [
-    Insert, SaveNew, PatchNew, Update, SaveOld, SaveIf, PatchOld, Touch, Delete, Purge, Restore,
-    Select, Clear,
+const WRITES: [Op; 11] = [
+    Insert, PatchNew, Update, UpdateIf, PatchOld, Touch, Delete, Purge, Restore, Select, Clear,
 ];
 
 const ASSOCIATION_WRITES: [Op; 14] = [
@@ -316,12 +313,12 @@ macro_rules! rowless {
 }
 macro_rules! adds {
     () => {
-        Insert | SaveNew | PatchNew
+        Insert | PatchNew
     };
 }
 macro_rules! changes {
     () => {
-        Update | SaveOld | SaveIf | PatchOld
+        Update | UpdateIf | PatchOld
     };
 }
 macro_rules! association_writes {
@@ -478,7 +475,7 @@ fn expected(op: Op, state: State) -> &'static str {
         HiddenColumn => match op {
             ToJson | ToJsonOne | Columns => "owner_id",
             Schema => "owner_id: owner parts only_part tags",
-            Insert | SaveNew | Update | SaveOld | SaveIf => "forbidden",
+            Insert | Update | UpdateIf => "forbidden",
             PatchNew | PatchOld => "name: unknown",
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
             with_parts!() | ContainOwner | ContainTags | ContainDefault => plain(op),
@@ -491,7 +488,7 @@ fn expected(op: Op, state: State) -> &'static str {
             Schema => "name: parts only_part tags",
             ContainOwner | LoadOwner | Select | Clear => "forbidden",
             ContainDefault | GetDetail => "1 row, parts 1",
-            Insert | SaveNew => "forbidden",
+            Insert => "forbidden",
             PatchNew => "owner_id: unknown",
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
             with_parts!() | ContainTags | Get | LoadParts | LoadWhere | LoadTags => plain(op),
@@ -499,7 +496,7 @@ fn expected(op: Op, state: State) -> &'static str {
             association_writes!() => plain(op),
         },
         ReadOnlyColumns => match op {
-            Insert | SaveNew | Update | SaveOld | SaveIf | Select | Clear => "forbidden",
+            Insert | Update | UpdateIf | Select | Clear => "forbidden",
             PatchNew => "name: read_only, owner_id: read_only",
             PatchOld => "name: read_only",
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
@@ -618,7 +615,7 @@ fn goes_on(op: Op, state: State) -> bool {
             NullForeignKey | NullJoinColumn | RelatedDenied | RelatedWriteDenied => false,
             RelatedOutsideRowAccess | RelatedDeleted | NoRelated => false,
         },
-        Insert | SaveNew | Update | SaveOld | SaveIf => false,
+        Insert | Update | UpdateIf => false,
         Touch | Delete | Purge | Restore | Select | Clear => false,
         association_writes!() => false,
     }
@@ -1034,7 +1031,6 @@ async fn call(ctx: &Context, cell: Cell) -> Result<String, RepoError> {
             names.join(" ")
         }
         Insert => repo.insert(new_thing()).await.map(|_| ok)?,
-        SaveNew => repo.save(new_thing()).await.map(|_| ok)?,
         PatchNew => {
             let new = new_thing();
             let input = json!({"name": new.name.unwrap(), "owner_id": new.owner_id.unwrap()});
@@ -1042,10 +1038,9 @@ async fn call(ctx: &Context, cell: Cell) -> Result<String, RepoError> {
             repo.insert(am).await.map(|_| ok)?
         }
         Update => repo.update(id, renamed()).await.map(|_| ok)?,
-        SaveOld => repo.save(renamed()).await.map(|_| ok)?,
-        SaveIf => {
+        UpdateIf => {
             let unchanged = things::Column::Name.eq("thing");
-            repo.save_if(renamed(), unchanged).await.map(|_| ok)?
+            repo.update_if(id, renamed(), unchanged).await.map(|_| ok)?
         }
         PatchOld => {
             let input = columns(json!({"name": "renamed"}));

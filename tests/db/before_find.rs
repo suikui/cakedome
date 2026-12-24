@@ -124,11 +124,14 @@ async fn edit_and_delete_read_the_row_through_before_find() {
     let repo = ctx.repo::<Hiding>();
 
     let edit = repo
-        .save(customers::ActiveModel {
-            id: Unchanged(hidden.id),
-            name: Set("renamed".to_string()),
-            ..Default::default()
-        })
+        .update(
+            hidden.id,
+            customers::ActiveModel {
+                id: Unchanged(hidden.id),
+                name: Set("renamed".to_string()),
+                ..Default::default()
+            },
+        )
         .await;
     let delete = repo.delete(hidden.id).await;
 
@@ -519,11 +522,14 @@ async fn belongs_to_reference_check_applies_the_target_before_find() {
 
     let saved = ctx
         .repo::<BfOrders>()
-        .save(orders::ActiveModel {
-            id: Unchanged(o.id),
-            customer_id: Set(hidden.id),
-            ..Default::default()
-        })
+        .update(
+            o.id,
+            orders::ActiveModel {
+                id: Unchanged(o.id),
+                customer_id: Set(hidden.id),
+                ..Default::default()
+            },
+        )
         .await;
 
     match saved {
@@ -545,7 +551,7 @@ async fn the_unique_check_ignores_before_find() {
 
     let saved = ctx
         .repo::<BfTags>()
-        .save(master_tags::ActiveModel {
+        .insert(master_tags::ActiveModel {
             code: Set("dup_hidden".to_string()),
             name: Set("2".to_string()),
             ..Default::default()

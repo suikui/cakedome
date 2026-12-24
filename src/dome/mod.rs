@@ -24,9 +24,9 @@ use crate::validate::ValidationInput;
 /// answers `can`. Register the Dome with `Registry::add`. Values that exist only at startup go in
 /// the Dome's fields.
 ///
-/// `get`, `find`, `save` and `delete` are methods of the `Repo` returned by `ctx.repo::<D>()`
-/// and cannot be overridden, so the permissions cannot be bypassed; use `can`, `row_access`,
-/// `column_access`, `validate` and the hooks instead.
+/// `get`, `find`, `insert`, `update` and `delete` are methods of the `Repo` returned by
+/// `ctx.repo::<D>()` and cannot be overridden, so the permissions cannot be bypassed; use `can`,
+/// `row_access`, `column_access`, `validate` and the hooks instead.
 ///
 /// cakedome does not know the user of the request. The application adds it to the `Context` with
 /// `with_extension`, and these methods read it with `ctx.extension::<AppUser>()`. Batches and seeds
@@ -184,6 +184,10 @@ pub trait Dome: Send + Sync + 'static {
     /// not used, as the row is not in the DB yet (refuse an add in `before_save`). This is the only
     /// place to restrict visible rows, so lists, counts and gets share one SQL condition.
     ///
+    /// The conditions of the actions are separate: with only `View` narrowed, a row missing from the
+    /// lists can still be updated and deleted by its primary key. They are about the row before the
+    /// change; refuse a change that moves it out of reach in `before_save`.
+    ///
     /// If `can` allows callers without a user, handle them here as well.
     ///
     /// ```text
@@ -249,10 +253,20 @@ pub trait Dome: Send + Sync + 'static {
     /// row: a column that keeps its value is `Unchanged`. A rule that reads values with
     /// `try_as_ref` also refuses an old value that breaks it; match `Set` to check new ones only.
     ///
+    /// `input.ctx` reads the database, in the transaction of the save. An `Err` is for what is not a
+    /// mistake in the input, such as a failed read: it is returned to the caller as it is, without
+    /// `errors`.
+    ///
     /// The belongsTo check only makes sure that the target exists and that the caller may view
     /// it; no association `finder` applies to a save. A rule on which targets a row may point at,
     /// for every way it is saved, belongs here.
-    fn validate(&self, _input: &ValidationInput<'_, Self::Entity>, _errors: &mut FieldErrors) {}
+    async fn validate(
+        &self,
+        _input: &ValidationInput<'_, Self::Entity>,
+        _errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
+        Ok(())
+    }
 
     /// Returns the primary key of a new row. Defaults to the type's default: `None` for `i64`
     /// (AUTO_INCREMENT), a v7 UUID for `Uuid`, `None` for `String` (the caller must supply it;
@@ -270,7 +284,7 @@ pub trait Dome: Send + Sync + 'static {
     /// Runs before a save is validated. Does nothing by default.
     ///
     /// Called after `can`, the read of the current row on update, the check of the columns the
-    /// caller writes and the condition of `save_if`. Not called by an update that changes no value.
+    /// caller writes and the condition of `update_if`. Not called by an update that changes no value.
     ///
     /// On an update `am` is the whole row. A column whose value differs from `before` is `Set`, and
     /// every other one is `Unchanged` with its current value, also when the caller left it out.

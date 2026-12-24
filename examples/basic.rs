@@ -72,14 +72,14 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
     let customer = ctx
         .repo::<CustomersDome>()
-        .save(customers::ActiveModel {
+        .insert(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
     let orders = ctx.repo::<OrdersDome>();
     orders
-        .save(orders::ActiveModel {
+        .insert(orders::ActiveModel {
             customer_id: Set(customer.id),
             title: Set("First order".into()),
             ..Default::default()

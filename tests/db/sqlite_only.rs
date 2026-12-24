@@ -49,7 +49,8 @@ async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
     let first = ctx.begin().await.unwrap();
     first
         .repo::<Customers>()
-        .save_if(
+        .update_if(
+            row.id,
             rename(row.id, "first"),
             customers::Column::Modified.eq(row.modified),
         )
@@ -58,7 +59,8 @@ async fn a_save_racing_an_uncommitted_save_fails_without_overwriting_it() {
     let second = ctx.begin().await.unwrap();
     let res = second
         .repo::<Customers>()
-        .save_if(
+        .update_if(
+            row.id,
             rename(row.id, "second"),
             customers::Column::Modified.eq(row.modified),
         )
@@ -98,7 +100,7 @@ impl Dome for Racing {
     }
 }
 
-/// Runs two `save_if` calls on the same row at once, outside any transaction.
+/// Runs two `update_if` calls on the same row at once, outside any transaction.
 async fn race(
     db: &sea_orm::DatabaseConnection,
     row: &customers::Model,
@@ -111,7 +113,11 @@ async fn race(
         let (id, modified) = (row.id, row.modified);
         async move {
             ctx.repo::<Racing>()
-                .save_if(rename(id, name), customers::Column::Modified.eq(modified))
+                .update_if(
+                    id,
+                    rename(id, name),
+                    customers::Column::Modified.eq(modified),
+                )
                 .await
                 .map(|m| m.name)
         }
@@ -154,14 +160,14 @@ async fn a_single_save_waits_for_another_connection_to_commit() {
     let first = ctx.begin_immediate().await.unwrap();
     first
         .repo::<Customers>()
-        .save(rename(row.id, "first"))
+        .update(row.id, rename(row.id, "first"))
         .await
         .unwrap();
     let racing = context(db, user(ALL), full_registry());
     let second = tokio::spawn(async move {
         racing
             .repo::<Customers>()
-            .save(rename(row.id, "second"))
+            .update(row.id, rename(row.id, "second"))
             .await
             .map(|m| m.name)
     });
@@ -298,7 +304,10 @@ async fn a_savepoint_in_which_sqlite_ended_the_transaction_fails_the_outer_one()
     let ctx = context(&db, user(ALL), full_registry());
     let tx = ctx.begin().await.unwrap();
     let customers = tx.repo::<Customers>();
-    customers.save(rename(row.id, "undone")).await.unwrap();
+    customers
+        .update(row.id, rename(row.id, "undone"))
+        .await
+        .unwrap();
 
     let savepoint = tx.begin().await.unwrap();
     let ends = format!("INSERT OR ROLLBACK INTO customers (id) VALUES ({})", row.id);
@@ -306,7 +315,7 @@ async fn a_savepoint_in_which_sqlite_ended_the_transaction_fails_the_outer_one()
     assert!(ended.is_err());
     savepoint.rollback().await.unwrap();
 
-    let later = customers.save(rename(row.id, "later")).await;
+    let later = customers.update(row.id, rename(row.id, "later")).await;
     assert!(matches!(later, Err(RepoError::Db(_))), "{later:?}");
     drop(customers);
     assert!(tx.commit().await.is_err());

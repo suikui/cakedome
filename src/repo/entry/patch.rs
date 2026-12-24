@@ -21,10 +21,7 @@ where
     /// a new row, with `Some` a change of the row with that primary key, which is not read here.
     ///
     /// Save the result, changed in code if needed, with `insert` for a new row and with `update`
-    /// for a change, or `save_if` to change the row only under a condition. Do not pass a new row to
-    /// `save`: one with a string primary key already has its key here, so it would be taken for an
-    /// update and overwrite a row that has the key, or be `NotFound` without one. `insert` returns a
-    /// `unique` error for such a row.
+    /// for a change, or `update_if` to change the row only under a condition.
     ///
     /// ```text
     /// let mut am = repo.patch(Some(id), &columns).await?;   // does not save
@@ -37,7 +34,7 @@ where
     ///
     /// A key of `columns` is a column name and nothing else. An application whose requests wrap the
     /// columns or carry more beside them (associated rows, the expected update time) takes them
-    /// apart first: associations have their own operations, and a condition goes to `save_if`. For a
+    /// apart first: associations have their own operations, and a condition goes to `update_if`. For a
     /// row that `has_many(..).insert` or `has_one(..).insert` saves, make the foreign key `read_only`
     /// in `Dome::column_access`: it is then neither required nor accepted here, and the operation sets
     /// it.

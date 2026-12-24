@@ -157,7 +157,7 @@ async fn a_hook_refuses_a_new_reference_to_an_inactive_row() {
         is_active: Set(false),
         ..Default::default()
     };
-    ctx.repo::<Tags>().save(retired).await.unwrap();
+    ctx.repo::<Tags>().update(used.id, retired).await.unwrap();
     let renamed = order_items::ActiveModel {
         name: Set("renamed".to_string()),
         tag_id: Set(Some(used.id)),

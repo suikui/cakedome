@@ -47,13 +47,18 @@ impl Dome for Hooked {
 
     crate::common::can_by_user!();
 
-    fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, customers::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         let name = name_of(input.after);
         self.log
             .push(format!("validate:{}:{name}", mode(input.mode)));
         if name == "ng" {
             errors.add("name", "ng", "使えない名前");
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -95,7 +100,7 @@ impl Dome for Hooked {
             return Err(RepoError::Forbidden);
         }
         if model.name == "outer" {
-            ctx.repo::<Self>().save(new_customer("nested")).await?;
+            ctx.repo::<Self>().insert(new_customer("nested")).await?;
         }
         Ok(())
     }
@@ -145,7 +150,11 @@ async fn add_runs_hooks_in_order() {
     let db = db().await;
     let (ctx, log) = hooked(&db);
 
-    let saved = ctx.repo::<Hooked>().save(new_customer("a")).await.unwrap();
+    let saved = ctx
+        .repo::<Hooked>()
+        .insert(new_customer("a"))
+        .await
+        .unwrap();
 
     assert_eq!(
         log.take(),
@@ -165,11 +174,14 @@ async fn edit_runs_the_same_hooks() {
     let (ctx, log) = hooked(&db);
 
     ctx.repo::<Hooked>()
-        .save(customers::ActiveModel {
-            id: Unchanged(row.id),
-            name: Set("after".to_string()),
-            ..Default::default()
-        })
+        .update(
+            row.id,
+            customers::ActiveModel {
+                id: Unchanged(row.id),
+                name: Set("after".to_string()),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 
@@ -215,10 +227,13 @@ async fn an_unchanged_edit_runs_neither_the_validation_nor_the_save_hooks() {
 
     let saved = ctx
         .repo::<Hooked>()
-        .save(customers::ActiveModel {
-            id: Unchanged(row.id),
-            ..Default::default()
-        })
+        .update(
+            row.id,
+            customers::ActiveModel {
+                id: Unchanged(row.id),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 
@@ -231,7 +246,7 @@ async fn a_validation_error_after_before_save_stops_the_save() {
     let db = db().await;
     let (ctx, log) = hooked(&db);
 
-    let res = ctx.repo::<Hooked>().save(new_customer("ng")).await;
+    let res = ctx.repo::<Hooked>().insert(new_customer("ng")).await;
 
     match res {
         Err(RepoError::Validation(errors)) => {
@@ -249,7 +264,7 @@ async fn rollback_discards_writes() {
     let (ctx, _) = hooked(&db);
 
     let tx = ctx.begin().await.unwrap();
-    tx.repo::<Hooked>().save(new_customer("a")).await.unwrap();
+    tx.repo::<Hooked>().insert(new_customer("a")).await.unwrap();
     tx.rollback().await.unwrap();
 
     assert!(names(&db).await.is_empty());
@@ -261,11 +276,11 @@ async fn inner_rollback_discards_only_the_savepoint() {
     let (ctx, _) = hooked(&db);
 
     let tx = ctx.begin().await.unwrap();
-    tx.repo::<Hooked>().save(new_customer("a")).await.unwrap();
+    tx.repo::<Hooked>().insert(new_customer("a")).await.unwrap();
     let inner = tx.begin().await.unwrap();
     inner
         .repo::<Hooked>()
-        .save(new_customer("b"))
+        .insert(new_customer("b"))
         .await
         .unwrap();
     inner.rollback().await.unwrap();
@@ -280,7 +295,7 @@ async fn after_save_error_in_a_transaction_rolls_back_with_finish() {
     let (ctx, _) = hooked(&db);
 
     let tx = ctx.begin().await.unwrap();
-    let res = tx.repo::<Hooked>().save(new_customer("after_ng")).await;
+    let res = tx.repo::<Hooked>().insert(new_customer("after_ng")).await;
     let res = tx.finish(res).await;
 
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
@@ -300,13 +315,15 @@ async fn an_after_save_error_outside_a_transaction_leaves_no_change() {
     };
 
     let results = [
-        repo.save(new_customer("after_ng")).await,
         repo.insert(new_customer("after_ng")).await,
-        repo.save(rename()).await,
         repo.update(row.id, rename()).await,
         repo.update(row.id, new_customer("after_ng")).await,
-        repo.save_if(rename(), customers::Column::Modified.eq(row.modified))
-            .await,
+        repo.update_if(
+            row.id,
+            rename(),
+            customers::Column::Modified.eq(row.modified),
+        )
+        .await,
     ];
 
     for res in &results {
@@ -338,11 +355,11 @@ async fn a_failed_save_fails_the_transaction_it_is_in() {
         let (ctx, _) = hooked(&db);
         let tx = ctx.begin().await.unwrap();
         let repo = tx.repo::<Hooked>();
-        repo.save(new_customer("a")).await.unwrap();
+        repo.insert(new_customer("a")).await.unwrap();
 
-        assert!(repo.save(new_customer(name)).await.is_err());
+        assert!(repo.insert(new_customer(name)).await.is_err());
 
-        assert!(repo.save(new_customer("later")).await.is_err());
+        assert!(repo.insert(new_customer("later")).await.is_err());
         assert!(tx.commit().await.is_err());
         assert!(names(&db).await.is_empty());
     }
@@ -356,7 +373,7 @@ async fn a_failed_save_in_a_savepoint_can_be_left_out() {
     let tx = ctx.begin().await.unwrap();
     for name in ["a", "ng", "after_ng", "b"] {
         let savepoint = tx.begin().await.unwrap();
-        let saved = savepoint.repo::<Hooked>().save(new_customer(name)).await;
+        let saved = savepoint.repo::<Hooked>().insert(new_customer(name)).await;
         let saved = savepoint.finish(saved).await;
         assert_eq!(saved.is_ok(), name.len() == 1, "{name}: {saved:?}");
     }
@@ -396,13 +413,13 @@ async fn overlapping_saves_are_undone_together_when_one_fails() {
         let repo = tx.repo::<Hooked>();
         let (a, b) = tokio::join!(
             async {
-                let result = repo.save(new_customer(first)).await;
+                let result = repo.insert(new_customer(first)).await;
                 race.first_done.notify_one();
                 result
             },
             async {
                 race.ready.notified().await;
-                repo.save(new_customer(second)).await
+                repo.insert(new_customer(second)).await
             }
         );
 
@@ -425,7 +442,7 @@ async fn a_touch_that_waited_for_a_save_that_failed_is_refused() {
     let race = ctx.extension::<Race>().unwrap();
     let tx = ctx.begin().await.unwrap();
     let repo = tx.repo::<Hooked>();
-    let (failed, touched) = tokio::join!(repo.save(new_customer("after_ng")), async {
+    let (failed, touched) = tokio::join!(repo.insert(new_customer("after_ng")), async {
         race.ready.notified().await;
         repo.touch(row.id).await
     });
@@ -442,7 +459,7 @@ async fn a_save_from_a_hook_joins_the_transaction_of_the_outer_save() {
     let (ctx, _) = hooked(&db);
     let tx = ctx.begin().await.unwrap();
     let repo = tx.repo::<Hooked>();
-    timeout(Duration::from_secs(5), repo.save(new_customer("outer")))
+    timeout(Duration::from_secs(5), repo.insert(new_customer("outer")))
         .await
         .unwrap()
         .unwrap();
@@ -493,21 +510,27 @@ async fn a_before_save_value_is_written_only_with_a_column_to_write() {
     let repo = ctx.repo::<NamingHook>();
 
     let saved = repo
-        .save(customers::ActiveModel {
-            id: Unchanged(c.id),
-            ..Default::default()
-        })
+        .update(
+            c.id,
+            customers::ActiveModel {
+                id: Unchanged(c.id),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(saved.name, "initial");
     assert_eq!(names(&db).await, ["initial"]);
 
     let saved = repo
-        .save(customers::ActiveModel {
-            id: Unchanged(c.id),
-            email: Set(Some("new@site.org".to_string())),
-            ..Default::default()
-        })
+        .update(
+            c.id,
+            customers::ActiveModel {
+                id: Unchanged(c.id),
+                email: Set(Some("new@site.org".to_string())),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(saved.name, "hook");

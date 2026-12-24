@@ -77,7 +77,7 @@ async fn add_with_a_duplicate_code_is_a_unique_error() {
     let ctx = context(&db, user(ALL), r);
     insert_tag(&db, "un_add", true).await;
 
-    let res = ctx.repo::<Tags>().save(new_tag("un_add")).await;
+    let res = ctx.repo::<Tags>().insert(new_tag("un_add")).await;
 
     assert_eq!(unique_keys(res), ["code"]);
 }
@@ -93,12 +93,12 @@ async fn rows_with_an_ordinary_flag_off_count_and_the_system_also_checks() {
     let ctx = context(&db, user(ALL), tags());
     insert_tag(&db, "un_inactive", false).await;
 
-    let res = ctx.repo::<Tags>().save(new_tag("un_inactive")).await;
+    let res = ctx.repo::<Tags>().insert(new_tag("un_inactive")).await;
     assert_eq!(unique_keys(res), ["code"]);
 
     let res = system_context(&db, tags())
         .repo::<Tags>()
-        .save(new_tag("un_inactive"))
+        .insert(new_tag("un_inactive"))
         .await;
     assert_eq!(unique_keys(res), ["code"]);
 }
@@ -118,12 +118,15 @@ async fn edit_checks_only_when_the_code_changes_to_another_rows_value() {
         ..Default::default()
     };
 
-    let res = ctx.repo::<Tags>().save(edit("un_edit_b", "x")).await;
+    let res = ctx
+        .repo::<Tags>()
+        .update(a.id, edit("un_edit_b", "x"))
+        .await;
     assert_eq!(unique_keys(res), ["code"]);
 
     let saved = ctx
         .repo::<Tags>()
-        .save(edit("un_edit_a", "only the name"))
+        .update(a.id, edit("un_edit_a", "only the name"))
         .await
         .unwrap();
     assert_eq!(saved.name, "only the name");
@@ -144,45 +147,63 @@ async fn a_column_group_compares_the_unchanged_column_with_the_current_row() {
     let d = insert_item(&db, 1, "a", true).await;
 
     // Neither column changes, so a row that already duplicates another can still be edited.
-    repo.save(order_items::ActiveModel {
-        seq: Set(5),
-        ..item_edit(d.id)
-    })
+    repo.update(
+        d.id,
+        order_items::ActiveModel {
+            seq: Set(5),
+            ..item_edit(d.id)
+        },
+    )
     .await
     .unwrap();
-    repo.save(order_items::ActiveModel {
-        name: Set("a".to_string()),
-        ..item_edit(d.id)
-    })
+    repo.update(
+        d.id,
+        order_items::ActiveModel {
+            name: Set("a".to_string()),
+            ..item_edit(d.id)
+        },
+    )
     .await
     .unwrap();
 
     let res = repo
-        .save(order_items::ActiveModel {
-            name: Set("a".to_string()),
-            ..item_edit(b.id)
-        })
+        .update(
+            b.id,
+            order_items::ActiveModel {
+                name: Set("a".to_string()),
+                ..item_edit(b.id)
+            },
+        )
         .await;
     assert_eq!(unique_keys(res), ["order_id"], "name moves onto (1, a)");
 
     let res = repo
-        .save(order_items::ActiveModel {
-            order_id: Set(1),
-            ..item_edit(c.id)
-        })
+        .update(
+            c.id,
+            order_items::ActiveModel {
+                order_id: Set(1),
+                ..item_edit(c.id)
+            },
+        )
         .await;
     assert_eq!(unique_keys(res), ["order_id"], "order_id moves onto (1, a)");
 
-    repo.save(order_items::ActiveModel {
-        name: Set("z".to_string()),
-        ..item_edit(b.id)
-    })
+    repo.update(
+        b.id,
+        order_items::ActiveModel {
+            name: Set("z".to_string()),
+            ..item_edit(b.id)
+        },
+    )
     .await
     .unwrap();
-    repo.save(order_items::ActiveModel {
-        order_id: Set(3),
-        ..item_edit(a.id)
-    })
+    repo.update(
+        a.id,
+        order_items::ActiveModel {
+            order_id: Set(3),
+            ..item_edit(a.id)
+        },
+    )
     .await
     .unwrap();
 }
@@ -203,18 +224,21 @@ async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others
         title: Set(title.to_string()),
         ..Default::default()
     };
-    docs.save(new_doc("un_t1")).await.unwrap();
-    let d2 = docs.save(new_doc("un_t2")).await.unwrap();
+    docs.insert(new_doc("un_t1")).await.unwrap();
+    let d2 = docs.insert(new_doc("un_t2")).await.unwrap();
     let rename = |title: &str| documents::ActiveModel {
         id: Unchanged(d2.id),
         title: Set(title.to_string()),
         ..Default::default()
     };
 
-    assert_eq!(unique_keys(docs.save(new_doc("un_t1")).await), ["title"]);
-    assert_eq!(unique_keys(docs.save(rename("un_t1")).await), ["title"]);
-    docs.save(rename("un_t2")).await.unwrap();
-    docs.save(rename("un_t3")).await.unwrap();
+    assert_eq!(unique_keys(docs.insert(new_doc("un_t1")).await), ["title"]);
+    assert_eq!(
+        unique_keys(docs.update(d2.id, rename("un_t1")).await),
+        ["title"]
+    );
+    docs.update(d2.id, rename("un_t2")).await.unwrap();
+    docs.update(d2.id, rename("un_t3")).await.unwrap();
 
     let countries = ctx.repo::<Countries>();
     let country = |id: i64, name: &str| countries::ActiveModel {
@@ -234,11 +258,11 @@ async fn unique_on_uuid_and_integer_keys_ignores_the_row_itself_and_finds_others
         ..Default::default()
     };
     assert_eq!(
-        unique_keys(countries.save(rename_us("un_Japan")).await),
+        unique_keys(countries.update(1, rename_us("un_Japan")).await),
         ["name"]
     );
-    countries.save(rename_us("un_USA")).await.unwrap();
-    countries.save(rename_us("un_America")).await.unwrap();
+    countries.update(1, rename_us("un_USA")).await.unwrap();
+    countries.update(1, rename_us("un_America")).await.unwrap();
 }
 
 #[tokio::test]
@@ -261,8 +285,8 @@ async fn an_update_from_an_old_model_checks_the_row_as_it_is_now() {
         ..old.clone().into_active_model()
     };
 
-    let taken = repo.save(renamed("b")).await;
-    let free = repo.save(renamed("a")).await.unwrap();
+    let taken = repo.update(old.id, renamed("b")).await;
+    let free = repo.update(old.id, renamed("a")).await.unwrap();
 
     assert_eq!(unique_keys(taken), ["order_id"], "(2, b) exists");
     assert_eq!((free.order_id, free.name.as_str()), (2, "a"));
@@ -294,7 +318,7 @@ async fn a_soft_deleted_row_does_not_count() {
         name: Set("a".to_string()),
         ..item_edit(other.id)
     };
-    assert_eq!(repo.save(renamed).await.unwrap().name, "a");
+    assert_eq!(repo.update(other.id, renamed).await.unwrap().name, "a");
 }
 
 #[tokio::test]
@@ -348,7 +372,10 @@ async fn the_soft_delete_flag_in_a_group_counts_as_not_deleted() {
         name: Set("a".to_string()),
         ..item_edit(other.id)
     };
-    assert_eq!(unique_keys(repo.save(renamed).await), ["order_id"]);
+    assert_eq!(
+        unique_keys(repo.update(other.id, renamed).await),
+        ["order_id"]
+    );
 
     repo.delete(added.id).await.unwrap();
     assert!(repo.restore(deleted.id).await.unwrap().is_active);
@@ -375,7 +402,7 @@ async fn the_update_time_in_a_group_counts_as_the_time_of_the_write() {
         name: Set("a".to_string()),
         ..item_edit(other.id)
     };
-    assert!(repo.save(renamed).await.unwrap().modified > past());
+    assert!(repo.update(other.id, renamed).await.unwrap().modified > past());
 }
 
 /// `before_save` writes `past()` to both times.
@@ -426,5 +453,5 @@ async fn the_times_a_hook_writes_are_the_ones_compared() {
         name: Set("a".to_string()),
         ..item_edit(other.id)
     };
-    assert_eq!(unique_keys(repo.save(renamed).await), ["name"]);
+    assert_eq!(unique_keys(repo.update(other.id, renamed).await), ["name"]);
 }

@@ -88,14 +88,15 @@ impl Dome for OrderTags {
 
     crate::common::can_by_user!();
 
-    fn validate(
+    async fn validate(
         &self,
         input: &ValidationInput<'_, setting_order_tags::Entity>,
         errors: &mut FieldErrors,
-    ) {
+    ) -> Result<(), RepoError> {
         if matches!(&input.after.note, Set(Some(note)) if note == "ng") {
             errors.add("note", "ng", "使えないメモ");
         }
+        Ok(())
     }
 
     async fn before_save(

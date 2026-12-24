@@ -83,12 +83,17 @@ impl Dome for Customers {
         Ok(ColumnAccess::all().read_only(customers::Column::Email))
     }
 
-    fn validate(&self, input: &ValidationInput<'_, customers::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, customers::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         self.log("validate", input.ctx);
         let admin = input.ctx.extension::<AppUser>().is_some_and(|u| u.admin);
         if !admin && matches!(input.after.account_no, Set(_)) {
             errors.add("account_no", "admin_only", "admin only");
         }
+        Ok(())
     }
 
     async fn before_save(
@@ -217,7 +222,7 @@ async fn every_method_of_the_dome_finds_the_user() {
     let (ctx, log) = setup(&db, ALICE);
 
     ctx.repo::<Customers>()
-        .save(rename(own.id, "alice 2"))
+        .update(own.id, rename(own.id, "alice 2"))
         .await
         .unwrap();
 
@@ -234,7 +239,7 @@ async fn a_transaction_and_a_savepoint_keep_the_user() {
     let savepoint = tx.begin().await.unwrap();
     savepoint
         .repo::<Customers>()
-        .save(rename(own.id, "alice 2"))
+        .update(own.id, rename(own.id, "alice 2"))
         .await
         .unwrap();
     savepoint.commit().await.unwrap();
@@ -255,21 +260,21 @@ async fn the_answers_of_the_dome_follow_the_user() {
         repo.find().all().await.unwrap(),
         std::slice::from_ref(&alice)
     );
-    let res = repo.save(rename(bob.id, "b")).await;
+    let res = repo.update(bob.id, rename(bob.id, "b")).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
     let numbered = |id| customers::ActiveModel {
         account_no: Set(Some(7)),
         ..edit(id)
     };
     assert_eq!(
-        error_codes(repo.save(numbered(alice.id)).await),
+        error_codes(repo.update(alice.id, numbered(alice.id)).await),
         [("account_no".to_string(), "admin_only")]
     );
 
     let (ctx, _) = setup(&db, ADMIN);
     let repo = ctx.repo::<Customers>();
     assert_eq!(repo.find().count().await.unwrap(), 2);
-    let saved = repo.save(numbered(alice.id)).await.unwrap();
+    let saved = repo.update(alice.id, numbered(alice.id)).await.unwrap();
     assert_eq!(saved.account_no, Some(7));
 }
 
@@ -324,9 +329,9 @@ async fn a_user_that_can_do_everything_still_meets_the_other_checks() {
         email: Set(Some("a@example.com".to_string())),
         ..edit(shown.id)
     };
-    let res = repo.save(email).await;
+    let res = repo.update(shown.id, email).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
-    let res = repo.save(rename(shown.id, "refused")).await;
+    let res = repo.update(shown.id, rename(shown.id, "refused")).await;
     assert!(matches!(res, Err(RepoError::Forbidden)), "{res:?}");
     assert_eq!(raw_customer(&db, shown.id).await, Some(shown.clone()));
 
@@ -338,9 +343,9 @@ async fn a_user_that_can_do_everything_still_meets_the_other_checks() {
     let orders = ctx.repo::<Orders>();
     for id in [hidden.id, shown.id.max(hidden.id) + 1000] {
         assert_eq!(
-            error_codes(orders.save(order(id)).await),
+            error_codes(orders.insert(order(id)).await),
             [("customer_id".to_string(), "invalid_ref")]
         );
     }
-    orders.save(order(shown.id)).await.unwrap();
+    orders.insert(order(shown.id)).await.unwrap();
 }

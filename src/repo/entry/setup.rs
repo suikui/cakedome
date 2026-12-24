@@ -109,16 +109,6 @@ impl<D: Dome> Checked<D> {
         })
     }
 
-    /// The primary key given, which names the row to update.
-    pub(super) fn key(&self) -> Result<Key<D>, RepoError> {
-        let value = self
-            .am
-            .get(self.setup.pk)
-            .into_value()
-            .ok_or_else(|| RepoError::usage("the primary key is not set"))?;
-        <Key<D> as ValueType>::try_from(value).map_err(|e| RepoError::usage(e.to_string()))
-    }
-
     /// A row is updated under the key the caller named, so another key in the input is refused.
     pub(crate) fn check_key(&self, id: &Key<D>) -> Result<(), RepoError> {
         let given = self.am.get(self.setup.pk).into_value();

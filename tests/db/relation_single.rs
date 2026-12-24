@@ -35,14 +35,15 @@ impl Dome for Billings {
 
     crate::common::can_by_user!();
 
-    fn validate(
+    async fn validate(
         &self,
         input: &ValidationInput<'_, customer_billings::Entity>,
         errors: &mut FieldErrors,
-    ) {
+    ) -> Result<(), RepoError> {
         if matches!(&input.after.billing_name, Set(name) if name == "ng") {
             errors.add("billing_name", "ng", "使えない名前");
         }
+        Ok(())
     }
 
     async fn before_find(

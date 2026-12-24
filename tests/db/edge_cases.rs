@@ -101,8 +101,8 @@ async fn a_foreign_key_with_a_binding_key_is_checked_by_the_bound_column() {
     let ctx = ctx_with(&db, r);
     let repo = ctx.repo::<ItemsByCustomer>();
 
-    repo.save(item("bk_ok", Some(42))).await.unwrap();
-    invalid_ref(repo.save(item("bk_missing", Some(43))).await, "tag_id");
+    repo.insert(item("bk_ok", Some(42))).await.unwrap();
+    invalid_ref(repo.insert(item("bk_missing", Some(43))).await, "tag_id");
 }
 
 fn tag_registry() -> Registry {
@@ -118,8 +118,8 @@ async fn a_null_foreign_key_is_not_checked() {
     let ctx = ctx_with(&db, tag_registry());
     let repo = ctx.repo::<ItemsByTag>();
 
-    repo.save(item("no tag", None)).await.unwrap();
-    invalid_ref(repo.save(item("bad tag", Some(9999))).await, "tag_id");
+    repo.insert(item("no tag", None)).await.unwrap();
+    invalid_ref(repo.insert(item("bad tag", Some(9999))).await, "tag_id");
 }
 
 #[tokio::test]
@@ -146,9 +146,9 @@ async fn an_edit_that_keeps_the_foreign_key_does_not_check_it_again() {
         ..Default::default()
     };
 
-    repo.save(edit(sea_orm::NotSet)).await.unwrap();
-    repo.save(edit(Set(Some(9999)))).await.unwrap();
-    invalid_ref(repo.save(edit(Set(Some(8888)))).await, "tag_id");
+    repo.update(row.id, edit(sea_orm::NotSet)).await.unwrap();
+    repo.update(row.id, edit(Set(Some(9999)))).await.unwrap();
+    invalid_ref(repo.update(row.id, edit(Set(Some(8888)))).await, "tag_id");
 }
 
 // ---- unique and primary keys ----
@@ -163,10 +163,10 @@ async fn a_unique_group_with_a_null_column_is_not_checked() {
     let ctx = ctx_with(&db, r);
     let repo = ctx.repo::<PlainDome<order_items::Entity>>();
 
-    repo.save(item("a", None)).await.unwrap();
-    repo.save(item("b", None)).await.unwrap();
-    repo.save(item("c", Some(5))).await.unwrap();
-    match repo.save(item("d", Some(5))).await {
+    repo.insert(item("a", None)).await.unwrap();
+    repo.insert(item("b", None)).await.unwrap();
+    repo.insert(item("c", Some(5))).await.unwrap();
+    match repo.insert(item("d", Some(5))).await {
         Err(RepoError::Validation(errors)) => assert_eq!(errors.0["order_id"][0].code, "unique"),
         other => panic!("expected Validation: {other:?}"),
     }
@@ -184,13 +184,11 @@ async fn an_assigned_key_without_new_key_is_required_on_save_and_insert() {
         ..Default::default()
     };
 
-    for res in [repo.save(nameless()).await, repo.insert(nameless()).await] {
-        match res {
-            Err(RepoError::Validation(errors)) => {
-                assert_eq!(errors.0["code"][0].code, "required", "{errors:?}");
-            }
-            other => panic!("expected Validation: {other:?}"),
+    match repo.insert(nameless()).await {
+        Err(RepoError::Validation(errors)) => {
+            assert_eq!(errors.0["code"][0].code, "required", "{errors:?}");
         }
+        other => panic!("expected Validation: {other:?}"),
     }
     repo.insert(notes::ActiveModel {
         code: Set(81),
@@ -207,8 +205,8 @@ async fn loading_a_belongs_to_where_every_foreign_key_is_null_returns_nothing() 
     let db = db().await;
     let ctx = ctx_with(&db, tag_registry());
     let repo = ctx.repo::<ItemsByTag>();
-    let a = repo.save(item("a", None)).await.unwrap();
-    let b = repo.save(item("b", None)).await.unwrap();
+    let a = repo.insert(item("a", None)).await.unwrap();
+    let b = repo.insert(item("b", None)).await.unwrap();
 
     let tags = repo.load(&[a, b], ItemsByTag::TAG).await.unwrap();
 
@@ -275,8 +273,8 @@ async fn a_uuid_binding_key_is_checked_against_the_target() {
         ..Default::default()
     };
 
-    repo.save(reference(doc.id)).await.unwrap();
-    match repo.save(reference(uuid::Uuid::now_v7())).await {
+    repo.insert(reference(doc.id)).await.unwrap();
+    match repo.insert(reference(uuid::Uuid::now_v7())).await {
         Err(RepoError::Validation(errors)) => {
             assert_eq!(errors.0["doc_id"][0].code, "invalid_ref", "{errors:?}");
         }

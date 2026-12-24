@@ -37,8 +37,8 @@ impl Context {
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
-    /// tx.repo::<OrdersDome>().save(order).await?;
-    /// tx.repo::<OrderItemsDome>().save(item).await?;
+    /// tx.repo::<OrdersDome>().insert(order).await?;
+    /// tx.repo::<OrderItemsDome>().insert(item).await?;
     /// tx.commit().await?;
     /// ```
     ///
@@ -276,7 +276,7 @@ impl Transaction {
     ///
     /// ```text
     /// let tx = ctx.begin().await?;
-    /// let result = tx.repo::<OrdersDome>().save(order).await;
+    /// let result = tx.repo::<OrdersDome>().insert(order).await;
     /// tx.finish(result).await
     /// ```
     pub async fn finish<T, E: From<DbErr>>(self, result: Result<T, E>) -> Result<T, E> {
