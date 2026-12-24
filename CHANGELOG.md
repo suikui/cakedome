@@ -20,6 +20,7 @@ All notable changes to this project are documented in this file. The format is b
 - The conditions, ordering, limits and the other methods of `Find` can also be called after `contain`,
   `contain_default`, `with_count` and `with_exists`, with the same result as before them, as can `count`
   and `subquery`, which read no association.
+- `Find::first` reads the first row of what `all` would return, also after `contain`, as an `Option`.
 
 ### Fixed
 

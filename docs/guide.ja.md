@@ -447,6 +447,11 @@ let recent = orders
     .limit(20)
     .all()
     .await?;
+let latest = orders
+    .find()
+    .order_by_desc(orders::Column::Created)
+    .first()
+    .await?; // Option<orders::Model>
 let n = orders.find().count().await?;
 ```
 
@@ -470,6 +475,7 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 - 論理削除した行は、下のように指定しなければ読みません。関連の相手も、相手の Dome の権限の判定を通ります。
 - `to_json` は、この利用者が読める列だけを出します。関連の相手も、単独で読んだときと同じ列を出します（明細の `order_id` なども）。要らない列は `column_access` か `hidden` で隠すか、アプリで取り除いてください。
 - `filter`・`order_by_desc`・`limit` などは、`contain` の前にも後にも書けます。どちらもこの表の行に効きます。`count` は `limit` と `offset` を使いません。
+- `first` は1行だけ読みます（`contain` の後でも使えます）。並びを指定してください。指定しなければ、どの行が返るかは決まりません。
 - `get_detail(id)` は、`Dome::default_contain` が返す関連を付けて1件を読みます。`find().contain_default()` も同じ経路を使います。`get` と `find().all()` は関連を読みません。
 
 ゴミ箱の画面のように、削除した行を見せるとき:

@@ -401,6 +401,42 @@ async fn count_and_subquery_after_contain_read_no_association() {
     assert_eq!(titles, ["b", "c"]);
 }
 
+#[tokio::test]
+async fn first_after_contain_reads_the_associations_of_one_row() {
+    let mut db = db().await;
+    let c = insert_customer(&db, "顧客", true).await;
+    let mut ids = Vec::new();
+    for title in ["a", "b"] {
+        let o = insert_order(&db, c.id, title).await;
+        item(&db, o.id, title, 1, None, true).await;
+        ids.push(o.id);
+    }
+    let sql = record_sql(&mut db);
+    let ctx = ctx(&db);
+    let repo = ctx.repo::<OrdersDome>();
+    let find = || {
+        repo.find()
+            .order_by_desc(orders::Column::Title)
+            .contain(OrdersDome::ITEMS)
+            .with_count(OrdersDome::ITEMS)
+    };
+
+    let row = find().first().await.unwrap().unwrap();
+    assert_eq!(row.title, "b");
+    assert_eq!(
+        item_names(row.related(OrdersDome::ITEMS).unwrap()),
+        [row.title.as_str()]
+    );
+    assert_eq!(row.count(OrdersDome::ITEMS).unwrap(), 1);
+    let first = sql.take();
+    let all = find().limit(1).all().await.unwrap();
+    assert_eq!(all[0].id, row.id);
+    assert_eq!(first, sql.take());
+
+    let none = find().filter(orders::Column::Id.is_not_in(ids));
+    assert!(none.first().await.unwrap().is_none());
+}
+
 // ---- nested `with` ----
 
 #[tokio::test]

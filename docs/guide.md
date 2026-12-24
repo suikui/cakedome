@@ -526,6 +526,11 @@ let recent = orders
     .limit(20)
     .all()
     .await?;
+let latest = orders
+    .find()
+    .order_by_desc(orders::Column::Created)
+    .first()
+    .await?; // Option<orders::Model>
 let n = orders.find().count().await?;
 ```
 
@@ -554,6 +559,8 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
   want with `column_access` or `hidden`, or remove them in the application.
 - `filter`, `order_by_desc`, `limit` and the like may come before or after `contain`. They are about the
   rows of this table. `count` ignores `limit` and `offset`.
+- `first` reads one row, also after `contain`. Give it an order: without one, any of the rows can come
+  back.
 - `get_detail(id)` reads one row with the associations `Dome::default_contain` returns.
   `find().contain_default()` uses the same paths; `get` and `find().all()` read none.
 

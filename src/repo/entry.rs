@@ -147,10 +147,8 @@ where
         self.find()
             .filter(primary_column::<D>().eq(id))
             .contain_default()
-            .all()
+            .first()
             .await?
-            .into_iter()
-            .next()
             .ok_or(RepoError::NotFound)
     }
 

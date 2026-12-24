@@ -231,4 +231,10 @@ where
         }
         Ok(rows)
     }
+
+    /// Returns the first of the rows `all` would return, or `None` if there is none. Reads one row,
+    /// as without `contain`, and the associations and aggregates of that row only.
+    pub async fn first(self) -> Result<Option<Loaded<E::Model>>, RepoError> {
+        Ok(self.limit(1).all().await?.pop())
+    }
 }

@@ -32,7 +32,7 @@ pub(crate) async fn selectable_by<D: Dome, K: RowKey>(
     let Some(find) = find_selectable::<D>(ctx, column.eq(id)).await? else {
         return Ok(false);
     };
-    Ok(!find.limit(1).all().await?.is_empty())
+    Ok(find.first().await?.is_some())
 }
 
 /// Returns the row `id` if it is `selectable` and meets `condition`.
@@ -50,7 +50,7 @@ pub(crate) async fn selectable_row<D: Dome>(
     let Some(find) = find_selectable::<D>(ctx, chosen).await? else {
         return Ok(None);
     };
-    Ok(find.limit(1).all().await?.pop())
+    find.first().await
 }
 
 /// Returns those of `ids` that are `selectable`.

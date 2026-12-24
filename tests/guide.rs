@@ -458,6 +458,12 @@ async fn guide_examples_run() {
         .all()
         .await
         .unwrap();
+    let latest = orders
+        .find()
+        .order_by_desc(orders::Column::Created)
+        .first()
+        .await
+        .unwrap();
     let n = orders.find().count().await.unwrap();
     let rows = orders
         .find()
@@ -475,6 +481,7 @@ async fn guide_examples_run() {
     let json = orders.to_json(&rows).await.unwrap();
     let items = orders.load(&recent, OrdersDome::ITEMS).await.unwrap();
     assert_eq!(one.title, "Second");
+    assert_eq!(latest.map(|order| order.id), Some(order.id));
     assert_eq!(n, 1);
     assert_eq!(json.len(), 1);
     assert_eq!(items[&order.id].len(), 1);

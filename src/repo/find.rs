@@ -159,6 +159,14 @@ where
         }
         Ok(select.all(&conn).await?)
     }
+
+    /// Returns the first of the rows `all` would return, or `None` if there is none.
+    ///
+    /// Reads one row, whatever `limit` is set. Which one is up to the database unless `order_by` or
+    /// `before_find` gives an order.
+    pub async fn first(self) -> Result<Option<E::Model>, RepoError> {
+        Ok(self.limit(1).all().await?.pop())
+    }
 }
 
 impl<'c, D, E, R> Find<'c, D, R>
@@ -271,7 +279,7 @@ where
         self
     }
 
-    /// Skips rows, for paging. Used by `all` only, not `count`.
+    /// Skips rows, for paging. Used by `all` and `first`, not `count`.
     pub fn offset(mut self, offset: u64) -> Self {
         self.query.offset = Some(offset);
         self

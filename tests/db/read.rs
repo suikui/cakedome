@@ -11,6 +11,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
 use crate::common::registry;
 use crate::entities::customers;
+use crate::relation_edit::record_sql;
 use crate::support::{context, db, insert_customer, user};
 
 type Customers = PlainDome<customers::Entity>;
@@ -192,4 +193,49 @@ async fn count_ignores_limit_and_offset() {
 
     assert_eq!(names(&rows), ["n4", "n3"]);
     assert_eq!(count, 5);
+}
+
+#[tokio::test]
+async fn first_reads_one_row_of_what_all_reads() {
+    let mut db = db().await;
+    for name in ["a1", "a2", "a3"] {
+        insert_customer(&db, name, true).await;
+    }
+    insert_customer(&db, "a0", false).await;
+    insert_customer(&db, "b1", true).await;
+    let sql = record_sql(&mut db);
+    let mut r = registry();
+    r.add(ScopedCustomers).conventions();
+    let ctx = context(&db, user(&["entity.customers.view"]), r);
+    let repo = ctx.repo::<ScopedCustomers>();
+    let find = || repo.find().order_by_asc(customers::Column::Name);
+    let name = |row: Option<customers::Model>| row.map(|row| row.name);
+
+    assert_eq!(name(find().first().await.unwrap()).as_deref(), Some("a1"));
+    let read = sql.take();
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert!(read[0].contains("LIMIT"), "{read:?}");
+
+    let last = repo.find().order_by_desc(customers::Column::Name);
+    assert_eq!(name(last.first().await.unwrap()).as_deref(), Some("a3"));
+    let second = find().offset(1).first().await.unwrap();
+    assert_eq!(name(second).as_deref(), Some("a2"));
+    let deleted = find().with_deleted().first().await.unwrap();
+    assert_eq!(name(deleted).as_deref(), Some("a0"));
+    for limit in [0, 2] {
+        let row = find().limit(limit).first().await.unwrap();
+        assert_eq!(name(row).as_deref(), Some("a1"), "limit {limit}");
+    }
+    let none = find().filter(customers::Column::Name.eq("b1"));
+    assert_eq!(none.first().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn first_requires_view_permission() {
+    let db = db().await;
+    let ctx = context(&db, user(&["entity.customers.edit"]), customers_registry());
+
+    let first = ctx.repo::<Customers>().find().first().await;
+
+    assert!(matches!(first, Err(RepoError::Forbidden)), "{first:?}");
 }
