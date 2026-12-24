@@ -13,8 +13,8 @@ use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    IntoActiveModel, QueryFilter, QueryOrder,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IntoActiveModel,
+    QueryFilter, QueryOrder,
 };
 
 use crate::common::registry;
@@ -177,8 +177,8 @@ async fn note(db: &DatabaseConnection, id: i64) -> customer_notes::Model {
         .unwrap()
 }
 
-fn is_db_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(result, Err(RepoError::Db(DbErr::Custom(m))) if m.contains(text))
+fn is_usage_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
+    matches!(result, Err(RepoError::Usage(m)) if m.contains(text))
 }
 
 fn is_forbidden<T: std::fmt::Debug>(result: &Result<T, RepoError>) -> bool {
@@ -234,9 +234,9 @@ async fn the_row_must_be_the_only_one_of_the_parent() {
             ..Default::default()
         })
         .await;
-    assert!(is_db_error(&res, "more than one row"), "{res:?}");
+    assert!(is_usage_error(&res, "more than one row"), "{res:?}");
     let res = note_of.delete().await;
-    assert!(is_db_error(&res, "more than one row"), "{res:?}");
+    assert!(is_usage_error(&res, "more than one row"), "{res:?}");
 }
 
 #[tokio::test]

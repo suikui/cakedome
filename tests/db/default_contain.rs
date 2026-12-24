@@ -8,14 +8,13 @@ use crate::common::PlainDome;
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, FinderFuture, LoadQuery};
 use cakedome::dome::{Dome, DomeConfig};
-use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection};
 
 use crate::common::registry;
 use crate::entities::customers;
 use crate::schema_view::{foreign_keys, relation_names};
-use crate::support::{context, create_table, db, insert_customer, user};
+use crate::support::{context, create_table, db, insert_customer, is_usage_error, user};
 
 const ALL: &[&str] = &["entity.*"];
 
@@ -507,7 +506,7 @@ async fn an_empty_or_unregistered_level_of_a_default_path_is_an_error_only_when_
         let ctx = tickets_context(&db, Misconfigured(vec![path]), false);
         let repo = ctx.repo::<Misconfigured>();
         let res = repo.get_detail(id).await;
-        assert!(matches!(res, Err(RepoError::Db(_))), "{path}: {res:?}");
+        assert!(is_usage_error(&res), "{path}: {res:?}");
         let schema = repo.schema().await.unwrap();
         assert_eq!(relation_names(&schema), ["customer"]);
     }

@@ -25,7 +25,7 @@ use crate::common::registry;
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
+use crate::support::{Log, context, db, insert_customer, insert_tag, is_usage_error, past, user};
 
 type Notes = PlainDome<customer_notes::Entity>;
 
@@ -959,7 +959,7 @@ async fn a_read_only_or_unregistered_association_cannot_be_written() {
             .insert(item("b"))
             .await,
     ] {
-        assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
+        assert!(is_usage_error(&res), "{res:?}");
     }
     assert!(items_of(&db, order.id).await.is_empty());
     assert_eq!(raw_order(&db, order.id).await, order);

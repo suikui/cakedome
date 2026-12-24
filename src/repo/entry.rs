@@ -174,9 +174,9 @@ where
     ///
     /// belongsTo returns target id to model (rows with a null foreign key are skipped); hasMany and
     /// many-to-many return parent id to `Vec` in the target's default order. Targets are read
-    /// through their own Dome, so its `can(View)`, `row_access` and soft delete apply. Returns `Db`
-    /// if the declaration does not match the registry. Returns an empty map without a query if
-    /// `rows` is empty. For belongsTo, the foreign key column must be readable (`Forbidden`
+    /// through their own Dome, so its `can(View)`, `row_access` and soft delete apply. Returns
+    /// `Usage` if the declaration does not match the registry. Returns an empty map without a query
+    /// if `rows` is empty. For belongsTo, the foreign key column must be readable (`Forbidden`
     /// otherwise).
     ///
     /// ```text
@@ -313,7 +313,7 @@ where
     /// `Column::Version.eq(3)` or `Column::Status.eq("draft")`. It is ANDed to `row_access(Edit)`,
     /// so it never widens what can be updated.
     ///
-    /// Updates only: a `NotSet` primary key is a `Db(Custom)` error before the DB is touched; it
+    /// Updates only: a `NotSet` primary key is a `Usage` error before the DB is touched; it
     /// never inserts. Order: registration and `ManagedColumn`, `can(Edit)`, then the row is read
     /// under `row_access(Edit)`, soft delete and `before_find` (`NotFound` if missing),
     /// `can_write` per column (`Forbidden`), then `condition` is checked (`Conflict` if it does
@@ -346,7 +346,7 @@ where
     ) -> Result<E::Model, RepoError> {
         registered_dome::<D>(self.ctx)?;
         if matches!(am.get(primary_column::<D>()), ActiveValue::NotSet) {
-            return Err(RepoError::custom("save_if only supports updates"));
+            return Err(RepoError::usage("save_if only supports updates"));
         }
         let condition = condition.into_condition();
         self.write(async |repo| repo.update_row(am, Some(condition)).await)
@@ -387,7 +387,7 @@ where
     pub async fn to_json_one(&self, row: &Loaded<E::Model>) -> Result<Json, RepoError> {
         let mut rows = loaded_to_json::<D>(self.ctx, std::slice::from_ref(row)).await?;
         rows.pop()
-            .ok_or_else(|| RepoError::custom("to_json_one: no result"))
+            .ok_or_else(|| RepoError::usage("to_json_one: no result"))
     }
 
     /// Sets `modified` to now and returns the updated row, so that the parent shows a change after
@@ -456,7 +456,7 @@ where
     /// `before_restore`, which may refuse the row, and checks the unique groups: values another row
     /// has taken since are a `Validation` with the code `unique`. Then it sets `is_active = TRUE`
     /// and `modified`, and runs `after_restore` and the observers. On a Dome without soft delete it
-    /// is a `Db` error, before anything is read.
+    /// is a `Usage` error, before anything is read.
     ///
     /// No other column changes, so the save hooks, `validate` and the check of the belongsTo
     /// targets do not run. Children are neither looked for nor changed, as in `delete`: to restore

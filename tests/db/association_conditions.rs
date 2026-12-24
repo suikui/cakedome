@@ -468,7 +468,7 @@ async fn associations_without_a_filter_are_unchanged() {
 // ---- writes ----
 
 fn is_read_only<T: std::fmt::Debug>(res: &Result<T, RepoError>) -> bool {
-    matches!(res, Err(RepoError::Db(e)) if e.to_string().contains("cannot be written"))
+    matches!(res, Err(RepoError::Usage(e)) if e.contains("cannot be written"))
 }
 
 #[tokio::test]

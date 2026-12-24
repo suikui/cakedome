@@ -22,7 +22,7 @@ use sea_orm::{
 };
 use serde_json::json;
 
-use crate::support::{Log, context, create_table, db, past, user};
+use crate::support::{Log, context, create_table, db, is_usage_error, past, user};
 
 mod products {
     use sea_orm::entity::prelude::*;
@@ -320,7 +320,7 @@ async fn save_if_only_updates_an_existing_row() {
     };
 
     let res = repo.save_if(new, Version.eq(1)).await;
-    assert!(matches!(res, Err(RepoError::Db(_))), "{res:?}");
+    assert!(is_usage_error(&res), "{res:?}");
     let res = repo.save_if(priced(row.id + 1, 1), Version.eq(3)).await;
     assert!(matches!(res, Err(RepoError::NotFound)), "{res:?}");
 

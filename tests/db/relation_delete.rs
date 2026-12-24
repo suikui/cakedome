@@ -15,7 +15,7 @@ use cakedome::repo::{FindOptions, FindQuery, RepoError};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryOrder,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryOrder,
 };
 
 use crate::entities::{
@@ -251,8 +251,8 @@ async fn tags_left(db: &DatabaseConnection) -> usize {
     master_tags::Entity::find().all(db).await.unwrap().len()
 }
 
-fn is_db_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(result, Err(RepoError::Db(DbErr::Custom(m))) if m.contains(text))
+fn is_usage_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
+    matches!(result, Err(RepoError::Usage(m)) if m.contains(text))
 }
 
 /// Deletes the order after deleting its items and detaching its tags, in one transaction.
@@ -705,7 +705,7 @@ async fn a_hook_that_moves_a_child_to_another_parent_fails_the_deletion() {
 
     let res = delete_order_with_children(&s.ctx, order.id).await;
 
-    assert!(is_db_error(&res, "left the association"), "{res:?}");
+    assert!(is_usage_error(&res, "left the association"), "{res:?}");
     assert_eq!(raw_order(&db, order.id).await, order);
     assert_eq!(items_of(&db, order.id).await, [a, b]);
     assert!(items_of(&db, other.id).await.is_empty());

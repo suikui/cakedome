@@ -176,7 +176,7 @@ where
     /// counted children and the rows `has` looks for are still those that are not deleted.
     ///
     /// Of `with_deleted` and `only_deleted`, the last call wins. On a Dome without soft delete, the
-    /// query fails with `Db` when it runs, before anything is read.
+    /// query fails with `Usage` when it runs, before anything is read.
     ///
     /// ```text
     /// let orders = ctx.repo::<OrdersDome>();
@@ -210,7 +210,7 @@ where
     /// Keeps the rows that have at least one row of `association`.
     ///
     /// Uses the association registered on this Dome under the same name, which must have the same
-    /// type; otherwise `all`, `count` and `subquery` fail with `RepoError::Db`. They fail with
+    /// type; otherwise `all`, `count` and `subquery` fail with `RepoError::Usage`. They fail with
     /// `Forbidden` before reading any row if the association is not usable (see
     /// `Dome::column_access`).
     pub fn has<A: Loadable<D> + Association>(self, association: A) -> Self {
@@ -317,8 +317,8 @@ where
     /// Reads with the number of rows of the hasMany `association` per row, for `Loaded::count`.
     ///
     /// Uses the association registered on this Dome under the same name and type (otherwise
-    /// `RepoError::Db`). Before reading any row, `all` fails with `Forbidden` if the association is
-    /// not usable. The children are counted with their `row_access`, soft delete, `before_find`
+    /// `RepoError::Usage`). Before reading any row, `all` fails with `Forbidden` if the association
+    /// is not usable. The children are counted with their `row_access`, soft delete, `before_find`
     /// and the association `filter` and `finder`, in one statement per association for every
     /// 30,000 rows. A child belongs to a row when the DB finds their key columns equal, as in
     /// `has`.

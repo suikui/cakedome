@@ -17,7 +17,9 @@ use crate::common::registry;
 use crate::entities::{
     customer_billings, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{context, db, insert_customer, insert_tag, past, system_context, user};
+use crate::support::{
+    context, db, insert_customer, insert_tag, is_usage_error, past, system_context, user,
+};
 
 const TS: &str = "2020-01-01T00:00:00.000000Z";
 
@@ -354,10 +356,6 @@ async fn read_order<A: Containable<OrdersDome>>(
         .remove(0)
 }
 
-fn is_db_error<T: std::fmt::Debug>(res: &Result<T, RepoError>) -> bool {
-    matches!(res, Err(RepoError::Db(_)))
-}
-
 // ---- nested `with` ----
 
 #[tokio::test]
@@ -479,7 +477,7 @@ async fn a_level_without_with_is_not_loaded() {
         err.to_string(),
         "association tag was not loaded (not contained)"
     );
-    assert!(matches!(RepoError::from(err), RepoError::Db(_)));
+    assert!(matches!(RepoError::from(err), RepoError::Usage(_)));
     assert_eq!(row.related(OrdersDome::TAGS).unwrap_err().name, "tags");
 }
 
@@ -530,7 +528,7 @@ async fn containing_the_same_association_twice_is_an_error() {
         .contain(OrdersDome::ITEMS.with(ItemsDome::TAG).with(ItemsDome::TAG))
         .all()
         .await;
-    assert!(is_db_error(&nested), "{nested:?}");
+    assert!(is_usage_error(&nested), "{nested:?}");
 
     let top = ctx
         .repo::<Orders>()
@@ -540,7 +538,7 @@ async fn containing_the_same_association_twice_is_an_error() {
         .contain(OrdersDome::ITEMS)
         .all()
         .await;
-    assert!(is_db_error(&top), "{top:?}");
+    assert!(is_usage_error(&top), "{top:?}");
 }
 
 // ---- defaults ----
@@ -738,7 +736,7 @@ async fn explicit_contain_adds_to_the_default_but_not_twice() {
         .contain(CustomersDome::ORDERS)
         .all()
         .await;
-    assert!(is_db_error(&res), "{res:?}");
+    assert!(is_usage_error(&res), "{res:?}");
 
     let res = ctx
         .repo::<Orders>()
@@ -748,7 +746,7 @@ async fn explicit_contain_adds_to_the_default_but_not_twice() {
         .contain_default()
         .all()
         .await;
-    assert!(is_db_error(&res), "{res:?}");
+    assert!(is_usage_error(&res), "{res:?}");
 
     // A Dome without `default_contain` adds nothing, so an explicit contain is the only one.
     let items = ctx
@@ -1132,7 +1130,7 @@ async fn json_of_rows_with_an_association_loaded_for_only_some_is_an_error() {
     for _ in 0..2 {
         let error = ctx.repo::<Orders>().to_json(&rows).await.unwrap_err();
         assert!(
-            matches!(&error, RepoError::Db(e) if e.to_string().contains("association items")),
+            matches!(&error, RepoError::Usage(e) if e.contains("association items")),
             "{error:?}"
         );
         rows.reverse();

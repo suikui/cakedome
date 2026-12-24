@@ -80,7 +80,7 @@ where
             soft_delete_column::<E>(meta)?
         };
         let id =
-            row_key::<D>(&model).ok_or_else(|| RepoError::custom("the deleted row has no id"))?;
+            row_key::<D>(&model).ok_or_else(|| RepoError::usage("the deleted row has no id"))?;
         match flag {
             Some(flag) => {
                 let mut am = model.clone().into_active_model();

@@ -150,7 +150,7 @@ where
         values: &[&'v (dyn Any + Send + Sync)],
     ) -> Result<Flattened<'v, E::Model>, RepoError> {
         let mismatch = || {
-            RepoError::custom(format!(
+            RepoError::usage(format!(
                 "{}: the loaded value of association {name} has an unexpected type",
                 <D as Dome>::dome_name()
             ))
@@ -220,7 +220,7 @@ where
                 continue;
             }
             if values.len() < rows.len() {
-                return Err(RepoError::custom(format!(
+                return Err(RepoError::usage(format!(
                     "association {name} was loaded for only some of the rows"
                 )));
             }
@@ -266,7 +266,7 @@ where
             .map(|m| m.downcast_ref::<E::Model>())
             .collect::<Option<_>>()
             .ok_or_else(|| {
-                RepoError::custom(format!(
+                RepoError::usage(format!(
                     "{}: the row has an unexpected type",
                     <D as Dome>::dome_name()
                 ))

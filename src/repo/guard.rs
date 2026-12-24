@@ -63,7 +63,7 @@ pub(super) async fn authorize<D: Dome>(
 pub(super) fn deleted_flag<D: Dome>(ctx: &Context) -> Result<ColumnOf<D>, RepoError> {
     let meta = ctx.registry().registered_meta::<D>()?;
     soft_delete_column::<D::Entity>(meta)?.ok_or_else(|| {
-        RepoError::custom(format!(
+        RepoError::usage(format!(
             "{}: only a table with soft delete has deleted rows",
             <D as Dome>::dome_name()
         ))

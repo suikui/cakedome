@@ -66,8 +66,32 @@ pub enum RepoError {
     /// A unique constraint was violated, e.g. by a concurrent insert.
     #[error("value is already in use")]
     Duplicate,
+    /// An error of the database, or the use of a transaction in which something has failed (see
+    /// `Context::begin`).
     #[error(transparent)]
     Db(DbErr),
+    /// The call cannot work until the code, the declarations or the data of the application are
+    /// corrected: an association contained twice, a declaration that does not match the registered
+    /// one, an association that was not loaded, a hasOne with two rows, and the like. The input of
+    /// a user does not cause it.
+    #[error("{0}")]
+    Usage(String),
+    /// An error of the application's own, from a hook, a permission method or an observer
+    /// (`RepoError::app`). cakedome never returns one by itself. Like any other `Err`, one returned
+    /// during a write undoes the write.
+    ///
+    /// ```text
+    /// // in a hook
+    /// let stock = stock_client.reserve(sku, 3).await.map_err(RepoError::app)?;
+    ///
+    /// // in the caller
+    /// match orders.insert(am).await {
+    ///     Err(RepoError::App(error)) if error.is::<StockError>() => { /* no stock */ }
+    ///     other => { /* ... */ }
+    /// }
+    /// ```
+    #[error(transparent)]
+    App(Box<dyn std::error::Error + Send + Sync>),
     /// `before_find` read the same Entity again.
     #[error("before_find read the same entity again: {0}")]
     BeforeFindReentered(String),
@@ -85,8 +109,13 @@ impl FieldErrors {
 }
 
 impl RepoError {
-    pub(crate) fn custom(message: impl Into<String>) -> Self {
-        RepoError::Db(DbErr::Custom(message.into()))
+    /// Wraps an error of the application's own, or a message, as `RepoError::App`.
+    pub fn app(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        RepoError::App(error.into())
+    }
+
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        RepoError::Usage(message.into())
     }
 
     // A `Validation` of the one error `code` on `field`, with the default message of the code.

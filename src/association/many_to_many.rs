@@ -131,7 +131,7 @@ impl<S: Dome, J: Dome, T: Dome, K: RowKey, TK: RowKey> ManyToManyOf<S, J, T, K, 
     /// Sets a condition on the targets, as a function because `Condition` cannot be a const.
     ///
     /// The condition narrows reads and makes the declaration read-only: its many-to-many
-    /// operations return a `Db` error before writing. Write through a declaration without
+    /// operations return a `Usage` error before writing. Write through a declaration without
     /// `filter` and `finder`.
     pub const fn filter(mut self, f: fn() -> Condition) -> Self {
         self.filter = Some(f);

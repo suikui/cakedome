@@ -61,7 +61,7 @@ where
 /// The hasMany operations of one association on one parent row, from `Repo::has_many`.
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
-/// declaration is read-only, and every operation returns a `Db` error before writing. The
+/// declaration is read-only, and every operation returns a `Usage` error before writing. The
 /// association must be usable (`Forbidden`). Children are read and written through the child
 /// Dome, so its permissions, validation, hooks and observers apply; the foreign key is set from
 /// the parent and a `Set` one is a `ManagedColumn`.
@@ -121,8 +121,8 @@ where
     ///
     /// A child hidden by the child Dome's `row_access(View)` or `before_find` makes it `Forbidden`
     /// before anything is deleted. The children are those of the start: if a hook of an earlier
-    /// child or another transaction moves a later one away from the parent, it is a `Db` error, and
-    /// if it deletes one, it is `NotFound`. Children they add are kept.
+    /// child or another transaction moves a later one away from the parent, it is a `Usage` error,
+    /// and if it deletes one, it is `NotFound`. Children they add are kept.
     pub async fn delete_all(&self) -> Result<(), RepoError> {
         self.run(async |children| children.delete_all().await).await
     }

@@ -25,7 +25,7 @@ use crate::schema_view::{
     ALL_PERMISSIONS, Field, Join, Relation, entity, field, fields, foreign_keys, id_field, managed,
     names, permissions, relation, relation_names, relations, string,
 };
-use crate::support::{db, insert_customer, past, user};
+use crate::support::{db, insert_customer, is_usage_error, past, user};
 
 type Billings = PlainDome<customer_billings::Entity>;
 type Tags = PlainDome<master_tags::Entity>;
@@ -235,10 +235,7 @@ async fn what_a_query_contains_does_not_change_it() {
     assert_eq!(plain.len(), 1);
     assert!(with_items[0].related(OrdersDome::ITEMS).unwrap().is_empty());
     assert!(with_items[0].related(OrdersDome::CUSTOMER).is_err());
-    assert!(
-        matches!(by_default, Err(RepoError::Db(_))),
-        "{by_default:?}"
-    );
+    assert!(is_usage_error(&by_default), "{by_default:?}");
 }
 
 #[tokio::test]

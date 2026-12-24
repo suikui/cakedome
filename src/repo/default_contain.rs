@@ -68,7 +68,7 @@ fn build_contains<D: Dome>(
             let contain = node.relation.contain_tree(&node.children)?;
             match contain.downcast::<Arc<dyn ErasedContain<D>>>() {
                 Ok(contain) => Ok(*contain),
-                Err(_) => Err(RepoError::custom(format!(
+                Err(_) => Err(RepoError::usage(format!(
                     "cannot look up the typed declaration of association {} (the registered Dome type differs from the declaration)",
                     node.relation.name()
                 ))),
@@ -118,8 +118,8 @@ async fn trace(
 /// is unusable.
 ///
 /// Every level is first checked against the registered associations, whatever the permissions:
-/// an empty or unregistered name is `RepoError::Db`. A level whose owner is not registered is not
-/// checked.
+/// an empty or unregistered name is `RepoError::Usage`. A level whose owner is not registered is
+/// not checked.
 async fn default_contain_tree(ctx: &Context, meta: &EntityMeta) -> Result<ContainTree, RepoError> {
     let ops = ctx
         .registry()
@@ -135,7 +135,7 @@ async fn default_contain_tree(ctx: &Context, meta: &EntityMeta) -> Result<Contai
 
 fn check_default_path(ctx: &Context, meta: &EntityMeta, path: &str) -> Result<(), RepoError> {
     if path.split('.').any(str::is_empty) {
-        return Err(RepoError::custom(format!(
+        return Err(RepoError::usage(format!(
             "{}: default_contain {path} has an empty name",
             meta.name
         )));
@@ -146,7 +146,7 @@ fn check_default_path(ctx: &Context, meta: &EntityMeta, path: &str) -> Result<()
             break;
         };
         let Some(relation) = current.relations.iter().find(|r| r.name() == segment) else {
-            return Err(RepoError::custom(format!(
+            return Err(RepoError::usage(format!(
                 "{}: default_contain {path}: {segment} is not registered on {}",
                 meta.name, current.name
             )));

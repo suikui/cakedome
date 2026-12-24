@@ -36,7 +36,7 @@ where
 /// The belongsTo operations of one association on one row, from `Repo::belongs_to`. They
 /// only set the row's foreign key; add or change the target row through its own Dome first.
 ///
-/// The declaration must match the registered one (`Db` error), and the association must be
+/// The declaration must match the registered one (`Usage` error), and the association must be
 /// usable (`Forbidden`). The row is updated like `Repo::update`, in its own transaction or the
 /// one it is called in, which an `Err` fails: its `can(Edit)`, `row_access(Edit)` and `before_find`
 /// (`NotFound` if missing), the column permission of the foreign key, validation (the reference

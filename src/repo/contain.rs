@@ -68,7 +68,7 @@ pub(super) fn validate_all<D: Dome>(
     let mut seen = HashSet::new();
     for c in contains {
         if !seen.insert(c.name()) {
-            return Err(RepoError::custom(format!(
+            return Err(RepoError::usage(format!(
                 "association {} is contained twice",
                 c.name()
             )));

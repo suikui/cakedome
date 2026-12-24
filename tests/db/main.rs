@@ -21,6 +21,7 @@ mod declared_keys;
 mod default_contain;
 mod dome_config;
 mod edge_cases;
+mod error_kinds;
 mod extensions;
 mod hidden_columns;
 mod hook_integrity;

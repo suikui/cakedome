@@ -92,8 +92,8 @@ pub trait Dome: Send + Sync + 'static {
     ///
     /// A path is dot-separated (`"items.product"`) and may have any number of levels. Each time the
     /// paths are used, every level is checked against the registered associations: an empty or
-    /// unregistered name is a `Db` error. The levels from the first one the caller cannot use are
-    /// left out.
+    /// unregistered name is a `Usage` error. The levels from the first one the caller cannot use
+    /// are left out.
     ///
     /// ```text
     /// fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {

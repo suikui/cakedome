@@ -17,7 +17,7 @@ use crate::common::registry;
 use crate::entities::{
     customer_notes, customers, master_tags, order_items, orders, setting_order_tags,
 };
-use crate::support::{Log, context, db, insert_customer, insert_tag, past, user};
+use crate::support::{Log, context, db, insert_customer, insert_tag, is_usage_error, past, user};
 
 const ALL: &[&str] = &[
     "entity.customers.*",
@@ -448,14 +448,8 @@ async fn the_registered_declaration_is_looked_up_by_name_and_type() {
         .await
         .unwrap();
 
-    assert!(
-        matches!(unregistered, Err(RepoError::Db(_))),
-        "{unregistered:?}"
-    );
-    assert!(
-        matches!(other_kind, Err(RepoError::Db(_))),
-        "{other_kind:?}"
-    );
+    assert!(is_usage_error(&unregistered), "{unregistered:?}");
+    assert!(is_usage_error(&other_kind), "{other_kind:?}");
     assert_eq!(bare, ["two_visible"], "the registered filter applies");
 }
 

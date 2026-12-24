@@ -54,7 +54,7 @@ where
 /// `Repo::belongs_to_many`.
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
-/// declaration is read-only, and every operation returns a `Db` error before writing. The
+/// declaration is read-only, and every operation returns a `Usage` error before writing. The
 /// association must be usable (`Forbidden`). Join rows are read and written through the join
 /// table's Dome, so its permissions, validation, hooks and observers apply; target rows are never
 /// changed.
@@ -100,7 +100,7 @@ where
     ///
     /// A NULL parent `binding_key` value is a `Validation` error `invalid` under `name`. The pairs
     /// are those of the start: if a hook of an earlier pair or another transaction moves a later
-    /// one away from the parent or its target, it is a `Db` error, and if it deletes one, it is
+    /// one away from the parent or its target, it is a `Usage` error, and if it deletes one, it is
     /// `NotFound`. Pairs a hook adds are kept.
     pub async fn detach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         self.run(async |links| links.detach(ids).await).await
@@ -111,8 +111,8 @@ where
     ///
     /// A join row hidden by the join Dome's `row_access(View)` or `before_find` makes it
     /// `Forbidden` before anything is deleted. The join rows are those of the start: if a hook of
-    /// an earlier row or another transaction moves a later one away from the parent, it is a `Db`
-    /// error, and if it deletes one, it is `NotFound`. Join rows they add are kept.
+    /// an earlier row or another transaction moves a later one away from the parent, it is a
+    /// `Usage` error, and if it deletes one, it is `NotFound`. Join rows they add are kept.
     pub async fn detach_all(&self) -> Result<(), RepoError> {
         self.run(async |links| links.detach_all().await).await
     }
@@ -129,8 +129,8 @@ where
     /// The pairs to delete and add are decided at the start, and the pairs are not read again at
     /// the end: pairs that a hook or another transaction adds or removes are the app's, such as
     /// those of another `sync` at the same time. If one of them moves a pair to delete away from the
-    /// parent or its target, it is a `Db` error, and if it deletes one, it is `NotFound`. Adding a
-    /// pair that another transaction has saved is `Duplicate` with the unique index described for
+    /// parent or its target, it is a `Usage` error, and if it deletes one, it is `NotFound`. Adding
+    /// a pair that another transaction has saved is `Duplicate` with the unique index described for
     /// `attach`.
     pub async fn sync(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         self.run(async |links| links.sync(ids).await).await

@@ -43,7 +43,7 @@ use crate::meta::not_deleted;
 use crate::row::ColumnOf;
 
 fn not_writable<D: Dome>(name: &str) -> RepoError {
-    RepoError::custom(format!(
+    RepoError::usage(format!(
         "{}: association {name} has a filter or a finder and cannot be written",
         <D as Dome>::dome_name()
     ))

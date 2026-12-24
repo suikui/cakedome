@@ -32,7 +32,7 @@ pub(crate) fn registered_association<S: Dome, A: Association>(
 }
 
 fn mismatch<S: Dome>(name: &str, reason: &str) -> RepoError {
-    RepoError::custom(format!(
+    RepoError::usage(format!(
         "{}: the declaration of association {name} does not match the registration ({reason})",
         <S as Dome>::dome_name()
     ))

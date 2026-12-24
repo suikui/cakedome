@@ -36,7 +36,7 @@ where
 /// The hasOne operations of one association on one parent row, from `Repo::has_one`.
 ///
 /// The declaration must match the registered one and have no `filter` or `finder`: such a
-/// declaration is read-only, and every operation returns a `Db` error before writing. The
+/// declaration is read-only, and every operation returns a `Usage` error before writing. The
 /// association must be usable (`Forbidden`). The row is read and written through the child
 /// Dome, so its permissions, validation, hooks and observers apply; the foreign key is set from
 /// the parent and a `Set` one is a `ManagedColumn`. Validation error keys of the row are its
@@ -44,7 +44,7 @@ where
 /// under `name`.
 ///
 /// Every operation first tells the current row: the row with the parent's value in the foreign
-/// key that is not soft-deleted, read from the table itself. More than one such row is a `Db`
+/// key that is not soft-deleted, read from the table itself. More than one such row is a `Usage`
 /// error. A row hidden by the child Dome's `row_access(View)` or `before_find` makes the operation
 /// `Forbidden`. `update`, `delete` and `nullify` then read the row again and are `NotFound` if it
 /// is no longer the parent's.
@@ -130,7 +130,7 @@ impl<C: Dome> Children<'_, C> {
     // reads is only among the current ones, and is not a hidden one.
     async fn the_one(&self, parent: &RowId) -> Result<Option<ModelOf<C>>, RepoError> {
         let several = || {
-            RepoError::custom(format!(
+            RepoError::usage(format!(
                 "{}: association {} has more than one row for the parent",
                 self.parent.dome, self.parent.name
             ))
@@ -152,7 +152,7 @@ impl<C: Dome> Children<'_, C> {
     async fn require_current(&self) -> Result<Key<C>, RepoError> {
         let parent = self.parent.value.as_ref().ok_or(RepoError::NotFound)?;
         let now = self.the_one(parent).await?.ok_or(RepoError::NotFound)?;
-        row_key::<C>(&now).ok_or_else(|| RepoError::custom("the current row has no id"))
+        row_key::<C>(&now).ok_or_else(|| RepoError::usage("the current row has no id"))
     }
 
     async fn insert_one(&self, am: ActiveModelOf<C>) -> Result<ModelOf<C>, RepoError> {

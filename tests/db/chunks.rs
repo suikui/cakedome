@@ -15,7 +15,7 @@ use sea_orm::{
 
 use crate::common::registry;
 use crate::entities::{countries, documents, order_items, orders};
-use crate::support::{context, db, insert_customer, past, user};
+use crate::support::{context, db, insert_customer, is_usage_error, past, user};
 
 const ALL: &[&str] = &[
     "entity.orders.*",
@@ -347,10 +347,10 @@ async fn a_page_size_of_zero_or_a_caller_order_limit_or_offset_is_an_error() {
         .chunk_by_id(2);
     let contained = repo().find().contain(OrdersDome::ITEMS).chunk_by_id(2);
 
-    assert!(matches!(zero, Err(RepoError::Db(_))));
-    assert!(matches!(ordered, Err(RepoError::Db(_))));
-    assert!(matches!(limited, Err(RepoError::Db(_))));
-    assert!(matches!(offset, Err(RepoError::Db(_))));
-    assert!(matches!(contained_limit, Err(RepoError::Db(_))));
+    assert!(is_usage_error(&zero));
+    assert!(is_usage_error(&ordered));
+    assert!(is_usage_error(&limited));
+    assert!(is_usage_error(&offset));
+    assert!(is_usage_error(&contained_limit));
     assert!(contained.is_ok());
 }

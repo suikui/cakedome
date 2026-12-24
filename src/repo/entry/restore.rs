@@ -33,7 +33,7 @@ where
         guard.dome.before_restore(ctx, &model).await?;
         self.check_restorable(&model).await?;
         let id =
-            row_key::<D>(&model).ok_or_else(|| RepoError::custom("the restored row has no id"))?;
+            row_key::<D>(&model).ok_or_else(|| RepoError::usage("the restored row has no id"))?;
         let mut am = model.into_active_model();
         am.try_set(flag, Value::from(true))?;
         if let Some(modified) = modified_column::<E>(ctx.registry().registered_meta::<D>()?) {

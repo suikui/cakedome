@@ -14,7 +14,7 @@ use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder,
 };
 
@@ -222,8 +222,8 @@ fn note(text: &str) -> setting_order_tags::ActiveModel {
     }
 }
 
-fn is_db_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(result, Err(RepoError::Db(DbErr::Custom(m))) if m.contains(text))
+fn is_usage_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
+    matches!(result, Err(RepoError::Usage(m)) if m.contains(text))
 }
 
 async fn tag_count(db: &DatabaseConnection) -> usize {
@@ -637,13 +637,13 @@ async fn a_hook_that_moves_a_pair_away_fails_detach_and_sync() {
 
     *logs.hooks.move_after_delete.lock().unwrap() = Some((p2.id, other.id));
     let res = tags.detach(vec![t1.id, t2.id]).await;
-    assert!(is_db_error(&res, "left the association"), "{res:?}");
+    assert!(is_usage_error(&res, "left the association"), "{res:?}");
     assert_eq!(pairs_of(&db, order.id).await, before);
     assert!(pairs_of(&db, other.id).await.is_empty());
 
     *logs.hooks.move_after_delete.lock().unwrap() = Some((p2.id, other.id));
     let res = tags.sync(Vec::new()).await;
-    assert!(is_db_error(&res, "left the association"), "{res:?}");
+    assert!(is_usage_error(&res, "left the association"), "{res:?}");
     assert_eq!(pairs_of(&db, order.id).await, before);
     assert!(pairs_of(&db, other.id).await.is_empty());
 }

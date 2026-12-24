@@ -224,7 +224,7 @@ impl std::error::Error for NotLoaded {}
 
 impl From<NotLoaded> for RepoError {
     fn from(e: NotLoaded) -> Self {
-        RepoError::custom(e.to_string())
+        RepoError::usage(e.to_string())
     }
 }
 

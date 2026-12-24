@@ -39,7 +39,7 @@ where
 
     /// Adds the associations of `Dome::default_contain`, silently dropping levels the caller cannot
     /// view.
-    /// `all` fails with `RepoError::Db` if a name is also contained explicitly.
+    /// `all` fails with `RepoError::Usage` if a name is also contained explicitly.
     pub fn contain_default(mut self) -> Self {
         self.defaults = true;
         self
@@ -129,7 +129,7 @@ where
     /// paging, so deleting rows already read does not shift the next page. The order `before_find`
     /// adds is not used; its conditions are.
     ///
-    /// Returns `RepoError::Db` if `size` is 0 or `order_by`, `limit` or `offset` is set, and the
+    /// Returns `RepoError::Usage` if `size` is 0 or `order_by`, `limit` or `offset` is set, and the
     /// error of a wrong declaration given to `has`, `with_count` and the like.
     ///
     /// ```text

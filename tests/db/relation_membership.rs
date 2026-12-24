@@ -234,8 +234,8 @@ async fn tags_of(db: &DatabaseConnection, order: i64) -> Vec<i64> {
         .collect()
 }
 
-fn is_db_error<T: std::fmt::Debug>(res: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(res, Err(RepoError::Db(e)) if e.to_string().contains(text))
+fn is_usage_error<T: std::fmt::Debug>(res: &Result<T, RepoError>, text: &str) -> bool {
+    matches!(res, Err(RepoError::Usage(e)) if e.contains(text))
 }
 
 /// The SELECT statements that name `table`.
@@ -418,7 +418,7 @@ async fn a_hook_that_retargets_the_next_pair_fails_detach_and_sync() {
     let synced = links.sync(Vec::new()).await;
 
     for res in [detached, synced] {
-        assert!(is_db_error(&res, "left the association"), "{res:?}");
+        assert!(is_usage_error(&res, "left the association"), "{res:?}");
     }
     assert_eq!(tags_of(&db, order.id).await, [t1.id, t2.id]);
 }

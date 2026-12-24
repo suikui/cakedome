@@ -52,7 +52,7 @@ impl<'a> ParentKey<'a> {
 
     // Found just before a row is written: a hook of an earlier row moved it out of the association.
     pub(super) fn left(&self) -> RepoError {
-        RepoError::custom(format!(
+        RepoError::usage(format!(
             "{}: association {}: a row left the association before it was written",
             self.dome, self.name
         ))

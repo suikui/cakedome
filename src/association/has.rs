@@ -98,7 +98,7 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> HasOf<S, T, K, C> {
     /// Sets a condition on the children, as a function because `Condition` cannot be a const.
     ///
     /// The condition narrows reads and makes the declaration read-only: its hasMany and hasOne
-    /// operations return a `Db` error before writing. Write through a declaration without
+    /// operations return a `Usage` error before writing. Write through a declaration without
     /// `filter` and `finder`.
     pub const fn filter(mut self, f: fn() -> Condition) -> Self {
         self.filter = Some(f);

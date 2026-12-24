@@ -15,7 +15,7 @@ use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryOrder,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryOrder,
 };
 
 use crate::common::registry;
@@ -193,8 +193,8 @@ async fn notes_of(db: &DatabaseConnection) -> Vec<customer_notes::Model> {
         .unwrap()
 }
 
-fn is_db_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
-    matches!(result, Err(RepoError::Db(DbErr::Custom(m))) if m.contains(text))
+fn is_usage_error<T: std::fmt::Debug>(result: &Result<T, RepoError>, text: &str) -> bool {
+    matches!(result, Err(RepoError::Usage(m)) if m.contains(text))
 }
 
 // ---- given children ----
@@ -495,7 +495,7 @@ async fn a_hook_that_moves_a_child_away_fails_delete_all() {
         .delete_all()
         .await;
 
-    assert!(is_db_error(&res, "left the association"), "{res:?}");
+    assert!(is_usage_error(&res, "left the association"), "{res:?}");
     assert_eq!(items_of(&db, order.id).await, [a, b]);
     assert!(items_of(&db, other.id).await.is_empty());
 }

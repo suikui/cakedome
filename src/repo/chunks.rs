@@ -29,13 +29,13 @@ pub struct Chunks<'c, D: Dome> {
 impl<'c, D: Dome> Chunks<'c, D> {
     pub(super) fn new(mut query: FindWith<'c, D>, size: u64) -> Result<Self, RepoError> {
         if size == 0 {
-            return Err(RepoError::custom(
+            return Err(RepoError::usage(
                 "chunk_by_id: the page size must be greater than 0",
             ));
         }
         let find = &mut query.find;
         if !find.orders.is_empty() || find.limit.is_some() || find.offset.is_some() {
-            return Err(RepoError::custom(
+            return Err(RepoError::usage(
                 "chunk_by_id: pages follow the primary key, so order_by, limit and offset cannot be set",
             ));
         }

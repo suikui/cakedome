@@ -168,7 +168,7 @@ async fn the_default_contain_stops_at_the_level_the_user_cannot_view() {
 }
 
 #[tokio::test]
-async fn load_with_a_declaration_that_does_not_match_the_registration_is_a_db_error() {
+async fn load_with_a_declaration_that_does_not_match_the_registration_is_a_usage_error() {
     let db = db().await;
     let (order, _) = order_with_tagged_item(&db).await;
     let ctx = context(&db, user(ALL), orders_registry());
@@ -178,21 +178,20 @@ async fn load_with_a_declaration_that_does_not_match_the_registration_is_a_db_er
     let unknown: BelongsToOf<OrdersDome, Customers> =
         BelongsToOf::new("ghost", orders::Column::CustomerId);
     match repo.load(rows, unknown).await {
-        Err(RepoError::Db(e)) => assert!(
-            e.to_string()
-                .contains("no association with that name is registered"),
+        Err(RepoError::Usage(e)) => assert!(
+            e.contains("no association with that name is registered"),
             "{e}"
         ),
-        other => panic!("expected Db: {:?}", other.err()),
+        other => panic!("expected Usage: {:?}", other.err()),
     }
 
     let other_kind: HasManyOf<OrdersDome, ItemsDome> =
         HasManyOf::new("customer", order_items::Column::OrderId);
     match repo.load(rows, other_kind).await {
-        Err(RepoError::Db(e)) => {
-            assert!(e.to_string().contains("the kind or type differs"), "{e}");
+        Err(RepoError::Usage(e)) => {
+            assert!(e.contains("the kind or type differs"), "{e}");
         }
-        other => panic!("expected Db: {:?}", other.err()),
+        other => panic!("expected Usage: {:?}", other.err()),
     }
 }
 

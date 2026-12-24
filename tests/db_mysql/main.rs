@@ -36,6 +36,8 @@ mod default_contain;
 mod dome_config;
 #[path = "../db/edge_cases.rs"]
 mod edge_cases;
+#[path = "../db/error_kinds.rs"]
+mod error_kinds;
 #[path = "../db/extensions.rs"]
 mod extensions;
 #[path = "../db/hidden_columns.rs"]

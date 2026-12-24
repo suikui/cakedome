@@ -207,7 +207,7 @@ where
     ) -> Result<(), RepoError> {
         let mode = write_mode(before);
         dome.after_save(self.ctx, model, mode, before).await?;
-        let id = row_key::<D>(model).ok_or_else(|| RepoError::custom("the saved row has no id"))?;
+        let id = row_key::<D>(model).ok_or_else(|| RepoError::usage("the saved row has no id"))?;
         let kind = match mode {
             WriteMode::Add => ChangeKind::Add,
             WriteMode::Edit => ChangeKind::Edit,
@@ -293,8 +293,8 @@ fn primary_key_value<D: Dome>(am: &ActiveModelOf<D>, pk: ColumnOf<D>) -> Result<
     let value = am
         .get(pk)
         .into_value()
-        .ok_or_else(|| RepoError::custom("the primary key is not set"))?;
-    <Key<D> as ValueType>::try_from(value).map_err(|e| RepoError::custom(e.to_string()))
+        .ok_or_else(|| RepoError::usage("the primary key is not set"))?;
+    <Key<D> as ValueType>::try_from(value).map_err(|e| RepoError::usage(e.to_string()))
 }
 
 // SeaORM writes `Set` and `Unchanged` on insert, but only `Set` on update.

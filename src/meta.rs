@@ -6,12 +6,13 @@ pub use crate::field_kind::FieldKind;
 
 use sea_orm::sea_query::SimpleExpr;
 use sea_orm::{
-    ColumnTrait, ColumnType, DbErr, EntityTrait, IdenStatic, Iterable, Order, PrimaryKeyToColumn,
+    ColumnTrait, ColumnType, EntityTrait, IdenStatic, Iterable, Order, PrimaryKeyToColumn,
 };
 use serde_json::Value;
 
 use crate::field_kind::{kind_of, sample_of};
 use crate::registry::EntityMeta;
+use crate::repo::RepoError;
 
 /// Returns the column of `E` named `name`, or `None`.
 pub(crate) fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
@@ -24,12 +25,12 @@ pub(crate) fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
 /// read without the flag nor deleted physically.
 pub(crate) fn soft_delete_column<E: EntityTrait>(
     meta: &EntityMeta,
-) -> Result<Option<E::Column>, DbErr> {
+) -> Result<Option<E::Column>, RepoError> {
     let Some(name) = meta.lifecycle.flag_column() else {
         return Ok(None);
     };
     column_named::<E>(name).map(Some).ok_or_else(|| {
-        DbErr::Custom(format!(
+        RepoError::usage(format!(
             "{}: the flag column {name} does not exist",
             meta.name
         ))
@@ -47,19 +48,19 @@ pub(crate) fn modified_column<E: EntityTrait>(meta: &EntityMeta) -> Option<E::Co
 /// saves instead of being skipped.
 pub(crate) fn resolve_uniques<E: EntityTrait>(
     groups: &[Vec<&'static str>],
-) -> Result<Vec<Vec<E::Column>>, DbErr> {
+) -> Result<Vec<Vec<E::Column>>, RepoError> {
     let table = E::default().table_name();
     groups
         .iter()
         .map(|group| {
             if group.is_empty() {
-                return Err(DbErr::Custom(format!("{table}: empty unique group")));
+                return Err(RepoError::usage(format!("{table}: empty unique group")));
             }
             group
                 .iter()
                 .map(|name| {
                     column_named::<E>(name).ok_or_else(|| {
-                        DbErr::Custom(format!("{table}: unique column {name} does not exist"))
+                        RepoError::usage(format!("{table}: unique column {name} does not exist"))
                     })
                 })
                 .collect()
@@ -176,7 +177,9 @@ pub(crate) fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column
 }
 
 // The condition that leaves out the soft-deleted rows, if the table is `SoftDelete`.
-pub(crate) fn not_deleted<E: EntityTrait>(meta: &EntityMeta) -> Result<Option<SimpleExpr>, DbErr> {
+pub(crate) fn not_deleted<E: EntityTrait>(
+    meta: &EntityMeta,
+) -> Result<Option<SimpleExpr>, RepoError> {
     Ok(soft_delete_column::<E>(meta)?.map(|flag| flag.eq(true)))
 }
 
