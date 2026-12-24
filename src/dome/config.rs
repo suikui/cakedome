@@ -163,7 +163,8 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// see count. Soft-deleted ones do not, unless the group has the primary key: leave them out of
     /// the index too, or index every row to keep a deleted value from being used again, which a
     /// save then reports as `Duplicate`. The soft-delete flag need not be in the group; with it, the
-    /// check is the same. Groups add up; an empty group or one already added is ignored.
+    /// check is the same. A creation or update time in the group is compared as the value that save
+    /// writes. Groups add up; an empty group or one already added is ignored.
     pub fn unique(mut self, columns: impl IntoIterator<Item = E::Column>) -> Self {
         let group = columns.into_iter().map(|c| c.as_str()).collect();
         self.meta().add_unique(group);

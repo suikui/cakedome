@@ -57,8 +57,10 @@ where
         check_hook_changes::<E>(&setup, &am, WriteMode::Add)?;
         // Before the validation, as the key can be unique or a foreign key.
         self.fill_key(&guard.dome, &mut am, pk)?;
-        self.validate(&guard.dome, &setup, None, &am, known).await?;
+        let mut errors = self.validate(&guard.dome, None, &am, known).await?;
         fill_managed::<E>(&setup, &mut am)?;
+        self.check_unique(&setup, None, &am, &mut errors).await?;
+        errors.into_result()?;
         let model = am.insert(&self.ctx.repo_conn().await?).await?;
         self.finish_save(&guard.dome, &model, None).await?;
         Ok(model)
@@ -98,19 +100,17 @@ where
             return Err(RepoError::ManagedColumn(pk.as_str().to_string()));
         }
         check_hook_changes::<E>(&setup, &am, WriteMode::Edit)?;
-        self.validate(
-            &guard.dome,
-            &setup,
-            Some(&before),
-            &am,
-            &KnownRefs::default(),
-        )
-        .await?;
+        let mut errors = self
+            .validate(&guard.dome, Some(&before), &am, &KnownRefs::default())
+            .await?;
         if let Some(column) = setup.modified_column
             && !is_written(&am.get(column), WriteMode::Edit)
         {
             am.try_set(column, Value::from(clock::now()))?;
         }
+        self.check_unique(&setup, Some(&before), &am, &mut errors)
+            .await?;
+        errors.into_result()?;
         let missing = match condition {
             Some(_) => RepoError::Conflict,
             None => RepoError::NotFound,
@@ -227,7 +227,7 @@ pub(super) struct SaveSetup<E: EntityTrait> {
     pub(super) soft_delete_column: Option<E::Column>,
     pub(super) uniques: Vec<Vec<E::Column>>,
     created_column: Option<E::Column>,
-    modified_column: Option<E::Column>,
+    pub(super) modified_column: Option<E::Column>,
 }
 
 fn managed_columns(meta: &EntityMeta) -> Vec<&'static str> {

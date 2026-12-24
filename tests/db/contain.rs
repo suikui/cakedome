@@ -10,7 +10,7 @@ use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
 use cakedome::repo::{Containable, Loaded, NotLoaded, RepoError};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, Set};
 use serde_json::{Value, json};
 
 use crate::common::registry;
@@ -638,6 +638,49 @@ async fn containing_an_association_that_is_not_registered_is_an_error_without_ro
 
     assert!(is_usage_error(&contained), "{contained:?}");
     assert!(is_usage_error(&loaded), "{loaded:?}");
+}
+
+/// Also when there is nothing to query: no rows, or only NULL foreign keys.
+#[tokio::test]
+async fn a_load_in_a_failed_transaction_is_an_error() {
+    let db = db().await;
+    let ctx = ctx(&db);
+    let o = order(&db, 1, "o").await;
+    let untagged = item(&db, o.id, "i", 1, None, true).await;
+    let tx = ctx.begin().await.unwrap();
+    let failed = tx
+        .conn()
+        .execute_unprepared("INSERT INTO no_such_table VALUES (1)")
+        .await;
+    assert!(failed.is_err());
+
+    for rows in [vec![], vec![untagged]] {
+        let loaded = tx.repo::<Items>().load(&rows, ItemsDome::TAG).await;
+        assert!(matches!(loaded, Err(RepoError::Db(_))), "{loaded:?}");
+    }
+    let loaded = tx.repo::<Orders>().load(&[], OrdersDome::ITEMS).await;
+    assert!(matches!(loaded, Err(RepoError::Db(_))), "{loaded:?}");
+    let loaded = tx.repo::<Orders>().load(&[], OrdersDome::TAGS).await;
+    assert!(matches!(loaded, Err(RepoError::Db(_))), "{loaded:?}");
+}
+
+/// `load` returns plain Models, which cannot hold what is nested.
+#[tokio::test]
+async fn a_load_refuses_a_nested_association() {
+    let db = db().await;
+    let ctx = ctx(&db);
+    let o = full_order(&db, "nest").await;
+    let repo = ctx.repo::<Orders>();
+
+    for rows in [vec![], vec![o.clone()]] {
+        let nested = OrdersDome::ITEMS.with(ItemsDome::TAG);
+        let loaded = repo.load(&rows, nested).await;
+        assert!(is_usage_error(&loaded), "{loaded:?}");
+    }
+
+    let first = OrdersDome::ITEMS.query(|q| q.filter(order_items::Column::Seq.eq(1)));
+    let loaded = repo.load(std::slice::from_ref(&o), first).await.unwrap();
+    assert_eq!(loaded[&o.id].len(), 1);
 }
 
 #[tokio::test]

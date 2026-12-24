@@ -56,9 +56,9 @@ impl<D: Dome, T: Dome, K: RowKey, C: Arity> ErasedAggregate<D> for HasOf<D, T, K
             .collect();
 
         // The DB matches the children to the rows on the parent's column, which is on the left as
-        // in `has`. The children are not
-        // narrowed by the keys read: those may have changed, and binding them again doubles the
-        // values. The parent table is aliased in case it is also the child table.
+        // in `has`. The children are not narrowed by the keys read: those may have changed, and
+        // binding them again doubles the values. The parent table is aliased in case it is also the
+        // child table.
         let parent = Alias::new("cakedome_parent");
         let child = Alias::new("cakedome_children");
         let mut counts: HashMap<Key<D>, u64> = HashMap::new();

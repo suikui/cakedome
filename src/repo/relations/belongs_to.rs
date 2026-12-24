@@ -4,7 +4,7 @@
 use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
 
 use crate::association::reference::selectable_row;
-use crate::association::{Association, BelongsToOf, registered_declaration};
+use crate::association::{BelongsToOf, registered_declaration, require_usable};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::{Key, RowId, RowKey};
@@ -120,9 +120,7 @@ impl<'a, D: Dome, T: Dome, K: RowKey> Reference<'a, D, T, K> {
     async fn open(ctx: &'a Context, association: BelongsToOf<D, T, K>) -> Result<Self, RepoError> {
         let association =
             registered_declaration::<D, BelongsToOf<D, T, K>>(ctx, association.name())?;
-        if !Association::usable(association, ctx).await? {
-            return Err(RepoError::Forbidden);
-        }
+        require_usable(ctx, association).await?;
         Ok(Self { ctx, association })
     }
 

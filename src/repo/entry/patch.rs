@@ -21,9 +21,10 @@ where
     /// a new row, with `Some` a change of the row with that primary key, which is not read here.
     ///
     /// Save the result, changed in code if needed, with `insert` for a new row and with `update`
-    /// for a change, or `save_if` to change the row only under a condition. A new row with a string
-    /// primary key already has its key here, so `save` would take it for an update and return
-    /// `NotFound`; `insert` adds it.
+    /// for a change, or `save_if` to change the row only under a condition. Do not pass a new row to
+    /// `save`: one with a string primary key already has its key here, so it would be taken for an
+    /// update and overwrite a row that has the key, or be `NotFound` without one. `insert` returns a
+    /// `unique` error for such a row.
     ///
     /// ```text
     /// let mut am = repo.patch(Some(id), &columns).await?;   // does not save

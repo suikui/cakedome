@@ -4,17 +4,17 @@
 use std::collections::HashSet;
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, IdenStatic, IntoActiveModel, ModelTrait,
-    QueryFilter,
+    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, IdenStatic, ModelTrait, QueryFilter,
+    Value,
 };
 
 use super::Repo;
 use super::save::{KnownRefs, SaveSetup, is_written, write_mode};
 use crate::dome::{Dome, DomeEntity};
-use crate::marshal::{FieldErrors, WriteMode};
+use crate::marshal::FieldErrors;
 use crate::meta::column_named;
 use crate::repo::RepoError;
-use crate::row::{primary_column, row_id_of_value};
+use crate::row::row_id_of_value;
 use crate::validate::ValidationInput;
 
 impl<'c, D, E> Repo<'c, D>
@@ -66,9 +66,10 @@ where
     }
 
     // The condition a row that breaks each unique group would meet, with the column that gets the
-    // error. Groups with a NULL, and on update those that do not change, are left out. A soft-deleted
-    // row does not break a group, except one with the primary key, which it still occupies. The soft
-    // delete flag is left out of a group's values: the saved or restored row is not deleted.
+    // error. `am` must already have the times the write sets, as they are compared too. Groups with
+    // a NULL, and those that do not change from `before`, are left out. A soft-deleted row does not
+    // break a group, except one with the primary key, which it still occupies. The soft delete flag
+    // is left out of a group's values: the saved or restored row is not deleted.
     fn unique_conditions(
         setup: &SaveSetup<E>,
         before: Option<&E::Model>,
@@ -119,14 +120,21 @@ where
     }
 
     // Reads without the permission methods, as a unique index covers the rows the caller may not see.
-    async fn check_unique(
+    pub(super) async fn check_unique(
         &self,
+        setup: &SaveSetup<E>,
         before: Option<&E::Model>,
-        conditions: Vec<(&'static str, Condition)>,
+        am: &E::ActiveModel,
         errors: &mut FieldErrors,
     ) -> Result<(), RepoError> {
-        let pk = primary_column::<D>();
-        for (key, condition) in conditions {
+        // A deleted row did not count, so a restore checks also the groups that do not change.
+        let counted = before.filter(|before| {
+            setup
+                .soft_delete_column
+                .is_none_or(|flag| before.get(flag) == Value::from(true))
+        });
+        let pk = setup.pk;
+        for (key, condition) in Self::unique_conditions(setup, counted, am) {
             let mut select = E::find().filter(condition);
             if let Some(before) = before {
                 select = select.filter(pk.ne(before.get(pk)));
@@ -138,26 +146,14 @@ where
         Ok(())
     }
 
-    // Whether `model`, a deleted row, can count in its unique groups again.
-    pub(super) async fn check_restorable(&self, model: &E::Model) -> Result<(), RepoError> {
-        let am = model.clone().into_active_model();
-        let setup = self.save_setup(&am, WriteMode::Edit)?;
-        // Given `model` as the row before, every group would be left out as unchanged.
-        let conditions = Self::unique_conditions(&setup, None, &am);
-        let mut errors = FieldErrors::default();
-        self.check_unique(Some(model), conditions, &mut errors)
-            .await?;
-        errors.into_result()
-    }
-
+    // `Dome::validate` and the references. The caller adds the errors of `check_unique`.
     pub(super) async fn validate(
         &self,
         dome: &D,
-        setup: &SaveSetup<E>,
         before: Option<&E::Model>,
         am: &E::ActiveModel,
         known: &KnownRefs,
-    ) -> Result<(), RepoError> {
+    ) -> Result<FieldErrors, RepoError> {
         let mut errors = FieldErrors::default();
         dome.validate(
             &ValidationInput {
@@ -170,8 +166,6 @@ where
         );
         self.check_references(before, am, known, &mut errors)
             .await?;
-        let conditions = Self::unique_conditions(setup, before, am);
-        self.check_unique(before, conditions, &mut errors).await?;
-        errors.into_result()
+        Ok(errors)
     }
 }

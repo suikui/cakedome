@@ -223,6 +223,12 @@ impl<S: Dome, T: Dome, A: Loadable<S, Target = T>> Loadable<S> for With<A, T> {
     type Key = A::Key;
 
     async fn check(&self, ctx: &Context) -> Result<(), RepoError> {
+        if !self.children.is_empty() {
+            return Err(RepoError::usage(format!(
+                "{}: load does not read nested associations; use contain",
+                <S as Dome>::dome_name()
+            )));
+        }
         self.inner.check(ctx).await
     }
 
@@ -232,7 +238,6 @@ impl<S: Dome, T: Dome, A: Loadable<S, Target = T>> Loadable<S> for With<A, T> {
         rows: &[ModelOf<S>],
         query: LoadQuery<T>,
     ) -> Result<Targets<A::Key, ModelOf<T>>, RepoError> {
-        // `load` returns only target Models, so `.with()` children are not read; use `contain`.
         let query = self.query.clone().merge(query);
         self.inner.read(ctx, rows, query).await
     }

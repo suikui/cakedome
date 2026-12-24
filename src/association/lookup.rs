@@ -32,12 +32,15 @@ pub(crate) fn registered_association<S: Dome, A: Association>(
 }
 
 /// Same checks as `registered_declaration`, and `Forbidden` unless the viewer may use the
-/// association.
+/// association. In a failed transaction, the error of `check_usable`, before the application's
+/// permission methods run.
 pub(super) async fn check_association<S: Dome, A: Association>(
     ctx: &Context,
     name: &str,
 ) -> Result<(), RepoError> {
-    require_usable(ctx, registered_declaration::<S, A>(ctx, name)?).await
+    let association = registered_declaration::<S, A>(ctx, name)?;
+    ctx.check_usable()?;
+    require_usable(ctx, association).await
 }
 
 pub(crate) async fn require_usable(

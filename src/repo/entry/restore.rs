@@ -7,7 +7,7 @@ use super::Repo;
 use crate::clock;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
-use crate::meta::modified_column;
+use crate::marshal::{FieldErrors, WriteMode};
 use crate::observer::ChangeKind;
 use crate::policy::Action;
 use crate::repo::RepoError;
@@ -31,14 +31,19 @@ where
             .await?
             .ok_or(RepoError::NotFound)?;
         guard.dome.before_restore(ctx, &model).await?;
-        self.check_restorable(&model).await?;
-        let id =
-            row_key::<D>(&model).ok_or_else(|| RepoError::usage("the restored row has no id"))?;
-        let mut am = model.into_active_model();
+        let mut am = model.clone().into_active_model();
+        // Before the managed columns are set, which it refuses.
+        let setup = self.save_setup(&am, WriteMode::Edit)?;
         am.try_set(flag, Value::from(true))?;
-        if let Some(modified) = modified_column::<E>(ctx.registry().registered_meta::<D>()?) {
+        if let Some(modified) = setup.modified_column {
             am.try_set(modified, Value::from(clock::now()))?;
         }
+        let mut errors = FieldErrors::default();
+        self.check_unique(&setup, Some(&model), &am, &mut errors)
+            .await?;
+        errors.into_result()?;
+        let id =
+            row_key::<D>(&model).ok_or_else(|| RepoError::usage("the restored row has no id"))?;
         // Another transaction may have restored the row since it was read.
         let still_deleted = Condition::all().add(flag.eq(false));
         let restored = self

@@ -3,8 +3,12 @@
 
 use crate::common::Conventions;
 use crate::common::PlainDome;
+use cakedome::Context;
+use cakedome::dome::{Dome, DomeConfig};
+use cakedome::marshal::WriteMode;
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{Set, Unchanged};
+use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, IntoActiveModel};
 
 use crate::common::registry;
@@ -353,4 +357,79 @@ async fn the_soft_delete_flag_in_a_group_counts_as_not_deleted() {
 
     repo.delete(added.id).await.unwrap();
     assert!(repo.restore(deleted.id).await.unwrap().is_active);
+}
+
+/// The write sets it to the current time, so the time of the row read is not the one compared.
+#[tokio::test]
+async fn the_update_time_in_a_group_counts_as_the_time_of_the_write() {
+    use order_items::Column::{IsActive, Modified, Name};
+    let db = db().await;
+    let mut r = registry();
+    r.add(Items::new())
+        .conventions()
+        .unique([Name, Modified, IsActive]);
+    let ctx = context(&db, user(ALL), r);
+    let repo = ctx.repo::<Items>();
+    insert_item(&db, 1, "a", true).await;
+    let deleted = insert_item(&db, 1, "a", false).await;
+    let other = insert_item(&db, 1, "b", true).await;
+
+    let restored = repo.restore(deleted.id).await.unwrap();
+    assert!(restored.is_active && restored.modified > past());
+    let renamed = order_items::ActiveModel {
+        name: Set("a".to_string()),
+        ..item_edit(other.id)
+    };
+    assert!(repo.save(renamed).await.unwrap().modified > past());
+}
+
+/// `before_save` writes `past()` to both times.
+struct DatedItems;
+
+#[async_trait]
+impl Dome for DatedItems {
+    type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
+        use order_items::Column::{Created, Modified, Name};
+        e.conventions().unique([Name, Created, Modified])
+    }
+
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        am: &mut order_items::ActiveModel,
+        _mode: WriteMode,
+        _before: Option<&order_items::Model>,
+    ) -> Result<(), RepoError> {
+        am.created = Set(past());
+        am.modified = Set(past());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_times_a_hook_writes_are_the_ones_compared() {
+    let db = db().await;
+    let mut r = registry();
+    r.add(DatedItems);
+    let ctx = context(&db, user(ALL), r);
+    let repo = ctx.repo::<DatedItems>();
+    insert_item(&db, 1, "a", true).await;
+    let other = insert_item(&db, 1, "b", true).await;
+
+    let added = repo.insert(order_items::ActiveModel {
+        order_id: Set(1),
+        name: Set("a".to_string()),
+        seq: Set(1),
+        ..Default::default()
+    });
+    assert_eq!(unique_keys(added.await), ["name"]);
+    let renamed = order_items::ActiveModel {
+        name: Set("a".to_string()),
+        ..item_edit(other.id)
+    };
+    assert_eq!(unique_keys(repo.save(renamed).await), ["name"]);
 }

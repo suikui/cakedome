@@ -162,9 +162,11 @@ where
     /// many-to-many return parent id to `Vec` in the target's default order. Targets are read
     /// through their own Dome, so its `can(View)`, `row_access` and soft delete apply.
     ///
-    /// Before reading any row, returns `Usage` if the declaration does not match the registry, and
-    /// `Forbidden` if the association is not usable (see `Dome::column_access`), also if `rows` is
-    /// empty. Empty `rows` then give an empty map without a query.
+    /// Before reading any row, returns `Usage` if the declaration does not match the registry, `Db`
+    /// in a failed transaction, and `Forbidden` if the association is not usable (see
+    /// `Dome::column_access`), also if `rows` is empty. Empty `rows` then give an empty map without
+    /// a query. A declaration nested with `with` is `Usage`, as a Model cannot hold the nested rows:
+    /// use `Find::contain`.
     ///
     /// ```text
     /// let orders = ctx.repo::<OrdersDome>().find().filter(..).all().await?;
@@ -234,9 +236,9 @@ where
     ///   `created` changes only if `before_save` sets it.
     ///
     /// The validation sees the values after `before_save`: `Dome::validate`, belongsTo targets
-    /// (`invalid_ref`, without any association `finder`) and unique groups. Errors are returned
-    /// together as `Validation` and nothing is written. For a caller-chosen primary key on insert,
-    /// use `insert`.
+    /// (`invalid_ref`, without any association `finder`) and unique groups, which take the `created`
+    /// and `modified` this save writes. Errors are returned together as `Validation` and nothing is
+    /// written. For a caller-chosen primary key on insert, use `insert`.
     ///
     /// After the write, `after_save` and the observers run. It all runs in one transaction, so an
     /// `Err` from `after_save` or an observer leaves no change. Inside a transaction the save joins
