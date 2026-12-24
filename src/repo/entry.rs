@@ -114,21 +114,7 @@ where
 
     /// Starts a query. The permissions are checked when `all` or `count` runs.
     pub fn find(&self) -> Find<'c, D> {
-        Find {
-            ctx: self.ctx,
-            condition: Condition::all(),
-            orders: Vec::new(),
-            limit: None,
-            offset: None,
-            options: self.options.clone(),
-            primary: true,
-            relations: Vec::new(),
-            aggregated: Vec::new(),
-            relation_error: None,
-            drop_found_orders: false,
-            lock: false,
-            deleted: DeletedRows::Without,
-        }
+        Find::new(self.ctx, self.options.clone())
     }
 
     /// Returns one row, checking `can(View)` and `row_access(View)` (and `is_active = TRUE` for

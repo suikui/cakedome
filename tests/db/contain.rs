@@ -17,6 +17,7 @@ use crate::common::registry;
 use crate::entities::{
     customer_billings, customers, master_tags, order_items, orders, setting_order_tags,
 };
+use crate::relation_edit::record_sql;
 use crate::support::{
     context, db, insert_customer, insert_tag, is_usage_error, past, system_context, user,
 };
@@ -354,6 +355,97 @@ async fn read_order<A: Containable<OrdersDome>>(
         .await
         .unwrap()
         .remove(0)
+}
+
+// ---- conditions around `contain` ----
+
+#[tokio::test]
+async fn a_query_is_the_same_whichever_side_of_contain_it_is_written_on() {
+    let mut db = db().await;
+    let c = insert_customer(&db, "顧客", true).await;
+    for title in ["a", "b", "c", "d"] {
+        let o = order(&db, c.id, title).await;
+        item(&db, o.id, title, 1, None, true).await;
+    }
+    let sql = record_sql(&mut db);
+    let ctx = ctx(&db);
+    let repo = ctx.repo::<OrdersDome>();
+
+    let before = repo
+        .find()
+        .filter(orders::Column::Title.ne("a"))
+        .has(OrdersDome::CUSTOMER)
+        .has_where(OrdersDome::ITEMS, order_items::Column::Name.ne("b"))
+        .order_by_desc(orders::Column::Title)
+        .limit(1)
+        .offset(1)
+        .lock_exclusive()
+        .contain(OrdersDome::ITEMS)
+        .with_count(OrdersDome::ITEMS)
+        .all()
+        .await
+        .unwrap();
+    let statements = sql.take();
+    let after = repo
+        .find()
+        .contain(OrdersDome::ITEMS)
+        .with_count(OrdersDome::ITEMS)
+        .filter(orders::Column::Title.ne("a"))
+        .has(OrdersDome::CUSTOMER)
+        .has_where(OrdersDome::ITEMS, order_items::Column::Name.ne("b"))
+        .order_by_desc(orders::Column::Title)
+        .limit(1)
+        .offset(1)
+        .lock_exclusive()
+        .all()
+        .await
+        .unwrap();
+
+    assert_eq!(sql.take(), statements);
+    for rows in [&before, &after] {
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "c");
+        assert_eq!(rows[0].related(OrdersDome::ITEMS).unwrap()[0].name, "c");
+        assert_eq!(rows[0].count(OrdersDome::ITEMS).unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn count_and_subquery_after_contain_read_no_association() {
+    let mut db = db().await;
+    let c = insert_customer(&db, "顧客", true).await;
+    for title in ["a", "b", "c"] {
+        let o = order(&db, c.id, title).await;
+        item(&db, o.id, title, 1, None, true).await;
+    }
+    let sql = record_sql(&mut db);
+    let ctx = ctx(&db);
+    let repo = ctx.repo::<OrdersDome>();
+    let find = || {
+        repo.find()
+            .contain(OrdersDome::ITEMS)
+            .filter(orders::Column::Title.ne("a"))
+    };
+
+    assert_eq!(find().limit(1).count().await.unwrap(), 2);
+    let ids = find().subquery(orders::Column::Id).await.unwrap();
+    let rows = repo
+        .find()
+        .filter(orders::Column::Id.in_subquery(ids))
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let read_items = |q: &String| q.contains("order_items");
+    assert!(!sql.take().iter().any(read_items));
+
+    let mut chunks = find().chunk_by_id(1).unwrap();
+    let mut titles = Vec::new();
+    while let Some(page) = chunks.next_page().await.unwrap() {
+        assert_eq!(page[0].related(OrdersDome::ITEMS).unwrap().len(), 1);
+        titles.push(page[0].title.clone());
+    }
+    assert_eq!(titles, ["b", "c"]);
 }
 
 // ---- nested `with` ----

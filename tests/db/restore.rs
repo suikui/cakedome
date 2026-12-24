@@ -298,6 +298,15 @@ async fn associations_of_deleted_rows_leave_out_their_own_deleted_rows() {
     assert_eq!(items[0].name, "1");
     assert_eq!(rows[0].count(Orders::ITEMS).unwrap(), 1);
 
+    let after = repo
+        .find()
+        .contain(Orders::ITEMS)
+        .only_deleted()
+        .all()
+        .await;
+    assert_eq!(after.unwrap().len(), 2);
+    let after = repo.find().contain(Orders::ITEMS).with_deleted().count();
+    assert_eq!(after.await.unwrap(), 2);
     let with_items = repo.find().with_deleted().has(Orders::ITEMS).all().await;
     assert_eq!(with_items.unwrap().len(), 1);
     let without = repo.find().with_deleted().doesnt_have(Orders::ITEMS);

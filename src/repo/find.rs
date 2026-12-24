@@ -5,19 +5,18 @@ use std::sync::Arc;
 
 use sea_orm::sea_query::{IntoCondition, SelectStatement};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, Order, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Select,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, Order, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select,
 };
 
 use super::before_find::run_before_find;
 use super::guard::{DeletedRows, authorize, deleted_flag, scoped_condition};
 use super::{FindOptions, RepoError};
-use crate::association::{Arity, Association, HasManyOf, HasOf, Loadable, registered_association};
+use crate::association::{Association, Loadable, registered_association};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
-use crate::key::RowKey;
 use crate::policy::Action;
-use crate::row::{ColumnOf, primary_column};
+use crate::row::primary_column;
 
 /// A query over a Dome's rows, created by `Repo::find`.
 ///
@@ -64,28 +63,42 @@ use crate::row::{ColumnOf, primary_column};
 ///     .await?;
 /// let items = rows[0].count(OrdersDome::ITEMS)?;
 /// ```
-pub struct Find<'c, D: Dome> {
-    pub(super) ctx: &'c Context,
-    pub(super) condition: Condition,
-    pub(super) orders: Vec<(ColumnOf<D>, Order)>,
-    pub(super) limit: Option<u64>,
-    pub(super) offset: Option<u64>,
-    pub(super) options: FindOptions,
-    pub(super) primary: bool,
-    pub(super) relations: Vec<RelationMatch>,
-    /// Associations of `with_count` and `with_exists`, whose `usable` is checked after `authorize`.
-    pub(super) aggregated: Vec<Arc<dyn Association>>,
+///
+/// `R` is what `all` returns: Models for `Plain`, and `Loaded` rows for `Contained`, which
+/// `contain`, `contain_default`, `with_count` and `with_exists` change it to. The other methods are
+/// the same for both, so they can be called before or after those.
+pub struct Find<'c, D: Dome, R = Plain> {
+    pub(super) query: FindState<'c, D::Entity>,
     /// The first lookup error of `has`, `has_where`, `doesnt_have`, `with_count` or `with_exists`,
     /// returned when the query runs.
-    pub(super) relation_error: Option<RepoError>,
+    pub(super) error: Option<RepoError>,
+    pub(super) read: R,
+}
+
+/// `Find::all` returns the Models.
+pub struct Plain;
+
+/// What a `Find` reads, whatever `all` returns.
+#[derive(Clone)]
+pub(super) struct FindState<'c, E: EntityTrait> {
+    pub(super) ctx: &'c Context,
+    condition: Condition,
+    pub(super) orders: Vec<(E::Column, Order)>,
+    pub(super) limit: Option<u64>,
+    pub(super) offset: Option<u64>,
+    options: FindOptions,
+    primary: bool,
+    relations: Vec<RelationMatch>,
+    /// Associations of `with_count` and `with_exists`, whose `usable` is checked after `authorize`.
+    pub(super) aggregated: Vec<Arc<dyn Association>>,
     /// Set by `Chunks`, whose pages follow the primary key only.
     pub(super) drop_found_orders: bool,
-    pub(super) lock: bool,
-    pub(super) deleted: DeletedRows,
+    lock: bool,
+    deleted: DeletedRows,
 }
 
 #[derive(Clone)]
-pub(super) struct RelationMatch {
+struct RelationMatch {
     association: Arc<dyn Association>,
     condition: Condition,
     exists: bool,
@@ -96,9 +109,66 @@ where
     D: Dome<Entity = E>,
     E: DomeEntity,
 {
+    pub(super) fn new(ctx: &'c Context, options: FindOptions) -> Self {
+        Self {
+            query: FindState {
+                ctx,
+                condition: Condition::all(),
+                orders: Vec::new(),
+                limit: None,
+                offset: None,
+                options,
+                primary: true,
+                relations: Vec::new(),
+                aggregated: Vec::new(),
+                drop_found_orders: false,
+                lock: false,
+                deleted: DeletedRows::Without,
+            },
+            error: None,
+            read: Plain,
+        }
+    }
+
+    /// Returns the matching rows. Fails with `Forbidden` without `can(View)`.
+    pub async fn all(self) -> Result<Vec<E::Model>, RepoError> {
+        let FindState {
+            ctx,
+            limit,
+            offset,
+            lock,
+            ..
+        } = self.query;
+        let (mut select, orders) = self.select().await?;
+        for (column, order) in orders {
+            select = select.order_by(column, order);
+        }
+        let conn = ctx.repo_conn().await?;
+        let backend = conn.get_database_backend();
+        if let Some(limit) = limit {
+            select = select.limit(limit);
+        } else if offset.is_some() && backend != DbBackend::Postgres {
+            // MySQL and SQLite accept no OFFSET without a LIMIT.
+            select = select.limit(i64::MAX as u64);
+        }
+        if let Some(offset) = offset {
+            select = select.offset(offset);
+        }
+        if lock {
+            select = select.lock_exclusive();
+        }
+        Ok(select.all(&conn).await?)
+    }
+}
+
+impl<'c, D, E, R> Find<'c, D, R>
+where
+    D: Dome<Entity = E>,
+    E: DomeEntity,
+{
     /// Adds a condition with AND.
     pub fn filter(mut self, condition: impl IntoCondition) -> Self {
-        self.condition = self.condition.add(condition.into_condition());
+        self.query.condition = self.query.condition.add(condition.into_condition());
         self
     }
 
@@ -108,7 +178,7 @@ where
             Order::Desc => Order::Desc,
             _ => Order::Asc,
         };
-        self.orders.push((column, order));
+        self.query.orders.push((column, order));
         self
     }
 
@@ -124,13 +194,13 @@ where
 
     /// Passes a value to `before_find`, looked up by type. A value of the same type is replaced.
     pub fn option<T: Any + Send + Sync>(mut self, value: T) -> Self {
-        self.options.insert(value);
+        self.query.options.insert(value);
         self
     }
 
     /// Marks this as a read of an association target, so `before_find` gets `primary = false`.
     pub(crate) fn for_association(mut self) -> Self {
-        self.primary = false;
+        self.query.primary = false;
         self
     }
 
@@ -147,7 +217,7 @@ where
     /// rows. In a hook such as `before_save`, use the `ctx` it is given and go by the rows read
     /// here: its `before` was read earlier, without the lock.
     ///
-    /// Only the rows of this Dome that `all` returns are locked, also after `contain`,
+    /// Only the rows of this Dome that `all` returns are locked, also with `contain`,
     /// `contain_default`, `with_count`, `with_exists` and in each page of `chunk_by_id`. The
     /// contained associations and the counts are read without the lock, and `count` and
     /// `subquery` ignore it.
@@ -165,7 +235,7 @@ where
     /// tx.commit().await?;
     /// ```
     pub fn lock_exclusive(mut self) -> Self {
-        self.lock = true;
+        self.query.lock = true;
         self
     }
 
@@ -184,26 +254,26 @@ where
     /// let trash = orders.find().only_deleted().all().await?;
     /// ```
     pub fn with_deleted(mut self) -> Self {
-        self.deleted = DeletedRows::With;
+        self.query.deleted = DeletedRows::With;
         self
     }
 
     /// Reads only the soft-deleted rows, which `Repo::restore` can put back. The rest is as in
     /// `with_deleted`.
     pub fn only_deleted(mut self) -> Self {
-        self.deleted = DeletedRows::Only;
+        self.query.deleted = DeletedRows::Only;
         self
     }
 
     /// Limits the number of rows.
     pub fn limit(mut self, limit: u64) -> Self {
-        self.limit = Some(limit);
+        self.query.limit = Some(limit);
         self
     }
 
     /// Skips rows, for paging. Used by `all` only, not `count`.
     pub fn offset(mut self, offset: u64) -> Self {
-        self.offset = Some(offset);
+        self.query.offset = Some(offset);
         self
     }
 
@@ -240,110 +310,25 @@ where
         condition: Condition,
         exists: bool,
     ) -> Self {
-        match registered_association::<D, A>(self.ctx, association.name()) {
-            Ok(association) => self.relations.push(RelationMatch {
+        match registered_association::<D, A>(self.query.ctx, association.name()) {
+            Ok(association) => self.query.relations.push(RelationMatch {
                 association,
                 condition,
                 exists,
             }),
             Err(error) => {
-                self.relation_error.get_or_insert(error);
+                self.error.get_or_insert(error);
             }
         }
         self
     }
 
-    /// Returns the matching rows. Fails with `Forbidden` without `can(View)`.
-    pub async fn all(self) -> Result<Vec<E::Model>, RepoError> {
-        let ctx = self.ctx;
-        let (limit, offset, lock) = (self.limit, self.offset, self.lock);
-        let (mut select, orders) = self.select().await?;
-        for (column, order) in orders {
-            select = select.order_by(column, order);
-        }
-        let conn = ctx.repo_conn().await?;
-        let backend = conn.get_database_backend();
-        if let Some(limit) = limit {
-            select = select.limit(limit);
-        } else if offset.is_some() && backend != DbBackend::Postgres {
-            // MySQL and SQLite accept no OFFSET without a LIMIT.
-            select = select.limit(i64::MAX as u64);
-        }
-        if let Some(offset) = offset {
-            select = select.offset(offset);
-        }
-        if lock {
-            select = select.lock_exclusive();
-        }
-        Ok(select.all(&conn).await?)
-    }
-
-    /// Reads with `association` contained. Set conditions, ordering and limits before this.
-    pub fn contain<A: super::Containable<D>>(self, association: A) -> super::FindWith<'c, D> {
-        super::FindWith::new(self).contain(association)
-    }
-
-    /// Reads with the associations of `Dome::default_contain` contained; `contain` can add more.
-    pub fn contain_default(self) -> super::FindWith<'c, D> {
-        super::FindWith::new(self).contain_default()
-    }
-
-    /// Reads the rows `size` at a time in ascending primary key order; the same as
-    /// `FindWith::chunk_by_id` without `contain`.
-    pub fn chunk_by_id(self, size: u64) -> Result<super::Chunks<'c, D>, RepoError> {
-        super::FindWith::new(self).chunk_by_id(size)
-    }
-
-    /// Copies the query for a page of `Chunks`. `relation_error` is not copied: `chunk_by_id` has
-    /// already returned it.
-    pub(super) fn duplicate(&self) -> Self {
-        Self {
-            ctx: self.ctx,
-            condition: self.condition.clone(),
-            orders: self.orders.clone(),
-            limit: self.limit,
-            offset: self.offset,
-            options: self.options.clone(),
-            primary: self.primary,
-            relations: self.relations.clone(),
-            aggregated: self.aggregated.clone(),
-            relation_error: None,
-            drop_found_orders: self.drop_found_orders,
-            lock: self.lock,
-            deleted: self.deleted,
-        }
-    }
-
-    /// Reads with the number of rows of the hasMany `association` per row, for `Loaded::count`.
-    ///
-    /// Uses the association registered on this Dome under the same name and type (otherwise
-    /// `RepoError::Usage`). Before reading any row, `all` fails with `Forbidden` if the association
-    /// is not usable. The children are counted with their `row_access`, soft delete, `before_find`
-    /// and the association `filter` and `finder`, in one statement per association for every
-    /// 30,000 rows. A child belongs to a row when the DB finds their key columns equal, as in
-    /// `has`.
-    /// These statements are apart from that of the rows, so read inside `Context::begin_with` when
-    /// both must see the same point in time.
-    pub fn with_count<T: Dome, K: RowKey>(
-        self,
-        association: HasManyOf<D, T, K>,
-    ) -> super::FindWith<'c, D> {
-        super::FindWith::new(self).with_count(association)
-    }
-
-    /// Reads whether each row has a row of the hasMany or hasOne `association`, for
-    /// `Loaded::exists`. Checked and read like `with_count`; with both on one association, one
-    /// statement serves the two.
-    pub fn with_exists<T: Dome, K: RowKey, C: Arity>(
-        self,
-        association: HasOf<D, T, K, C>,
-    ) -> super::FindWith<'c, D> {
-        super::FindWith::new(self).with_exists(association)
-    }
-
     /// Counts the matching rows, under the same conditions as `all`.
+    ///
+    /// Ordering, `limit`, `offset` and `lock_exclusive` are ignored. After `contain` and the like,
+    /// the associations are not read.
     pub async fn count(self) -> Result<u64, RepoError> {
-        let ctx = self.ctx;
+        let ctx = self.query.ctx;
         let (select, _) = self.select().await?;
         Ok(select.count(&ctx.repo_conn().await?).await?)
     }
@@ -352,7 +337,8 @@ where
     /// it.
     ///
     /// Checks `can(View)` like `all`, and `with_deleted` and `only_deleted` change the soft delete
-    /// condition as they do there. Ordering, limit and offset are ignored. Used for
+    /// condition as they do there. Ordering, `limit`, `offset` and `lock_exclusive` are ignored,
+    /// and after `contain` and the like, the associations are not read. Used for
     /// `column IN (subquery)` filters across associations.
     pub async fn subquery(self, column: E::Column) -> Result<SelectStatement, RepoError> {
         let (select, _) = self.select().await?;
@@ -362,40 +348,41 @@ where
     /// Checks `can(View)` and builds the select with `row_access`, soft delete, `before_find` and
     /// association conditions. Returns it with the orders, the caller's first.
     async fn select(self) -> Result<(Select<E>, Vec<(E::Column, Order)>), RepoError> {
-        if let Some(error) = self.relation_error {
+        if let Some(error) = self.error {
             return Err(error);
         }
-        if self.deleted != DeletedRows::Without {
-            deleted_flag::<D>(self.ctx)?;
+        let query = self.query;
+        if query.deleted != DeletedRows::Without {
+            deleted_flag::<D>(query.ctx)?;
         }
-        let guard = authorize::<D>(self.ctx, Action::View).await?;
-        for association in &self.aggregated {
-            if !association.usable(self.ctx).await? {
+        let guard = authorize::<D>(query.ctx, Action::View).await?;
+        for association in &query.aggregated {
+            if !association.usable(query.ctx).await? {
                 return Err(RepoError::Forbidden);
             }
         }
-        let base = scoped_condition(self.ctx, &guard, Action::View, self.deleted).await?;
+        let base = scoped_condition(query.ctx, &guard, Action::View, query.deleted).await?;
         let found = run_before_find::<D>(
-            self.ctx,
+            query.ctx,
             &guard.dome,
             Action::View,
-            &self.options,
-            self.primary,
+            &query.options,
+            query.primary,
         )
         .await?;
         let mut select = E::find()
             .filter(base)
-            .filter(self.condition)
+            .filter(query.condition)
             .filter(found.condition);
-        for relation in self.relations {
-            select = select.filter(Self::relation_condition(self.ctx, relation).await?);
+        for relation in query.relations {
+            select = select.filter(Self::relation_condition(query.ctx, relation).await?);
         }
-        let found_orders = if self.drop_found_orders {
+        let found_orders = if query.drop_found_orders {
             Vec::new()
         } else {
             found.orders
         };
-        let orders = self.orders.into_iter().chain(found_orders).collect();
+        let orders = query.orders.into_iter().chain(found_orders).collect();
         Ok((select, orders))
     }
 

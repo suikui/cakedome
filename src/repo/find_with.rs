@@ -4,122 +4,119 @@
 use std::any::TypeId;
 use std::sync::Arc;
 
-use sea_orm::sea_query::IntoCondition;
-
 use super::aggregate::Aggregate;
 use super::contain::{Containable, ErasedContain, load_all, validate_all};
 use super::default_contain::default_contains;
-use super::{Find, Loaded, RepoError};
-use crate::association::Association;
-use crate::association::{Arity, HasManyOf, HasOf, Loadable, registered_association};
+use super::{Chunks, Find, Loaded, Plain, RepoError};
+use crate::association::sealed::Sealed;
+use crate::association::{Arity, HasManyOf, HasOf, registered_association};
 use crate::dome::{Dome, DomeEntity};
 use crate::key::RowKey;
 
-/// A `Find` with associations contained; `all` reads the rows and the associations.
-pub struct FindWith<'c, D: Dome> {
-    pub(super) find: Find<'c, D>,
+/// A `Find` after `contain`, `contain_default`, `with_count` or `with_exists`; `all` reads the rows
+/// and the associations.
+pub type FindWith<'c, D> = Find<'c, D, Contained<D>>;
+
+/// `Find::all` returns `Loaded` rows, with the associations and the aggregates.
+pub struct Contained<D: Dome> {
     contains: Vec<Arc<dyn ErasedContain<D>>>,
     defaults: bool,
     aggregates: Vec<Aggregate<D>>,
 }
 
-impl<'c, D, E> FindWith<'c, D>
-where
-    D: Dome<Entity = E>,
-    E: DomeEntity,
-{
-    pub(super) fn new(find: Find<'c, D>) -> Self {
+impl<D: Dome> Clone for Contained<D> {
+    fn clone(&self) -> Self {
         Self {
-            find,
+            contains: self.contains.clone(),
+            defaults: self.defaults,
+            aggregates: self.aggregates.clone(),
+        }
+    }
+}
+
+/// `Plain` or `Contained`. `pub` for the methods of `Find`; the module is private. Sealed: cannot be
+/// implemented outside cakedome.
+pub trait IntoContained<D: Dome>: Sealed {
+    #[doc(hidden)]
+    fn into_contained(self) -> Contained<D>;
+}
+
+impl Sealed for Plain {}
+
+impl<D: Dome> IntoContained<D> for Plain {
+    fn into_contained(self) -> Contained<D> {
+        Contained {
             contains: Vec::new(),
             defaults: false,
             aggregates: Vec::new(),
         }
     }
+}
 
-    /// Adds the associations of `Dome::default_contain`, silently dropping levels the caller cannot
-    /// view.
-    /// `all` fails with `RepoError::Usage` if a name is also contained explicitly.
-    pub fn contain_default(mut self) -> Self {
-        self.defaults = true;
+impl<D: Dome> Sealed for Contained<D> {}
+
+impl<D: Dome> IntoContained<D> for Contained<D> {
+    fn into_contained(self) -> Self {
         self
     }
+}
 
-    /// Adds an association to contain.
-    pub fn contain<A: Containable<D>>(mut self, association: A) -> Self {
-        self.contains.push(association.into_contain());
-        self
-    }
-
-    /// Same as `Find::has`.
-    pub fn has<A: Loadable<D> + Association>(mut self, association: A) -> Self {
-        self.find = self.find.has(association);
-        self
-    }
-
-    /// Same as `Find::has_where`.
-    pub fn has_where<A: Loadable<D> + Association>(
-        mut self,
-        association: A,
-        condition: impl IntoCondition,
-    ) -> Self {
-        self.find = self.find.has_where(association, condition);
-        self
-    }
-
-    /// Same as `Find::doesnt_have`.
-    pub fn doesnt_have<A: Loadable<D> + Association>(mut self, association: A) -> Self {
-        self.find = self.find.doesnt_have(association);
-        self
-    }
-
-    /// Same as `Find::with_count`.
-    pub fn with_count<T: Dome, K: RowKey>(self, association: HasManyOf<D, T, K>) -> Self {
-        self.aggregate(association, true)
-    }
-
-    /// Same as `Find::with_exists`.
-    pub fn with_exists<T: Dome, K: RowKey, C: Arity>(self, association: HasOf<D, T, K, C>) -> Self {
-        self.aggregate(association, false)
-    }
-
-    fn aggregate<T: Dome, K: RowKey, C: Arity>(
-        mut self,
-        association: HasOf<D, T, K, C>,
-        count: bool,
-    ) -> Self {
-        let name = association.name();
-        let declaration = TypeId::of::<HasOf<D, T, K, C>>();
-        let index = match self
-            .aggregates
-            .iter()
-            .position(|a| a.name == name && a.declaration == declaration)
-        {
-            Some(index) => index,
-            None => {
-                match registered_association::<D, HasOf<D, T, K, C>>(self.find.ctx, name) {
-                    Ok(association) => self.find.aggregated.push(association),
-                    Err(error) => {
-                        self.find.relation_error.get_or_insert(error);
-                    }
-                }
-                self.aggregates.push(Aggregate {
-                    name,
-                    declaration,
-                    aggregate: Arc::new(association),
-                    count: false,
-                    exists: false,
-                });
-                self.aggregates.len() - 1
-            }
-        };
-        let aggregate = &mut self.aggregates[index];
-        if count {
-            aggregate.count = true;
-        } else {
-            aggregate.exists = true;
+impl<'c, D, E, R> Find<'c, D, R>
+where
+    D: Dome<Entity = E>,
+    E: DomeEntity,
+    R: IntoContained<D>,
+{
+    fn contained(self) -> FindWith<'c, D> {
+        Find {
+            query: self.query,
+            error: self.error,
+            read: self.read.into_contained(),
         }
-        self
+    }
+
+    /// Reads with `association` contained. Conditions, ordering, limits and the like can be set
+    /// before or after this.
+    pub fn contain<A: Containable<D>>(self, association: A) -> FindWith<'c, D> {
+        let mut find = self.contained();
+        find.read.contains.push(association.into_contain());
+        find
+    }
+
+    /// Reads with the associations of `Dome::default_contain` contained, silently dropping levels
+    /// the caller cannot view; `contain` can add more.
+    /// `all` fails with `RepoError::Usage` if a name is also contained explicitly.
+    pub fn contain_default(self) -> FindWith<'c, D> {
+        let mut find = self.contained();
+        find.read.defaults = true;
+        find
+    }
+
+    /// Reads with the number of rows of the hasMany `association` per row, for `Loaded::count`.
+    ///
+    /// Uses the association registered on this Dome under the same name and type (otherwise
+    /// `RepoError::Usage`). Before reading any row, `all`, `count` and `subquery` fail with
+    /// `Forbidden` if the association is not usable. The children are counted with their
+    /// `row_access`, soft delete, `before_find` and the association `filter` and `finder`, in one
+    /// statement per association for every 30,000 rows. A child belongs to a row when the DB finds
+    /// their key columns equal, as in `has`.
+    /// These statements are apart from that of the rows, so read inside `Context::begin_with` when
+    /// both must see the same point in time.
+    pub fn with_count<T: Dome, K: RowKey>(
+        self,
+        association: HasManyOf<D, T, K>,
+    ) -> FindWith<'c, D> {
+        self.contained().aggregate(association, true)
+    }
+
+    /// Reads whether each row has a row of the hasMany or hasOne `association`, for
+    /// `Loaded::exists`. Checked and read like `with_count`; with both on one association, one
+    /// statement serves the two.
+    pub fn with_exists<T: Dome, K: RowKey, C: Arity>(
+        self,
+        association: HasOf<D, T, K, C>,
+    ) -> FindWith<'c, D> {
+        self.contained().aggregate(association, false)
     }
 
     /// Reads the rows `size` at a time in ascending primary key order, through `Chunks::next_page`.
@@ -127,7 +124,7 @@ where
     /// Each page is read like `all` (checks, `contain` and aggregates included) with
     /// `primary key > the last key read`, the primary key order and `LIMIT size` added: keyset
     /// paging, so deleting rows already read does not shift the next page. The order `before_find`
-    /// adds is not used; its conditions are.
+    /// adds is not used; its conditions are. The rows are `Loaded`, also without `contain`.
     ///
     /// Returns `RepoError::Usage` if `size` is 0 or `order_by`, `limit` or `offset` is set, and the
     /// error of a wrong declaration given to `has`, `with_count` and the like.
@@ -143,36 +140,77 @@ where
     ///     }
     /// }
     /// ```
-    pub fn chunk_by_id(self, size: u64) -> Result<super::Chunks<'c, D>, RepoError> {
-        super::Chunks::new(self, size)
+    pub fn chunk_by_id(self, size: u64) -> Result<Chunks<'c, D>, RepoError> {
+        Chunks::new(self.contained(), size)
     }
+}
 
-    /// Copies the query for a page of `Chunks`.
-    pub(super) fn duplicate(&self) -> Self {
-        Self {
-            find: self.find.duplicate(),
-            contains: self.contains.clone(),
-            defaults: self.defaults,
-            aggregates: self.aggregates.clone(),
+impl<'c, D, E> Find<'c, D, Contained<D>>
+where
+    D: Dome<Entity = E>,
+    E: DomeEntity,
+{
+    fn aggregate<T: Dome, K: RowKey, C: Arity>(
+        mut self,
+        association: HasOf<D, T, K, C>,
+        count: bool,
+    ) -> Self {
+        let name = association.name();
+        let declaration = TypeId::of::<HasOf<D, T, K, C>>();
+        let aggregates = &mut self.read.aggregates;
+        let index = match aggregates
+            .iter()
+            .position(|a| a.name == name && a.declaration == declaration)
+        {
+            Some(index) => index,
+            None => {
+                match registered_association::<D, HasOf<D, T, K, C>>(self.query.ctx, name) {
+                    Ok(association) => self.query.aggregated.push(association),
+                    Err(error) => {
+                        self.error.get_or_insert(error);
+                    }
+                }
+                aggregates.push(Aggregate {
+                    name,
+                    declaration,
+                    aggregate: Arc::new(association),
+                    count: false,
+                    exists: false,
+                });
+                aggregates.len() - 1
+            }
+        };
+        let aggregate = &mut aggregates[index];
+        if count {
+            aggregate.count = true;
+        } else {
+            aggregate.exists = true;
         }
+        self
     }
 
-    /// Reads the rows (with the checks of `Find::all`) and attaches each contained association and
-    /// the aggregates of `with_count` and `with_exists`.
+    /// Reads the rows (with the checks of `all` without `contain`) and attaches each contained
+    /// association and the aggregates of `with_count` and `with_exists`.
     pub async fn all(self) -> Result<Vec<Loaded<E::Model>>, RepoError> {
-        let ctx = self.find.ctx;
-        let mut contains = self.contains;
-        if self.defaults {
+        let Find { query, error, read } = self;
+        let ctx = query.ctx;
+        let mut contains = read.contains;
+        if read.defaults {
             contains.extend(default_contains::<D>(ctx).await?);
         }
         validate_all(&contains)?;
-        let rows = self.find.all().await?;
+        let find: Find<'c, D> = Find {
+            query,
+            error,
+            read: Plain,
+        };
+        let rows = find.all().await?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
         let rows = rows.into_iter().map(Loaded::new).collect();
         let mut rows = load_all(ctx, &contains, rows).await?;
-        for aggregate in &self.aggregates {
+        for aggregate in &read.aggregates {
             let counts = aggregate.aggregate.counts(ctx, &rows).await?;
             for (row, count) in rows.iter_mut().zip(counts) {
                 let key = (aggregate.name, aggregate.declaration);

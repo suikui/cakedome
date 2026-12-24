@@ -148,8 +148,18 @@ async fn options_reach_before_find() {
         .all()
         .await
         .unwrap();
+    let after_contain = ctx
+        .repo::<Hiding>()
+        .find()
+        .contain_default()
+        .option(OnlyName("banana"))
+        .all()
+        .await
+        .unwrap();
 
     assert_eq!(names(&rows), ["banana"]);
+    assert_eq!(after_contain.len(), 1);
+    assert_eq!(after_contain[0].name, "banana");
 }
 
 #[tokio::test]

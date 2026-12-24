@@ -2,12 +2,11 @@
 
 use sea_orm::{ColumnTrait, ModelTrait, Value};
 
-use super::{FindWith, Loaded, RepoError};
+use super::{Find, FindWith, Loaded, RepoError};
 use crate::dome::Dome;
 use crate::row::{ModelOf, primary_column};
 
-/// Pages of rows in ascending primary key order (keyset paging), created by
-/// `FindWith::chunk_by_id` or `Find::chunk_by_id`.
+/// Pages of rows in ascending primary key order (keyset paging), created by `Find::chunk_by_id`.
 ///
 /// Each page holds up to `size` rows and is read like `FindWith::all`: the same checks, `contain`
 /// and aggregates. The order `before_find` adds is not used.
@@ -19,7 +18,7 @@ use crate::row::{ModelOf, primary_column};
 /// }
 /// ```
 pub struct Chunks<'c, D: Dome> {
-    query: FindWith<'c, D>,
+    find: FindWith<'c, D>,
     size: u64,
     /// Primary key of the last row read.
     last: Option<Value>,
@@ -27,27 +26,36 @@ pub struct Chunks<'c, D: Dome> {
 }
 
 impl<'c, D: Dome> Chunks<'c, D> {
-    pub(super) fn new(mut query: FindWith<'c, D>, size: u64) -> Result<Self, RepoError> {
+    pub(super) fn new(mut find: FindWith<'c, D>, size: u64) -> Result<Self, RepoError> {
         if size == 0 {
             return Err(RepoError::usage(
                 "chunk_by_id: the page size must be greater than 0",
             ));
         }
-        let find = &mut query.find;
-        if !find.orders.is_empty() || find.limit.is_some() || find.offset.is_some() {
+        let query = &find.query;
+        if !query.orders.is_empty() || query.limit.is_some() || query.offset.is_some() {
             return Err(RepoError::usage(
                 "chunk_by_id: pages follow the primary key, so order_by, limit and offset cannot be set",
             ));
         }
-        if let Some(error) = find.relation_error.take() {
+        if let Some(error) = find.error.take() {
             return Err(error);
         }
         Ok(Self {
-            query,
+            find,
             size,
             last: None,
             done: false,
         })
+    }
+
+    // `new` has already returned the error, so there is none to copy.
+    fn copy_find(&self) -> FindWith<'c, D> {
+        Find {
+            query: self.find.query.clone(),
+            error: None,
+            read: self.find.read.clone(),
+        }
     }
 
     /// Reads the next page. Returns `None` once a page has no rows, and from then on without
@@ -57,12 +65,12 @@ impl<'c, D: Dome> Chunks<'c, D> {
             return Ok(None);
         }
         let key = primary_column::<D>();
-        let mut page = self.query.duplicate();
+        let mut page = self.copy_find();
         if let Some(last) = &self.last {
-            page.find = page.find.filter(key.gt(last.clone()));
+            page = page.filter(key.gt(last.clone()));
         }
-        page.find = page.find.order_by_asc(key).limit(self.size);
-        page.find.drop_found_orders = true;
+        page = page.order_by_asc(key).limit(self.size);
+        page.query.drop_found_orders = true;
         let rows = page.all().await?;
         match rows.last() {
             Some(row) => {

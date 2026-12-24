@@ -445,6 +445,8 @@ async fn an_unusable_association_is_forbidden_even_without_parents() {
 
     assert!(matches!(count, Err(RepoError::Forbidden)), "{count:?}");
     assert!(matches!(exists, Err(RepoError::Forbidden)), "{exists:?}");
+    let total = repo().find().with_count(OrdersDome::PENDING).count().await;
+    assert!(matches!(total, Err(RepoError::Forbidden)), "{total:?}");
 }
 
 #[tokio::test]
