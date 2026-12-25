@@ -94,6 +94,10 @@ where
     /// index on the parent and target columns refuses that (`Duplicate`). A pair whose target the
     /// caller cannot select, such as a soft-deleted one, does exist and is left as it is, although
     /// `sync` refuses that target.
+    ///
+    /// The targets are checked before the first join row is written, and not again if a hook of a
+    /// join row changes one: a target that it soft-deletes is still linked. Only a belongsTo of the
+    /// join Dome to another Dome or column than the association's is checked for each row.
     pub async fn attach(&self, ids: Vec<Key<T>>) -> Result<(), RepoError> {
         self.run(async |links| links.attach(ids).await).await
     }

@@ -76,10 +76,11 @@ where
         changes: Checked<D>,
         condition: Option<Condition>,
     ) -> Result<E::Model, RepoError> {
-        let opened = self
-            .open(Action::Edit, None, id, DeletedRows::Without)
+        let (guard, scope, before) = self
+            .open_within(Action::Edit, None, id, DeletedRows::Without)
             .await?;
-        self.update_opened(opened, changes, condition).await
+        let condition = condition.map(|condition| (scope, condition));
+        self.update_read(guard, before, changes, condition).await
     }
 
     // The rest of `update_row`, for a row that `open` read for an edit.
@@ -87,22 +88,38 @@ where
         &self,
         (guard, before): (Guard<D>, E::Model),
         changes: Checked<D>,
-        condition: Option<Condition>,
+    ) -> Result<E::Model, RepoError> {
+        self.update_read(guard, before, changes, None).await
+    }
+
+    // `condition` comes with the conditions under which `before` was read.
+    async fn update_read(
+        &self,
+        guard: Guard<D>,
+        mut before: E::Model,
+        changes: Checked<D>,
+        condition: Option<(Condition, Condition)>,
     ) -> Result<E::Model, RepoError> {
         let Parts { am, setup, .. } = changes.into_parts();
         let access = guard.column_access(self.ctx).await?;
         // On the full input: an unwritable column is refused even with its current value.
         check_writable::<E>(&access, &am, &[setup.pk], WriteMode::Edit)?;
-        // Checked again by the UPDATE; here, a conflict that is already known is returned before
-        // the hooks and the validation run.
-        if let Some(condition) = &condition
-            && self
-                .read_row(key_of::<D>(&before)?, condition.clone())
-                .await?
-                .is_none()
-        {
-            return Err(RepoError::Conflict);
-        }
+        let not_deleted = setup.not_deleted();
+        let (condition, missing) = match condition {
+            // Checked again by the UPDATE; here, a conflict that is already known is returned before
+            // the hooks and the validation run. The row may have changed since it was read, so the
+            // values are compared with the one that met the condition.
+            Some((scope, condition)) => {
+                before = self
+                    .read_row(key_of::<D>(&before)?, scope.add(condition.clone()))
+                    .await?
+                    .ok_or(RepoError::Conflict)?;
+                // `condition` can be an `any`, which must not take another alternative.
+                let condition = Condition::all().add(condition).add_option(not_deleted);
+                (Some(condition), RepoError::Conflict)
+            }
+            None => (not_deleted, RepoError::NotFound),
+        };
         let Some(mut am) = changes_from::<D>(&before, &am) else {
             return Ok(before);
         };
@@ -122,10 +139,6 @@ where
         self.check_unique(&setup, Some(&before), &am, &mut errors)
             .await?;
         errors.into_result()?;
-        let missing = match condition {
-            Some(_) => RepoError::Conflict,
-            None => RepoError::NotFound,
-        };
         let after = self.write_update(am, condition).await?.ok_or(missing)?;
         let written = Written::Edited {
             before: &before,
@@ -145,7 +158,7 @@ where
         }
         let mut am = before.into_active_model();
         setup.stamp(&mut am, ChangeKind::Edit)?;
-        self.write_update(am, None)
+        self.write_update(am, setup.not_deleted())
             .await?
             .ok_or(RepoError::NotFound)
     }

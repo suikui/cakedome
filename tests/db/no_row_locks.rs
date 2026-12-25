@@ -8,11 +8,13 @@ use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::marshal::WriteMode;
+use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::RepoError;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, IntoActiveModel,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    IntoActiveModel,
 };
 use serde_json::json;
 
@@ -386,18 +388,152 @@ async fn the_condition_of_update_if_is_checked_again_when_the_row_is_written() {
     let row = insert_customer(&db, "row", true).await;
     let (ctx, log) = disturbed_context(&db, "UPDATE customers SET account_no = 9");
     let repo = ctx.repo::<Disturbed>();
-    let unnumbered = customers::Column::AccountNo.is_null();
+    let unnumbered = || customers::Column::AccountNo.is_null();
+    let or_third = Condition::any()
+        .add(unnumbered())
+        .add(customers::Column::AccountNo.eq(3));
 
-    let saved = repo
-        .update_if(row.id, rename(row.id, "new"), unnumbered)
-        .await;
+    for condition in [Condition::all().add(unnumbered()), or_third] {
+        let saved = repo
+            .update_if(row.id, rename(row.id, "new"), condition)
+            .await;
 
-    assert!(matches!(saved, Err(RepoError::Conflict)), "{saved:?}");
-    assert_eq!(log.take(), ["before"]);
-    assert_eq!(raw_customer(&db, row.id).await, Some(row.clone()));
+        assert!(matches!(saved, Err(RepoError::Conflict)), "{saved:?}");
+        assert_eq!(log.take(), ["before"]);
+        assert_eq!(raw_customer(&db, row.id).await, Some(row.clone()));
+    }
 
     let saved = repo.update(row.id, renamed("new")).await.unwrap();
     assert_eq!((saved.name.as_str(), saved.account_no), ("new", Some(9)));
+}
+
+const SOFT_DELETE: &str = "UPDATE customers SET is_active = FALSE";
+
+#[tokio::test]
+async fn a_row_soft_deleted_before_it_is_written_is_not_found_or_a_conflict() {
+    let db = db().await;
+    let row = insert_customer(&db, "row", true).await;
+    let (ctx, log) = disturbed_context(&db, SOFT_DELETE);
+    let repo = ctx.repo::<Disturbed>();
+
+    let updated = repo.update(row.id, renamed("new")).await.map(drop);
+    let named = customers::Column::Name.eq("row");
+    let updated_if = repo
+        .update_if(row.id, renamed("new"), named)
+        .await
+        .map(drop);
+
+    assert!(matches!(updated, Err(RepoError::NotFound)), "{updated:?}");
+    assert!(
+        matches!(updated_if, Err(RepoError::Conflict)),
+        "{updated_if:?}"
+    );
+    assert_eq!(log.take(), ["before"; 2]);
+    assert_eq!(raw_customer(&db, row.id).await, Some(row));
+}
+
+/// Runs `sql` in the transaction of each update, between its first read of the row and the check of
+/// the condition: the column permissions are asked for there. Rows named "secret" are out of reach.
+/// Logs the account number that `before_save` is given as the current one.
+struct Overtaken {
+    sql: &'static str,
+    log: Log,
+}
+
+#[async_trait]
+impl Dome for Overtaken {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
+        Ok(Condition::all().add(customers::Column::Name.ne("secret")))
+    }
+
+    async fn column_access(
+        &self,
+        ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+        ctx.conn().execute_unprepared(self.sql).await?;
+        Ok(ColumnAccess::all())
+    }
+
+    async fn before_save(
+        &self,
+        _ctx: &Context,
+        _am: &mut customers::ActiveModel,
+        _mode: WriteMode,
+        before: Option<&customers::Model>,
+    ) -> Result<(), RepoError> {
+        let number = before.and_then(|row| row.account_no);
+        self.log.push(format!("{number:?}"));
+        Ok(())
+    }
+}
+
+fn overtaken_context(db: &DatabaseConnection, sql: &'static str) -> (Context, Log) {
+    let log = Log::default();
+    let mut r = registry();
+    r.add(Overtaken {
+        sql,
+        log: log.clone(),
+    })
+    .conventions();
+    (system_context(db, r), log)
+}
+
+fn numbered(number: i64) -> customers::ActiveModel {
+    customers::ActiveModel {
+        account_no: Set(Some(number)),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn update_if_compares_the_values_with_the_row_that_met_the_condition() {
+    let db = db().await;
+    let row = insert_customer(&db, "published", true).await;
+    db.execute_unprepared("UPDATE customers SET account_no = 100")
+        .await
+        .unwrap();
+    let sql = "UPDATE customers SET name = 'draft', account_no = 200";
+    let (ctx, log) = overtaken_context(&db, sql);
+    let draft = customers::Column::Name.eq("draft");
+
+    let saved = ctx
+        .repo::<Overtaken>()
+        .update_if(row.id, numbered(100), draft)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (saved.name.as_str(), saved.account_no),
+        ("draft", Some(100))
+    );
+    assert_eq!(raw_customer(&db, row.id).await, Some(saved));
+    assert_eq!(log.take(), ["Some(200)"]);
+}
+
+#[tokio::test]
+async fn update_if_of_a_row_that_left_the_scope_before_the_condition_is_a_conflict() {
+    let db = db().await;
+    let row = insert_customer(&db, "row", true).await;
+
+    for sql in [SOFT_DELETE, "UPDATE customers SET name = 'secret'"] {
+        let (ctx, log) = overtaken_context(&db, sql);
+        let unnumbered = customers::Column::AccountNo.is_null();
+        let saved = ctx
+            .repo::<Overtaken>()
+            .update_if(row.id, numbered(1), unnumbered)
+            .await;
+
+        assert!(
+            matches!(saved, Err(RepoError::Conflict)),
+            "{sql}: {saved:?}"
+        );
+        assert!(log.take().is_empty(), "{sql}");
+        assert_eq!(raw_customer(&db, row.id).await, Some(row.clone()));
+    }
 }
 
 mod stamped {

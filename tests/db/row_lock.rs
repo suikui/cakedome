@@ -584,25 +584,41 @@ async fn an_update_and_a_touch_in_a_read_committed_transaction_check_the_latest_
 }
 
 #[tokio::test]
-async fn a_touch_of_a_row_that_another_transaction_deletes_waits_and_is_not_found() {
+async fn a_touch_or_update_of_a_row_that_another_transaction_deletes_waits_and_is_not_found() {
     if !runs_on(&[DbBackend::Postgres, DbBackend::MySql]) {
         return;
     }
     let db = db().await;
-    let row = insert_customer(&db, "row", true).await;
-    let ctx = context(&db, user(ALL), full_registry());
+    for (delete, touching) in [
+        ("DELETE FROM customers", true),
+        ("DELETE FROM customers", false),
+        (DELETE_SOFTLY, true),
+        (DELETE_SOFTLY, false),
+    ] {
+        let row = insert_customer(&db, "row", true).await;
+        let ctx = context(&db, user(ALL), full_registry());
 
-    let first = ctx.begin().await.unwrap();
-    let delete = "DELETE FROM customers";
-    first.conn().execute_unprepared(delete).await.unwrap();
-    let racing = context(&db, user(ALL), full_registry());
-    let second = tokio::spawn(async move { racing.repo::<Customers>().touch(row.id).await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!second.is_finished());
-    first.commit().await.unwrap();
+        let first = ctx.begin().await.unwrap();
+        first.conn().execute_unprepared(delete).await.unwrap();
+        let racing = context(&db, user(ALL), full_registry());
+        let second = tokio::spawn(async move {
+            let repo = racing.repo::<Customers>();
+            if touching {
+                repo.touch(row.id).await
+            } else {
+                repo.update(row.id, numbered()).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished());
+        first.commit().await.unwrap();
 
-    let touched = second.await.unwrap();
-    assert!(matches!(touched, Err(RepoError::NotFound)), "{touched:?}");
+        let written = second.await.unwrap();
+        assert!(
+            matches!(written, Err(RepoError::NotFound)),
+            "{delete}, touching: {touching}: {written:?}"
+        );
+    }
 }
 
 /// Counts the calls of `after_delete` and `after_restore`.

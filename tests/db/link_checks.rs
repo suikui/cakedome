@@ -224,6 +224,102 @@ async fn a_belongs_to_of_the_join_row_to_another_dome_is_still_checked() {
     assert!(pairs_of(&db, order.id).await.is_empty());
 }
 
+/// Adding the first pair of an order soft-deletes the tag "retired".
+struct RetiringLinks;
+
+#[async_trait]
+impl Dome for RetiringLinks {
+    type Entity = setting_order_tags::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(
+        e: DomeConfig<'_, setting_order_tags::Entity>,
+    ) -> DomeConfig<'_, setting_order_tags::Entity> {
+        e.conventions()
+            .association(BelongsToOf::<Self, RetiredTags>::new(
+                "tag",
+                setting_order_tags::Column::TagId,
+            ))
+    }
+
+    async fn after_save(
+        &self,
+        ctx: &Context,
+        _model: &setting_order_tags::Model,
+        _mode: WriteMode,
+        _before: Option<&setting_order_tags::Model>,
+    ) -> Result<(), RepoError> {
+        let sql = "UPDATE master_tags SET is_active = FALSE WHERE code = 'retired'";
+        ctx.conn().execute_unprepared(sql).await?;
+        Ok(())
+    }
+}
+
+struct RetiredTags;
+
+impl Dome for RetiredTags {
+    type Entity = master_tags::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
+        e.soft_delete(master_tags::Column::IsActive)
+    }
+}
+
+struct RetiringOrders;
+
+impl RetiringOrders {
+    const TAGS: ManyToManyOf<Self, RetiringLinks, RetiredTags> = ManyToManyOf::new(
+        "tags",
+        setting_order_tags::Column::OrderId,
+        setting_order_tags::Column::TagId,
+    );
+}
+
+impl Dome for RetiringOrders {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions().association(Self::TAGS)
+    }
+}
+
+/// A check for each pair would not help: a hook of a later pair can delete an earlier target too.
+#[tokio::test]
+async fn a_target_that_a_hook_of_an_earlier_pair_deletes_is_still_linked() {
+    let db = db().await;
+    for syncing in [false, true] {
+        let order = insert_order_of_new_customer(&db, "注文").await;
+        let kept = insert_tag(&db, "kept", true).await.id;
+        let retired = insert_tag(&db, "retired", true).await.id;
+        let mut r = registry();
+        r.add(RetiringOrders);
+        r.add(RetiredTags);
+        r.add(RetiringLinks);
+        r.verify();
+        let ctx = system_context(&db, r);
+        let tags = ctx
+            .repo::<RetiringOrders>()
+            .belongs_to_many(RetiringOrders::TAGS, order.id);
+
+        let ids = vec![kept, retired];
+        if syncing {
+            tags.sync(ids).await.unwrap();
+        } else {
+            tags.attach(ids).await.unwrap();
+        }
+
+        let linked: Vec<i64> = pairs_of(&db, order.id).await.iter().map(|p| p.0).collect();
+        assert_eq!(linked, [kept, retired], "syncing: {syncing}");
+        let deleted = master_tags::Entity::find_by_id(retired).one(&*db).await;
+        assert!(!deleted.unwrap().unwrap().is_active);
+    }
+}
+
 /// Join rows of which an order takes only one.
 struct OnlyLink;
 

@@ -106,13 +106,25 @@ where
         id: Key<D>,
         deleted: DeletedRows,
     ) -> Result<(Guard<D>, E::Model), RepoError> {
+        let (guard, _, row) = self.open_within(action, association, id, deleted).await?;
+        Ok((guard, row))
+    }
+
+    // `open`, also with the conditions that the row met, to read it again under them.
+    async fn open_within(
+        &self,
+        action: Action,
+        association: Option<&dyn Association>,
+        id: Key<D>,
+        deleted: DeletedRows,
+    ) -> Result<(Guard<D>, Condition, E::Model), RepoError> {
         let guard = authorize::<D>(self.ctx, action).await?;
         if let Some(association) = association {
             require_usable(self.ctx, association).await?;
         }
         let condition = self.row_condition(&guard, action, deleted).await?;
-        let row = self.read_row(id, condition).await?;
-        Ok((guard, row.ok_or(RepoError::NotFound)?))
+        let row = self.read_row(id, condition.clone()).await?;
+        Ok((guard, condition, row.ok_or(RepoError::NotFound)?))
     }
 
     // The conditions a row must meet to be read for `action`: `row_access`, the soft delete flag
@@ -283,7 +295,7 @@ where
     ///
     /// No row is locked. Another connection can change the row between that read and the write, and
     /// the update then goes by what was read, also for the values it leaves out as equal; if it
-    /// deleted the row, the update is `NotFound`. To hold others back, read the row with
+    /// deleted the row, also softly, the update is `NotFound`. To hold others back, read the row with
     /// `Find::lock_exclusive` first in the same transaction, or in `before_save`. To refuse the
     /// update when a value has changed, use [`Self::update_if`].
     ///
@@ -302,9 +314,10 @@ where
     /// so it never widens what can be updated.
     ///
     /// The condition is checked after the row is read and `can_write` per column (`NotFound` and
-    /// `Forbidden` come first), and is a `Conflict` if it does not hold, even when no column changes.
-    /// The rest is as in `update`: values equal to the current row are left out, and if any differ,
-    /// `before_save`, validation, `modified`, `after_save` and observers follow.
+    /// `Forbidden` come first), by reading the row again, and is a `Conflict` if it does not hold, even
+    /// when no column changes. The rest is as in `update`, with the row that met the condition as the
+    /// current one: values equal to it are left out, and if any differ, `before_save`, validation,
+    /// `modified`, `after_save` and observers follow.
     ///
     /// `condition` is also in the `WHERE` of the UPDATE. If it no longer holds by then, because
     /// another connection or a hook of this save changed the row, or if the row was deleted, that is
@@ -312,6 +325,10 @@ where
     /// already run. A `Conflict` changes nothing. On MySQL, a subquery in `condition` that reads the
     /// table being updated is a `Db` error; check such a rule in `Dome::validate`. SQLx must also
     /// report the rows matched, as it does unless `found_rows(false)` is set.
+    ///
+    /// A value left out as equal can still be changed by another connection before the UPDATE, if
+    /// `condition` holds on the changed row too. Compare a value that every save changes, such as a
+    /// version, to refuse that.
     ///
     /// If no value differs, nothing is written: `condition` is then checked only when the row is
     /// read, and may no longer hold at the commit. Two transactions can both pass it and both

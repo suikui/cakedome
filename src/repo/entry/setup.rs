@@ -3,7 +3,9 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::ValueType;
-use sea_orm::{ActiveModelTrait, ActiveValue, EntityTrait, IdenStatic, Value};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, EntityTrait, IdenStatic, Value,
+};
 
 use crate::clock;
 use crate::context::Context;
@@ -36,6 +38,13 @@ impl<E: DomeEntity> Setup<E> {
             modified_column: meta.modified_column.and_then(column_named::<E>),
             created_column: meta.created_column.and_then(column_named::<E>),
         })
+    }
+
+    // For the `WHERE` of a write, as another transaction may have soft-deleted the row since it was
+    // read.
+    pub(super) fn not_deleted(&self) -> Option<Condition> {
+        self.soft_delete_column
+            .map(|flag| Condition::all().add(flag.eq(true)))
     }
 
     // Only `delete` and `restore` change the soft delete flag. Checked for the caller's input and

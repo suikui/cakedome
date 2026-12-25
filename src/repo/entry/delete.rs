@@ -2,7 +2,7 @@
 //! left to the constraints of the database and to `before_delete`. The caller holds the
 //! transaction, as for a save.
 
-use sea_orm::{ColumnTrait, Condition, DbErr, IntoActiveModel, SqlErr};
+use sea_orm::{DbErr, IntoActiveModel, SqlErr};
 
 use super::notify::Written;
 use super::setup::Setup;
@@ -59,19 +59,17 @@ where
     ) -> Result<(), RepoError> {
         let ctx = self.ctx;
         let setup = Setup::of::<D>(ctx)?;
-        let (flag, deleted) = match removal {
-            Removal::Delete => (setup.soft_delete_column, DeletedRows::Without),
+        let (not_deleted, deleted) = match removal {
+            Removal::Delete => (setup.not_deleted(), DeletedRows::Without),
             Removal::Purge => (None, DeletedRows::With),
         };
         let (guard, model) = self.open(Action::Delete, None, id, deleted).await?;
         check(&model)?;
         guard.dome.before_delete(ctx, &model).await?;
-        match flag {
-            Some(flag) => {
+        match not_deleted {
+            Some(not_deleted) => {
                 let mut am = model.clone().into_active_model();
                 setup.stamp(&mut am, ChangeKind::Delete)?;
-                // Another transaction may have deleted the row since it was read.
-                let not_deleted = Condition::all().add(flag.eq(true));
                 self.write_update(am, Some(not_deleted))
                     .await?
                     .ok_or(RepoError::NotFound)?;

@@ -25,7 +25,8 @@ All notable changes to this project are documented in this file. The format is b
 ### Fixed
 
 - An update of a row that another connection deleted after it was read was a `Db` error. It is now
-  `NotFound`.
+  `NotFound`. If the row was soft-deleted, the update went through; it is now `NotFound` too, and a
+  `Conflict` for `update_if`.
 - `Transaction::commit` returned `Ok` although the database had already ended the transaction and
   its changes were gone, such as after an ignored deadlock of `touch` or `lock_exclusive` on MySQL.
   It is now an error, like every commit after a failure (see Changed).

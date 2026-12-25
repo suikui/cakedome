@@ -512,8 +512,8 @@ that `SELECT`, so a row outside it looks like a row that does not exist:
 - **Only the row before the change is checked.** A user who may edit their own orders can also hand one to
   somebody else, after which it is out of their reach. To prevent that, refuse it in `before_save`, or make
   the column `read_only`.
-- The `UPDATE` itself goes by the primary key. If another connection moves the row out of the range after
-  it was read, the update still goes through. Where that matters, lock the row first
+- The `UPDATE` itself does not have the condition of `row_access`. If another connection moves the row out
+  of the range after it was read, the update still goes through. Where that matters, lock the row first
   ([section 7](#7-writing)).
 
 ### Where to write a condition
@@ -818,6 +818,8 @@ below).
   target is soft-deleted or missing. They act on the rows of the start: a row a hook of an earlier
   row moved away is a `Usage` error and one it deleted is `NotFound`, while rows a hook adds are kept.
 - An id passed twice to `attach`, `detach` or `sync` counts once.
+- `attach` and `sync` check together, before they write any join row, that the targets can be selected. A
+  target that a hook of a join row soft-deletes on the way is still linked.
 - Errors of a single row (`insert`, `update`, `update_join`) are a `Validation` keyed by column
   name. `attach` and `sync` return the errors of their inputs as `RepoError::IndexedValidation`, with
   the position in the ids passed (the first one of a repeated id) and, for a join row, the column; a
@@ -950,11 +952,13 @@ async fn before_save(
 
 Without a lock, while another transaction runs at the same time,
 
-- an update can go through on a row that has just left `row_access` or was soft-deleted. If the row
-  itself is gone, the write is `NotFound`;
+- an update can go through on a row that has just left `row_access`. If the row was deleted, also
+  softly, the write is `NotFound`;
 - the `before` given to hooks and observers can be out of date, and an update (`update`,
   `select`, the `update` of a child and so on) can leave out a value that the other transaction has
-  just changed. A condition with `update_if`, or a lock taken first, prevents it;
+  just changed. An `update_if` on a value that every save changes, such as a version, or a lock taken
+  first prevents it. A condition such as "only while it is a draft" does not, if the changed row meets
+  it too;
 - a child can be added after `before_delete` counted them, and a parent can be soft-deleted while a
   child is added to it. A foreign key constraint stops only physical deletes;
 - two `sync` calls on the same parent can mix their results.
