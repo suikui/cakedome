@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use sea_orm::{ColumnTrait, Condition};
+use sea_orm::Condition;
 
 use super::RepoError;
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::meta::{not_deleted, soft_delete_column};
+use crate::meta::{SoftDeleteFlag, not_deleted, soft_delete_flag};
 use crate::policy::{Action, ColumnAccess, resolve};
 use crate::row::ColumnOf;
 
@@ -60,9 +60,11 @@ pub(super) async fn authorize<D: Dome>(
 }
 
 // The soft-delete flag of `D`, for an operation that makes no sense without one.
-pub(super) fn deleted_flag<D: Dome>(ctx: &Context) -> Result<ColumnOf<D>, RepoError> {
+pub(super) fn deleted_flag<D: Dome>(
+    ctx: &Context,
+) -> Result<SoftDeleteFlag<ColumnOf<D>>, RepoError> {
     let meta = ctx.registry().registered_meta::<D>()?;
-    soft_delete_column::<D::Entity>(meta)?.ok_or_else(|| {
+    soft_delete_flag::<D::Entity>(meta)?.ok_or_else(|| {
         RepoError::usage(format!(
             "{}: only a table with soft delete has deleted rows",
             <D as Dome>::dome_name()
@@ -80,7 +82,7 @@ pub(super) async fn scoped_condition<D: Dome>(
     let kept = match deleted {
         DeletedRows::Without => not_deleted::<D::Entity>(meta)?,
         DeletedRows::With => None,
-        DeletedRows::Only => Some(deleted_flag::<D>(ctx)?.eq(false)),
+        DeletedRows::Only => Some(deleted_flag::<D>(ctx)?.is_deleted()),
     };
     let mut cond = Condition::all().add(guard.row_access(ctx, action).await?);
     if let Some(kept) = kept {

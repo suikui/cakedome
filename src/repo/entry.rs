@@ -420,8 +420,8 @@ where
     /// Deletes a row, depending on its lifecycle.
     ///
     /// - `SoftDelete`: `can(Delete)`, reads under `row_access(Delete)` and `before_find`
-    ///   (`NotFound` if missing), `before_delete` (which may refuse the row), then sets
-    ///   `is_active = FALSE` and `modified`.
+    ///   (`NotFound` if missing), `before_delete` (which may refuse the row), then flags the row
+    ///   as deleted and sets `modified`.
     /// - `HardDelete`: the same checks, then deletes the row.
     ///
     /// `after_delete` and the observers run after the delete. Children and join rows are neither
@@ -469,10 +469,10 @@ where
     /// Needs `can(Delete)`, as `delete` does. Reads the row under `row_access(Delete)` and
     /// `before_find` (`NotFound` if missing, and also if it is not deleted), then runs
     /// `before_restore`, which may refuse the row, and checks the unique groups: values another row
-    /// has taken since are a `Validation` with the code `unique`. Then it sets `is_active = TRUE`
-    /// and `modified`, and runs `after_restore` and the observers. A row that another connection
-    /// restored or purged after it was read is `NotFound`. On a Dome without soft delete it is a
-    /// `Usage` error, before anything is read.
+    /// has taken since are a `Validation` with the code `unique`. Then it flags the row as not
+    /// deleted, sets `modified`, and runs `after_restore` and the observers. A row that another
+    /// connection restored or purged after it was read is `NotFound`. On a Dome without soft delete
+    /// it is a `Usage` error, before anything is read.
     ///
     /// No other column changes, so the save hooks, `validate` and the check of the belongsTo
     /// targets do not run. Children are neither looked for nor changed, as in `delete`: to restore

@@ -11,8 +11,9 @@ pub use errors::{FieldError, FieldErrors};
 use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, ModelTrait, Value};
 use serde_json::{Map, Value as Json};
 
-use crate::field_kind::{Rejected, is_text, null_value, value_from_json, value_to_json};
-use crate::messages::Messages;
+use crate::field_kind::{
+    Conversion, Rejected, is_text, null_value, value_from_json, value_to_json,
+};
 use crate::meta::{FieldKind, FieldMeta, column_named};
 use crate::policy::ColumnAccess;
 
@@ -64,8 +65,9 @@ pub(crate) fn try_from_json<E: EntityTrait>(
     input: &Map<String, Json>,
     mode: WriteMode,
     access: &ColumnAccess<E>,
-    messages: &Messages,
+    conversion: Conversion<'_>,
 ) -> Result<Result<E::ActiveModel, FieldErrors>, DbErr> {
+    let messages = conversion.messages;
     let mut errors = FieldErrors::default();
     let mut am = E::ActiveModel::default();
 
@@ -78,7 +80,7 @@ pub(crate) fn try_from_json<E: EntityTrait>(
             errors.add_code(messages, key, "read_only");
             continue;
         }
-        apply::<E>(&mut am, &mut errors, f, value, messages)?;
+        apply::<E>(&mut am, &mut errors, f, value, conversion)?;
     }
 
     if mode == WriteMode::Add {
@@ -92,7 +94,7 @@ pub(crate) fn try_from_json<E: EntityTrait>(
                 continue;
             }
             match &f.default {
-                Some(default) => apply::<E>(&mut am, &mut errors, f, default, messages)?,
+                Some(default) => apply::<E>(&mut am, &mut errors, f, default, conversion)?,
                 None if !f.nullable => errors.add_code(messages, f.name, "required"),
                 None => {}
             }
@@ -114,7 +116,7 @@ pub(crate) fn fill_defaults<E: EntityTrait>(
     fields: &[FieldMeta],
     am: &mut E::ActiveModel,
     writable: impl Fn(&FieldMeta) -> bool,
-    messages: &Messages,
+    conversion: Conversion<'_>,
 ) -> Result<FieldErrors, DbErr> {
     let mut errors = FieldErrors::default();
     for f in fields.iter().filter(|f| !f.primary_key && !f.managed) {
@@ -122,7 +124,7 @@ pub(crate) fn fill_defaults<E: EntityTrait>(
             && column_named::<E>(f.name).is_some_and(|c| am.get(c).is_not_set())
             && writable(f)
         {
-            apply::<E>(am, &mut errors, f, default, messages)?;
+            apply::<E>(am, &mut errors, f, default, conversion)?;
         }
     }
     Ok(errors)
@@ -133,9 +135,9 @@ fn apply<E: EntityTrait>(
     errors: &mut FieldErrors,
     f: &FieldMeta,
     value: &Json,
-    messages: &Messages,
+    conversion: Conversion<'_>,
 ) -> Result<(), DbErr> {
-    match json_to_value(f, value, messages) {
+    match json_to_value(f, value, conversion) {
         Ok(v) => {
             if let Some(column) = column_named::<E>(f.name) {
                 am.try_set(column, v)?;
@@ -157,7 +159,12 @@ fn has_nul(value: &Json) -> bool {
 }
 
 /// Converts one value under the rules of `Repo::patch`.
-fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Value, Rejected> {
+fn json_to_value(
+    f: &FieldMeta,
+    value: &Json,
+    conversion: Conversion<'_>,
+) -> Result<Value, Rejected> {
+    let messages = conversion.messages;
     let is_empty_text = is_text(f.kind) && value.as_str() == Some("");
     if value.is_null() || is_empty_text {
         if !f.nullable {
@@ -168,7 +175,7 @@ fn json_to_value(f: &FieldMeta, value: &Json, messages: &Messages) -> Result<Val
     if has_nul(value) {
         return Err(("type", messages.text("type"), Map::new()));
     }
-    value_from_json(f.kind, value, messages)
+    value_from_json(f.kind, &f.column_type, value, conversion)
 }
 
 #[cfg(test)]
@@ -176,6 +183,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::messages::Messages;
     use crate::meta::fields_of;
 
     mod counts {
@@ -200,9 +208,12 @@ mod tests {
         let input = json!({"count": 5});
         let parse = |fields: &[FieldMeta]| {
             let input = input.as_object().unwrap();
-            let messages = Messages::default();
+            let conversion = Conversion {
+                messages: &Messages::default(),
+                backend: None,
+            };
             let access = ColumnAccess::all();
-            try_from_json::<counts::Entity>(fields, input, WriteMode::Edit, &access, &messages)
+            try_from_json::<counts::Entity>(fields, input, WriteMode::Edit, &access, conversion)
         };
         let mut fields = fields_of::<counts::Entity>();
         assert!(matches!(parse(&fields), Ok(Ok(_))));

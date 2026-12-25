@@ -5,6 +5,7 @@ use serde_json::{Map, Value as Json};
 
 use super::Repo;
 use crate::dome::{Dome, DomeEntity};
+use crate::field_kind::Conversion;
 use crate::key::Key;
 use crate::marshal::{FieldErrors, WriteMode, try_from_json};
 use crate::policy::Action;
@@ -56,7 +57,8 @@ where
     ///   it is, the empty string becomes NULL.
     /// - `type`: a value of the wrong type, a NUL character in a string or anywhere in json, or a
     ///   decimal with more digits than `Decimal` holds (about 28).
-    /// - `max_length`: a string longer than its column, or TEXT over 65,535 bytes.
+    /// - `max_length`: a string longer than its column. `FieldKind::Text` has the limits of a long
+    ///   string, which are in bytes.
     /// - `decimal_places`: a fraction longer than `scale`; `max_digits`: an integer part longer than
     ///   `precision - scale`. Nothing is rounded, and trailing zeros do not count.
     ///
@@ -96,7 +98,11 @@ where
                 refused.add_code(messages, v.name, code);
             }
         }
-        let parsed = try_from_json::<E>(&meta.fields, &columns, mode, &access, messages)?;
+        let conversion = Conversion {
+            messages,
+            backend: self.ctx.backend(),
+        };
+        let parsed = try_from_json::<E>(&meta.fields, &columns, mode, &access, conversion)?;
         let mut am = match parsed {
             Ok(am) if refused.is_empty() => am,
             Ok(_) => return Err(RepoError::Validation(refused)),

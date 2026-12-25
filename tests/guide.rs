@@ -66,7 +66,7 @@ fn tracked<E: EntityTrait>(
     created: E::Column,
     modified: E::Column,
 ) -> DomeConfig<'_, E> {
-    e.soft_delete(flag)
+    e.soft_delete(flag, false)
         .created_column(created)
         .modified_column(modified)
 }

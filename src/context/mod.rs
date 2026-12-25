@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbBackend, DbErr,
-    ExecResult, QueryResult, Statement,
+    ConnectionTrait, DatabaseConnection, DatabaseConnectionType, DatabaseExecutor,
+    DatabaseTransaction, DbBackend, DbErr, ExecResult, QueryResult, Statement,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -229,6 +229,15 @@ impl Context {
     pub(crate) async fn repo_conn(&self) -> Result<ContextConnection<'_>, RepoError> {
         self.check_usable()?;
         Ok(self.conn())
+    }
+
+    /// The database, or `None` when not connected, where `get_database_backend` would panic.
+    pub(crate) fn backend(&self) -> Option<DbBackend> {
+        match &self.conn {
+            Conn::Pool(db) if matches!(db.inner, DatabaseConnectionType::Disconnected) => None,
+            Conn::Pool(db) => Some(db.get_database_backend()),
+            Conn::Tx { tx, .. } => Some(tx.get_database_backend()),
+        }
     }
 
     /// Returns the registry.

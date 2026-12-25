@@ -107,7 +107,10 @@ fn lifecycle_depends_on_table_name_and_is_active() {
     );
     assert_eq!(
         common::meta::<notes::Entity>().lifecycle,
-        Lifecycle::SoftDelete("is_active")
+        Lifecycle::SoftDelete {
+            column: "is_active",
+            deleted: false
+        }
     );
     assert_eq!(
         common::meta::<setting_links::Entity>().lifecycle,

@@ -1,7 +1,7 @@
 //! Authorizes and reads a soft-deleted row as a delete does, then runs the hooks around setting its
 //! flag again. The caller holds the transaction, as for a save.
 
-use sea_orm::{ColumnTrait, Condition, IntoActiveModel};
+use sea_orm::{Condition, IntoActiveModel};
 
 use super::Repo;
 use super::notify::Written;
@@ -33,8 +33,8 @@ where
         errors.into_result()?;
         // Another transaction may have restored the row since it was read.
         let still_deleted = setup
-            .soft_delete_column
-            .map(|flag| Condition::all().add(flag.eq(false)));
+            .soft_delete_flag
+            .map(|flag| Condition::all().add(flag.is_deleted()));
         let restored = self
             .write_update(am, still_deleted)
             .await?

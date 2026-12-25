@@ -3,16 +3,14 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::ValueType;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, EntityTrait, IdenStatic, Value,
-};
+use sea_orm::{ActiveModelTrait, ActiveValue, Condition, EntityTrait, IdenStatic, Value};
 
 use crate::clock;
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::key::Key;
 use crate::marshal::WriteMode;
-use crate::meta::{column_named, resolve_uniques, soft_delete_column};
+use crate::meta::{SoftDeleteFlag, column_named, resolve_uniques, soft_delete_flag};
 use crate::observer::ChangeKind;
 use crate::repo::RepoError;
 use crate::repo::guard::registered_dome;
@@ -22,7 +20,7 @@ use crate::row::{ActiveModelOf, ColumnOf, primary_column};
 pub(super) struct Setup<E: EntityTrait> {
     pub(super) pk: E::Column,
     pub(super) uniques: Vec<Vec<E::Column>>,
-    pub(super) soft_delete_column: Option<E::Column>,
+    pub(super) soft_delete_flag: Option<SoftDeleteFlag<E::Column>>,
     pub(super) modified_column: Option<E::Column>,
     created_column: Option<E::Column>,
 }
@@ -34,7 +32,7 @@ impl<E: DomeEntity> Setup<E> {
         Ok(Self {
             pk: primary_column::<D>(),
             uniques: resolve_uniques::<E>(&meta.uniques),
-            soft_delete_column: soft_delete_column::<E>(meta)?,
+            soft_delete_flag: soft_delete_flag::<E>(meta)?,
             modified_column: meta.modified_column.and_then(column_named::<E>),
             created_column: meta.created_column.and_then(column_named::<E>),
         })
@@ -43,15 +41,15 @@ impl<E: DomeEntity> Setup<E> {
     // For the `WHERE` of a write, as another transaction may have soft-deleted the row since it was
     // read.
     pub(super) fn not_deleted(&self) -> Option<Condition> {
-        self.soft_delete_column
-            .map(|flag| Condition::all().add(flag.eq(true)))
+        self.soft_delete_flag
+            .map(|flag| Condition::all().add(flag.is_active()))
     }
 
     // Only `delete` and `restore` change the soft delete flag. Checked for the caller's input and
     // again after `before_save`.
     pub(super) fn check_flag(&self, am: &E::ActiveModel, mode: WriteMode) -> Result<(), RepoError> {
-        match self.soft_delete_column {
-            Some(flag) if is_written(&am.get(flag), mode) => Err(managed::<E>(flag)),
+        match self.soft_delete_flag {
+            Some(flag) if is_written(&am.get(flag.column), mode) => Err(managed::<E>(flag.column)),
             _ => Ok(()),
         }
     }
@@ -59,11 +57,9 @@ impl<E: DomeEntity> Setup<E> {
     // Sets the columns the write itself fills: the times, of which one that the caller or a hook
     // wrote is only cut to microseconds, and the soft delete flag.
     pub(super) fn stamp(&self, am: &mut E::ActiveModel, kind: ChangeKind) -> Result<(), RepoError> {
-        let (mode, active) = match kind {
-            ChangeKind::Add => (WriteMode::Add, Some(true)),
-            ChangeKind::Edit => (WriteMode::Edit, None),
-            ChangeKind::Delete => (WriteMode::Edit, Some(false)),
-            ChangeKind::Restore => (WriteMode::Edit, Some(true)),
+        let mode = match kind {
+            ChangeKind::Add => WriteMode::Add,
+            ChangeKind::Edit | ChangeKind::Delete | ChangeKind::Restore => WriteMode::Edit,
         };
         let now = clock::now();
         for (column, fills) in [
@@ -81,8 +77,14 @@ impl<E: DomeEntity> Setup<E> {
                 am.try_set(column, Value::from(time))?;
             }
         }
-        if let (Some(flag), Some(active)) = (self.soft_delete_column, active) {
-            am.try_set(flag, Value::from(active))?;
+        if let Some(flag) = self.soft_delete_flag {
+            match kind {
+                ChangeKind::Add | ChangeKind::Restore => {
+                    am.try_set(flag.column, flag.active_value())?;
+                }
+                ChangeKind::Delete => am.try_set(flag.column, flag.deleted_value())?,
+                ChangeKind::Edit => {}
+            }
         }
         Ok(())
     }

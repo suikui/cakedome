@@ -94,7 +94,13 @@ fn meta_collects_the_static_information_of_an_entity() {
     assert_eq!(names, ["id", "code", "name", "is_active"]);
 
     let items = r.meta_of::<items::Entity>().unwrap();
-    assert_eq!(items.lifecycle, Lifecycle::SoftDelete("is_active"));
+    assert_eq!(
+        items.lifecycle,
+        Lifecycle::SoftDelete {
+            column: "is_active",
+            deleted: false
+        }
+    );
     assert_eq!(items.order_column, Some("seq"));
 }
 

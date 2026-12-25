@@ -38,7 +38,7 @@ pub fn conventions<E: EntityTrait>(t: DomeConfig<'_, E>) -> DomeConfig<'_, E> {
         t = if master || table == "users" {
             t.default(flag, json!(true))
         } else {
-            t.soft_delete(flag)
+            t.soft_delete(flag, false)
         };
     }
     if let Some(created) = column("created") {

@@ -91,10 +91,15 @@ has no managed column, and `delete` removes its rows.
 
 | Setting | Meaning |
 |---|---|
-| `soft_delete(column)` | `delete` sets the Boolean flag to false; reads see only rows where it is true |
+| `soft_delete(column, deleted)` | `delete` sets the Boolean flag to `deleted`; reads see only rows where it has the other value |
 | `hard_delete()` | `delete` removes the row (the default) |
 | `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update, unless your code gives a value |
 | `order_column(column)` | A column of any sortable type (a number, a name, a date) that orders children and join rows when they are read, then the primary key; the application writes it |
+
+`deleted` is the value of the flag on a deleted row: `soft_delete(Column::IsActive, false)` for a flag
+that is true on the rows in use, `soft_delete(Column::IsDeleted, true)` for one that is true on the
+deleted rows. Make the column `NOT NULL`: a row with NULL is neither in use nor deleted, so no read
+returns it except `with_deleted`.
 
 The last of `soft_delete` and `hard_delete` wins, and so does the last setting of
 each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
@@ -111,7 +116,7 @@ fn tracked<E: EntityTrait>(
     created: E::Column,
     modified: E::Column,
 ) -> DomeConfig<'_, E> {
-    e.soft_delete(flag)
+    e.soft_delete(flag, false)
         .created_column(created)
         .modified_column(modified)
 }
@@ -142,7 +147,7 @@ the name of the first column of the group, even if the user cannot see that colu
 transactions pass the check together, the index refuses the later row and the save returns
 `RepoError::Duplicate`; without the index both rows stay. With `soft_delete`, the check does not count
 the deleted rows (the group does not need the flag), so leave them out of the index too: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
-and SQLite, `… ON billings ((CASE WHEN is_active THEN customer_id END))` on MySQL. To keep the value of a deleted
+and SQLite, `… ON billings ((CASE WHEN is_active THEN customer_id END))` on MySQL (`NOT is_deleted` for a flag that is true on the deleted rows). To keep the value of a deleted
 row from being used again, index every row; the save is then refused with `Duplicate`.
 
 **Foreign key constraints.** cakedome does not create them either, and it does not look for children
@@ -1196,6 +1201,11 @@ Dates and times outside the years 1 to 9999 (in UTC), the leap second `23:59:60`
 with a NUL character are a `type` error, since not every database can store them. So is a decimal with
 more digits than the Rust type `Decimal` holds (about 28), which is not rounded. Values you set in Rust
 are not checked for this.
+
+A string longer than its column is a `max_length` error. For a `Text` column that is 65,535 bytes on
+MySQL, and there is no limit on PostgreSQL and SQLite. For the longer types of MySQL, write the type in
+the entity, as sea-orm-cli does: `#[sea_orm(column_type = "custom(\"MEDIUMTEXT\")")]`, or `LONGTEXT` or
+`TINYTEXT`. Their limit is that of the type.
 
 **A child from request data.** `insert` of a hasMany or hasOne sets the foreign key itself, so make that
 column `read_only` in the Dome of the child. `patch` then does not ask for it, and refuses it in the

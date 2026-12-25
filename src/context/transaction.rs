@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use sea_orm::{
-    ConnectionTrait, DatabaseConnectionType, DatabaseTransaction, DbBackend, DbErr, IsolationLevel,
-    SqliteTransactionMode, TransactionOptions, TransactionTrait,
+    ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, IsolationLevel, SqliteTransactionMode,
+    TransactionOptions, TransactionTrait,
 };
 use tokio::sync::OwnedMutexGuard;
 
@@ -162,11 +162,8 @@ impl Context {
                 "begin_with: the isolation level cannot be set inside a transaction".to_string(),
             ));
         };
-        // SeaORM only logs a warning on SQLite and begins without the isolation level. A
-        // disconnected pool is left to `begin_with_config`, as the backend lookup would panic.
-        if !matches!(pool.inner, DatabaseConnectionType::Disconnected)
-            && pool.get_database_backend() == DbBackend::Sqlite
-        {
+        // SeaORM only logs a warning on SQLite and begins without the isolation level.
+        if self.backend() == Some(DbBackend::Sqlite) {
             return Err(DbErr::Custom(
                 "begin_with: SQLite does not support setting the isolation level".to_string(),
             ));

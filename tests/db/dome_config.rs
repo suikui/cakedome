@@ -98,19 +98,25 @@ async fn a_dome_without_settings_manages_no_column_by_its_name() {
 fn the_last_lifecycle_wins() {
     use master_tags::Column::IsActive;
     assert_eq!(
-        lifecycle(|t| t.soft_delete(IsActive).hard_delete()),
+        lifecycle(|t| t.soft_delete(IsActive, false).hard_delete()),
         Lifecycle::HardDelete
     );
     assert_eq!(
-        lifecycle(|t| t.hard_delete().soft_delete(IsActive)),
-        Lifecycle::SoftDelete("is_active")
+        lifecycle(|t| t.hard_delete().soft_delete(IsActive, false)),
+        Lifecycle::SoftDelete {
+            column: "is_active",
+            deleted: false
+        }
     );
 }
 
 #[tokio::test]
 async fn hard_delete_after_soft_delete_leaves_no_flag_behind() {
     let db = db().await;
-    let r = tags_with(|t| t.soft_delete(master_tags::Column::IsActive).hard_delete());
+    let r = tags_with(|t| {
+        t.soft_delete(master_tags::Column::IsActive, false)
+            .hard_delete()
+    });
     let field = |name: &str| {
         r.meta_of::<master_tags::Entity>()
             .unwrap()
@@ -137,10 +143,10 @@ fn settings_keep_defaults_and_checks_in_any_order() {
     let first = tags_with(|t| {
         t.default(Name, json!("無名"))
             .unique([Code])
-            .soft_delete(IsActive)
+            .soft_delete(IsActive, false)
     });
     let second = tags_with(|t| {
-        t.soft_delete(IsActive)
+        t.soft_delete(IsActive, false)
             .unique([Code])
             .unique([Code])
             .default(Name, json!("無名"))
@@ -150,14 +156,20 @@ fn settings_keep_defaults_and_checks_in_any_order() {
         let name = meta.fields.iter().find(|f| f.name == "name").unwrap();
         assert_eq!(name.default, Some(json!("無名")));
         assert_eq!(meta.uniques, vec![vec!["code"]]);
-        assert_eq!(meta.lifecycle, Lifecycle::SoftDelete("is_active"));
+        assert_eq!(
+            meta.lifecycle,
+            Lifecycle::SoftDelete {
+                column: "is_active",
+                deleted: false
+            }
+        );
     }
 }
 
 #[test]
 #[should_panic(expected = "the flag column name must be Boolean")]
 fn a_flag_that_is_not_boolean_is_refused() {
-    tags_with(|t| t.soft_delete(master_tags::Column::Name));
+    tags_with(|t| t.soft_delete(master_tags::Column::Name, false));
 }
 
 #[test]

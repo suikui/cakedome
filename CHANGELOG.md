@@ -21,6 +21,9 @@ All notable changes to this project are documented in this file. The format is b
   `contain_default`, `with_count` and `with_exists`, with the same result as before them, as can `count`
   and `subquery`, which read no association.
 - `Find::first` reads the first row of what `all` would return, also after `contain`, as an `Option`.
+- A column of the MySQL types `TINYTEXT`, `MEDIUMTEXT` and `LONGTEXT`, written in the entity as
+  `custom("MEDIUMTEXT")` like sea-orm-cli does, is a `FieldKind::Text` with the limit of its type.
+  Before, registration panicked.
 
 ### Fixed
 
@@ -127,6 +130,10 @@ All notable changes to this project are documented in this file. The format is b
   primary key, a creation or update time or the soft-delete flag. Before, it was never used.
 - **Breaking, and it still compiles**. An association named `_joinData` panics at registration, like a
   virtual field of that name: the JSON of a many-to-many target has its join row under this key.
+- **Breaking**. `DomeConfig::soft_delete` takes the value of the flag on a deleted row as its second
+  argument, so that a column such as `is_deleted` can be the flag. Write `soft_delete(column, false)` for
+  a flag that is true on the rows in use. `Lifecycle::SoftDelete` has the fields `column` and `deleted`.
+- `patch` limits a `Text` column to 65,535 bytes only on MySQL. PostgreSQL and SQLite have no such limit.
 - `touch` outside a transaction runs in its own, like a save.
 - `repo::FindWith` is now an alias of `Find` with its third type parameter set. The type is written and
   used as before.

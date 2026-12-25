@@ -4,20 +4,28 @@
 use chrono::{DateTime, Datelike, NaiveDate, SubsecRound, Timelike, Utc};
 use sea_orm::prelude::Decimal;
 use sea_orm::sea_query::{StringLen, ValueType};
-use sea_orm::{ColumnType, Value};
+use sea_orm::{ColumnType, DbBackend, Value};
 use serde_json::{Map, Value as Json};
 use uuid::Uuid;
 
 use crate::messages::{Messages, params};
 
-const TEXT_MAX_BYTES: usize = 65_535;
+/// The most bytes of a `Text` column on MySQL.
+const MYSQL_TEXT_MAX_BYTES: usize = 65_535;
+/// The other text types of MySQL, which an Entity names with `custom(..)`, and their most bytes.
+const CUSTOM_TEXT_TYPES: [(&str, usize); 3] = [
+    ("TINYTEXT", 255),
+    ("MEDIUMTEXT", 16_777_215),
+    ("LONGTEXT", 4_294_967_295),
+];
 const DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6fZ";
 
 /// The type of a field, decided by the column type of the Entity.
 ///
 /// `String(N)` and `Char(Some(n))` are `String`, `TimestampWithTimeZone` is `DateTime`,
 /// `JsonBinary` is `Json` and `Decimal(Some((p, s)))` is `Decimal`; the others have the name of
-/// their column type.
+/// their column type. The text types of MySQL, `custom("TINYTEXT")`, `custom("MEDIUMTEXT")` and
+/// `custom("LONGTEXT")` in any case, are `Text`.
 ///
 /// `Registry::add` panics, naming `table.column`, for any other column type, a string without a
 /// length and a `Decimal(None)`. Use `column_type = "String(StringLen::N(n))"` or
@@ -29,7 +37,9 @@ pub enum FieldKind {
     String {
         max_length: u32,
     },
-    /// A long string (TEXT), at most 65,535 bytes.
+    /// A long string. The column type sets the most bytes `Repo::patch` accepts: 65,535 for `Text`
+    /// on MySQL and no limit on another database, and on every database 255 for `TINYTEXT`,
+    /// 16,777,215 for `MEDIUMTEXT` and 4,294,967,295 for `LONGTEXT`.
     Text,
     /// A 32-bit integer.
     Integer,
@@ -81,6 +91,9 @@ pub(crate) fn kind_of(column_type: &ColumnType) -> Option<FieldKind> {
         ColumnType::Char(Some(n)) => FieldKind::String { max_length: *n },
         ColumnType::Uuid => FieldKind::Uuid,
         ColumnType::Text => FieldKind::Text,
+        ColumnType::Custom(name) if custom_text_max_bytes(&name.to_string()).is_some() => {
+            FieldKind::Text
+        }
         ColumnType::Integer => FieldKind::Integer,
         ColumnType::BigInteger => FieldKind::BigInteger,
         ColumnType::Boolean => FieldKind::Boolean,
@@ -94,6 +107,21 @@ pub(crate) fn kind_of(column_type: &ColumnType) -> Option<FieldKind> {
         },
         _ => return None,
     })
+}
+
+fn custom_text_max_bytes(name: &str) -> Option<usize> {
+    CUSTOM_TEXT_TYPES
+        .iter()
+        .find(|(text_type, _)| text_type.eq_ignore_ascii_case(name))
+        .map(|(_, max)| *max)
+}
+
+/// The most bytes of a `FieldKind::Text` column, if it has a limit.
+fn text_max_bytes(column_type: &ColumnType, backend: Option<DbBackend>) -> Option<usize> {
+    match column_type {
+        ColumnType::Custom(name) => custom_text_max_bytes(&name.to_string()),
+        _ => (backend == Some(DbBackend::MySql)).then_some(MYSQL_TEXT_MAX_BYTES),
+    }
 }
 
 /// A sample non-null value of the Rust type cakedome writes for each kind, and the name of the Rust
@@ -154,11 +182,20 @@ pub(crate) fn value_to_json(kind: FieldKind, value: Value) -> Json {
 /// A failed conversion: error code, message, and the values used in the message.
 pub(crate) type Rejected = (&'static str, String, Map<String, Json>);
 
+/// What a conversion from JSON depends on besides the field.
+#[derive(Clone, Copy)]
+pub(crate) struct Conversion<'a> {
+    pub(crate) messages: &'a Messages,
+    /// `None` when not connected.
+    pub(crate) backend: Option<DbBackend>,
+}
+
 /// Converts a value that is not null, under the rules of `Repo::patch`.
 pub(crate) fn value_from_json(
     kind: FieldKind,
+    column_type: &ColumnType,
     value: &Json,
-    messages: &Messages,
+    Conversion { messages, backend }: Conversion<'_>,
 ) -> Result<Value, Rejected> {
     let invalid = || ("type", messages.text("type"), Map::new());
 
@@ -172,12 +209,14 @@ pub(crate) fn value_from_json(
         }
         FieldKind::Text => {
             let s = value.as_str().ok_or_else(invalid)?;
-            if s.len() > TEXT_MAX_BYTES {
+            if let Some(max) = text_max_bytes(column_type, backend)
+                && s.len() > max
+            {
                 return Err(rejected(
                     messages,
                     "max_length",
                     "max_length.bytes",
-                    params([("max", TEXT_MAX_BYTES.into()), ("unit", "bytes".into())]),
+                    params([("max", max.into()), ("unit", "bytes".into())]),
                 ));
             }
             Ok(Value::from(s))

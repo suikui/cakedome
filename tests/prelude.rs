@@ -82,7 +82,7 @@ impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        e.soft_delete(orders::Column::IsActive)
+        e.soft_delete(orders::Column::IsActive, false)
             .created_column(orders::Column::Created)
             .modified_column(orders::Column::Modified)
             .association(Self::CUSTOMER)
@@ -159,7 +159,7 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
     let mut registry = Registry::new();
     registry
         .add(Plain(std::marker::PhantomData::<fn() -> customers::Entity>))
-        .soft_delete(customers::Column::IsActive)
+        .soft_delete(customers::Column::IsActive, false)
         .created_column(customers::Column::Created)
         .modified_column(customers::Column::Modified);
     registry.add(OrdersDome);

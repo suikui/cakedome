@@ -3,7 +3,6 @@
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, Condition, IdenStatic, ModelTrait, QueryFilter,
-    Value,
 };
 
 use super::Repo;
@@ -66,7 +65,7 @@ where
         before: Option<&E::Model>,
         am: &E::ActiveModel,
     ) -> Vec<(&'static str, Condition)> {
-        let flag = setup.soft_delete_column.map(|flag| flag.as_str());
+        let flag = setup.soft_delete_flag.map(|flag| flag.column.as_str());
         let mut conditions = Vec::new();
         for set in &setup.uniques {
             let mut values = Vec::new();
@@ -100,10 +99,10 @@ where
             if !known {
                 continue;
             }
-            if let Some(flag) = setup.soft_delete_column
+            if let Some(flag) = setup.soft_delete_flag
                 && !set.iter().any(|c| c.as_str() == setup.pk.as_str())
             {
-                condition = condition.add(flag.eq(true));
+                condition = condition.add(flag.is_active());
             }
             conditions.push((set[0].as_str(), condition));
         }
@@ -121,8 +120,8 @@ where
         // A deleted row did not count, so a restore checks also the groups that do not change.
         let counted = before.filter(|before| {
             setup
-                .soft_delete_column
-                .is_none_or(|flag| before.get(flag) == Value::from(true))
+                .soft_delete_flag
+                .is_none_or(|flag| before.get(flag.column) == flag.active_value())
         });
         let pk = setup.pk;
         for (key, condition) in Self::unique_conditions(setup, counted, am) {

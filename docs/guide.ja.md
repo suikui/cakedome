@@ -78,10 +78,12 @@ cakedome は、表や列の名前から何も推測しません。各 Dome が�
 
 | 設定 | 意味 |
 |---|---|
-| `soft_delete(列)` | `delete` は Boolean のフラグを false にする。読むのはフラグが true の行だけ |
+| `soft_delete(列, 削除済みの値)` | `delete` は Boolean のフラグを削除済みの値にする。読むのは、フラグがその逆の値の行だけ |
 | `hard_delete()` | `delete` は行を消す（既定） |
 | `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が入れる DateTime の列。コードで値を渡せば、その値を使う |
 | `order_column(列)` | 子と中間テーブルの行を読むときの並び順に使う列。数値・名前・日付など、DB が並べられる型ならよい。同じ値の行は主キーの順。書くのはアプリ |
+
+削除済みの値は、削除した行でフラグが持つ値です。使用中の行で true になる列なら `soft_delete(Column::IsActive, false)`、削除済みの行で true になる列なら `soft_delete(Column::IsDeleted, true)` と書きます。列は `NOT NULL` にしてください。NULL の行は使用中でも削除済みでもないので、`with_deleted` のほかでは読めません。
 
 `soft_delete` と `hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime です。並び順の列の型は確かめません。
 
@@ -94,7 +96,7 @@ fn tracked<E: EntityTrait>(
     created: E::Column,
     modified: E::Column,
 ) -> DomeConfig<'_, E> {
-    e.soft_delete(flag)
+    e.soft_delete(flag, false)
         .created_column(created)
         .modified_column(modified)
 }
@@ -116,7 +118,7 @@ fn tracked<E: EntityTrait>(
 - 多対多の中間テーブルの、2つのキーの組
 - `unique` で宣言した組
 
-cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。`unique` のエラーは、組の先頭の列の名前で返します。利用者に見せない列でも同じです。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、この確かめは削除済みの行を数えないので（組にフラグの列を入れる必要はありません）、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
+cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。`unique` のエラーは、組の先頭の列の名前で返します。利用者に見せない列でも同じです。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、この確かめは削除済みの行を数えないので（組にフラグの列を入れる必要はありません）、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です（削除済みの行で true になるフラグなら `NOT is_deleted`）。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
 
 **外部キー制約。** これも cakedome は作りません。親を削除するときに、子が残っているかも調べません（[7章](#7-書く)）。使われている間は消してはいけない親には、外部キーに制約を付けてください。`ON DELETE` は書きません。既定の `NO ACTION` なら、断られた削除は `RepoError::Restricted` になります。`ON DELETE RESTRICT` でも削除は止まりますが、PostgreSQL と SQLite では SeaORM がそのエラーを見分けられず、`Db` エラーのままです。SQLite が制約を確かめるのは `PRAGMA foreign_keys = ON` のときだけです（sqlx は既定で ON にします）。
 
@@ -966,6 +968,8 @@ let saved = orders
 **キーはすべて列の名前です。** 値がどんな形でも、関連や指定とはみなしません。リクエストは、呼ぶ前にアプリが分けます。`patch` には行の列だけを渡し、読んだときの更新日時は `update_if` の条件にします。関連は、行の保存の後に [7章](#7-書く)の操作で保存します。一緒に確定するものは同じトランザクションで呼びます。関連の名前や、列に無い名前は `unknown`、`modified` は `read_only` の項目エラーになるので、送られた値が黙って捨てられることはありません。
 
 年が（UTC で）1〜9999 の外にある日付・日時、うるう秒の `23:59:60`、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust の `Decimal` に入らない桁数（28桁ほどまで）の小数も、丸めずに `type` のエラーにします。Rust のコードで入れた値には、この確かめは働きません。
+
+列より長い文字列は `max_length` のエラーになります。`Text` の列の上限は、MySQL では 65,535 バイトで、PostgreSQL と SQLite にはありません。MySQL のもっと長い型は、sea-orm-cli が書き出すとおり、Entity に型の名前を書いてください。`#[sea_orm(column_type = "custom(\"MEDIUMTEXT\")")]` のほか、`LONGTEXT` と `TINYTEXT` が使えます。上限はその型のものになります。
 
 `patch` のエラーは、`insert` と同じ `RepoError` です。断った入力は `Validation(FieldErrors)` になります。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
 

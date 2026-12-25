@@ -49,6 +49,44 @@ mod samples {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod memos {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "memos")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        #[sea_orm(column_type = "custom(\"TINYTEXT\")")]
+        pub short: String,
+        #[sea_orm(column_type = "custom(\"longtext\")")]
+        pub long: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod unknown_types {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "unknown_types")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        #[sea_orm(column_type = "custom(\"POINT\")")]
+        pub place: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 mod unsized_strings {
     use sea_orm::entity::prelude::*;
 
@@ -610,17 +648,26 @@ fn string_length_is_counted_in_characters() {
 }
 
 #[test]
-fn text_is_limited_to_65535_bytes() {
-    assert!(edit(json!({"note": "a".repeat(65_535)})).is_ok());
+fn text_has_no_limit_without_a_database() {
+    assert!(edit(json!({"note": "a".repeat(65_536)})).is_ok());
+}
+
+#[test]
+fn the_text_types_of_mysql_are_text() {
+    let kinds: Vec<FieldKind> = common::fields::<memos::Entity>()
+        .iter()
+        .map(|field| field.kind)
+        .collect();
     assert_eq!(
-        edit_err(json!({"note": "a".repeat(65_536)})),
-        one("note", "max_length")
+        kinds,
+        [FieldKind::BigInteger, FieldKind::Text, FieldKind::Text]
     );
-    // A hiragana char is 3 bytes in UTF-8: 21,846 chars = 65,538 bytes.
-    assert_eq!(
-        edit_err(json!({"note": "あ".repeat(21_846)})),
-        one("note", "max_length")
-    );
+}
+
+#[test]
+#[should_panic(expected = "unknown_types.place: unsupported column type")]
+fn another_custom_type_panics() {
+    common::fields::<unknown_types::Entity>();
 }
 
 #[test]
@@ -1006,14 +1053,23 @@ fn messages_render_the_template_with_its_values_and_fall_back_to_the_default() {
 
 #[test]
 fn field_errors_carry_the_values_used_in_their_messages() {
-    let errors = edit(json!({"name": "12345678901", "note": "あ".repeat(21_846)})).unwrap_err();
+    let errors = edit(json!({"name": "12345678901"})).unwrap_err();
     assert_eq!(
         serde_json::to_value(&errors).unwrap(),
         json!({
             "name": [{"code": "max_length", "params": {"max": 10, "unit": "chars"},
                       "message": "Must be at most 10 characters"}],
-            "note": [{"code": "max_length", "params": {"max": 65_535, "unit": "bytes"},
-                      "message": "Must be at most 65535 bytes"}],
+        })
+    );
+
+    let memos = common::registry_of::<memos::Entity>();
+    let input = json!({"short": "あ".repeat(86)});
+    let errors = common::patch::<PlainDome<memos::Entity>>(memos, Some(7), input).unwrap_err();
+    assert_eq!(
+        serde_json::to_value(&errors).unwrap(),
+        json!({
+            "short": [{"code": "max_length", "params": {"max": 255, "unit": "bytes"},
+                       "message": "Must be at most 255 bytes"}],
         })
     );
 

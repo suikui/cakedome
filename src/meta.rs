@@ -19,22 +19,53 @@ pub(crate) fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
     E::Column::iter().find(|c| c.as_str() == name)
 }
 
-/// Returns the soft-delete flag column of `meta` as a column of `E`, or `None` for `HardDelete`.
+/// The soft-delete flag of a table and which of its values marks a deleted row. A row with NULL is
+/// neither active nor deleted.
+#[derive(Clone, Copy)]
+pub(crate) struct SoftDeleteFlag<C> {
+    pub(crate) column: C,
+    deleted: bool,
+}
+
+impl<C: ColumnTrait> SoftDeleteFlag<C> {
+    pub(crate) fn is_active(self) -> SimpleExpr {
+        self.column.eq(self.active_value())
+    }
+
+    pub(crate) fn is_deleted(self) -> SimpleExpr {
+        self.column.eq(self.deleted_value())
+    }
+
+    pub(crate) fn active_value(self) -> sea_orm::Value {
+        (!self.deleted).into()
+    }
+
+    pub(crate) fn deleted_value(self) -> sea_orm::Value {
+        self.deleted.into()
+    }
+}
+
+/// Returns the soft-delete flag of `meta` with its column of `E`, or `None` for `HardDelete`.
 ///
 /// Fails when the flag names no column of `E`, so a table whose settings do not fit `E` is neither
 /// read without the flag nor deleted physically.
-pub(crate) fn soft_delete_column<E: EntityTrait>(
+pub(crate) fn soft_delete_flag<E: EntityTrait>(
     meta: &EntityMeta,
-) -> Result<Option<E::Column>, RepoError> {
-    let Some(name) = meta.lifecycle.flag_column() else {
+) -> Result<Option<SoftDeleteFlag<E::Column>>, RepoError> {
+    let Lifecycle::SoftDelete {
+        column: name,
+        deleted,
+    } = meta.lifecycle
+    else {
         return Ok(None);
     };
-    column_named::<E>(name).map(Some).ok_or_else(|| {
+    let column = column_named::<E>(name).ok_or_else(|| {
         RepoError::usage(format!(
             "{}: the flag column {name} does not exist",
             meta.name
         ))
-    })
+    })?;
+    Ok(Some(SoftDeleteFlag { column, deleted }))
 }
 
 /// Resolves the `uniques` groups to columns of `E`.
@@ -53,17 +84,23 @@ pub(crate) fn resolve_uniques<E: EntityTrait>(groups: &[Vec<&'static str>]) -> V
 pub enum Lifecycle {
     /// No flag; delete is physical. The default.
     HardDelete,
-    /// The flag column is a soft-delete flag managed by the Repo: set to true on an add or a
-    /// restore and to false on a delete. Reads leave out the deleted rows, unless `Find::with_deleted`
-    /// or `only_deleted` asks for them.
-    SoftDelete(&'static str),
+    /// `column` is a soft-delete flag managed by the Repo: set to `deleted` on a delete and to the
+    /// opposite on an add or a restore. Reads leave out the deleted rows, unless
+    /// `Find::with_deleted` or `only_deleted` asks for them.
+    ///
+    /// Make the column NOT NULL: a row with NULL counts neither as active nor as deleted.
+    SoftDelete {
+        column: &'static str,
+        /// The value of the flag in a deleted row.
+        deleted: bool,
+    },
 }
 
 impl Lifecycle {
     pub(crate) fn flag_column(self) -> Option<&'static str> {
         match self {
             Lifecycle::HardDelete => None,
-            Lifecycle::SoftDelete(column) => Some(column),
+            Lifecycle::SoftDelete { column, .. } => Some(column),
         }
     }
 }
@@ -158,7 +195,7 @@ pub(crate) fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column
 pub(crate) fn not_deleted<E: EntityTrait>(
     meta: &EntityMeta,
 ) -> Result<Option<SimpleExpr>, RepoError> {
-    Ok(soft_delete_column::<E>(meta)?.map(|flag| flag.eq(true)))
+    Ok(soft_delete_flag::<E>(meta)?.map(SoftDeleteFlag::is_active))
 }
 
 /// Run at registration because SeaORM's `ActiveModel::set` panics on a type mismatch at runtime.
