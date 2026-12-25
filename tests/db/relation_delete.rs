@@ -371,7 +371,7 @@ fn albums_context(db: &DatabaseConnection, soft_delete: bool) -> (Context, Log) 
     let mut r = crate::common::registry();
     let albums = r.add(Albums { log: log.clone() });
     if soft_delete {
-        albums.soft_delete(albums::Column::IsActive, false);
+        albums.soft_deleted_when_false(albums::Column::IsActive);
     }
     r.add(Photos::new());
     r.verify();

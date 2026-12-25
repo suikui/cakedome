@@ -25,6 +25,14 @@ use crate::row::changes_from;
 // belongsTo and the value of its foreign key.
 pub(crate) type KnownRefs = HashSet<(&'static str, RowId)>;
 
+// What `update_if` adds to an update.
+struct OnlyIf {
+    // The conditions under which the row was read.
+    scope: Condition,
+    // The condition of the caller.
+    condition: Condition,
+}
+
 impl<'c, D, E> Repo<'c, D>
 where
     D: Dome<Entity = E>,
@@ -83,8 +91,8 @@ where
         let (guard, scope, before) = self
             .open_within(Action::Edit, None, id, DeletedRows::Without)
             .await?;
-        let condition = condition.map(|condition| (scope, condition));
-        self.update_read(guard, before, changes, condition).await
+        let only_if = condition.map(|condition| OnlyIf { scope, condition });
+        self.update_read(guard, before, changes, only_if).await
     }
 
     // The rest of `update_row`, for a row that `open` read for an edit.
@@ -96,24 +104,23 @@ where
         self.update_read(guard, before, changes, None).await
     }
 
-    // `condition` comes with the conditions under which `before` was read.
     async fn update_read(
         &self,
         guard: Guard<D>,
         mut before: E::Model,
         changes: Checked<D>,
-        condition: Option<(Condition, Condition)>,
+        only_if: Option<OnlyIf>,
     ) -> Result<E::Model, RepoError> {
         let Parts { am, setup, .. } = changes.into_parts();
         let access = guard.column_access(self.ctx).await?;
         // On the full input: an unwritable column is refused even with its current value.
         check_writable::<E>(&access, &am, &[setup.pk], WriteMode::Edit)?;
         let not_deleted = setup.not_deleted();
-        let (condition, missing) = match condition {
+        let (condition, missing) = match only_if {
             // Checked again by the UPDATE; here, a conflict that is already known is returned before
             // the hooks and the validation run. The row may have changed since it was read, so the
             // values are compared with the one that met the condition.
-            Some((scope, condition)) => {
+            Some(OnlyIf { scope, condition }) => {
                 before = self
                     .read_row(key_of::<D>(&before)?, scope.add(condition.clone()))
                     .await?

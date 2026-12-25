@@ -98,14 +98,23 @@ async fn a_dome_without_settings_manages_no_column_by_its_name() {
 fn the_last_lifecycle_wins() {
     use master_tags::Column::IsActive;
     assert_eq!(
-        lifecycle(|t| t.soft_delete(IsActive, false).hard_delete()),
+        lifecycle(|t| t.soft_deleted_when_false(IsActive).hard_delete()),
         Lifecycle::HardDelete
     );
     assert_eq!(
-        lifecycle(|t| t.hard_delete().soft_delete(IsActive, false)),
+        lifecycle(|t| t.hard_delete().soft_deleted_when_false(IsActive)),
         Lifecycle::SoftDelete {
             column: "is_active",
             deleted: false
+        }
+    );
+    assert_eq!(
+        lifecycle(|t| t
+            .soft_deleted_when_false(IsActive)
+            .soft_deleted_when_true(IsActive)),
+        Lifecycle::SoftDelete {
+            column: "is_active",
+            deleted: true
         }
     );
 }
@@ -114,7 +123,7 @@ fn the_last_lifecycle_wins() {
 async fn hard_delete_after_soft_delete_leaves_no_flag_behind() {
     let db = db().await;
     let r = tags_with(|t| {
-        t.soft_delete(master_tags::Column::IsActive, false)
+        t.soft_deleted_when_false(master_tags::Column::IsActive)
             .hard_delete()
     });
     let field = |name: &str| {
@@ -143,10 +152,10 @@ fn settings_keep_defaults_and_checks_in_any_order() {
     let first = tags_with(|t| {
         t.default(Name, json!("無名"))
             .unique([Code])
-            .soft_delete(IsActive, false)
+            .soft_deleted_when_false(IsActive)
     });
     let second = tags_with(|t| {
-        t.soft_delete(IsActive, false)
+        t.soft_deleted_when_false(IsActive)
             .unique([Code])
             .unique([Code])
             .default(Name, json!("無名"))
@@ -169,7 +178,7 @@ fn settings_keep_defaults_and_checks_in_any_order() {
 #[test]
 #[should_panic(expected = "the flag column name must be Boolean")]
 fn a_flag_that_is_not_boolean_is_refused() {
-    tags_with(|t| t.soft_delete(master_tags::Column::Name, false));
+    tags_with(|t| t.soft_deleted_when_false(master_tags::Column::Name));
 }
 
 #[test]

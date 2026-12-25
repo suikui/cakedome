@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use super::keys::{ReferenceCheck, WrittenKey};
 use super::load::{Targets, read_target};
 use super::lookup::{registered_declaration, require_usable};
-use super::query::{AssociationQuery, column_subquery, target_value};
+use super::query::{AssociationQuery, column_subquery, target_value_subquery};
 use super::reference::{can_view, selectable, selectable_by};
 use super::sealed::Sealed;
 use super::verify::check_foreign_key_type;
@@ -292,6 +292,7 @@ impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K> {
 impl<S: Dome, T: Dome, K: RowKey> ToOne<S> for BelongsToOf<S, T, K> {
     async fn target_value(&self, ctx: &Context, column: ColumnOf<T>) -> Result<Expr, RepoError> {
         let query = self.association_query(ctx).await?;
-        target_value::<S, T>(ctx, query, self.binding_column(), self.foreign_key, column).await
+        target_value_subquery::<S, T>(ctx, query, self.binding_column(), self.foreign_key, column)
+            .await
     }
 }

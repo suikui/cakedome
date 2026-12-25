@@ -15,7 +15,7 @@ use cakedome::repo::{FindOptions, FindQuery, Repo, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, Order};
 
 use crate::common::{Conventions, PlainDome, registry};
 use crate::entities::{customers, logs, master_tags, order_items, order_tag_links, orders};
@@ -274,6 +274,7 @@ enum Uses {
     WithCountAndContain,
     ContainAndHas,
     DefaultAndContain,
+    OrderByRelated,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -581,6 +582,10 @@ async fn read(repo: &Repo<'_, Own>, uses: Uses, by: By, wrong: bool) -> Result<(
             read!(find.contain_default().contain(Own::ITEMS), by)
         }
         Uses::DefaultAndContain => read!(find.contain_default().contain(Own::CUSTOMER), by),
+        Uses::OrderByRelated => {
+            let id = customers::Column::Id;
+            read!(find.order_by_related(customer, id, Order::Asc), by)
+        }
     }
 }
 
@@ -773,7 +778,7 @@ async fn check(ops: Vec<Op>) {
 async fn a_read_returns_the_error_of_the_first_check_that_fails() {
     use Uses::*;
     let mut ops = vec![Get, GetDetail, Load];
-    for uses in [Has, DoesntHave, WithCount] {
+    for uses in [Has, DoesntHave, WithCount, OrderByRelated] {
         ops.extend([By::Count, By::Subquery].map(|by| Read(uses, by)));
     }
     for uses in [
@@ -790,6 +795,8 @@ async fn a_read_returns_the_error_of_the_first_check_that_fails() {
     ] {
         ops.extend([By::All, By::First, By::Chunk].map(|by| Read(uses, by)));
     }
+    // The pages follow the primary key and take no order.
+    ops.extend([By::All, By::First].map(|by| Read(OrderByRelated, by)));
     check(ops).await;
 }
 

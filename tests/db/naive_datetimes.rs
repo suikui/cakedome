@@ -61,7 +61,7 @@ impl Dome for Shifts {
     crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, shifts::Entity>) -> DomeConfig<'_, shifts::Entity> {
-        e.soft_delete(shifts::Column::IsActive, false)
+        e.soft_deleted_when_false(shifts::Column::IsActive)
             .created_column(shifts::Column::Created)
             .modified_column(shifts::Column::Modified)
     }
@@ -224,19 +224,26 @@ async fn a_table_with_local_time_sets_its_times_in_before_save() {
 }
 
 #[tokio::test]
-async fn a_timestamp_column_holds_a_utc_time() {
+async fn a_timestamp_column_holds_a_utc_time_except_on_postgres() {
     let db = db().await;
-    // The driver refuses `DateTime<Utc>` for a PostgreSQL `timestamp`, where it is a naive one.
-    if db.get_database_backend() == DbBackend::Postgres {
-        return;
-    }
     create(&db, stamps::Entity).await;
     let mut r = Registry::new();
     r.add(PlainDome::<stamps::Entity>::new());
+    r.verify();
     let ctx = system_context(&db, r);
     let repo = ctx.repo::<PlainDome<stamps::Entity>>();
     let input = columns(json!({"stamped_at": "2026-10-17T09:30:00.123456+09:00"}));
     let am = repo.patch(None, &input).await.unwrap();
+    // The driver refuses `DateTime<Utc>` for a PostgreSQL `timestamp`, where it is a naive one.
+    if db.get_database_backend() == DbBackend::Postgres {
+        let saved = repo.insert(am).await;
+        assert!(matches!(saved, Err(RepoError::Db(_))), "{saved:?}");
+        let sql = "INSERT INTO stamps (stamped_at) VALUES ('2026-10-17 00:30:00')";
+        db.execute_unprepared(sql).await.unwrap();
+        let read = repo.find().all().await;
+        assert!(matches!(read, Err(RepoError::Db(_))), "{read:?}");
+        return;
+    }
     let saved = repo.insert(am).await.unwrap();
     let row = repo.get(saved.id).await.unwrap();
     let row = repo.to_json_one(&row.into()).await.unwrap();

@@ -68,7 +68,8 @@ impl Dome for Products {
     crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, products::Entity>) -> DomeConfig<'_, products::Entity> {
-        e.soft_delete(IsActive, false).modified_column(Modified)
+        e.soft_deleted_when_false(IsActive)
+            .modified_column(Modified)
     }
 
     async fn before_save(

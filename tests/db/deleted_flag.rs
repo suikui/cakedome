@@ -64,7 +64,7 @@ impl Dome for Folders {
     crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, folders::Entity>) -> DomeConfig<'_, folders::Entity> {
-        e.soft_delete(folders::Column::IsDeleted, true)
+        e.soft_deleted_when_true(folders::Column::IsDeleted)
             .unique([folders::Column::Name])
             .association(Self::PAGES)
     }
@@ -96,7 +96,7 @@ impl Dome for Pages {
     crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, pages::Entity>) -> DomeConfig<'_, pages::Entity> {
-        e.soft_delete(pages::Column::IsDeleted, true)
+        e.soft_deleted_when_true(pages::Column::IsDeleted)
             .association(Self::FOLDER)
     }
 }

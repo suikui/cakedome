@@ -264,7 +264,7 @@ impl Dome for RetiredTags {
     crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, master_tags::Entity>) -> DomeConfig<'_, master_tags::Entity> {
-        e.soft_delete(master_tags::Column::IsActive, false)
+        e.soft_deleted_when_false(master_tags::Column::IsActive)
     }
 }
 

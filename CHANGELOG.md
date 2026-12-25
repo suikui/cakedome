@@ -30,7 +30,8 @@ All notable changes to this project are documented in this file. The format is b
 - Datetime columns without an offset (`NaiveDateTime`, such as `DATETIME` on MySQL and `TIMESTAMP` on
   PostgreSQL), with `FieldKind::NaiveDateTime`. Their JSON has no offset, and `patch` refuses a value with one.
   They can be the creation and update time columns, which then get the UTC time, and the type of a
-  virtual field. A `Timestamp` column with `DateTime<Utc>` registers too.
+  virtual field. A `Timestamp` column with `DateTime<Utc>` registers too, for `TIMESTAMP` on MySQL. On
+  PostgreSQL a `TIMESTAMP` has to be a `NaiveDateTime`, or its reads and saves are a `Db` error.
 - A column of the MySQL types `TINYTEXT`, `MEDIUMTEXT` and `LONGTEXT`, written in the entity as
   `custom("MEDIUMTEXT")` like sea-orm-cli does, is a `FieldKind::Text` with the limit of its type.
   Before, registration panicked.
@@ -140,13 +141,19 @@ All notable changes to this project are documented in this file. The format is b
   primary key, a creation or update time or the soft-delete flag. Before, it was never used.
 - **Breaking, and it still compiles**. An association named `_joinData` panics at registration, like a
   virtual field of that name: the JSON of a many-to-many target has its join row under this key.
-- **Breaking**. `DomeConfig::soft_delete` takes the value of the flag on a deleted row as its second
-  argument, so that a column such as `is_deleted` can be the flag. Write `soft_delete(column, false)` for
-  a flag that is true on the rows in use. `Lifecycle::SoftDelete` has the fields `column` and `deleted`.
+- **Breaking**. `DomeConfig::soft_delete(column)` is now `soft_deleted_when_false(column)`, for a flag that
+  is true on the rows in use, such as `is_active`. For a flag that is true on the deleted rows, such as
+  `is_deleted`, there is `soft_deleted_when_true(column)`: `soft_delete` with such a column hid the rows in
+  use and showed the deleted ones. `Lifecycle::SoftDelete` has the fields `column` and `deleted`, the value
+  of the flag in a deleted row.
+- **Breaking, and it still compiles**. `RowId::from(5)` and `5.into()` with a number without a type are now
+  `RowId::Int32`, which is not equal to the `RowId::Int` of an `i64` key. Write `RowId::from(5_i64)`, such as
+  to compare it with `Change::id`.
 - **Breaking, and it still compiles**. **`patch` keeps an empty string as it is.** Before, it became NULL
   in a string column that allows NULL and was a `required` error in one that does not, unlike in a save
   from code. A `DomeConfig::default` of an empty string now works too. Refuse an empty name in
-  `Dome::validate`, and turn a blank field into null in the application where the column has to be NULL.
+  `Dome::validate`, and turn a blank field into null in the application where the column has to be NULL,
+  such as an optional foreign key: an empty string there is now `invalid_ref`.
 - `patch` limits a `Text` column to 65,535 bytes only on MySQL. PostgreSQL and SQLite have no such limit.
 - `touch` outside a transaction runs in its own, like a save.
 - `repo::FindWith` is now an alias of `Find` with its third type parameter set. The type is written and

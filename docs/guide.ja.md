@@ -79,7 +79,7 @@ MySQL と PostgreSQL では、列の長さを Entity の長さ以上にします
 | PostgreSQL の `TIMESTAMPTZ`、MySQL の `TIMESTAMP(6)` か、UTC の時刻を持つ `DATETIME(6)` | `DateTimeUtc` | `2026-10-17T01:02:03.123456Z` |
 | PostgreSQL の `TIMESTAMP`、MySQL の `DATETIME(6)` | `DateTime` | `2026-10-17T01:02:03.123456` |
 
-`DateTime` は時差の情報を持たず、どの地域の時刻かは cakedome には分かりません。そのため JSON にも時差を付けず、`patch` は時差の付いた値を断ります。sea-orm-cli は `TIMESTAMPTZ` を `DateTimeWithTimeZone` で書き出します。そのままでは登録で panic するので、`DateTimeUtc` に直してください。
+`DateTime` は時差の情報を持たず、どの地域の時刻かは cakedome には分かりません。そのため JSON にも時差を付けず、`patch` は時差の付いた値を断ります。sea-orm-cli は `TIMESTAMPTZ` を `DateTimeWithTimeZone` で書き出します。そのままでは登録で panic するので、`DateTimeUtc` に直してください。登録では DB の列を見ません。PostgreSQL の `TIMESTAMP` の列を `DateTimeUtc` にすると、登録は通りますが、その表の読み取りと保存がすべて `Db` エラーになります。
 
 ## 2. テーブルの設定
 
@@ -87,14 +87,15 @@ cakedome は、表や列の名前から何も推測しません。各 Dome が�
 
 | 設定 | 意味 |
 |---|---|
-| `soft_delete(列, 削除済みの値)` | `delete` は Boolean のフラグを削除済みの値にする。読むのは、フラグがその逆の値の行だけ |
+| `soft_deleted_when_false(列)` | `delete` は Boolean のフラグを false にし、読むのは true の行だけ。`is_active` のように、使用中の行で true になる列に使う |
+| `soft_deleted_when_true(列)` | `delete` は Boolean のフラグを true にし、読むのは false の行だけ。`is_deleted` のように、削除済みの行で true になる列に使う |
 | `hard_delete()` | `delete` は行を消す（既定） |
 | `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が今の時刻（UTC）を入れる日時の列。コードで値を渡せば、その値を使う |
 | `order_column(列)` | 子と中間テーブルの行を読むときの並び順に使う列。数値・名前・日付など、DB が並べられる型ならよい。同じ値の行は主キーの順。書くのはアプリ |
 
-削除済みの値は、削除した行でフラグが持つ値です。使用中の行で true になる列なら `soft_delete(Column::IsActive, false)`、削除済みの行で true になる列なら `soft_delete(Column::IsDeleted, true)` と書きます。列は `NOT NULL` にしてください。NULL の行は使用中でも削除済みでもないので、`with_deleted` のほかでは読めません。
+論理削除のフラグの列は `NOT NULL` にしてください。NULL の行は使用中でも削除済みでもないので、`with_deleted` のほかでは読めません。
 
-`soft_delete` と `hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、作成・更新日時の列は日時です。並び順の列の型は確かめません。
+`soft_deleted_when_false`・`soft_deleted_when_true`・`hard_delete` は、最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、作成・更新日時の列は日時です。並び順の列の型は確かめません。
 
 日時を日本時間などの地域の時刻で持つ表では、`created_column`・`modified_column` を指定しないでください。cakedome が UTC の時刻を入れてしまいます。`before_save` で入れてください。
 
@@ -107,7 +108,7 @@ fn tracked<E: EntityTrait>(
     created: E::Column,
     modified: E::Column,
 ) -> DomeConfig<'_, E> {
-    e.soft_delete(flag, false)
+    e.soft_deleted_when_false(flag)
         .created_column(created)
         .modified_column(modified)
 }
@@ -129,7 +130,7 @@ fn tracked<E: EntityTrait>(
 - 多対多の中間テーブルの、2つのキーの組
 - `unique` で宣言した組
 
-cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。`unique` のエラーは、組の先頭の列の名前で返します。利用者に見せない列でも同じです。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。`soft_delete` の表では、この確かめは削除済みの行を数えないので（組にフラグの列を入れる必要はありません）、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です（削除済みの行で true になるフラグなら `NOT is_deleted`）。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
+cakedome は、利用者が読めるエラーを返すために、書く前にこれらを確かめます。`unique` のエラーは、組の先頭の列の名前で返します。利用者に見せない列でも同じです。2つのトランザクションが同時に確かめを通ったときは、索引が後の行を断り、保存は `RepoError::Duplicate` を返します。索引が無ければ、両方の行が残ります。論理削除の表では、この確かめは削除済みの行を数えないので（組にフラグの列を入れる必要はありません）、索引からも除きます。PostgreSQL と SQLite は `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active`、MySQL は `… ON billings ((CASE WHEN is_active THEN customer_id END))` です（削除済みの行で true になるフラグなら `NOT is_deleted`）。削除した行の値を二度と使わせないなら、すべての行に索引を付けます。そのときの保存は `Duplicate` で断られます。
 
 **外部キー制約。** これも cakedome は作りません。親を削除するときに、子が残っているかも調べません（[7章](#7-書く)）。使われている間は消してはいけない親には、外部キーに制約を付けてください。`ON DELETE` は書きません。既定の `NO ACTION` なら、断られた削除は `RepoError::Restricted` になります。`ON DELETE RESTRICT` でも削除は止まりますが、PostgreSQL と SQLite では SeaORM がそのエラーを見分けられず、`Db` エラーのままです。SQLite が制約を確かめるのは `PRAGMA foreign_keys = ON` のときだけです（sqlx は既定で ON にします）。
 
@@ -608,6 +609,8 @@ let by_customer = orders
 
 行は減りません。相手の無い行と、利用者が相手を読めない行は、NULL として並びます。NULL を許す列と同じで、昇順なら PostgreSQL は最後、MySQL と SQLite は最初です。関連を使えない利用者には `Forbidden` を返します。hasMany と多対多は、並べる相手が1つに決まらないので、コンパイルが通りません。
 
+DB は、`limit` を付けても、条件に合うすべての行の相手を調べます。そのため、自分の列で並べるより時間がかかります。長い一覧は `filter` で絞り、関連が結ぶ相手側の列（hasOne の外部キー、belongsTo の `binding_key` の列）に索引を付けてください。主キーには初めから索引があります。
+
 ゴミ箱の画面のように、削除した行を見せるとき:
 
 ```rust
@@ -994,7 +997,7 @@ let saved = orders
 
 年が（UTC で）1〜9999 の外にある日付・日時、うるう秒の `23:59:60`、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust の `Decimal` に入らない桁数（28桁ほどまで）の小数も、丸めずに `type` のエラーにします。Rust のコードで入れた値には、この確かめは働きません。
 
-空文字は、NULL を許す列でも、そのまま空文字で保存します。`required` になるのは、値が無いか null のときだけです。空の件名を断るなら、`OrdersDome` のように `validate` に書いてください（[3章](#3-dome)）。空欄を空文字で送る画面で、その列を NULL にしたいとき（`unique` に入れた任意のメールアドレスなど）は、`patch` を呼ぶ前に null に変えてください。
+空文字は、NULL を許す列でも、そのまま空文字で保存します。`required` になるのは、値が無いか null のときだけです。空の件名を断るなら、`OrdersDome` のように `validate` に書いてください（[3章](#3-dome)）。空欄を空文字で送る画面で、その列を NULL にしたいときは、`patch` を呼ぶ前に null に変えてください。`unique` に入れた任意のメールアドレスや、「選択なし」を選べる任意の外部キーなどです。外部キーの空文字は、文字列のキーなら `invalid_ref`、ほかの型なら `type` のエラーになります。
 
 列より長い文字列は `max_length` のエラーになります。`Text` の列の上限は、MySQL では 65,535 バイトで、PostgreSQL と SQLite にはありません。MySQL のもっと長い型は、sea-orm-cli が書き出すとおり、Entity に型の名前を書いてください。`#[sea_orm(column_type = "custom(\"MEDIUMTEXT\")")]` のほか、`LONGTEXT` と `TINYTEXT` が使えます。上限はその型のものになります。
 

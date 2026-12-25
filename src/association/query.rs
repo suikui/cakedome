@@ -151,7 +151,7 @@ pub(super) async fn column_subquery<T: Dome>(
 
 /// Builds the scalar subquery for `value` of the target whose `key` equals the column `own` of `S`,
 /// for use in a query on `S`. NULL without a target; of several, the one read first for a `contain`.
-pub(super) async fn target_value<S: Dome, T: Dome>(
+pub(super) async fn target_value_subquery<S: Dome, T: Dome>(
     ctx: &Context,
     query: AssociationQuery<T>,
     key: ColumnOf<T>,

@@ -77,7 +77,8 @@ pub(crate) fn resolve_uniques<E: EntityTrait>(groups: &[Vec<&'static str>]) -> V
         .collect()
 }
 
-/// How a table deletes rows, set by `DomeConfig::hard_delete` and `soft_delete`.
+/// How a table deletes rows, set by `DomeConfig::hard_delete`, `soft_deleted_when_false` and
+/// `soft_deleted_when_true`.
 ///
 /// The flag column is the one the Dome names; nothing is guessed from column names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

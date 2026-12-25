@@ -116,7 +116,7 @@ impl Dome for CustomersDome {
 
     // Each Dome names its lifecycle and managed columns.
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
-        e.soft_delete(customers::Column::IsActive, false)
+        e.soft_deleted_when_false(customers::Column::IsActive)
             .created_column(customers::Column::Created)
             .modified_column(customers::Column::Modified)
     }
@@ -138,7 +138,7 @@ impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        e.soft_delete(orders::Column::IsActive, false)
+        e.soft_deleted_when_false(orders::Column::IsActive)
             .created_column(orders::Column::Created)
             .modified_column(orders::Column::Modified)
             .association(Self::CUSTOMER)

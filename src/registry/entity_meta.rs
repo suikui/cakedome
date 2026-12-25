@@ -25,7 +25,8 @@ pub struct EntityMeta {
     pub name: String,
     /// The kind of the primary key.
     pub key: KeyKind,
-    /// How rows are deleted (`DomeConfig::hard_delete`, `soft_delete`); defaults to `HardDelete`.
+    /// How rows are deleted (`DomeConfig::hard_delete`, `soft_deleted_when_false`,
+    /// `soft_deleted_when_true`); defaults to `HardDelete`.
     pub lifecycle: Lifecycle,
     /// The creation time column, filled by the Repo (`DomeConfig::created_column`).
     pub created_column: Option<&'static str>,

@@ -88,7 +88,7 @@ impl Dome for Companies {
     crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, companies::Entity>) -> DomeConfig<'_, companies::Entity> {
-        e.soft_delete(companies::Column::IsActive, false)
+        e.soft_deleted_when_false(companies::Column::IsActive)
             .order_column(companies::Column::Seq)
     }
 
@@ -109,6 +109,10 @@ impl Dome for Companies {
     }
 }
 
+fn by_name(_ctx: &Context, query: LoadQuery<Companies>) -> FinderFuture<'_, Companies> {
+    Box::pin(async move { Ok(query.order_by_asc(companies::Column::Name)) })
+}
+
 fn large(_ctx: &Context, query: LoadQuery<Companies>) -> FinderFuture<'_, Companies> {
     Box::pin(async move { Ok(query.filter(companies::Column::Size.gte(100))) })
 }
@@ -123,6 +127,10 @@ impl People {
     const GROUP: BelongsToOf<Self, Companies, i64> =
         BelongsToOf::new("group", people::Column::GroupNo)
             .binding_key::<i64>(companies::Column::GroupNo);
+    const FIRST_NAMED: BelongsToOf<Self, Companies, i64> =
+        BelongsToOf::new("first_named", people::Column::GroupNo)
+            .binding_key::<i64>(companies::Column::GroupNo)
+            .finder(by_name);
     const BOSS: BelongsToOf<Self, Self> = BelongsToOf::new("boss", people::Column::BossId);
     const DESK: HasOneOf<Self, Desks> = HasOneOf::new("desk", desks::Column::PersonId);
 }
@@ -136,6 +144,7 @@ impl Dome for People {
         e.association(Self::COMPANY)
             .association(Self::LARGE)
             .association(Self::GROUP)
+            .association(Self::FIRST_NAMED)
             .association(Self::BOSS)
             .association(Self::DESK)
     }
@@ -304,23 +313,25 @@ async fn a_row_whose_target_cannot_be_read_stays_and_counts_as_null() {
 #[tokio::test]
 async fn the_finder_of_the_association_applies() {
     let (db, ctx) = setup().await;
-    let small = insert_company(&db, company("A")).await;
-    let sized = companies::ActiveModel {
-        size: Set(100),
-        ..company("B")
-    };
-    let large = insert_company(&db, sized).await;
-    insert_person(&db, "in large", Some(large)).await;
-    insert_person(&db, "in small", Some(small)).await;
+    // Without the finder, "in b" is between the others, wherever the database puts NULL.
+    for (name, size) in [("a", 1), ("b", 100), ("c", 1)] {
+        let sized = companies::ActiveModel {
+            size: Set(size),
+            ..company(name)
+        };
+        let company = insert_company(&db, sized).await;
+        insert_person(&db, &format!("in {name}"), Some(company)).await;
+    }
 
     let rows = ctx
         .repo::<People>()
         .find()
         .order_by_related(People::LARGE, companies::Column::Name, Order::Asc)
+        .order_by_asc(people::Column::Id)
         .all()
         .await
         .unwrap();
-    assert_eq!(names(&rows), ascending(&db, &["in small"], &["in large"]));
+    assert_eq!(names(&rows), ascending(&db, &["in a", "in c"], &["in b"]));
 }
 
 #[tokio::test]
@@ -392,23 +403,62 @@ async fn of_several_targets_the_one_that_contain_gives_counts() {
         am.insert(&*db).await.unwrap();
     }
 
+    // The default order of a company is by `seq`; the finder puts the name first.
+    for (group, expected) in [
+        (People::GROUP, [("two", "M"), ("one", "Z")]),
+        (People::FIRST_NAMED, [("one", "A"), ("two", "B")]),
+    ] {
+        let rows = ctx
+            .repo::<People>()
+            .find()
+            .contain(group)
+            .order_by_related(group, companies::Column::Name, Order::Asc)
+            .all()
+            .await
+            .unwrap();
+
+        let read: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| {
+                let company = row.related(group).unwrap().unwrap();
+                (row.name.as_str(), company.name.as_str())
+            })
+            .collect();
+        assert_eq!(read, expected, "{}", group.name());
+    }
+}
+
+#[tokio::test]
+async fn of_several_rows_of_a_has_one_the_one_that_contain_gives_counts() {
+    let (db, ctx) = setup().await;
+    let a = insert_person(&db, "a", None).await;
+    let b = insert_person(&db, "b", None).await;
+    for (person_id, number) in [(a, 2), (b, 1), (b, 3)] {
+        let desk = desks::ActiveModel {
+            person_id: Set(person_id),
+            number: Set(number),
+            ..Default::default()
+        };
+        desk.insert(&*db).await.unwrap();
+    }
+
     let rows = ctx
         .repo::<People>()
         .find()
-        .contain(People::GROUP)
-        .order_by_related(People::GROUP, companies::Column::Name, Order::Asc)
+        .contain(People::DESK)
+        .order_by_related(People::DESK, desks::Column::Number, Order::Desc)
         .all()
         .await
         .unwrap();
 
-    let read: Vec<(&str, &str)> = rows
+    let read: Vec<(&str, i32)> = rows
         .iter()
         .map(|row| {
-            let company = row.related(People::GROUP).unwrap().unwrap();
-            (row.name.as_str(), company.name.as_str())
+            let desk = row.related(People::DESK).unwrap().unwrap();
+            (row.name.as_str(), desk.number)
         })
         .collect();
-    assert_eq!(read, [("two", "M"), ("one", "Z")]);
+    assert_eq!(read, [("a", 2), ("b", 1)]);
 }
 
 #[tokio::test]

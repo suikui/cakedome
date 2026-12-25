@@ -92,7 +92,9 @@ The Rust type of a datetime column in the entity depends on whether the column h
 
 A `DateTime` has no offset, and cakedome does not know which time zone it is in: the JSON has none
 either, and `patch` refuses a value with one. sea-orm-cli writes `DateTimeWithTimeZone` for a
-`TIMESTAMPTZ`; change it to `DateTimeUtc`, as registration panics otherwise.
+`TIMESTAMPTZ`; change it to `DateTimeUtc`, as registration panics otherwise. Registration does not look
+at the database: a `DateTimeUtc` for a PostgreSQL `TIMESTAMP` registers, and then every read and save of
+the table is a `Db` error.
 
 ## 2. Table settings
 
@@ -102,18 +104,17 @@ has no managed column, and `delete` removes its rows.
 
 | Setting | Meaning |
 |---|---|
-| `soft_delete(column, deleted)` | `delete` sets the Boolean flag to `deleted`; reads see only rows where it has the other value |
+| `soft_deleted_when_false(column)` | `delete` sets the Boolean flag to false, and reads see only rows where it is true. For a flag that is true on the rows in use, such as `is_active` |
+| `soft_deleted_when_true(column)` | `delete` sets the Boolean flag to true, and reads see only rows where it is false. For a flag that is true on the deleted rows, such as `is_deleted` |
 | `hard_delete()` | `delete` removes the row (the default) |
 | `created_column(column)`, `modified_column(column)` | Datetime columns cakedome sets to the current time in UTC on add and update, unless your code gives a value |
 | `order_column(column)` | A column of any sortable type (a number, a name, a date) that orders children and join rows when they are read, then the primary key; the application writes it |
 
-`deleted` is the value of the flag on a deleted row: `soft_delete(Column::IsActive, false)` for a flag
-that is true on the rows in use, `soft_delete(Column::IsDeleted, true)` for one that is true on the
-deleted rows. Make the column `NOT NULL`: a row with NULL is neither in use nor deleted, so no read
+Make the flag of a soft delete `NOT NULL`: a row with NULL is neither in use nor deleted, so no read
 returns it except `with_deleted`.
 
-The last of `soft_delete` and `hard_delete` wins, and so does the last setting of
-each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
+The last of `soft_deleted_when_false`, `soft_deleted_when_true` and `hard_delete` wins, and so does the
+last setting of each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
 a column does not fit its role: the flag must be Boolean and the time columns a datetime. The type of
 the order column is not checked.
 
@@ -130,7 +131,7 @@ fn tracked<E: EntityTrait>(
     created: E::Column,
     modified: E::Column,
 ) -> DomeConfig<'_, E> {
-    e.soft_delete(flag, false)
+    e.soft_deleted_when_false(flag)
         .created_column(created)
         .modified_column(modified)
 }
@@ -159,7 +160,7 @@ when two transactions write at the same time. Add one for
 cakedome checks these before it writes, to return an error the user can read. The `unique` error has
 the name of the first column of the group, even if the user cannot see that column. When two
 transactions pass the check together, the index refuses the later row and the save returns
-`RepoError::Duplicate`; without the index both rows stay. With `soft_delete`, the check does not count
+`RepoError::Duplicate`; without the index both rows stay. With a soft delete, the check does not count
 the deleted rows (the group does not need the flag), so leave them out of the index too: `CREATE UNIQUE INDEX … ON billings (customer_id) WHERE is_active` on PostgreSQL
 and SQLite, `… ON billings ((CASE WHEN is_active THEN customer_id END))` on MySQL (`NOT is_deleted` for a flag that is true on the deleted rows). To keep the value of a deleted
 row from being used again, index every row; the save is then refused with `Duplicate`.
@@ -717,6 +718,11 @@ PostgreSQL and first on MySQL and SQLite when ascending, like any column that al
 cannot use the association gets `Forbidden`. A hasMany or many-to-many does not compile, as a row has no
 single target to order by.
 
+The database looks up the target of every row that matches, also with a `limit`, so this takes longer than
+an order by a column of the table itself. Narrow a long list with `filter`, and have an index on the column
+of the target that the association joins by: the foreign key of a hasOne, or the `binding_key` column of a
+belongsTo. The primary key already has one.
+
 To show the deleted rows, such as in a trash page:
 
 ```rust
@@ -1236,8 +1242,9 @@ are not checked for this.
 
 An empty string is saved as it is, also in a column that allows NULL, and `required` means a missing
 value or null. Refuse an empty title in `validate`, as `OrdersDome` does ([section 3](#3-domes)). If a
-form sends an empty string for a blank field that has to be NULL, such as an optional email in a
-`unique` group, turn it into null before you call `patch`.
+form sends an empty string for a blank field that has to be NULL, turn it into null before you call
+`patch`. Examples are an optional email in a `unique` group, and the choice of "none" for an optional
+foreign key: an empty string is `invalid_ref` for a string key and `type` for any other.
 
 A string longer than its column is a `max_length` error. For a `Text` column that is 65,535 bytes on
 MySQL, and there is no limit on PostgreSQL and SQLite. For the longer types of MySQL, write the type in

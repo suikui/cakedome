@@ -34,7 +34,7 @@ mod widgets {
 /// The app's shared settings with other column names: `alive` is the soft-delete flag, `position`
 /// the sort order.
 fn odd(t: DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity> {
-    t.soft_delete(widgets::Column::Alive, false)
+    t.soft_deleted_when_false(widgets::Column::Alive)
         .created_column(widgets::Column::InsertedAt)
         .modified_column(widgets::Column::UpdatedAt)
         .order_column(widgets::Column::Position)
@@ -141,7 +141,7 @@ fn setting_a_role_again_keeps_explicit_settings() {
         odd(t)
             .default(widgets::Column::Title, json!("題"))
             .default(widgets::Column::Position, json!(5))
-            .soft_delete(widgets::Column::Alive, false)
+            .soft_deleted_when_false(widgets::Column::Alive)
             .order_column(widgets::Column::Position)
     });
 
@@ -157,7 +157,7 @@ fn setting_a_role_again_keeps_explicit_settings() {
 fn typed_settings_set_the_managed_columns() {
     let meta = meta_with(|t| {
         t.hard_delete()
-            .soft_delete(widgets::Column::Alive, false)
+            .soft_deleted_when_false(widgets::Column::Alive)
             .created_column(widgets::Column::UpdatedAt)
             .modified_column(widgets::Column::InsertedAt)
             .order_column(widgets::Column::Position)
@@ -207,7 +207,10 @@ fn overriding_one_column_keeps_the_rest_and_explicit_settings() {
 
 #[test]
 fn hard_delete_after_soft_delete_clears_the_flag() {
-    let meta = meta_with(|t| t.soft_delete(widgets::Column::Alive, false).hard_delete());
+    let meta = meta_with(|t| {
+        t.soft_deleted_when_false(widgets::Column::Alive)
+            .hard_delete()
+    });
 
     assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
     let alive = field(&meta.fields, "alive");
@@ -228,5 +231,5 @@ fn the_later_setting_of_a_column_wins() {
 #[test]
 #[should_panic(expected = "widgets: the flag column title must be Boolean")]
 fn a_flag_column_of_another_type_panics() {
-    meta_with(|t| t.soft_delete(widgets::Column::Title, false));
+    meta_with(|t| t.soft_deleted_when_false(widgets::Column::Title));
 }

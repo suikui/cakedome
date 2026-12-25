@@ -43,13 +43,13 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     /// Makes `column` the soft-delete flag managed by the Repo (`Lifecycle::SoftDelete`).
     ///
-    /// `deleted` is the value the flag has in a deleted row: `soft_delete(Column::IsActive, false)`
-    /// or `soft_delete(Column::IsDeleted, true)`. Make the column NOT NULL: a row with NULL counts
-    /// neither as active nor as deleted.
+    /// For a column that is true while the row is in use and false once it is deleted, such as
+    /// `is_active`; `soft_deleted_when_true` is for the opposite. Make the column NOT NULL: a row
+    /// with NULL counts neither as active nor as deleted.
     ///
-    /// This and `hard_delete` set the lifecycle, and the last call wins; the flag of an earlier
-    /// call is no longer managed. Panics if the column is not Boolean. A column of another entity
-    /// fails to compile.
+    /// This, `soft_deleted_when_true` and `hard_delete` set the lifecycle, and the last call wins;
+    /// the flag of an earlier call is no longer managed. Panics if the column is not Boolean. A
+    /// column of another entity fails to compile.
     ///
     /// ```rust
     /// # mod customers {
@@ -77,7 +77,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// let mut registry = Registry::new();
     /// registry
     ///     .add(CustomersDome)
-    ///     .soft_delete(customers::Column::IsActive, false);
+    ///     .soft_deleted_when_false(customers::Column::IsActive);
     /// assert_eq!(
     ///     registry.meta_of::<customers::Entity>().unwrap().lifecycle,
     ///     Lifecycle::SoftDelete {
@@ -126,9 +126,19 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// let mut registry = Registry::new();
     /// registry
     ///     .add(CustomersDome)
-    ///     .soft_delete(orders::Column::IsActive, false);
+    ///     .soft_deleted_when_false(orders::Column::IsActive);
     /// ```
-    pub fn soft_delete(mut self, column: E::Column, deleted: bool) -> Self {
+    pub fn soft_deleted_when_false(self, column: E::Column) -> Self {
+        self.soft_delete(column, false)
+    }
+
+    /// Makes `column` the soft-delete flag, for a column that is true in a deleted row, such as
+    /// `is_deleted`. Otherwise the same as `soft_deleted_when_false`.
+    pub fn soft_deleted_when_true(self, column: E::Column) -> Self {
+        self.soft_delete(column, true)
+    }
+
+    fn soft_delete(mut self, column: E::Column, deleted: bool) -> Self {
         self.meta().set_lifecycle(Lifecycle::SoftDelete {
             column: column.as_str(),
             deleted,
@@ -138,7 +148,7 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     /// Makes deletes physical (`Lifecycle::HardDelete`, the default), so no flag is managed.
     ///
-    /// Sets the lifecycle like `soft_delete`.
+    /// Sets the lifecycle like `soft_deleted_when_false` and `soft_deleted_when_true`.
     pub fn hard_delete(mut self) -> Self {
         self.meta().set_lifecycle(Lifecycle::HardDelete);
         self

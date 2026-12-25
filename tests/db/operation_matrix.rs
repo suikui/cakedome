@@ -18,7 +18,7 @@ use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, Order, QueryFilter,
 };
 use serde_json::{Value, json};
 
@@ -186,6 +186,8 @@ enum Op {
     Has,
     HasWhere,
     DoesntHave,
+    OrderByOwner,
+    OrderByOne,
     WithCount,
     WithExists,
     ContainParts,
@@ -237,7 +239,7 @@ enum Op {
 
 use Op::*;
 
-const READS: [Op; 28] = [
+const READS: [Op; 30] = [
     All,
     First,
     Count,
@@ -248,6 +250,8 @@ const READS: [Op; 28] = [
     Has,
     HasWhere,
     DoesntHave,
+    OrderByOwner,
+    OrderByOne,
     WithCount,
     WithExists,
     ContainParts,
@@ -293,6 +297,11 @@ const ASSOCIATION_WRITES: [Op; 14] = [
 macro_rules! own_rows {
     () => {
         All | First | Count | Subquery | Chunk
+    };
+}
+macro_rules! by_related {
+    () => {
+        OrderByOwner | OrderByOne
     };
 }
 macro_rules! with_parts {
@@ -346,7 +355,7 @@ const SCHEMA: &str = "name owner_id: owner parts only_part tags";
 /// The outcome in `Plain`.
 fn plain(op: Op) -> &'static str {
     match op {
-        own_rows!() | WithDeleted | Has | HasWhere | Get => "1 row",
+        own_rows!() | by_related!() | WithDeleted | Has | HasWhere | Get => "1 row",
         OnlyDeleted | DoesntHave => "0 rows",
         with_parts!() | ContainOwner | ContainTags => "1 row, 1 related",
         ContainDefault | GetDetail => "1 row, parts 1, owner 1",
@@ -364,6 +373,7 @@ fn plain(op: Op) -> &'static str {
 fn out_of_reach(op: Op) -> &'static str {
     match op {
         own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => "0 rows",
+        by_related!() => "0 rows",
         with_parts!() | ContainOwner | ContainTags | ContainDefault => "0 rows",
         Get | GetDetail => "not found",
         // They are given the rows.
@@ -379,6 +389,7 @@ fn out_of_reach(op: Op) -> &'static str {
 fn without_related(op: Op) -> &'static str {
     match op {
         own_rows!() | WithDeleted | OnlyDeleted | Get => plain(op),
+        by_related!() => plain(op),
         Has | HasWhere => "0 rows",
         DoesntHave => "1 row",
         with_parts!() | ContainOwner | ContainTags => "1 row, 0 related",
@@ -399,6 +410,7 @@ fn without_related(op: Op) -> &'static str {
 fn refused(op: Op, error: &'static str) -> &'static str {
     match op {
         own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => error,
+        by_related!() => error,
         with_parts!() | ContainOwner | ContainTags | ContainDefault => error,
         Get | GetDetail | Schema | Can => error,
         loads!() | rowless!() => plain(op),
@@ -415,6 +427,7 @@ fn expected(op: Op, state: State) -> &'static str {
             // They run no statement, only the methods of the Dome.
             rowless!() | Can => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => "db",
+            by_related!() => "db",
             with_parts!() | ContainOwner | ContainTags | ContainDefault => "db",
             Get | GetDetail | Schema => "db",
             adds!() | changes!() | Touch | Delete | Purge | Restore | Select | Clear => "db",
@@ -427,7 +440,7 @@ fn expected(op: Op, state: State) -> &'static str {
         Deleted => match op {
             WithDeleted | OnlyDeleted => "1 row",
             Purge | Restore => "ok",
-            own_rows!() | Has | HasWhere | DoesntHave => out_of_reach(op),
+            own_rows!() | by_related!() | Has | HasWhere | DoesntHave => out_of_reach(op),
             with_parts!() | ContainOwner | ContainTags | ContainDefault => out_of_reach(op),
             Get | GetDetail | loads!() | rowless!() | Schema | Can => out_of_reach(op),
             adds!() | changes!() | Touch | Delete | Select | Clear => out_of_reach(op),
@@ -436,6 +449,7 @@ fn expected(op: Op, state: State) -> &'static str {
         NoRow => match op {
             loads!() => "0 related",
             ToJson => "0 rows",
+            by_related!() => out_of_reach(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => {
                 out_of_reach(op)
             }
@@ -450,6 +464,7 @@ fn expected(op: Op, state: State) -> &'static str {
             ContainOwner => "1 row, 0 related",
             ContainDefault | GetDetail => "1 row, parts 1, owner 0",
             LoadOwner => "0 related",
+            by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
             with_parts!() | ContainTags | Get | LoadParts | LoadWhere | LoadTags => plain(op),
             rowless!() | Schema | Can => plain(op),
@@ -462,6 +477,7 @@ fn expected(op: Op, state: State) -> &'static str {
             with_parts!() | ContainTags => "1 row, 0 related",
             ContainDefault | GetDetail => "1 row, parts 0, owner 1",
             LoadParts | LoadWhere | LoadTags => "0 related",
+            by_related!() => plain(op),
             AddPart => "parts: invalid",
             AddOne => "only_part: invalid",
             Attach | Detach | Sync => "tags: invalid",
@@ -477,6 +493,7 @@ fn expected(op: Op, state: State) -> &'static str {
             Schema => "owner_id: owner parts only_part tags",
             Insert | Update | UpdateIf => "forbidden",
             PatchNew | PatchOld => "name: unknown",
+            by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
             with_parts!() | ContainOwner | ContainTags | ContainDefault => plain(op),
             Get | GetDetail | loads!() | Can => plain(op),
@@ -486,7 +503,8 @@ fn expected(op: Op, state: State) -> &'static str {
         HiddenForeignKey => match op {
             ToJson | ToJsonOne | Columns => "name",
             Schema => "name: parts only_part tags",
-            ContainOwner | LoadOwner | Select | Clear => "forbidden",
+            OrderByOwner | ContainOwner | LoadOwner | Select | Clear => "forbidden",
+            OrderByOne => plain(op),
             ContainDefault | GetDetail => "1 row, parts 1",
             Insert => "forbidden",
             PatchNew => "owner_id: unknown",
@@ -499,6 +517,7 @@ fn expected(op: Op, state: State) -> &'static str {
             Insert | Update | UpdateIf | Select | Clear => "forbidden",
             PatchNew => "name: read_only, owner_id: read_only",
             PatchOld => "name: read_only",
+            by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
             with_parts!() | ContainOwner | ContainTags | ContainDefault => plain(op),
             Get | GetDetail | loads!() | rowless!() | Schema | Can => plain(op),
@@ -506,7 +525,7 @@ fn expected(op: Op, state: State) -> &'static str {
             association_writes!() => plain(op),
         },
         RelatedDenied => match op {
-            Has | HasWhere | DoesntHave => "forbidden",
+            by_related!() | Has | HasWhere | DoesntHave => "forbidden",
             with_parts!() | ContainOwner | ContainTags | loads!() => "forbidden",
             ContainDefault | GetDetail => "1 row",
             Schema => "name owner_id:",
@@ -518,6 +537,7 @@ fn expected(op: Op, state: State) -> &'static str {
         },
         RelatedWriteDenied => match op {
             association_writes!() => "forbidden",
+            by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
             with_parts!() | ContainOwner | ContainTags | ContainDefault => plain(op),
             Get | GetDetail | loads!() | rowless!() | Schema | Can => plain(op),
@@ -526,6 +546,7 @@ fn expected(op: Op, state: State) -> &'static str {
         RelatedOutsideRowAccess => match op {
             // Rows that the caller cannot see are not left out in silence.
             DeleteParts | ChangeOne | DeleteOne | ReleaseOne | DetachAll | Sync => "forbidden",
+            by_related!() => without_related(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => {
                 without_related(op)
             }
@@ -545,8 +566,8 @@ fn expected(op: Op, state: State) -> &'static str {
 fn asked(op: Op) -> &'static str {
     match op {
         own_rows!() | WithDeleted | OnlyDeleted | Get | Can => "things.view",
-        Has | HasWhere | DoesntHave | with_parts!() => "parts.view things.view",
-        ContainOwner => "owners.view things.view",
+        Has | HasWhere | DoesntHave | with_parts!() | OrderByOne => "parts.view things.view",
+        ContainOwner | OrderByOwner => "owners.view things.view",
         ContainTags => "links.view tags.view things.view",
         ContainDefault | GetDetail => "owners.view parts.view things.view",
         LoadParts | LoadWhere => "parts.view",
@@ -575,8 +596,8 @@ fn asked(op: Op) -> &'static str {
 fn limited_by(op: Op) -> &'static str {
     match op {
         own_rows!() | WithDeleted | OnlyDeleted | Get => "things.view",
-        Has | HasWhere | DoesntHave | with_parts!() => "parts.view things.view",
-        ContainOwner => "owners.view things.view",
+        Has | HasWhere | DoesntHave | with_parts!() | OrderByOne => "parts.view things.view",
+        ContainOwner | OrderByOwner => "owners.view things.view",
         ContainTags => "links.view tags.view things.view",
         ContainDefault | GetDetail => "owners.view parts.view things.view",
         LoadParts | LoadWhere => "parts.view",
@@ -604,6 +625,7 @@ fn limited_by(op: Op) -> &'static str {
 fn goes_on(op: Op, state: State) -> bool {
     match op {
         own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => true,
+        by_related!() => true,
         with_parts!() | ContainOwner | ContainTags | ContainDefault => true,
         Get | GetDetail | loads!() | rowless!() | Schema | Can => true,
         // Refused by `patch`, before the save.
@@ -922,6 +944,14 @@ async fn call(ctx: &Context, cell: Cell) -> Result<String, RepoError> {
             rows(find().has_where(Things::PARTS, named).all().await?.len())
         }
         DoesntHave => rows(find().doesnt_have(Things::PARTS).all().await?.len()),
+        OrderByOwner => {
+            let found = find().order_by_related(Things::OWNER, owners::Column::Id, Order::Asc);
+            rows(found.all().await?.len())
+        }
+        OrderByOne => {
+            let found = find().order_by_related(Things::ONLY_PART, parts::Column::Name, Order::Asc);
+            rows(found.all().await?.len())
+        }
         WithCount => {
             let found = find().with_count(Things::PARTS).all().await?;
             related(
