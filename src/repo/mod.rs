@@ -14,6 +14,7 @@ mod find;
 mod find_with;
 mod guard;
 mod loaded;
+mod order;
 mod relations;
 
 pub use before_find::{FindOptions, FindQuery};

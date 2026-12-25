@@ -6,6 +6,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
 use serde_json::Value as Json;
 
@@ -13,13 +14,13 @@ use super::declaration::{Marker, sort_names};
 use super::keys::WrittenKey;
 use super::load::{Targets, read_target};
 use super::lookup::{registered_declaration, require_usable};
-use super::query::{AssociationQuery, column_subquery};
+use super::query::{AssociationQuery, column_subquery, target_value};
 use super::reference::can_view;
 use super::sealed::Sealed;
 use super::verify::check_foreign_key_type;
 use super::{
     Arity, Association, Declaration, Finder, LoadQuery, Loadable, Many, One, RelationInfo,
-    SortOrder,
+    SortOrder, ToOne,
 };
 use crate::context::Context;
 use crate::dome::Dome;
@@ -296,5 +297,13 @@ impl<S: Dome, T: Dome, K: RowKey, C: Arity> Loadable<S> for HasOf<S, T, K, C> {
 
     fn output(targets: Targets<K, ModelOf<T>>) -> Self::Output {
         C::grouped(targets)
+    }
+}
+
+#[async_trait]
+impl<S: Dome, T: Dome, K: RowKey> ToOne<S> for HasOneOf<S, T, K> {
+    async fn target_value(&self, ctx: &Context, column: ColumnOf<T>) -> Result<Expr, RepoError> {
+        let query = self.read_query(ctx).await?;
+        target_value::<S, T>(ctx, query, self.foreign_key, self.binding_column(), column).await
     }
 }

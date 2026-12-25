@@ -8,6 +8,7 @@ use sea_orm::sea_query::IntoCondition;
 use sea_orm::{Condition, EntityTrait, Order};
 
 use super::RepoError;
+use super::order::direction;
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::policy::Action;
@@ -45,11 +46,7 @@ impl<E: EntityTrait> FindQuery<E> {
 
     /// Adds an ordering. Anything other than `Desc` is treated as ascending.
     pub fn order_by(&mut self, column: E::Column, order: Order) -> &mut Self {
-        let order = match order {
-            Order::Desc => Order::Desc,
-            _ => Order::Asc,
-        };
-        self.orders.push((column, order));
+        self.orders.push((column, direction(order)));
         self
     }
 

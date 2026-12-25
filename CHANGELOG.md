@@ -21,6 +21,9 @@ All notable changes to this project are documented in this file. The format is b
   `contain_default`, `with_count` and `with_exists`, with the same result as before them, as can `count`
   and `subquery`, which read no association.
 - `Find::first` reads the first row of what `all` would return, also after `contain`, as an `Option`.
+- `Find::order_by_related` orders the rows by a column of a belongsTo or hasOne target, such as the orders
+  by the name of their customer, also with `limit` and `offset`. Rows without a target that the user can
+  read stay in the result and are ordered as NULL.
 - `i32` primary keys, foreign keys and binding keys, as sea-orm-cli writes for `INT` and `SERIAL`, with
   `KeyKind::Integer` and `RowId::Int32`. The two columns an association joins must still have the same
   type, so an `i32` does not refer to an `i64`.

@@ -30,7 +30,7 @@ Claude) under the maintainer's direction.
   `utf8mb4_0900_bin`). The guide lists the settings of each database.
 - **Typed associations.** `BelongsToOf`, `HasManyOf`, `HasOneOf` and `ManyToManyOf` are declared
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
-  `IN` query per association (`load`, `contain`) and filter across associations. Saving a row
+  `IN` query per association (`load`, `contain`), and filter and order across associations. Saving a row
   never writes its associations: the application calls each operation explicitly
   (`has_many(..).insert`, `belongs_to_many(..).sync`), in a transaction for several at once.
   An operation on children needs only the parent's View and never writes the parent.

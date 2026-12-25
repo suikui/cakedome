@@ -594,6 +594,20 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 - `first` は1行だけ読みます（`contain` の後でも使えます）。並びを指定してください。指定しなければ、どの行が返るかは決まりません。
 - `get_detail(id)` は、`Dome::default_contain` が返す関連を付けて1件を読みます。`find().contain_default()` も同じ経路を使います。`get` と `find().all()` は関連を読みません。
 
+注文の一覧を顧客名の順に並べるときのように、belongsTo・hasOne の相手の列で並べるとき:
+
+```rust
+let by_customer = orders
+    .find()
+    .order_by_related(OrdersDome::CUSTOMER, customers::Column::Name, sea_orm::Order::Asc)
+    .order_by_desc(orders::Column::Id)
+    .limit(20)
+    .all()
+    .await?;
+```
+
+行は減りません。相手の無い行と、利用者が相手を読めない行は、NULL として並びます。NULL を許す列と同じで、昇順なら PostgreSQL は最後、MySQL と SQLite は最初です。関連を使えない利用者には `Forbidden` を返します。hasMany と多対多は、並べる相手が1つに決まらないので、コンパイルが通りません。
+
 ゴミ箱の画面のように、削除した行を見せるとき:
 
 ```rust

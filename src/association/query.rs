@@ -1,12 +1,13 @@
 //! The queries on the target of an association: `LoadQuery`, what the declaration adds to it, and
 //! the subqueries.
 
-use sea_orm::sea_query::{IntoCondition, SelectStatement};
-use sea_orm::{Condition, Order};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, IntoCondition, Query, SelectStatement};
+use sea_orm::{ColumnTrait, Condition, Order};
 
 use super::{Finder, SortOrder};
 use crate::context::Context;
 use crate::dome::Dome;
+use crate::meta::default_order;
 use crate::repo::RepoError;
 use crate::row::ColumnOf;
 
@@ -146,4 +147,46 @@ pub(super) async fn column_subquery<T: Dome>(
         .filter(condition)
         .subquery(column)
         .await
+}
+
+/// Builds the scalar subquery for `value` of the target whose `key` equals the column `own` of `S`,
+/// for use in a query on `S`. NULL without a target; of several, the one read first for a `contain`.
+pub(super) async fn target_value<S: Dome, T: Dome>(
+    ctx: &Context,
+    query: AssociationQuery<T>,
+    key: ColumnOf<T>,
+    own: ColumnOf<S>,
+    value: ColumnOf<T>,
+) -> Result<Expr, RepoError> {
+    let AssociationQuery {
+        condition,
+        mut orders,
+    } = query;
+    orders.extend(default_order::<T::Entity>(
+        ctx.registry().registered_meta::<T>()?,
+    ));
+    let condition = condition.unwrap_or_else(Condition::all);
+    let mut targets = column_subquery::<T>(ctx, key, condition).await?;
+
+    // `S` and `T` can be the same table, so the targets are selected under names of their own, which
+    // leaves `own` to mean the outer query.
+    let target = Alias::new("cakedome_target");
+    let key_name = Alias::new("cakedome_key");
+    let value_name = Alias::new("cakedome_value");
+    targets
+        .clear_selects()
+        .expr_as(key.into_expr(), key_name.clone())
+        .expr_as(value.into_expr(), value_name.clone());
+    let mut first = Query::select();
+    first
+        .column((target.clone(), value_name))
+        .and_where(Expr::col((target.clone(), key_name)).eq(own.into_expr()))
+        .limit(1);
+    for (i, (column, order)) in orders.into_iter().enumerate() {
+        let name = Alias::new(format!("cakedome_order_{i}"));
+        targets.expr_as(column.into_expr(), name.clone());
+        first.order_by((target.clone(), name), order);
+    }
+    first.from_subquery(targets, target);
+    Ok(first.into())
 }

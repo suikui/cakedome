@@ -6,18 +6,20 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
 use serde_json::Value as Json;
 
 use super::keys::{ReferenceCheck, WrittenKey};
 use super::load::{Targets, read_target};
 use super::lookup::{registered_declaration, require_usable};
-use super::query::{AssociationQuery, column_subquery};
+use super::query::{AssociationQuery, column_subquery, target_value};
 use super::reference::{can_view, selectable, selectable_by};
 use super::sealed::Sealed;
 use super::verify::check_foreign_key_type;
 use super::{
     Arity, Association, Declaration, Finder, LoadQuery, Loadable, One, RelationInfo, RelationKind,
+    ToOne,
 };
 use crate::context::Context;
 use crate::dome::Dome;
@@ -283,5 +285,13 @@ impl<S: Dome, T: Dome, K: RowKey> Loadable<S> for BelongsToOf<S, T, K> {
 
     fn output(targets: Targets<K, ModelOf<T>>) -> Self::Output {
         One::grouped(targets)
+    }
+}
+
+#[async_trait]
+impl<S: Dome, T: Dome, K: RowKey> ToOne<S> for BelongsToOf<S, T, K> {
+    async fn target_value(&self, ctx: &Context, column: ColumnOf<T>) -> Result<Expr, RepoError> {
+        let query = self.association_query(ctx).await?;
+        target_value::<S, T>(ctx, query, self.binding_column(), self.foreign_key, column).await
     }
 }

@@ -132,7 +132,7 @@ mod verify;
 
 pub use arity::{Arity, Many, One};
 pub use belongs_to::BelongsToOf;
-pub use declaration::{Declaration, Finder, FinderFuture, SortOrder};
+pub use declaration::{Declaration, Finder, FinderFuture, SortOrder, ToOne};
 pub use has::{HasManyOf, HasOf, HasOneOf};
 pub(crate) use keys::{ReferenceCheck, WrittenKey};
 pub use load::Loadable;

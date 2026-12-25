@@ -483,6 +483,19 @@ async fn guide_examples_run() {
         .await
         .unwrap();
     let n = orders.find().count().await.unwrap();
+    let by_customer = orders
+        .find()
+        .order_by_related(
+            OrdersDome::CUSTOMER,
+            customers::Column::Name,
+            sea_orm::Order::Asc,
+        )
+        .order_by_desc(orders::Column::Id)
+        .limit(20)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(by_customer.len(), 1);
     let rows = orders
         .find()
         .contain(OrdersDome::CUSTOMER)

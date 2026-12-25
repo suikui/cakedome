@@ -15,12 +15,13 @@ use super::default_contain::{default_paths, usable_contains};
 use super::guard::{
     DeletedRows, Guard, authorize, deleted_flag, registered_dome, scoped_condition,
 };
+use super::order::{OrderKey, RelatedColumn, direction};
 use super::{FindOptions, RepoError};
-use crate::association::{Association, Loadable, registered_association, require_usable};
+use crate::association::{Association, Loadable, ToOne, registered_association, require_usable};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::policy::Action;
-use crate::row::primary_column;
+use crate::row::{ColumnOf, primary_column};
 
 /// A query over a Dome's rows, created by `Repo::find`.
 ///
@@ -31,7 +32,7 @@ use crate::row::primary_column;
 ///
 /// The checks run in this order, and the first to fail is returned: mistakes in the code
 /// (`NotRegistered`, `Usage`), a failed transaction (`Db`), `can(View)` of this Dome (`Forbidden`),
-/// then whether the associations it reads or filters by, nested ones included, are usable
+/// then whether the associations it reads, filters or orders by, nested ones included, are usable
 /// (`Forbidden`). Only after them do `row_access` and `before_find` run and rows get read.
 ///
 /// ```text
@@ -63,6 +64,8 @@ use crate::row::primary_column;
 ///     .await?;
 /// ```
 ///
+/// `order_by_related` orders the rows by a column of a belongsTo or hasOne target.
+///
 /// `with_count` and `with_exists` read the number of rows of an association per row:
 ///
 /// ```text
@@ -79,8 +82,8 @@ use crate::row::primary_column;
 /// the same for both, so they can be called before or after those.
 pub struct Find<'c, D: Dome, R = Plain> {
     pub(super) query: FindState<'c, D::Entity>,
-    /// The first lookup error of `has`, `has_where`, `doesnt_have`, `with_count` or `with_exists`,
-    /// returned when the query runs.
+    /// The first lookup error of `has`, `has_where`, `doesnt_have`, `order_by_related`, `with_count`
+    /// or `with_exists`, returned when the query runs.
     pub(super) error: Option<RepoError>,
     pub(super) read: R,
 }
@@ -93,14 +96,14 @@ pub struct Plain;
 pub(super) struct FindState<'c, E: EntityTrait> {
     pub(super) ctx: &'c Context,
     condition: Condition,
-    pub(super) orders: Vec<(E::Column, Order)>,
+    pub(super) orders: Vec<(OrderKey<E::Column>, Order)>,
     pub(super) limit: Option<u64>,
     pub(super) offset: Option<u64>,
     options: FindOptions,
     primary: bool,
     relations: Vec<RelationMatch>,
-    /// The associations of `relations`, `with_count` and `with_exists`, for the check that they are
-    /// usable.
+    /// The associations of `relations`, `orders`, `with_count` and `with_exists`, for the check that
+    /// they are usable.
     pub(super) used: Vec<Arc<dyn Association>>,
     /// Set by `Chunks`, whose pages follow the primary key only.
     pub(super) drop_found_orders: bool,
@@ -169,11 +172,9 @@ where
 
     /// Adds an ordering, in the order added. Anything other than `Desc` is treated as ascending.
     pub fn order_by(mut self, column: E::Column, order: Order) -> Self {
-        let order = match order {
-            Order::Desc => Order::Desc,
-            _ => Order::Asc,
-        };
-        self.query.orders.push((column, order));
+        self.query
+            .orders
+            .push((OrderKey::Own(column), direction(order)));
         self
     }
 
@@ -185,6 +186,49 @@ where
     /// Adds a descending ordering.
     pub fn order_by_desc(self, column: E::Column) -> Self {
         self.order_by(column, Order::Desc)
+    }
+
+    /// Adds an ordering by a column of the target of a belongsTo or hasOne, along with those of
+    /// `order_by` in the order added. Anything other than `Desc` is treated as ascending.
+    ///
+    /// ```text
+    /// let rows = ctx.repo::<OrdersDome>()
+    ///     .find()
+    ///     .order_by_related(OrdersDome::CUSTOMER, customers::Column::Name, Order::Asc)
+    ///     .order_by_desc(orders::Column::Id)
+    ///     .all()
+    ///     .await?;
+    /// ```
+    ///
+    /// No row is dropped or repeated. A row without a target, or whose target is left out by its
+    /// `row_access`, soft delete or `before_find` or by the association `filter` or `finder`, is
+    /// ordered as NULL: in ascending order, last on PostgreSQL and first on MySQL and SQLite. Of
+    /// several targets, the one that `contain` gives counts. The order of rows with the same value
+    /// is up to the database unless an `order_by` after this one settles it.
+    ///
+    /// The association is checked as in `has`, with the same `Usage` and `Forbidden`, also by
+    /// `count` and `subquery`, which ignore the order. A column that `Dome::column_access` hides is
+    /// not refused: as in `has_where`, the code that calls this chooses the column.
+    pub fn order_by_related<A: ToOne<D>>(
+        mut self,
+        association: A,
+        column: ColumnOf<A::Target>,
+        order: Order,
+    ) -> Self {
+        let name = association.name();
+        match registered_association::<D, A>(self.query.ctx, name) {
+            Ok(association) => {
+                self.query.used.push(association);
+                let key = Arc::new(RelatedColumn::<D, A>::new(name, column));
+                self.query
+                    .orders
+                    .push((OrderKey::Related(key), direction(order)));
+            }
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
+        self
     }
 
     /// Passes a value to `before_find`, looked up by type. A value of the same type is replaced.
@@ -417,8 +461,8 @@ impl<E: DomeEntity> FindState<'_, E> {
             ..
         } = self;
         let (mut select, orders) = self.select(cleared).await?;
-        for (column, order) in orders {
-            select = select.order_by(column, order);
+        for (key, order) in orders {
+            select = select.order_by(key.into_expr(ctx).await?, order);
         }
         let conn = ctx.repo_conn().await?;
         let backend = conn.get_database_backend();
@@ -442,7 +486,7 @@ impl<E: DomeEntity> FindState<'_, E> {
     async fn select<D: Dome<Entity = E>>(
         self,
         cleared: &Cleared<D>,
-    ) -> Result<(Select<E>, Vec<(E::Column, Order)>), RepoError> {
+    ) -> Result<(Select<E>, Vec<(OrderKey<E::Column>, Order)>), RepoError> {
         let guard = &cleared.guard;
         let base = scoped_condition(self.ctx, guard, Action::View, self.deleted).await?;
         let found = run_before_find::<D>(
@@ -465,6 +509,9 @@ impl<E: DomeEntity> FindState<'_, E> {
         } else {
             found.orders
         };
+        let found_orders = found_orders
+            .into_iter()
+            .map(|(column, order)| (OrderKey::Own(column), order));
         let orders = self.orders.into_iter().chain(found_orders).collect();
         Ok((select, orders))
     }

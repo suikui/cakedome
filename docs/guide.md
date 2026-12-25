@@ -699,6 +699,24 @@ let items = orders.load(&recent, OrdersDome::ITEMS).await?; // order id -> Vec<o
 - `get_detail(id)` reads one row with the associations `Dome::default_contain` returns.
   `find().contain_default()` uses the same paths; `get` and `find().all()` read none.
 
+To order a list by a column of a belongsTo or hasOne target, such as the orders by the name of their
+customer:
+
+```rust
+let by_customer = orders
+    .find()
+    .order_by_related(OrdersDome::CUSTOMER, customers::Column::Name, sea_orm::Order::Asc)
+    .order_by_desc(orders::Column::Id)
+    .limit(20)
+    .all()
+    .await?;
+```
+
+It drops no row. One without a target, or whose target the user cannot read, is ordered as NULL: last on
+PostgreSQL and first on MySQL and SQLite when ascending, like any column that allows NULL. A user who
+cannot use the association gets `Forbidden`. A hasMany or many-to-many does not compile, as a row has no
+single target to order by.
+
 To show the deleted rows, such as in a trash page:
 
 ```rust

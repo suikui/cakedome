@@ -42,6 +42,7 @@ mod naive_datetimes;
 mod no_row_locks;
 mod observers;
 mod operation_matrix;
+mod order_by_related;
 mod order_columns;
 mod patch;
 mod patch_associations;
