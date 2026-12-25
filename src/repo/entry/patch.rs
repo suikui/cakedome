@@ -53,8 +53,8 @@ where
     /// - `read_only`: a column the caller cannot enter: one that is managed or not writable, a
     ///   virtual field, and the primary key, except a string one of a new row. `Repo::schema` tells
     ///   which ones can be entered.
-    /// - `required`: null, or an empty string for a string column, where NULL is not allowed. Where
-    ///   it is, the empty string becomes NULL.
+    /// - `required`: null where NULL is not allowed. An empty string is a value like any other;
+    ///   refuse it in `Dome::validate` where the row needs one.
     /// - `type`: a value of the wrong type, a NUL character in a string or anywhere in json, or a
     ///   decimal with more digits than `Decimal` holds (about 28).
     /// - `max_length`: a string longer than its column. `FieldKind::Text` has the limits of a long

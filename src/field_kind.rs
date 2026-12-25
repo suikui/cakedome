@@ -155,10 +155,6 @@ pub(crate) fn null_value(kind: FieldKind) -> Value {
     sample_of(kind).0.as_null()
 }
 
-pub(crate) fn is_text(kind: FieldKind) -> bool {
-    matches!(kind, FieldKind::String { .. } | FieldKind::Text)
-}
-
 pub(crate) fn value_to_json(kind: FieldKind, value: Value) -> Json {
     fn opt<T>(v: Value) -> Option<T>
     where

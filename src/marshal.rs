@@ -12,9 +12,7 @@ pub use errors::{FieldError, FieldErrors};
 use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, ModelTrait, Value};
 use serde_json::{Map, Value as Json};
 
-use crate::field_kind::{
-    Conversion, Rejected, is_text, null_value, value_from_json, value_to_json,
-};
+use crate::field_kind::{Conversion, Rejected, null_value, value_from_json, value_to_json};
 use crate::meta::{FieldKind, FieldMeta, column_named};
 use crate::policy::ColumnAccess;
 
@@ -167,8 +165,7 @@ fn json_to_value(
     conversion: Conversion<'_>,
 ) -> Result<Value, Rejected> {
     let messages = conversion.messages;
-    let is_empty_text = is_text(f.kind) && value.as_str() == Some("");
-    if value.is_null() || is_empty_text {
+    if value.is_null() {
         if !f.nullable {
             return Err(("required", messages.text("required"), Map::new()));
         }

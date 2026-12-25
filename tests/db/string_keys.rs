@@ -972,7 +972,6 @@ async fn the_key_is_read_from_the_body_only_when_adding() {
         (json!({"id": "001", "name": name}), one("id", "unique")),
         (json!({"name": name}), one("id", "required")),
         (json!({"id": null, "name": name}), one("id", "required")),
-        (json!({"id": "", "name": name}), one("id", "required")),
         (json!({"id": 1, "name": name}), one("id", "type")),
         (
             json!({"id": "12345678901", "name": name}),

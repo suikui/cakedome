@@ -140,6 +140,10 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking**. `DomeConfig::soft_delete` takes the value of the flag on a deleted row as its second
   argument, so that a column such as `is_deleted` can be the flag. Write `soft_delete(column, false)` for
   a flag that is true on the rows in use. `Lifecycle::SoftDelete` has the fields `column` and `deleted`.
+- **Breaking, and it still compiles**. **`patch` keeps an empty string as it is.** Before, it became NULL
+  in a string column that allows NULL and was a `required` error in one that does not, unlike in a save
+  from code. A `DomeConfig::default` of an empty string now works too. Refuse an empty name in
+  `Dome::validate`, and turn a blank field into null in the application where the column has to be NULL.
 - `patch` limits a `Text` column to 65,535 bytes only on MySQL. PostgreSQL and SQLite have no such limit.
 - `touch` outside a transaction runs in its own, like a save.
 - `repo::FindWith` is now an alias of `Find` with its third type parameter set. The type is written and

@@ -485,7 +485,6 @@ fn add_fills_defaults_and_requires_not_null_fields() {
 
     assert_eq!(add_err(json!({})), one("name", "required"));
     assert_eq!(add_err(json!({"name": null})), one("name", "required"));
-    assert_eq!(add_err(json!({"name": ""})), one("name", "required"));
     assert_eq!(
         add_err(json!({"name": "田中", "active": null})),
         one("active", "required")
@@ -524,22 +523,49 @@ fn edit_leaves_missing_keys_unset() {
 }
 
 #[test]
-fn null_and_empty_string_clear_nullable_fields() {
-    let am =
-        edit(json!({"email": null, "note": "", "credit_limit": null, "started_on": null})).unwrap();
+fn null_clears_nullable_fields_only() {
+    let am = edit(json!({"email": null, "credit_limit": null, "started_on": null})).unwrap();
 
     assert_eq!(am.email, Set(None));
-    assert_eq!(
-        am.note,
-        Set(None),
-        "empty string in a nullable string column becomes NULL"
-    );
     assert_eq!(am.credit_limit, Set(None));
     assert_eq!(am.started_on, Set(None));
 
     assert_eq!(edit_err(json!({"name": null})), one("name", "required"));
-    assert_eq!(edit_err(json!({"name": ""})), one("name", "required"));
     assert_eq!(edit_err(json!({"points": null})), one("points", "required"));
+}
+
+#[test]
+fn an_empty_string_is_a_string_like_any_other() {
+    let empty = json!({"name": "", "email": "", "note": ""});
+    for am in [add(empty.clone()).unwrap(), edit(empty).unwrap()] {
+        assert_eq!(am.name, Set(String::new()));
+        assert_eq!(am.email, Set(Some(String::new())));
+        assert_eq!(am.note, Set(Some(String::new())));
+    }
+
+    for name in [
+        "points",
+        "credit_limit",
+        "active",
+        "started_on",
+        "happened_at",
+    ] {
+        assert_eq!(edit_err(json!({name: ""})), one(name, "type"));
+    }
+}
+
+#[test]
+fn an_empty_string_can_be_a_default() {
+    let mut r = common::registry();
+    r.add(Samples::new())
+        .conventions()
+        .default(samples::Column::Name, json!(""))
+        .default(samples::Column::Active, json!(true))
+        .default(samples::Column::Points, json!(0));
+    r.verify();
+    let am = common::patch::<Samples>(r, None, json!({})).unwrap();
+
+    assert_eq!(am.name, Set(String::new()));
 }
 
 #[test]
@@ -731,7 +757,7 @@ fn errors_are_collected_for_all_fields_with_messages() {
 
 #[test]
 fn field_errors_serialize_as_map_of_lists() {
-    let errors = add(json!({"foo": 1, "name": ""})).unwrap_err();
+    let errors = add(json!({"foo": 1, "name": null})).unwrap_err();
 
     assert_eq!(
         serde_json::to_value(&errors).unwrap(),

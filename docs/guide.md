@@ -1216,6 +1216,11 @@ with a NUL character are a `type` error, since not every database can store them
 more digits than the Rust type `Decimal` holds (about 28), which is not rounded. Values you set in Rust
 are not checked for this.
 
+An empty string is saved as it is, also in a column that allows NULL, and `required` means a missing
+value or null. Refuse an empty title in `validate`, as `OrdersDome` does ([section 3](#3-domes)). If a
+form sends an empty string for a blank field that has to be NULL, such as an optional email in a
+`unique` group, turn it into null before you call `patch`.
+
 A string longer than its column is a `max_length` error. For a `Text` column that is 65,535 bytes on
 MySQL, and there is no limit on PostgreSQL and SQLite. For the longer types of MySQL, write the type in
 the entity, as sea-orm-cli does: `#[sea_orm(column_type = "custom(\"MEDIUMTEXT\")")]`, or `LONGTEXT` or

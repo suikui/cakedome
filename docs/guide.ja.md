@@ -980,6 +980,8 @@ let saved = orders
 
 年が（UTC で）1〜9999 の外にある日付・日時、うるう秒の `23:59:60`、NUL 文字を含む文字列・JSON は、保存できない DB があるため `type` のエラーになります。Rust の `Decimal` に入らない桁数（28桁ほどまで）の小数も、丸めずに `type` のエラーにします。Rust のコードで入れた値には、この確かめは働きません。
 
+空文字は、NULL を許す列でも、そのまま空文字で保存します。`required` になるのは、値が無いか null のときだけです。空の件名を断るなら、`OrdersDome` のように `validate` に書いてください（[3章](#3-dome)）。空欄を空文字で送る画面で、その列を NULL にしたいとき（`unique` に入れた任意のメールアドレスなど）は、`patch` を呼ぶ前に null に変えてください。
+
 列より長い文字列は `max_length` のエラーになります。`Text` の列の上限は、MySQL では 65,535 バイトで、PostgreSQL と SQLite にはありません。MySQL のもっと長い型は、sea-orm-cli が書き出すとおり、Entity に型の名前を書いてください。`#[sea_orm(column_type = "custom(\"MEDIUMTEXT\")")]` のほか、`LONGTEXT` と `TINYTEXT` が使えます。上限はその型のものになります。
 
 `patch` のエラーは、`insert` と同じ `RepoError` です。断った入力は `Validation(FieldErrors)` になります。`FieldErrors` は `{"title": [{"code": "required", "message": "This field is required"}]}` の形の JSON になり、値のあるエラーには `params`（例: `{"max": 50, "unit": "chars"}`）が付きます。
