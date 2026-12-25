@@ -2,7 +2,8 @@
 //! first validation stage (type, required, length, writable columns).
 //!
 //! Uses no DB. JSON keys are column names; datetimes are UTC RFC 3339 with 6 fractional digits
-//! (`2026-10-17T01:02:03.123456Z`) and dates are `YYYY-MM-DD`.
+//! (`2026-10-17T01:02:03.123456Z`), without the `Z` for a column that has no offset, and dates are
+//! `YYYY-MM-DD`.
 
 mod errors;
 
@@ -26,7 +27,8 @@ pub enum WriteMode {
 
 /// Converts a Model to JSON, leaving out hidden, internal and unreadable columns.
 ///
-/// Datetimes are `2026-10-17T01:02:03.123456Z`, dates `2026-10-01` and NULL is null.
+/// Datetimes are `2026-10-17T01:02:03.123456Z`, or `2026-10-17T01:02:03.123456` without an offset,
+/// dates `2026-10-01` and NULL is null.
 pub(crate) fn to_json<E: EntityTrait>(
     fields: &[FieldMeta],
     model: &E::Model,

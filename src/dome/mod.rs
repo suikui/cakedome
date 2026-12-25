@@ -268,9 +268,9 @@ pub trait Dome: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Returns the primary key of a new row. Defaults to the type's default: `None` for `i64`
-    /// (AUTO_INCREMENT), a v7 UUID for `Uuid`, `None` for `String` (the caller must supply it;
-    /// otherwise the save fails with `required`).
+    /// Returns the primary key of a new row. Defaults to the type's default: `None` for `i32` and
+    /// `i64` (AUTO_INCREMENT), a v7 UUID for `Uuid`, `None` for `String` (the caller must supply
+    /// it; otherwise the save fails with `required`).
     ///
     /// Called after `before_save` if the key is still `NotSet`, and validated like a key the caller
     /// sets: it is refused if the row it refers to as a foreign key cannot be chosen.

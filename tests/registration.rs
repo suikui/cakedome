@@ -854,7 +854,7 @@ fn an_integer_foreign_key_to_a_string_binding_key_panics() {
 
 #[test]
 #[should_panic(
-    expected = "bindingKey column products.memo has type text, which is not usable as a key (big_integer, uuid, string)"
+    expected = "bindingKey column products.memo has type text, which is not usable as a key (big_integer, integer, uuid, string)"
 )]
 fn a_text_binding_key_is_rejected() {
     const BAD: BelongsToOf<Lines, Products, String> =

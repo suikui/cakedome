@@ -24,7 +24,7 @@ Claude) under the maintainer's direction.
   be read or written. `can` is always written: a Dome without it does not compile. `before_save`
   and `before_delete` refuse single rows. Nothing skips these checks, not even a batch. cakedome has
   no user, role or permission of its own: the methods read your user from the `Context`.
-- **Keys.** Each entity has one `i64`, `Uuid` or `String` primary key. Foreign keys and alternate
+- **Keys.** Each entity has one `i64`, `i32`, `Uuid` or `String` primary key. Foreign keys and alternate
   binding keys use the same type as the column they reference. String keys match exactly, so
   their columns must compare that way in the database too (on MySQL, `VARCHAR` with the collation
   `utf8mb4_0900_bin`). The guide lists the settings of each database.

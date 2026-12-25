@@ -99,6 +99,29 @@ async fn the_text_types_of_mysql_have_their_own_limit_on_every_database() {
 }
 
 #[tokio::test]
+async fn a_default_of_an_insert_has_the_same_limit() {
+    let db = db().await;
+    create_articles(&db).await;
+    let mut r = Registry::new();
+    r.add(Articles::new())
+        .default(articles::Column::Body, json!("a".repeat(65_536)));
+    let ctx = system_context(&db, r);
+
+    let result = ctx.repo::<Articles>().insert(Default::default()).await;
+
+    if db.get_database_backend() == DbBackend::MySql {
+        match result {
+            Err(RepoError::Validation(errors)) => {
+                assert_eq!(errors.0["body"][0].code, "max_length");
+            }
+            other => panic!("expected max_length: {other:?}"),
+        }
+    } else {
+        assert_eq!(result.unwrap().body.unwrap().len(), 65_536);
+    }
+}
+
+#[tokio::test]
 async fn a_text_over_64_kilobytes_is_saved_and_read_back() {
     let db = db().await;
     create_articles(&db).await;

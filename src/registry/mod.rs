@@ -117,7 +117,8 @@ impl Registry {
     ///
     /// The returned config can be chained further (for example in tests that need a different
     /// setup). Panics if the entity or the Dome name is registered twice, a column type is
-    /// unsupported (see `FieldKind`) or `auto_increment` is set on a non-integer key.
+    /// unsupported (see `FieldKind`) or `auto_increment` is set on a key other than
+    /// `i32` and `i64`.
     ///
     /// ```text
     /// registry.add(OrdersDome);
@@ -133,11 +134,11 @@ impl Registry {
         }
         let dome = Arc::new(dome);
         let key = <Key<D> as RowKey>::KIND;
-        if key != KeyKind::BigInteger
+        if !matches!(key, KeyKind::BigInteger | KeyKind::Integer)
             && <<D::Entity as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::auto_increment()
         {
             panic!(
-                "{}: the primary key is {} but auto_increment is set (auto_increment is only for big_integer)",
+                "{}: the primary key is {} but auto_increment is set (auto_increment is only for big_integer and integer)",
                 <D::Entity as Default>::default().table_name(),
                 key.as_str()
             );

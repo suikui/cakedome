@@ -72,6 +72,15 @@ let db = Database::connect(options).await?;
 
 MySQL と PostgreSQL では、列の長さを Entity の長さ以上にします。DB が `abc` と `ABC` を同じキーとみなす設定だと、`contain` と `load` では、顧客 `ABC` に外部キーが `abc` の注文が付きません（`has` と `with_count` では数えます）。`sync` は、大文字・小文字だけが違う組を外して付け直します。
 
+日時の列の Rust の型は、UTC の時刻を持つ列かどうかで決めます。
+
+| 列 | Entity の型 | JSON |
+|---|---|---|
+| PostgreSQL の `TIMESTAMPTZ`、MySQL の `TIMESTAMP(6)` か、UTC の時刻を持つ `DATETIME(6)` | `DateTimeUtc` | `2026-10-17T01:02:03.123456Z` |
+| PostgreSQL の `TIMESTAMP`、MySQL の `DATETIME(6)` | `DateTime` | `2026-10-17T01:02:03.123456` |
+
+`DateTime` は時差の情報を持たず、どの地域の時刻かは cakedome には分かりません。そのため JSON にも時差を付けず、`patch` は時差の付いた値を断ります。sea-orm-cli は `TIMESTAMPTZ` を `DateTimeWithTimeZone` で書き出します。そのままでは登録で panic するので、`DateTimeUtc` に直してください。
+
 ## 2. テーブルの設定
 
 cakedome は、表や列の名前から何も推測しません。各 Dome が、管理する列を `Dome::initialize` か、`Registry::add` が返す `DomeConfig` で指定します。何も指定しない表には管理する列が無く、`delete` は行を消します。
@@ -80,12 +89,14 @@ cakedome は、表や列の名前から何も推測しません。各 Dome が�
 |---|---|
 | `soft_delete(列, 削除済みの値)` | `delete` は Boolean のフラグを削除済みの値にする。読むのは、フラグがその逆の値の行だけ |
 | `hard_delete()` | `delete` は行を消す（既定） |
-| `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が入れる DateTime の列。コードで値を渡せば、その値を使う |
+| `created_column(列)`・`modified_column(列)` | 追加と更新で cakedome が今の時刻（UTC）を入れる日時の列。コードで値を渡せば、その値を使う |
 | `order_column(列)` | 子と中間テーブルの行を読むときの並び順に使う列。数値・名前・日付など、DB が並べられる型ならよい。同じ値の行は主キーの順。書くのはアプリ |
 
 削除済みの値は、削除した行でフラグが持つ値です。使用中の行で true になる列なら `soft_delete(Column::IsActive, false)`、削除済みの行で true になる列なら `soft_delete(Column::IsDeleted, true)` と書きます。列は `NOT NULL` にしてください。NULL の行は使用中でも削除済みでもないので、`with_deleted` のほかでは読めません。
 
-`soft_delete` と `hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、日時の列は DateTime です。並び順の列の型は確かめません。
+`soft_delete` と `hard_delete` は最後の指定が勝ちます。管理する列もそれぞれ最後の指定が勝ち、`hard_delete` の前に指定したフラグはもう管理しません。列が役割に合わなければ、登録のときに panic します。フラグは Boolean、作成・更新日時の列は日時です。並び順の列の型は確かめません。
+
+日時を日本時間などの地域の時刻で持つ表では、`created_column`・`modified_column` を指定しないでください。cakedome が UTC の時刻を入れてしまいます。`before_save` で入れてください。
 
 共通の決まりは関数にして、各 Dome の最初で呼びます。Dome 自身の設定がその後に来るようにするためです。
 
@@ -316,7 +327,7 @@ impl Dome for NotesDome {
 
 ### 仮想フィールド
 
-仮想フィールドは、Dome が JSON にする行ごとに計算する値です（2つの列から作る氏名など）。Rust の型で、JSON の形と Schema での `column_type` が決まります。型は `String`・`i32`・`i64`・`bool`・`NaiveDate`・`DateTime<Utc>`・`Decimal` と、それぞれの `Option` です。`Decimal` には `f.decimal(precision, scale)` が要ります。
+仮想フィールドは、Dome が JSON にする行ごとに計算する値です（2つの列から作る氏名など）。Rust の型で、JSON の形と Schema での `column_type` が決まります。型は `String`・`i32`・`i64`・`bool`・`NaiveDate`・`DateTime<Utc>`・`NaiveDateTime`・`Decimal` と、それぞれの `Option` です。`Decimal` には `f.decimal(precision, scale)` が要ります。
 
 ```rust
 impl UsersDome {
@@ -558,7 +569,7 @@ let latest = orders
 let n = orders.find().count().await?;
 ```
 
-列は、その列と同じ型の値と比べてください。PostgreSQL では `Id.eq(3)` ではなく `Id.eq(3_i64)` と書きます。`3` は `i32` になり、接続がその型で SQL を準備するため、後で同じ SQL に `i64` を渡した読み取りが `incorrect binary data format` で失敗することがあります。
+列は、その列と同じ型の値と比べてください。PostgreSQL では、`i64` の列に `Id.eq(3)` ではなく `Id.eq(3_i64)` と書きます。`3` は `i32` になり、接続がその型で SQL を準備するため、後で同じ SQL に `i64` を渡した読み取りが `incorrect binary data format` で失敗することがあります。
 
 関連は `contain` で読み（関連ごとに `IN` の1回のクエリ。30,000 行を超えれば、30,000 行ごとに1回）、`related` で取り出します。
 

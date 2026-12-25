@@ -21,6 +21,13 @@ All notable changes to this project are documented in this file. The format is b
   `contain_default`, `with_count` and `with_exists`, with the same result as before them, as can `count`
   and `subquery`, which read no association.
 - `Find::first` reads the first row of what `all` would return, also after `contain`, as an `Option`.
+- `i32` primary keys, foreign keys and binding keys, as sea-orm-cli writes for `INT` and `SERIAL`, with
+  `KeyKind::Integer` and `RowId::Int32`. The two columns an association joins must still have the same
+  type, so an `i32` does not refer to an `i64`.
+- Datetime columns without an offset (`NaiveDateTime`, such as `DATETIME` on MySQL and `TIMESTAMP` on
+  PostgreSQL), with `FieldKind::NaiveDateTime`. Their JSON has no offset, and `patch` refuses a value with one.
+  They can be the creation and update time columns, which then get the UTC time, and the type of a
+  virtual field. A `Timestamp` column with `DateTime<Utc>` registers too.
 - A column of the MySQL types `TINYTEXT`, `MEDIUMTEXT` and `LONGTEXT`, written in the entity as
   `custom("MEDIUMTEXT")` like sea-orm-cli does, is a `FieldKind::Text` with the limit of its type.
   Before, registration panicked.

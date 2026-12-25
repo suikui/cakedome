@@ -100,6 +100,7 @@ async fn counts_by_id<K: RowKey>(
         .map(|row| {
             let id: DbValue = match K::KIND {
                 KeyKind::BigInteger => row.try_get_by_index::<i64>(0)?.into(),
+                KeyKind::Integer => row.try_get_by_index::<i32>(0)?.into(),
                 KeyKind::Uuid => row.try_get_by_index::<uuid::Uuid>(0)?.into(),
                 KeyKind::String => row.try_get_by_index::<String>(0)?.into(),
             };

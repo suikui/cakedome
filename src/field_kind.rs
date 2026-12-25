@@ -1,7 +1,7 @@
 //! `FieldKind` and everything that differs by kind: the name, the column types, the Rust value and
 //! its conversion from and to JSON. A new kind is added in this file alone.
 
-use chrono::{DateTime, Datelike, NaiveDate, SubsecRound, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SubsecRound, Timelike, Utc};
 use sea_orm::prelude::Decimal;
 use sea_orm::sea_query::{StringLen, ValueType};
 use sea_orm::{ColumnType, DbBackend, Value};
@@ -19,13 +19,15 @@ const CUSTOM_TEXT_TYPES: [(&str, usize); 3] = [
     ("LONGTEXT", 4_294_967_295),
 ];
 const DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6fZ";
+const NAIVE_DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6f";
 
 /// The type of a field, decided by the column type of the Entity.
 ///
-/// `String(N)` and `Char(Some(n))` are `String`, `TimestampWithTimeZone` is `DateTime`,
-/// `JsonBinary` is `Json` and `Decimal(Some((p, s)))` is `Decimal`; the others have the name of
-/// their column type. The text types of MySQL, `custom("TINYTEXT")`, `custom("MEDIUMTEXT")` and
-/// `custom("LONGTEXT")` in any case, are `Text`.
+/// `String(N)` and `Char(Some(n))` are `String`, `TimestampWithTimeZone` and `Timestamp` are
+/// `DateTime`, the column type `DateTime` is `NaiveDateTime`, `JsonBinary` is `Json` and
+/// `Decimal(Some((p, s)))` is `Decimal`; the others have the name of their column type. The text
+/// types of MySQL, `custom("TINYTEXT")`, `custom("MEDIUMTEXT")` and `custom("LONGTEXT")` in any
+/// case, are `Text`.
 ///
 /// `Registry::add` panics, naming `table.column`, for any other column type, a string without a
 /// length and a `Decimal(None)`. Use `column_type = "String(StringLen::N(n))"` or
@@ -50,8 +52,13 @@ pub enum FieldKind {
     Boolean,
     /// A date (`YYYY-MM-DD`).
     Date,
-    /// A UTC datetime with microseconds.
+    /// A UTC datetime with microseconds (`DateTime<Utc>`); JSON ends in `Z`. A `TIMESTAMP` of
+    /// PostgreSQL cannot be read as one: use `NaiveDateTime`.
     DateTime,
+    /// A datetime with microseconds and no offset (`NaiveDateTime`), as in a `DATETIME` of MySQL or
+    /// a `TIMESTAMP` of PostgreSQL; JSON has no offset either. cakedome does not decide which
+    /// offset the time is in, but a creation or update time that it sets is the UTC time.
+    NaiveDateTime,
     /// A double (f64); JSON is a number.
     Double,
     /// A JSON object or array.
@@ -76,6 +83,7 @@ impl FieldKind {
             FieldKind::Boolean => "boolean",
             FieldKind::Date => "date",
             FieldKind::DateTime => "datetime",
+            FieldKind::NaiveDateTime => "naive_datetime",
             FieldKind::Double => "double",
             FieldKind::Json => "json",
             FieldKind::Decimal { .. } => "decimal",
@@ -98,7 +106,8 @@ pub(crate) fn kind_of(column_type: &ColumnType) -> Option<FieldKind> {
         ColumnType::BigInteger => FieldKind::BigInteger,
         ColumnType::Boolean => FieldKind::Boolean,
         ColumnType::Date => FieldKind::Date,
-        ColumnType::TimestampWithTimeZone => FieldKind::DateTime,
+        ColumnType::TimestampWithTimeZone | ColumnType::Timestamp => FieldKind::DateTime,
+        ColumnType::DateTime => FieldKind::NaiveDateTime,
         ColumnType::Double => FieldKind::Double,
         ColumnType::Json | ColumnType::JsonBinary => FieldKind::Json,
         ColumnType::Decimal(Some((p, s))) => FieldKind::Decimal {
@@ -135,6 +144,7 @@ pub(crate) fn sample_of(kind: FieldKind) -> (Value, &'static str) {
         FieldKind::Boolean => (false.into(), "bool"),
         FieldKind::Date => (NaiveDate::default().into(), "NaiveDate"),
         FieldKind::DateTime => (DateTime::<Utc>::default().into(), "DateTime<Utc>"),
+        FieldKind::NaiveDateTime => (NaiveDateTime::default().into(), "NaiveDateTime"),
         FieldKind::Double => (0.0_f64.into(), "f64"),
         FieldKind::Json => (Json::Null.into(), "Json"),
         FieldKind::Decimal { .. } => (Decimal::ZERO.into(), "Decimal"),
@@ -167,6 +177,9 @@ pub(crate) fn value_to_json(kind: FieldKind, value: Value) -> Json {
             .into(),
         FieldKind::DateTime => opt::<DateTime<Utc>>(value)
             .map(|t| t.format(DATETIME_FORMAT).to_string())
+            .into(),
+        FieldKind::NaiveDateTime => opt::<NaiveDateTime>(value)
+            .map(|t| t.format(NAIVE_DATETIME_FORMAT).to_string())
             .into(),
         FieldKind::Double => opt::<f64>(value).into(),
         FieldKind::Json => opt::<Json>(value).unwrap_or(Json::Null),
@@ -253,12 +266,14 @@ pub(crate) fn value_from_json(
         }
         FieldKind::DateTime => {
             let s = value.as_str().ok_or_else(invalid)?;
-            let t = DateTime::parse_from_rfc3339(s).map_err(|_| invalid())?;
-            let t = t.with_timezone(&Utc).trunc_subsecs(6);
-            if !storable_year(&t) || is_leap_second(&t) {
-                return Err(invalid());
-            }
+            let t = utc_time(s).ok_or_else(invalid)?;
             Ok(Value::from(t))
+        }
+        FieldKind::NaiveDateTime => {
+            let s = value.as_str().ok_or_else(invalid)?;
+            // A value that already has an offset does not parse with a second one.
+            let t = utc_time(&format!("{s}Z")).ok_or_else(invalid)?;
+            Ok(Value::from(t.naive_utc()))
         }
         FieldKind::Json => {
             if !(value.is_object() || value.is_array()) {
@@ -349,6 +364,13 @@ fn without_trailing_zeros(s: &str) -> &str {
     } else {
         s
     }
+}
+
+/// Reads an RFC 3339 time, truncated to microseconds; `None` if it cannot be stored.
+fn utc_time(s: &str) -> Option<DateTime<Utc>> {
+    let t = DateTime::parse_from_rfc3339(s).ok()?;
+    let t = t.with_timezone(&Utc).trunc_subsecs(6);
+    (storable_year(&t) && !is_leap_second(&t)).then_some(t)
 }
 
 // MySQL's DATE and DATETIME end at 9999, and a negative year breaks the connection of sqlx-mysql,

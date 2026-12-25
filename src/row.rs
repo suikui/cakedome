@@ -43,6 +43,7 @@ pub(crate) fn row_id_of<M: ModelTrait>(
 pub(crate) fn row_id_of_value(value: Value) -> Option<RowId> {
     match value {
         Value::BigInt(Some(v)) => Some(RowId::Int(v)),
+        Value::Int(Some(v)) => Some(RowId::Int32(v)),
         Value::Uuid(Some(v)) => Some(RowId::Uuid(v)),
         Value::String(Some(v)) => Some(RowId::Str(v)),
         _ => None,

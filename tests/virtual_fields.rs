@@ -10,7 +10,7 @@ use cakedome::dome::{VirtualField, VirtualFieldConfig, VirtualFuture, VirtualTyp
 use cakedome::meta::VirtualFieldMeta;
 use cakedome::policy::ColumnAccess;
 use cakedome::registry::Registry;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use sea_orm::ColumnType;
 use sea_orm::prelude::Decimal;
 use sea_orm::sea_query::StringLen;
@@ -113,6 +113,7 @@ fn the_column_type_of_a_virtual_field_follows_its_value_type() {
     assert_type!(bool, ColumnType::Boolean);
     assert_type!(NaiveDate, ColumnType::Date);
     assert_type!(DateTime<Utc>, ColumnType::TimestampWithTimeZone);
+    assert_type!(NaiveDateTime, ColumnType::DateTime);
     assert_type!(Decimal, ColumnType::Decimal(Some((10, 2))), decimal(10, 2));
     assert_type!(Decimal, ColumnType::Decimal(Some((5, 5))), decimal(5, 5));
 }

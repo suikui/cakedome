@@ -1,4 +1,4 @@
-//! Primary key types: `RowKey` for `i64` and the type-erased `RowId`. No DB.
+//! Primary key types: `RowKey` and the type-erased `RowId`. No DB.
 
 mod common;
 
@@ -49,6 +49,25 @@ fn i64_round_trips_through_row_id() {
         i64::from_row_id(&RowId::Uuid(uuid::Uuid::from_u128(5))),
         None
     );
+}
+
+#[test]
+fn i32_is_a_key_of_its_own() {
+    assert_eq!(<i32 as RowKey>::KIND, KeyKind::Integer);
+    assert_eq!(KeyKind::Integer.as_str(), "integer");
+    assert_eq!(<i32 as RowKey>::generate(), None);
+
+    let id = RowId::from(12_i32);
+    assert_eq!(id, RowId::Int32(12));
+    assert_eq!(12_i32.into_row_id(), id);
+    assert_eq!(i32::from_row_id(&id), Some(12));
+    assert_eq!(i64::from_row_id(&id), None);
+    assert_eq!(i32::from_row_id(&RowId::Int(12)), None);
+    assert_ne!(id, RowId::Int(12));
+
+    assert_eq!(id.to_string(), "12");
+    assert_eq!(id.to_json(), json!(12));
+    assert_eq!(sea_orm::Value::from(&id), sea_orm::Value::from(12_i32));
 }
 
 #[test]

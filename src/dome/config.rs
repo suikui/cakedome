@@ -146,15 +146,22 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
 
     /// Sets the creation time column, filled by the Repo on insert. A value that the caller or
     /// `before_save` sets is saved instead, cut to microseconds, also on update. Panics if it is not
-    /// DateTime; the last call wins.
+    /// DateTime or NaiveDateTime; the last call wins.
+    ///
+    /// A NaiveDateTime column gets the UTC time. For a table that keeps local time, do not name the
+    /// column here; set it in `before_save`.
     pub fn created_column(mut self, column: E::Column) -> Self {
         self.meta().set_created_column(column.as_str());
         self
     }
 
     /// Sets the update time column, filled by the Repo unless the caller changes it or `before_save`
-    /// sets it; such a value is cut to microseconds. Panics if it is not DateTime; the last call
-    /// wins.
+    /// sets it; such a value is cut to microseconds. Panics if it is not DateTime or NaiveDateTime;
+    /// the last call wins.
+    ///
+    /// A NaiveDateTime column gets the UTC time. For a table that keeps local time, do not name the
+    /// column here; set it in `before_save`. `touch`, `delete` and `restore` do not call
+    /// `before_save`, so a column named here would get UTC from them.
     pub fn modified_column(mut self, column: E::Column) -> Self {
         self.meta().set_modified_column(column.as_str());
         self

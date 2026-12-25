@@ -83,6 +83,17 @@ On MySQL and PostgreSQL, make the column at least as long as in the entity. If t
 customer `ABC`, although `has` and `with_count` count them, and a `sync` removes a pair that differs
 only in case and adds it again.
 
+The Rust type of a datetime column in the entity depends on whether the column holds UTC times:
+
+| Column | Type in the entity | JSON |
+|---|---|---|
+| PostgreSQL `TIMESTAMPTZ`; MySQL `TIMESTAMP(6)`, or `DATETIME(6)` with UTC times | `DateTimeUtc` | `2026-10-17T01:02:03.123456Z` |
+| PostgreSQL `TIMESTAMP`; MySQL `DATETIME(6)` | `DateTime` | `2026-10-17T01:02:03.123456` |
+
+A `DateTime` has no offset, and cakedome does not know which time zone it is in: the JSON has none
+either, and `patch` refuses a value with one. sea-orm-cli writes `DateTimeWithTimeZone` for a
+`TIMESTAMPTZ`; change it to `DateTimeUtc`, as registration panics otherwise.
+
 ## 2. Table settings
 
 cakedome guesses nothing from table or column names. Each Dome names its managed columns in
@@ -93,7 +104,7 @@ has no managed column, and `delete` removes its rows.
 |---|---|
 | `soft_delete(column, deleted)` | `delete` sets the Boolean flag to `deleted`; reads see only rows where it has the other value |
 | `hard_delete()` | `delete` removes the row (the default) |
-| `created_column(column)`, `modified_column(column)` | DateTime columns cakedome sets on add and update, unless your code gives a value |
+| `created_column(column)`, `modified_column(column)` | Datetime columns cakedome sets to the current time in UTC on add and update, unless your code gives a value |
 | `order_column(column)` | A column of any sortable type (a number, a name, a date) that orders children and join rows when they are read, then the primary key; the application writes it |
 
 `deleted` is the value of the flag on a deleted row: `soft_delete(Column::IsActive, false)` for a flag
@@ -103,8 +114,11 @@ returns it except `with_deleted`.
 
 The last of `soft_delete` and `hard_delete` wins, and so does the last setting of
 each managed column; a flag set before `hard_delete` is no longer managed. Registration panics if
-a column does not fit its role: the flag must be Boolean and the time columns DateTime. The type of
+a column does not fit its role: the flag must be Boolean and the time columns a datetime. The type of
 the order column is not checked.
+
+If a table keeps its times in a local time zone, do not name them here, because cakedome would write
+UTC times into them. Set them in `before_save`.
 
 Share your conventions with a function that each Dome calls first, so that the Dome's own
 settings come after it:
@@ -372,8 +386,8 @@ impl Dome for NotesDome {
 
 A virtual field is a value the Dome computes for each row it turns into JSON, such as a full name
 from two columns. Its Rust type decides its JSON shape and its `column_type` in the schema:
-`String`, `i32`, `i64`, `bool`, `NaiveDate`, `DateTime<Utc>`, `Decimal` or an `Option` of one of
-them. A `Decimal` needs `f.decimal(precision, scale)`.
+`String`, `i32`, `i64`, `bool`, `NaiveDate`, `DateTime<Utc>`, `NaiveDateTime`, `Decimal` or an
+`Option` of one of them. A `Decimal` needs `f.decimal(precision, scale)`.
 
 ```rust
 impl UsersDome {
@@ -651,9 +665,9 @@ let latest = orders
 let n = orders.find().count().await?;
 ```
 
-Compare a column with a value of its own type. On PostgreSQL write `Id.eq(3_i64)`, not `Id.eq(3)`: the
-latter is an `i32`, for which the connection prepares the statement, and a later read with the same
-SQL and an `i64` can fail with `incorrect binary data format`.
+Compare a column with a value of its own type. On PostgreSQL write `Id.eq(3_i64)` for an `i64`
+column, not `Id.eq(3)`: the latter is an `i32`, for which the connection prepares the statement, and a
+later read with the same SQL and an `i64` can fail with `incorrect binary data format`.
 
 Load associations with `contain` (one `IN` query per association, or one per 30,000 rows) and
 read them with `related`:

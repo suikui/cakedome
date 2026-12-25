@@ -113,6 +113,23 @@ mod bad_refs {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod narrow_docs {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "narrow_docs")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub order_id: i32,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 mod auto_uuid {
     use sea_orm::entity::prelude::*;
 
@@ -422,6 +439,21 @@ fn associations_connect_primary_keys_of_different_types() {
         .map(|a| a.name())
         .collect();
     assert_eq!(names, HashSet::from(["country", "docs", "linked_docs"]));
+}
+
+#[test]
+#[should_panic(
+    expected = "narrow_docs.order_id: foreign key column type integer does not match the primary key type big_integer"
+)]
+fn an_i32_foreign_key_to_an_i64_key_panics() {
+    type NarrowDocs = PlainDome<narrow_docs::Entity>;
+    let mut r = registry();
+    r.add(NarrowDocs::new())
+        .association(BelongsToOf::<NarrowDocs, Orders>::new(
+            "order",
+            narrow_docs::Column::OrderId,
+        ));
+    r.verify();
 }
 
 #[test]

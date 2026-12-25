@@ -68,6 +68,7 @@ where
     /// - decimal: `-?[0-9]+(\.[0-9]+)?` as a string or a number.
     /// - Dates: `YYYY-MM-DD`. Datetimes: RFC 3339 with an offset, converted to UTC and truncated to
     ///   microseconds, but not the leap second 60. The year of both, in UTC, is 1 to 9999.
+    ///   `FieldKind::NaiveDateTime` takes the same without an offset, and refuses one with it.
     /// - UUID: a string of 36 characters with hyphens or 32 without, in any case.
     /// - json: an object or an array.
     pub async fn patch(

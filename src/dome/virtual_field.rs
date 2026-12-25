@@ -5,7 +5,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use sea_orm::prelude::Decimal;
 use sea_orm::sea_query::StringLen;
 use sea_orm::{ColumnType, EntityTrait};
@@ -239,8 +239,8 @@ mod sealed {
 use sealed::Sealed;
 
 /// A value type of a virtual field: `String`, `i32`, `i64`, `bool`, `NaiveDate`,
-/// `DateTime<Utc>`, `Decimal`, or an `Option` of one of them (nullable in the schema, `null` in
-/// JSON for `None`).
+/// `DateTime<Utc>`, `NaiveDateTime`, `Decimal`, or an `Option` of one of them (nullable in the
+/// schema, `null` in JSON for `None`).
 ///
 /// Sealed: cannot be implemented outside cakedome. The JSON of a value has the shape of a column
 /// of the same type.
@@ -258,7 +258,16 @@ macro_rules! virtual_types {
     )*};
 }
 
-virtual_types!(String, i32, i64, bool, NaiveDate, DateTime<Utc>, Decimal);
+virtual_types!(
+    String,
+    i32,
+    i64,
+    bool,
+    NaiveDate,
+    DateTime<Utc>,
+    NaiveDateTime,
+    Decimal
+);
 
 /// Settings of one virtual field, received by the closure of `DomeConfig::virtual_field`.
 pub struct VirtualFieldConfig<E: EntityTrait, T> {

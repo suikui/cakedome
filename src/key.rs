@@ -14,18 +14,20 @@ use crate::dome::Dome;
 #[non_exhaustive]
 pub enum KeyKind {
     BigInteger,
+    Integer,
     Uuid,
     String,
 }
 
 mod sealed {
     pub trait Sealed {}
+    impl Sealed for i32 {}
     impl Sealed for i64 {}
     impl Sealed for uuid::Uuid {}
     impl Sealed for String {}
 }
 
-/// A primary or association key. Sealed to `i64`, `Uuid` and `String`.
+/// A primary or association key. Sealed to `i32`, `i64`, `Uuid` and `String`.
 ///
 /// A `String` is compared exactly, as Rust compares it. cakedome does not check the settings of the
 /// DB, so set up the key columns to compare and store strings the same way; the guide lists the
@@ -34,7 +36,7 @@ mod sealed {
 /// ```compile_fail
 /// use cakedome::key::RowKey;
 /// fn require_key<K: RowKey>() {}
-/// require_key::<i32>();
+/// require_key::<bool>();
 /// ```
 pub trait RowKey:
     sealed::Sealed
@@ -109,12 +111,28 @@ impl RowKey for i64 {
     }
 }
 
+impl RowKey for i32 {
+    const KIND: KeyKind = KeyKind::Integer;
+
+    fn into_row_id(self) -> RowId {
+        RowId::Int32(self)
+    }
+
+    fn from_row_id(id: &RowId) -> Option<Self> {
+        match id {
+            RowId::Int32(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
 impl KeyKind {
     /// Returns a lowercase name of the kind, used in cakedome's messages. An application may use it
     /// in its own JSON.
     pub fn as_str(&self) -> &'static str {
         match self {
             KeyKind::BigInteger => "big_integer",
+            KeyKind::Integer => "integer",
             KeyKind::Uuid => "uuid",
             KeyKind::String => "string",
         }
@@ -126,6 +144,7 @@ impl KeyKind {
 #[non_exhaustive]
 pub enum RowId {
     Int(i64),
+    Int32(i32),
     Uuid(uuid::Uuid),
     Str(String),
 }
@@ -135,6 +154,7 @@ impl RowId {
     pub fn to_json(&self) -> serde_json::Value {
         match self {
             RowId::Int(v) => (*v).into(),
+            RowId::Int32(v) => (*v).into(),
             RowId::Uuid(v) => v.to_string().into(),
             RowId::Str(v) => v.clone().into(),
         }
@@ -145,6 +165,7 @@ impl fmt::Display for RowId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RowId::Int(v) => write!(f, "{v}"),
+            RowId::Int32(v) => write!(f, "{v}"),
             RowId::Uuid(v) => write!(f, "{v}"),
             RowId::Str(v) => f.write_str(v),
         }
@@ -157,6 +178,7 @@ impl From<&RowId> for sea_orm::Value {
     fn from(id: &RowId) -> Self {
         match id {
             RowId::Int(v) => (*v).into(),
+            RowId::Int32(v) => (*v).into(),
             RowId::Uuid(v) => (*v).into(),
             RowId::Str(v) => v.clone().into(),
         }
@@ -166,6 +188,12 @@ impl From<&RowId> for sea_orm::Value {
 impl From<i64> for RowId {
     fn from(v: i64) -> Self {
         RowId::Int(v)
+    }
+}
+
+impl From<i32> for RowId {
+    fn from(v: i32) -> Self {
+        RowId::Int32(v)
     }
 }
 

@@ -1,7 +1,8 @@
 //! `Repo`, the entry point that reads and writes the rows of a Dome's Entity through its
 //! permissions, and the queries and results it returns.
 //!
-//! Supported Entities have a single-column primary key of type `i64`, `Uuid` or `String`.
+//! Supported Entities have a single-column primary key of type `i32`, `i64`, `Uuid` or
+//! `String`.
 
 mod aggregate;
 mod before_find;

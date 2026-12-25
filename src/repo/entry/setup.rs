@@ -1,9 +1,9 @@
 //! What a write settles without the DB: the columns the settings of the table name, and the input
 //! checked against them.
 
-use chrono::{DateTime, Utc};
-use sea_orm::sea_query::ValueType;
-use sea_orm::{ActiveModelTrait, ActiveValue, Condition, EntityTrait, IdenStatic, Value};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, EntityTrait, IdenStatic, Value,
+};
 
 use crate::clock;
 use crate::context::Context;
@@ -69,12 +69,12 @@ impl<E: DomeEntity> Setup<E> {
             let Some(column) = column else { continue };
             let given = am.get(column);
             let time = if is_written(&given, mode) {
-                time_of(given).map(clock::to_micros)
+                given.into_value().and_then(clock::to_micros)
             } else {
-                fills.then_some(now)
+                fills.then(|| clock::value_for(column.def().get_column_type(), now))
             };
             if let Some(time) = time {
-                am.try_set(column, Value::from(time))?;
+                am.try_set(column, time)?;
             }
         }
         if let Some(flag) = self.soft_delete_flag {
@@ -145,10 +145,6 @@ impl<D: Dome> Checked<D> {
 
 fn managed<E: EntityTrait>(column: E::Column) -> RepoError {
     RepoError::ManagedColumn(column.as_str().to_string())
-}
-
-fn time_of(value: ActiveValue<Value>) -> Option<DateTime<Utc>> {
-    <Option<DateTime<Utc>> as ValueType>::try_from(value.into_value()?).ok()?
 }
 
 // SeaORM writes `Set` and `Unchanged` on insert, but only `Set` on update.

@@ -61,8 +61,8 @@ impl<S: Dome, T: Dome, K: RowKey> BelongsToOf<S, T, K> {
     /// Points the foreign key at a non-primary-key column of the target. `K2` is the value type of
     /// both columns; `Registry::verify` checks it.
     ///
-    /// Both columns must use the same key type, `i64`, `Uuid` or `String`. The DB must compare
-    /// string columns exactly; see [`RowKey`].
+    /// Both columns must use the same key type, `i32`, `i64`, `Uuid` or `String`. The DB must
+    /// compare string columns exactly; see [`RowKey`].
     pub const fn binding_key<K2: RowKey>(
         self,
         column: <T::Entity as EntityTrait>::Column,

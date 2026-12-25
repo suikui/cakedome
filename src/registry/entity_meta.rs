@@ -109,16 +109,16 @@ impl EntityMeta {
         self.mark_managed();
     }
 
-    /// Sets the creation time column; panics if it is not DateTime.
+    /// Sets the creation time column; panics if it is not DateTime or NaiveDateTime.
     pub(crate) fn set_created_column(&mut self, column: &'static str) {
-        self.check_kind(column, "created", "DateTime", |k| k == FieldKind::DateTime);
+        self.check_time(column, "created");
         self.created_column = Some(column);
         self.mark_managed();
     }
 
-    /// Sets the update time column; panics if it is not DateTime.
+    /// Sets the update time column; panics if it is not DateTime or NaiveDateTime.
     pub(crate) fn set_modified_column(&mut self, column: &'static str) {
-        self.check_kind(column, "modified", "DateTime", |k| k == FieldKind::DateTime);
+        self.check_time(column, "modified");
         self.modified_column = Some(column);
         self.mark_managed();
     }
@@ -132,6 +132,12 @@ impl EntityMeta {
         if !group.is_empty() && !self.uniques.contains(&group) {
             self.uniques.push(group);
         }
+    }
+
+    fn check_time(&self, column: &'static str, role: &str) {
+        self.check_kind(column, role, "DateTime or NaiveDateTime", |k| {
+            matches!(k, FieldKind::DateTime | FieldKind::NaiveDateTime)
+        });
     }
 
     fn check_kind(
