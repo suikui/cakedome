@@ -8,8 +8,9 @@ use serde_json::json;
 
 mod master_colors {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "master_colors")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -32,8 +33,9 @@ mod master_colors {
 /// `users`: not a master, but `is_active` means "usable".
 mod users {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "users")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -51,8 +53,9 @@ mod users {
 
 mod notes {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "notes")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -72,8 +75,9 @@ mod notes {
 
 mod setting_links {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "setting_links")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -99,15 +103,18 @@ fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
 fn lifecycle_depends_on_table_name_and_is_active() {
     assert_eq!(
         common::meta::<master_colors::Entity>().lifecycle,
-        Lifecycle::Activatable("is_active")
+        Lifecycle::HardDelete
     );
     assert_eq!(
         common::meta::<users::Entity>().lifecycle,
-        Lifecycle::Activatable("is_active")
+        Lifecycle::HardDelete
     );
     assert_eq!(
         common::meta::<notes::Entity>().lifecycle,
-        Lifecycle::SoftDelete("is_active")
+        Lifecycle::SoftDelete {
+            column: "is_active",
+            deleted: false
+        }
     );
     assert_eq!(
         common::meta::<setting_links::Entity>().lifecycle,
@@ -127,7 +134,7 @@ fn is_active_is_managed_only_for_soft_delete() {
         common::fields::<users::Entity>(),
     ] {
         let f = field(&fs, "is_active");
-        assert!(!f.managed, "the usable flag is a writable column");
+        assert!(!f.managed, "an ordinary column");
         assert_eq!(f.default, Some(json!(true)), "active when not sent on add");
     }
 

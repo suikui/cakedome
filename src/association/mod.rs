@@ -1,119 +1,108 @@
 //! Registered associations: the `Association` trait and its typed implementations (belongsTo,
-//! hasMany, hasOne, many-to-many), with the declarations in `typed` and writes in `repo`.
+//! hasMany, hasOne, many-to-many), with their writes in `repo`.
 //!
 //! The foreign key of a declaration is a column of the owning Entity, so a column of another
 //! Entity is a compile error.
 //!
 //! ```rust
-//! # mod customers {
-//! #     use sea_orm::entity::prelude::*;
-//! #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-//! #     #[sea_orm(table_name = "customers")]
-//! #     pub struct Model {
-//! #         #[sea_orm(primary_key)]
-//! #         pub id: i64,
-//! #     }
-//! #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-//! #     pub enum Relation {}
-//! #     impl ActiveModelBehavior for ActiveModel {}
-//! # }
-//! # mod orders {
-//! #     use sea_orm::entity::prelude::*;
-//! #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-//! #     #[sea_orm(table_name = "orders")]
-//! #     pub struct Model {
-//! #         #[sea_orm(primary_key)]
-//! #         pub id: i64,
-//! #         pub customer_id: i64,
-//! #     }
-//! #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-//! #     pub enum Relation {}
-//! #     impl ActiveModelBehavior for ActiveModel {}
-//! # }
-//! # use cakedome::DefaultDome;
-//! # use cakedome::association::BelongsToOf;
-//! # type CustomersDome = DefaultDome<customers::Entity>;
-//! # type OrdersDome = DefaultDome<orders::Entity>;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doctest/domes.rs"));
+//! # fn main() {}
 //! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", orders::Column::CustomerId);
 //! ```
 //!
 //! ```compile_fail,E0271
-//! # mod customers {
-//! #     use sea_orm::entity::prelude::*;
-//! #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-//! #     #[sea_orm(table_name = "customers")]
-//! #     pub struct Model {
-//! #         #[sea_orm(primary_key)]
-//! #         pub id: i64,
-//! #     }
-//! #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-//! #     pub enum Relation {}
-//! #     impl ActiveModelBehavior for ActiveModel {}
-//! # }
-//! # mod orders {
-//! #     use sea_orm::entity::prelude::*;
-//! #     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-//! #     #[sea_orm(table_name = "orders")]
-//! #     pub struct Model {
-//! #         #[sea_orm(primary_key)]
-//! #         pub id: i64,
-//! #         pub customer_id: i64,
-//! #     }
-//! #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-//! #     pub enum Relation {}
-//! #     impl ActiveModelBehavior for ActiveModel {}
-//! # }
-//! # use cakedome::DefaultDome;
-//! # use cakedome::association::BelongsToOf;
-//! # type CustomersDome = DefaultDome<customers::Entity>;
-//! # type OrdersDome = DefaultDome<orders::Entity>;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doctest/domes.rs"));
+//! # fn main() {}
 //! const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
 //!     BelongsToOf::new("customer", customers::Column::Id);
 //! ```
+//!
+//! An association joins on one column of each side. To refer to a table whose primary key has several
+//! columns, choose one of them with `binding_key`. If its values are not unique by themselves, such as
+//! the order of an order line, the association must only read, which any `filter` ensures; see
+//! [`ColumnKey`](crate::key::ColumnKey):
+//!
+//! ```rust
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doctest/domes.rs"));
+//! # fn main() {
+//! const ORDERS: HasManyOf<OrderLinesDome, OrdersDome, i64> =
+//!     HasManyOf::new("orders", orders::Column::Id)
+//!         .binding_key(order_lines::Column::OrderId)
+//!         .filter(sea_orm::Condition::all);
+//! let mut registry = Registry::new();
+//! registry.add(OrderLinesDome).association(ORDERS);
+//! # }
+//! ```
+//!
+//! Without it, the registration does not compile:
+//!
+//! ```compile_fail,E0277
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doctest/domes.rs"));
+//! # fn main() {
+//! const ORDERS: HasManyOf<OrderLinesDome, OrdersDome> =
+//!     HasManyOf::new("orders", orders::Column::Id);
+//! let mut registry = Registry::new();
+//! registry.add(OrderLinesDome).association(ORDERS);
+//! # }
+//! ```
+//!
+//! These four kinds are all there are: the traits of a declaration cannot be implemented outside
+//! cakedome.
+//!
+//! ```compile_fail,E0277
+//! use cakedome::repo::Related;
+//!
+//! struct Own;
+//!
+//! impl Related<()> for Own {
+//!     type Value = ();
+//!     type Ref<'a> = ();
+//!
+//!     fn name(&self) -> &'static str {
+//!         "own"
+//!     }
+//!
+//!     fn pick(_value: &()) {}
+//! }
+//! ```
 
+mod arity;
 mod belongs_to;
-mod filter;
+mod declaration;
 mod has;
+mod keys;
 mod load;
+mod lookup;
 mod many_to_many;
+mod query;
 pub(crate) mod reference;
-mod typed;
-pub(crate) mod util;
+mod verify;
 
-pub use filter::{RelationCondition, SortOrder};
-pub use has::{Arity, Many, One};
-pub use load::{LoadQuery, Loadable};
-pub(crate) use load::{registered, resolve};
-pub use typed::{
-    BelongsToOf, Declaration, Finder, FinderFuture, HasManyOf, HasOf, HasOneOf, ManyToManyOf,
-};
-pub use util::target_subquery;
-pub(crate) use util::{ModelOf, key_value, row_id_of_value};
-pub(crate) use util::{primary_column, row_key};
+pub use arity::{Arity, Many, One};
+pub use belongs_to::BelongsToOf;
+pub use declaration::{Declaration, Finder, FinderFuture, SortOrder, ToOne};
+pub use has::{HasManyOf, HasOf, HasOneOf};
+pub(crate) use keys::{ReferenceCheck, WrittenKey};
+pub use load::Loadable;
+pub(crate) use load::Targets;
+pub(crate) use lookup::{registered_association, registered_declaration, require_usable};
+pub use many_to_many::ManyToManyOf;
+pub use query::LoadQuery;
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::fmt;
-use std::sync::Arc;
 
+use sea_orm::Condition;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{Condition, Order};
+use serde_json::Value as Json;
 
 use crate::context::Context;
-use crate::json::TargetOps;
-use crate::key::{KeyKind, RowId, RowKey};
-use crate::meta::FieldKind;
 use crate::registry::{EntityMeta, Registry};
-use crate::repo::RepoError;
+use crate::repo::{ContainTree, RepoError};
 
-pub(crate) fn unique<K: RowKey>(keys: &[Option<K>]) -> Vec<K> {
-    let mut seen: HashSet<K> = HashSet::new();
-    keys.iter()
-        .flatten()
-        .filter(|id| seen.insert((*id).clone()))
-        .cloned()
-        .collect()
+pub(crate) mod sealed {
+    pub trait Sealed {}
 }
 
 /// Kind of an association.
@@ -125,8 +114,16 @@ pub enum RelationKind {
     /// The target holds the foreign key; one parent row has zero or one target row.
     HasOne,
     ManyToMany,
-    /// A kind added by the application, named by the string.
-    Custom(&'static str),
+}
+
+impl RelationKind {
+    /// Whether a row has one value (null if absent) instead of an array.
+    pub(crate) fn is_single(self) -> bool {
+        match self {
+            RelationKind::BelongsTo | RelationKind::HasOne => true,
+            RelationKind::HasMany | RelationKind::ManyToMany => false,
+        }
+    }
 }
 
 /// A value snapshot of a registered association, built from the declaration on each call.
@@ -147,224 +144,83 @@ pub struct RelationInfo {
     pub binding_key: Option<&'static str>,
     /// `bindingKey` on the target side of a many-to-many; `None` is the primary key.
     pub target_binding_key: Option<&'static str>,
-    pub label: Option<&'static str>,
     /// Whether a `filter` is set.
     pub filtered: bool,
     /// Whether a `finder` is set.
     pub finder: bool,
+    /// The order set with `sort`; an order the `finder` adds is not in it.
     pub sort: Vec<(&'static str, SortOrder)>,
-}
-
-/// How an association connects the two tables, so layers need not know the kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AssociationType {
-    /// Own column points at the target (belongsTo).
-    ManyToOne,
-    /// Target column points at this entity; one parent has many targets (hasMany).
-    OneToMany,
-    /// Target column points at this entity; one parent has zero or one target (hasOne).
-    OneToOne,
-    /// Connected through a join table.
-    ManyToMany,
-}
-
-/// Number of values an association yields per parent row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cardinality {
-    /// One value, or null if absent (belongsTo, hasOne).
-    One,
-    /// An array.
-    Many,
 }
 
 /// A registered association, implemented by the typed declarations.
 ///
-/// The Registry holds it as `Arc<dyn Association>`. An application can add its own kind by
-/// implementing this trait with `Declaration`, `Related`, `Loadable` and `Containable`, and
-/// registering through `DomeConfig::add_association`; `target_subquery`, `repo::typed_contain` and
-/// `LoadQuery::into_parts` help with the pieces.
+/// The Registry holds it as `Arc<dyn Association>`. Sealed: cannot be implemented outside cakedome.
 #[async_trait]
-pub trait Association: Send + Sync + fmt::Debug + 'static {
+pub trait Association: sealed::Sealed + Send + Sync + fmt::Debug + 'static {
     /// Name used in `contain` and as the JSON key.
     fn name(&self) -> &'static str;
 
-    /// Registered name of the target (its table name).
+    /// The name of the target's Dome (`Dome::dome_name`), by default its table name.
     fn target(&self) -> &'static str;
-
-    /// Label of the association, if given; otherwise the target entity's label.
-    fn label(&self) -> Option<&'static str> {
-        None
-    }
 
     /// Returns a value snapshot of the association.
     fn info(&self) -> RelationInfo;
 
-    /// Whether a parent row has one value (null if absent) or many (an array).
-    fn cardinality(&self) -> Cardinality;
-
-    /// Own foreign key column (belongsTo); `None` for other kinds.
-    fn owner_foreign_key(&self) -> Option<&'static str> {
-        None
-    }
-
-    /// Target-side foreign key column (hasMany); `None` for other kinds.
-    fn child_foreign_key(&self) -> Option<&'static str> {
-        None
-    }
-
     /// Column name when the association points at a non-primary-key column (`bindingKey`).
+    #[doc(hidden)]
     fn binding_key(&self) -> Option<&'static str> {
         None
     }
 
     /// Checks the association against `owner` after registration and panics if it is invalid.
-    /// Implementations call `require_target` first.
+    #[doc(hidden)]
     fn verify(&self, owner: &EntityMeta, registry: &Registry);
 
     /// Returns whether the viewer may use the association.
     ///
     /// Needs `can(View)` on the target (and on the join table for many-to-many); belongsTo also
-    /// needs the foreign key column to be readable in every row. Async because a permission method
-    /// may read the DB.
+    /// needs the foreign key column to be readable. Async because a permission method may read the
+    /// DB.
+    #[doc(hidden)]
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError>;
-
-    /// Returns how the association connects the tables.
-    fn association_type(&self) -> AssociationType;
-
-    /// Returns the order the targets are read in, ahead of the target's default order: the
-    /// `finder` order, then `sort`. The schema takes `order_by` of a hasMany from its first entry.
-    /// Runs the `finder` without reading rows.
-    ///
-    /// The default is `info().sort`; a kind whose loading adds other orders overrides it.
-    async fn read_order(&self, _ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
-        Ok(self
-            .info()
-            .sort
-            .into_iter()
-            .map(|(column, order)| (column, order.order()))
-            .collect())
-    }
 
     /// Turns a condition on the target rows into `column IN (subquery)` on the own side.
     ///
     /// The subquery carries the `row_access` and soft delete of the target (and join table) and the
     /// association `filter` and `finder`. Parent rows are not duplicated.
+    #[doc(hidden)]
     async fn matching_condition(
         &self,
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError>;
 
-    /// Builds the typed contain, boxed as `Arc<dyn TypedDecl<S>>`; the caller downcasts it.
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync>;
+    /// The contain of this association with the associations of `children` nested: an
+    /// `Arc<dyn ErasedContain<S>>`, which the caller downcasts.
+    #[doc(hidden)]
+    fn contain_tree(&self, children: &ContainTree)
+    -> Result<Box<dyn Any + Send + Sync>, RepoError>;
 
-    /// Operations on the join table of a many-to-many; `None` for other kinds.
-    fn join_ops(&self) -> Option<Arc<dyn TargetOps>> {
-        None
-    }
-
-    /// Returns whether a save may point the foreign key at the row whose value is `id`: the row
-    /// exists and the target Dome lets the caller view it. The declaration's own conditions, such
-    /// as a `finder`, are not applied. A save checks each foreign key column once, with the first
-    /// association registered on it. Called only for kinds whose `owner_foreign_key` is `Some`.
-    async fn check_exists(&self, _ctx: &Context, _id: &RowId) -> Result<bool, RepoError> {
-        Ok(true)
-    }
-
-    /// Returns `Restricted` with the association name if a row still refers to the locked parent
-    /// whose binding value is `parent`, before the parent is deleted. Neither the association's
-    /// `filter` and `finder` nor any permission hides a row from it. Soft-deleted rows count only
-    /// with `physical`. The default finds no reference.
-    async fn check_parent_delete(
+    /// The JSON of what `contain` attached to each row: an object or null, or an array.
+    #[doc(hidden)]
+    async fn related_json(
         &self,
-        _ctx: &Context,
-        _parent: &RowId,
-        _physical: bool,
-    ) -> Result<(), RepoError> {
-        Ok(())
-    }
+        ctx: &Context,
+        values: &[&(dyn Any + Send + Sync)],
+    ) -> Result<Vec<Json>, RepoError>;
 
     /// Returns the declaration as `Any`, so it can be downcast to its concrete type.
+    #[doc(hidden)]
     fn as_any(&self) -> &dyn Any;
-}
 
-pub(crate) fn require_target<'r>(
-    a: &(impl Association + ?Sized),
-    owner: &EntityMeta,
-    registry: &'r Registry,
-) -> &'r EntityMeta {
-    let Some(target) = registry.meta(a.target()) else {
-        panic!(
-            "{}: association {}: target {} is not registered",
-            owner.name,
-            a.name(),
-            a.target()
-        );
-    };
-    target
-}
+    /// The foreign keys an operation or a save through this declaration can write; empty for a
+    /// read-only one.
+    #[doc(hidden)]
+    fn written_keys(&self) -> Vec<WrittenKey>;
 
-/// A missing column is ignored (checked elsewhere).
-pub(crate) fn check_key_type(table: &str, column: &str, meta: &EntityMeta, key: KeyKind) {
-    let Some(field) = meta.fields.iter().find(|f| f.name == column) else {
-        return;
-    };
-    if key_kind_of(field.kind) != Some(key) {
-        panic!(
-            "{table}.{column}: foreign key column type {} does not match the primary key type {} of the target",
-            field.kind.as_str(),
-            key.as_str()
-        );
-    }
-}
-
-pub(crate) fn check_binding_key_type(
-    table: &str,
-    column: &str,
-    owner: &EntityMeta,
-    binding: &str,
-    target: &EntityMeta,
-    key: KeyKind,
-) {
-    let Some(binding_field) = target.fields.iter().find(|f| f.name == binding) else {
-        panic!(
-            "{table}.{column}: bindingKey column {}.{binding} does not exist",
-            target.name
-        );
-    };
-    let Some(binding_kind) = key_kind_of(binding_field.kind) else {
-        panic!(
-            "{table}.{column}: bindingKey column {}.{binding} has type {}, which is not usable as a key (big_integer, uuid, string)",
-            target.name,
-            binding_field.kind.as_str()
-        );
-    };
-    if binding_kind != key {
-        panic!(
-            "{table}.{column}: association value type {} does not match bindingKey column {}.{binding} of type {}",
-            key.as_str(),
-            target.name,
-            binding_kind.as_str()
-        );
-    }
-    let Some(field) = owner.fields.iter().find(|f| f.name == column) else {
-        return;
-    };
-    if key_kind_of(field.kind) != Some(binding_kind) {
-        panic!(
-            "{table}.{column}: foreign key column type {} does not match bindingKey column {}.{binding} of type {}",
-            field.kind.as_str(),
-            target.name,
-            binding_kind.as_str()
-        );
-    }
-}
-
-fn key_kind_of(kind: FieldKind) -> Option<KeyKind> {
-    match kind {
-        FieldKind::BigInteger => Some(KeyKind::BigInteger),
-        FieldKind::Uuid => Some(KeyKind::Uuid),
-        FieldKind::String { .. } => Some(KeyKind::String),
-        _ => None,
+    /// The check of the own foreign key in a save; `None` unless this is a belongsTo.
+    #[doc(hidden)]
+    fn reference_check(&self) -> Option<&dyn ReferenceCheck> {
+        None
     }
 }

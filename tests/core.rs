@@ -1,17 +1,18 @@
-//! Column lookup, permission defaults, Registry, AuthzMark and clock. No DB.
+//! Defaults of the permission methods and Registry. No DB.
 
 mod common;
 
 use crate::common::Conventions;
-use cakedome::dome::{DefaultDome, Dome};
+use crate::common::{PlainDome, User};
+use cakedome::dome::Dome;
 use cakedome::marshal::WriteMode;
-use cakedome::meta::column_named;
-use cakedome::policy::{Action, AuthzMark, BasicIdentity, PermissionSet, entity_permission};
+use cakedome::policy::Action;
 
 mod widgets {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "widgets")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -31,8 +32,9 @@ mod widgets {
 
 mod links {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "setting_links")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -48,81 +50,35 @@ mod links {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-fn identity(patterns: &[&str]) -> BasicIdentity {
-    BasicIdentity::user(1, None, PermissionSet::new(patterns.iter().copied()))
-}
-
-/// Name of the found column (`Column` has no `==`, so compare by name).
-fn found<E: sea_orm::EntityTrait>(name: &str) -> Option<&'static str> {
-    use sea_orm::IdenStatic;
-    column_named::<E>(name).map(|c| c.as_str())
+fn user(permissions: &[&str]) -> User {
+    User::new(permissions)
 }
 
 #[test]
-fn column_named_finds_common_columns() {
-    assert_eq!(found::<widgets::Entity>("created"), Some("created"));
-    assert_eq!(found::<widgets::Entity>("is_active"), Some("is_active"));
-    assert_eq!(found::<links::Entity>("modified"), Some("modified"));
-    assert_eq!(
-        found::<links::Entity>("is_active"),
-        None,
-        "hard delete without is_active"
-    );
-    assert_eq!(found::<widgets::Entity>("no_such_column"), None);
-}
-
-#[test]
-fn action_names_and_permission_strings() {
+fn action_names() {
     assert_eq!(Action::View.as_str(), "view");
     assert_eq!(Action::Add.as_str(), "add");
     assert_eq!(Action::Edit.as_str(), "edit");
     assert_eq!(Action::Delete.as_str(), "delete");
-    assert_eq!(
-        entity_permission::<DefaultDome<widgets::Entity>>(Action::View),
-        "entity.widgets.view"
-    );
-    assert_eq!(
-        entity_permission::<DefaultDome<links::Entity>>(Action::Delete),
-        "entity.setting_links.delete"
-    );
-}
-
-#[tokio::test]
-async fn default_can_checks_the_entity_permission() {
-    let p = DefaultDome::<widgets::Entity>::new();
-    let viewer = common::context(identity(&["entity.widgets.view"]));
-
-    assert!(p.can(&viewer, Action::View).await.unwrap());
-    assert!(!p.can(&viewer, Action::Edit).await.unwrap());
-    let links_dome = DefaultDome::<links::Entity>::new();
-    assert!(!links_dome.can(&viewer, Action::View).await.unwrap());
-
-    let all = common::context(identity(&["entity.widgets.*"]));
-    for a in [Action::View, Action::Add, Action::Edit, Action::Delete] {
-        assert!(p.can(&all, a).await.unwrap(), "{a:?}");
-    }
-    let anonymous = common::context(BasicIdentity::anonymous());
-    assert!(!p.can(&anonymous, Action::View).await.unwrap());
 }
 
 #[tokio::test]
 async fn default_row_access_and_column_access_allow_everything() {
-    let p = DefaultDome::<widgets::Entity>::new();
-    let ctx = common::context(identity(&[]));
+    let p = PlainDome::<widgets::Entity>::new();
+    let ctx = common::context(user(&[]));
     let rows = p.row_access(&ctx, Action::View).await.unwrap();
     assert!(rows.is_empty(), "default row_access adds no condition");
     let access = p.column_access(&ctx).await.unwrap();
     assert!(access.can_read(widgets::Column::Name));
     assert!(access.can_write(widgets::Column::Name));
-    assert!(access.read_scope(widgets::Column::Name).is_none());
 }
 
 #[tokio::test]
 async fn default_hooks_allow_every_row() {
     use sea_orm::ActiveValue::NotSet;
-    let p = DefaultDome::<widgets::Entity>::new();
-    let ctx = common::context(identity(&[]));
-    let now = cakedome::clock::now();
+    let p = PlainDome::<widgets::Entity>::new();
+    let ctx = common::context(user(&[]));
+    let now = chrono::Utc::now();
     let model = widgets::Model {
         id: 1,
         name: "a".into(),
@@ -149,45 +105,26 @@ async fn default_hooks_allow_every_row() {
 #[test]
 fn registry_knows_registered_entities_by_table_name() {
     let mut r = common::registry();
-    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
+    r.add(PlainDome::<widgets::Entity>::new()).conventions();
 
     assert!(r.contains::<widgets::Entity>());
     assert!(!r.contains::<links::Entity>());
-    assert_eq!(r.name_of::<widgets::Entity>(), Some("widgets"));
-    assert_eq!(r.name_of::<links::Entity>(), None);
 }
 
 #[test]
 #[should_panic(expected = "widgets")]
 fn registering_the_same_entity_twice_panics() {
     let mut r = common::registry();
-    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
-    r.add(DefaultDome::<widgets::Entity>::new()).conventions();
-}
-
-#[test]
-fn authz_mark_is_shared_between_clones() {
-    let mark = AuthzMark::default();
-    let copy = mark.clone();
-    assert!(!mark.is_marked());
-
-    copy.mark();
-
-    assert!(mark.is_marked());
-}
-
-#[test]
-fn clock_is_truncated_to_microseconds() {
-    use chrono::Timelike;
-    for _ in 0..100 {
-        assert_eq!(cakedome::clock::now().nanosecond() % 1_000, 0);
-    }
+    r.add(PlainDome::<widgets::Entity>::new()).conventions();
+    r.add(PlainDome::<widgets::Entity>::new()).conventions();
 }
 
 struct WidgetsDome;
 
 impl cakedome::dome::Dome for WidgetsDome {
     type Entity = widgets::Entity;
+
+    crate::common::can_by_user!();
 }
 
 #[test]
@@ -195,7 +132,6 @@ impl cakedome::dome::Dome for WidgetsDome {
 fn registering_two_domes_for_the_same_entity_panics() {
     // Registering the same Entity twice panics even with a different Dome type.
     let mut r = common::registry();
-    r.add(cakedome::dome::DefaultDome::<widgets::Entity>::new())
-        .conventions();
+    r.add(PlainDome::<widgets::Entity>::new()).conventions();
     r.add(WidgetsDome).conventions();
 }

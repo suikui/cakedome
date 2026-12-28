@@ -3,24 +3,24 @@
 mod common;
 
 use crate::common::Conventions;
+use crate::common::PlainDome;
 use std::collections::HashSet;
 
-use cakedome::DefaultDome;
 use cakedome::association::{BelongsToOf, HasManyOf, ManyToManyOf};
 use cakedome::dome::Dome;
-use cakedome::key::{Key, KeyKind, RowId, RowKey};
-use cakedome::marshal::{WriteMode, from_json, to_json};
-use cakedome::meta::{FieldKind, FieldMeta};
+use cakedome::key::{ColumnKey, Key, KeyKind, RowId, RowKey};
+use cakedome::meta::FieldMeta;
 use cakedome::registry::Registry;
 use sea_orm::ActiveValue::{NotSet, Set};
-use sea_orm::Value;
-use serde_json::{Map, json};
+use sea_orm::{ColumnType, Value};
+use serde_json::json;
 use uuid::Uuid;
 
 mod docs {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "docs")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -38,8 +38,9 @@ mod docs {
 
 mod countries {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "countries")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -58,8 +59,9 @@ mod countries {
 
 mod orders {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "orders")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -77,8 +79,9 @@ mod orders {
 
 mod setting_order_docs {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "setting_order_docs")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -96,8 +99,9 @@ mod setting_order_docs {
 
 mod bad_refs {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "bad_refs")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -114,10 +118,47 @@ mod bad_refs {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod narrow_docs {
+    use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+    #[sea_orm(table_name = "narrow_docs")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub order_id: i32,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod unsigned_docs {
+    use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+    #[sea_orm(table_name = "unsigned_docs")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: u64,
+        pub order_id: Option<u64>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 mod auto_uuid {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "auto_uuid")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = true)]
@@ -132,8 +173,9 @@ mod auto_uuid {
 
 mod text_key {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "text_key")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
@@ -146,11 +188,11 @@ mod text_key {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Docs = DefaultDome<docs::Entity>;
-type Countries = DefaultDome<countries::Entity>;
-type Orders = DefaultDome<orders::Entity>;
-type OrderDocs = DefaultDome<setting_order_docs::Entity>;
-type BadRefs = DefaultDome<bad_refs::Entity>;
+type Docs = PlainDome<docs::Entity>;
+type Countries = PlainDome<countries::Entity>;
+type Orders = PlainDome<orders::Entity>;
+type OrderDocs = PlainDome<setting_order_docs::Entity>;
+type BadRefs = PlainDome<bad_refs::Entity>;
 
 const DOC_ORDER: BelongsToOf<Docs, Orders> = BelongsToOf::new("order", docs::Column::OrderId);
 const ORDER_DOCS: HasManyOf<Orders, Docs> = HasManyOf::new("docs", docs::Column::OrderId);
@@ -163,7 +205,7 @@ const ORDER_LINKED_DOCS: ManyToManyOf<Orders, OrderDocs, Docs> = ManyToManyOf::n
 );
 
 fn registry() -> Registry {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(Countries::new())
         .conventions()
         .unique([countries::Column::Code]);
@@ -182,14 +224,6 @@ fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
     fields.iter().find(|f| f.name == name).unwrap()
 }
 
-fn obj(v: serde_json::Value) -> Map<String, serde_json::Value> {
-    v.as_object().unwrap().clone()
-}
-
-fn all(_: &FieldMeta) -> bool {
-    true
-}
-
 const SAMPLE: &str = "0192f5c4-7a1b-7c3d-8e4f-0123456789ab";
 
 fn sample() -> Uuid {
@@ -199,47 +233,8 @@ fn sample() -> Uuid {
 // ---- RowKey: Uuid ----
 
 #[test]
-fn uuid_kind_and_json() {
-    assert_eq!(<Uuid as RowKey>::KIND, KeyKind::Uuid);
-    assert_eq!(sample().to_json(), json!(SAMPLE));
-}
-
-#[test]
-fn uuid_reads_hyphenated_or_32_char_strings() {
-    assert_eq!(Uuid::from_json(&json!(SAMPLE)), Some(sample()));
-    assert_eq!(
-        Uuid::from_json(&json!("0192F5C4-7A1B-7C3D-8E4F-0123456789AB")),
-        Some(sample()),
-        "uppercase is accepted"
-    );
-    assert_eq!(
-        Uuid::from_json(&json!("0192f5c47a1b7c3d8e4f0123456789ab")),
-        Some(sample()),
-        "32 chars without hyphens are accepted"
-    );
-    assert_eq!(Uuid::parse(SAMPLE), Some(sample()));
-    assert_eq!(
-        Uuid::parse("0192f5c47a1b7c3d8e4f0123456789ab"),
-        Some(sample())
-    );
-}
-
-#[test]
-fn uuid_rejects_malformed_values() {
-    for bad in [
-        "",
-        "12",
-        "0192f5c4-7a1b-7c3d-8e4f-0123456789a", // one char short
-        "0192f5c4-7a1b-7c3d-8e4f-0123456789abc", // one char too many
-        "{0192f5c4-7a1b-7c3d-8e4f-0123456789ab}", // braces
-        "urn:uuid:0192f5c4-7a1b-7c3d-8e4f-0123456789ab",
-        "0192f5c4-7a1b-7c3d-8e4f-0123456789ag", // not hex
-    ] {
-        assert_eq!(Uuid::parse(bad), None, "{bad}");
-        assert_eq!(Uuid::from_json(&json!(bad)), None, "{bad}");
-    }
-    assert_eq!(Uuid::from_json(&json!(12)), None, "numbers are rejected");
-    assert_eq!(Uuid::from_json(&json!(null)), None);
+fn uuid_kind_is_uuid() {
+    assert_eq!(<Uuid as ColumnKey>::KIND, KeyKind::Uuid);
 }
 
 #[test]
@@ -263,39 +258,13 @@ fn a_string_code_has_no_key_semantics() {
     let r = registry();
     let code = field(&r.meta_of::<countries::Entity>().unwrap().fields, "code");
     assert!(!code.primary_key);
-    assert_eq!(code.kind.as_str(), "string");
-}
-
-#[test]
-fn arbitrary_codes_are_rejected_by_both_key_types() {
-    for s in ["JP", "", "example"] {
-        assert_eq!(Uuid::parse(s), None);
-        assert_eq!(i64::parse(s), None);
-        assert_eq!(Uuid::from_json(&json!(s)), None);
-        assert_eq!(i64::from_json(&json!(s)), None);
-    }
-}
-
-#[test]
-fn primary_keys_are_excluded_from_defaults_but_codes_are_present() {
-    let r = registry();
-    let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
-    let defaults = cakedome::marshal::defaults_json(fields, |_| true);
-    assert!(!defaults.contains_key("id"));
-    assert_eq!(defaults.get("code"), Some(&json!(null)));
+    assert!(matches!(code.column_type, ColumnType::Char(_)));
 }
 
 #[test]
 fn a_business_code_round_trips_without_becoming_a_key() {
-    let r = registry();
-    let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
-    let am = from_json::<countries::Entity>(
-        fields,
-        &obj(json!({"code":"01", "name":"test"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap();
+    let input = json!({"code": "01", "name": "test"});
+    let am = common::patch::<Countries>(registry(), None, input).unwrap();
     assert_eq!(am.id, NotSet);
     assert_eq!(am.code, Set("01".to_string()));
 }
@@ -303,8 +272,11 @@ fn a_business_code_round_trips_without_becoming_a_key() {
 #[test]
 fn row_id_sql_value_follows_its_type() {
     // UUID is compared against a BINARY(16) column, so bind a UUID value, not a string.
-    assert_eq!(Value::from(&RowId::Uuid(sample())), Value::from(sample()));
-    assert_eq!(Value::from(&RowId::Int(3)), Value::from(3_i64));
+    assert_eq!(
+        RowId::Uuid(sample()).to_value(),
+        Some(Value::from(sample()))
+    );
+    assert_eq!(RowId::Int(3).to_value(), Some(Value::from(3_i64)));
 }
 
 #[test]
@@ -328,6 +300,8 @@ struct NumberedCountries;
 impl Dome for NumberedCountries {
     type Entity = countries::Entity;
 
+    crate::common::can_by_user!();
+
     fn new_key(&self) -> Option<Key<Self>> {
         Some(81)
     }
@@ -339,39 +313,16 @@ fn new_key_can_be_overridden() {
 }
 
 #[test]
-fn uuid_column_is_a_uuid_field() {
-    let r = registry();
-    let docs = r.meta_of::<docs::Entity>().unwrap();
-    assert_eq!(field(&docs.fields, "id").kind, FieldKind::Uuid);
-    assert_eq!(FieldKind::Uuid.as_str(), "uuid");
-}
-
-#[test]
-fn char_column_is_a_string_with_max_length() {
-    let r = registry();
-    let countries = r.meta_of::<countries::Entity>().unwrap();
-    assert_eq!(
-        field(&countries.fields, "code").kind,
-        FieldKind::String { max_length: 2 }
-    );
-    let orders = r.meta_of::<orders::Entity>().unwrap();
-    assert_eq!(
-        field(&orders.fields, "country_id").kind,
-        FieldKind::BigInteger
-    );
-}
-
-#[test]
 fn entity_primary_key_kinds() {
     let r = registry();
-    assert_eq!(r.meta_of::<docs::Entity>().unwrap().key, KeyKind::Uuid);
+    assert_eq!(r.meta_of::<docs::Entity>().unwrap().key, [KeyKind::Uuid]);
     assert_eq!(
         r.meta_of::<countries::Entity>().unwrap().key,
-        KeyKind::BigInteger
+        [KeyKind::BigInteger]
     );
     assert_eq!(
         r.meta_of::<orders::Entity>().unwrap().key,
-        KeyKind::BigInteger
+        [KeyKind::BigInteger]
     );
     assert_eq!(KeyKind::BigInteger.as_str(), "big_integer");
     assert_eq!(KeyKind::Uuid.as_str(), "uuid");
@@ -401,65 +352,51 @@ fn only_the_declared_business_code_is_checked_for_uniqueness() {
 
 #[test]
 fn uuid_column_serializes_lowercase_hyphenated() {
-    let r = registry();
-    let fields = &r.meta_of::<docs::Entity>().unwrap().fields;
     let model = docs::Model {
         id: sample(),
         title: "見積".to_string(),
         order_id: Some(3),
     };
-    let out = to_json::<docs::Entity>(fields, &model, all);
+    let out = common::row_json::<Docs>(registry(), model);
     assert_eq!(out["id"], json!(SAMPLE));
     assert_eq!(out["order_id"], json!(3));
 }
 
 #[test]
-fn uuid_foreign_key_is_read_from_json() {
-    let r = registry();
-    let fields = &r.meta_of::<setting_order_docs::Entity>().unwrap().fields;
-    let am = from_json::<setting_order_docs::Entity>(
-        fields,
-        &obj(json!({"order_id": 1, "doc_id": "0192F5C4-7A1B-7C3D-8E4F-0123456789AB", "seq": 0})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap();
-    assert_eq!(am.doc_id, Set(sample()));
+fn uuid_is_read_from_json_in_every_form_that_its_serde_takes() {
+    let read = |doc_id: serde_json::Value| {
+        let input = json!({"order_id": 1, "doc_id": doc_id, "seq": 0});
+        common::patch::<OrderDocs>(registry(), None, input)
+    };
 
-    let errors = from_json::<setting_order_docs::Entity>(
-        fields,
-        &obj(json!({"order_id": 1, "doc_id": "abc", "seq": 0})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
-    assert_eq!(errors.0["doc_id"][0].code, "type");
-
-    let errors = from_json::<setting_order_docs::Entity>(
-        fields,
-        &obj(json!({"order_id": 1, "doc_id": 5, "seq": 0})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
-    assert_eq!(errors.0["doc_id"][0].code, "type", "a number is not a UUID");
+    for text in [
+        SAMPLE,
+        "0192F5C4-7A1B-7C3D-8E4F-0123456789AB",
+        "0192f5c47a1b7c3d8e4f0123456789ab",
+        "{0192f5c4-7a1b-7c3d-8e4f-0123456789ab}",
+        "urn:uuid:0192f5c4-7a1b-7c3d-8e4f-0123456789ab",
+    ] {
+        assert_eq!(read(json!(text)).unwrap().doc_id, Set(sample()), "{text}");
+    }
+    for bad in [
+        json!("abc"),
+        json!("0192f5c4-7a1b-7c3d-8e4f-0123456789a"), // one char short
+        json!("0192f5c4-7a1b-7c3d-8e4f-0123456789abc"), // one char too many
+        json!("0192f5c4-7a1b-7c3d-8e4f-0123456789ag"), // not hex
+        json!(5),
+    ] {
+        let errors = read(bad.clone()).unwrap_err();
+        assert_eq!(errors.0["doc_id"][0].code, "type", "{bad}");
+    }
 }
 
 #[test]
 fn uuid_primary_key_cannot_be_sent() {
-    let r = registry();
-    let fields = &r.meta_of::<docs::Entity>().unwrap().fields;
-    let errors = from_json::<docs::Entity>(
-        fields,
-        &obj(json!({"id": SAMPLE, "title": "見積"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
+    let input = json!({"id": SAMPLE, "title": "見積"});
+    let errors = common::patch::<Docs>(registry(), None, input).unwrap_err();
     assert_eq!(errors.0["id"][0].code, "read_only");
 
-    let am = from_json::<docs::Entity>(fields, &obj(json!({"title": "見積"})), WriteMode::Add, all)
-        .unwrap();
+    let am = common::patch::<Docs>(registry(), None, json!({"title": "見積"})).unwrap();
     assert_eq!(
         am.id, NotSet,
         "NotSet when omitted (new_key fills it on save)"
@@ -468,43 +405,22 @@ fn uuid_primary_key_cannot_be_sent() {
 
 #[test]
 fn a_string_code_is_writable_and_the_primary_key_is_read_only() {
-    let r = registry();
-    let fields = &r.meta_of::<countries::Entity>().unwrap().fields;
+    let patch = |id, input| common::patch::<Countries>(registry(), id, input);
 
-    let am = from_json::<countries::Entity>(
-        fields,
-        &obj(json!({"code": "JP", "name": "日本"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap();
+    let am = patch(None, json!({"code": "JP", "name": "日本"})).unwrap();
     assert_eq!(am.code, Set("JP".to_string()));
 
-    let errors = from_json::<countries::Entity>(
-        fields,
-        &obj(json!({"code": "JPN", "name": "日本"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
+    let errors = patch(None, json!({"code": "JPN", "name": "日本"})).unwrap_err();
     assert_eq!(
         errors.0["code"][0].code, "max_length",
         "checks the column length"
     );
 
-    let am =
-        from_json::<countries::Entity>(fields, &obj(json!({"code":"US"})), WriteMode::Edit, all)
-            .unwrap();
+    let am = patch(Some(81), json!({"code": "US"})).unwrap();
     assert_eq!(am.code, Set("US".to_string()));
-    assert_eq!(am.id, NotSet);
+    assert_eq!(am.id, Set(81));
 
-    let errors = from_json::<countries::Entity>(
-        fields,
-        &obj(json!({"id": 1, "name": "米国"})),
-        WriteMode::Edit,
-        all,
-    )
-    .unwrap_err();
+    let errors = patch(Some(81), json!({"id": 1, "name": "米国"})).unwrap_err();
     assert_eq!(
         errors.0["id"][0].code, "read_only",
         "the primary key cannot change on update"
@@ -513,15 +429,8 @@ fn a_string_code_is_writable_and_the_primary_key_is_read_only() {
 
 #[test]
 fn integer_primary_key_still_cannot_be_sent() {
-    let r = registry();
-    let fields = &r.meta_of::<orders::Entity>().unwrap().fields;
-    let errors = from_json::<orders::Entity>(
-        fields,
-        &obj(json!({"id": 5, "note": "x"})),
-        WriteMode::Add,
-        all,
-    )
-    .unwrap_err();
+    let input = json!({"id": 5, "note": "x"});
+    let errors = common::patch::<Orders>(registry(), None, input).unwrap_err();
     assert_eq!(errors.0["id"][0].code, "read_only");
 }
 
@@ -539,9 +448,24 @@ fn associations_connect_primary_keys_of_different_types() {
 }
 
 #[test]
+#[should_panic(
+    expected = "narrow_docs.order_id: foreign key column type integer does not match the primary key type big_integer"
+)]
+fn an_i32_foreign_key_to_an_i64_key_panics() {
+    type NarrowDocs = PlainDome<narrow_docs::Entity>;
+    let mut r = registry();
+    r.add(NarrowDocs::new())
+        .association(BelongsToOf::<NarrowDocs, Orders>::new(
+            "order",
+            narrow_docs::Column::OrderId,
+        ));
+    r.verify();
+}
+
+#[test]
 #[should_panic(expected = "doc_id")]
 fn belongs_to_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(Docs::new()).conventions();
     r.add(BadRefs::new())
         .conventions()
@@ -555,7 +479,7 @@ fn belongs_to_foreign_key_type_mismatch_panics() {
 #[test]
 #[should_panic(expected = "country_id")]
 fn string_foreign_key_to_integer_primary_key_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(Countries::new())
         .conventions()
         .unique([countries::Column::Code]);
@@ -571,7 +495,7 @@ fn string_foreign_key_to_integer_primary_key_panics() {
 #[test]
 #[should_panic(expected = "doc_id")]
 fn has_many_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(BadRefs::new()).conventions();
     r.add(Docs::new())
         .conventions()
@@ -585,7 +509,7 @@ fn has_many_foreign_key_type_mismatch_panics() {
 #[test]
 #[should_panic(expected = "bad_refs.doc_id")]
 fn many_to_many_join_foreign_key_type_mismatch_panics() {
-    let mut r = Registry::new(&[], &[]);
+    let mut r = Registry::new();
     r.add(Docs::new()).conventions();
     r.add(BadRefs::new()).conventions();
     r.add(Orders::new())
@@ -599,17 +523,43 @@ fn many_to_many_join_foreign_key_type_mismatch_panics() {
 }
 
 #[test]
-#[should_panic(expected = "auto_increment")]
-fn auto_increment_on_non_integer_key_panics() {
-    let mut r = Registry::new(&[], &[]);
-    r.add(DefaultDome::<auto_uuid::Entity>::new()).conventions();
+fn an_unsigned_key_registers_with_auto_increment() {
+    let mut r = Registry::new();
+    r.add(PlainDome::<unsigned_docs::Entity>::new());
+    r.verify();
+    let meta = r.meta_of::<unsigned_docs::Entity>().unwrap();
+    assert_eq!(meta.key, [KeyKind::BigUnsigned]);
 }
 
 #[test]
 #[should_panic(
-    expected = "text_key: the primary key id has type text, but a string key needs a length"
+    expected = "unsigned_docs.order_id: foreign key column type big_unsigned does not match the primary key type big_integer of the target"
+)]
+fn an_unsigned_foreign_key_does_not_refer_to_a_signed_key() {
+    let mut r = Registry::new();
+    r.add(Orders::new()).conventions();
+    r.add(PlainDome::<unsigned_docs::Entity>::new())
+        .association(
+            BelongsToOf::<PlainDome<unsigned_docs::Entity>, Orders>::new(
+                "order",
+                unsigned_docs::Column::OrderId,
+            ),
+        );
+    r.verify();
+}
+
+#[test]
+#[should_panic(expected = "auto_increment")]
+fn auto_increment_on_non_integer_key_panics() {
+    let mut r = Registry::new();
+    r.add(PlainDome::<auto_uuid::Entity>::new()).conventions();
+}
+
+#[test]
+#[should_panic(
+    expected = "text_key: the primary key id has type Text, which cannot be a key: use a string column (VARCHAR)"
 )]
 fn a_text_primary_key_panics() {
-    let mut r = Registry::new(&[], &[]);
-    r.add(DefaultDome::<text_key::Entity>::new()).conventions();
+    let mut r = Registry::new();
+    r.add(PlainDome::<text_key::Entity>::new()).conventions();
 }

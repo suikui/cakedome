@@ -1,172 +1,209 @@
-//! Column and table information: `column_named`, `Lifecycle`, `FieldMeta` built from column
-//! definitions (`fields_of`) and the default order. The Dome names the managed columns in
-//! `Dome::initialize`: cakedome guesses nothing from table or column names.
+//! Column and table information: `FieldMeta` built from column definitions, `VirtualFieldMeta` and
+//! `Lifecycle`. The Dome names the managed columns in `Dome::initialize`: cakedome guesses nothing
+//! from table or column names.
 
-use sea_orm::sea_query::{SimpleExpr, StringLen};
+use chrono::{DateTime, Utc};
+use sea_orm::sea_query::{ArrayType, SimpleExpr};
 use sea_orm::{
-    ColumnTrait, ColumnType, DbErr, EntityTrait, IdenStatic, Iterable, Order, PrimaryKeyToColumn,
+    ColumnTrait, ColumnType, EntityTrait, IdenStatic, Iterable, ModelTrait, Order,
+    PrimaryKeyToColumn,
 };
 use serde_json::Value;
 
+use crate::clock;
+use crate::dome::DomeEntity;
+use crate::key::KeyKind;
+use crate::marshal::field_names;
 use crate::registry::EntityMeta;
+use crate::repo::RepoError;
 
 /// Returns the column of `E` named `name`, or `None`.
-pub fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
+pub(crate) fn column_named<E: EntityTrait>(name: &str) -> Option<E::Column> {
     E::Column::iter().find(|c| c.as_str() == name)
 }
 
-/// Returns the flag column of `meta` as a column of `E`, or `None` for `HardDelete`.
-///
-/// Fails when the flag names no column of `E`, so a table whose settings do not fit `E` is neither
-/// read without the flag nor deleted physically.
-pub(crate) fn flag_column<E: EntityTrait>(meta: &EntityMeta) -> Result<Option<E::Column>, DbErr> {
-    let Some(name) = meta.lifecycle.flag_column() else {
-        return Ok(None);
-    };
-    column_named::<E>(name).map(Some).ok_or_else(|| {
-        DbErr::Custom(format!(
-            "{}: the flag column {name} does not exist",
-            meta.name
-        ))
-    })
+/// The soft-delete flag of a table and how it marks a deleted row.
+pub(crate) struct SoftDeleteFlag<C> {
+    pub(crate) column: C,
+    mark: Mark,
 }
 
-/// Returns the soft-delete flag column of `meta` as a column of `E`, or `None` unless the table is
-/// `SoftDelete`.
-pub(crate) fn soft_delete_column<E: EntityTrait>(
-    meta: &EntityMeta,
-) -> Result<Option<E::Column>, DbErr> {
-    match meta.lifecycle {
-        Lifecycle::SoftDelete(_) => flag_column::<E>(meta),
-        Lifecycle::HardDelete | Lifecycle::Activatable(_) => Ok(None),
+enum Mark {
+    /// The value in a deleted row. A row with NULL is neither active nor deleted.
+    Boolean(bool),
+    /// The time of the delete, in a column of this Rust type; NULL in an active row.
+    Time(ArrayType),
+}
+
+impl<C: ColumnTrait> SoftDeleteFlag<C> {
+    pub(crate) fn is_active(&self) -> SimpleExpr {
+        match self.mark {
+            Mark::Boolean(deleted) => self.column.eq(!deleted),
+            Mark::Time(_) => self.column.is_null(),
+        }
+    }
+
+    pub(crate) fn is_deleted(&self) -> SimpleExpr {
+        match self.mark {
+            Mark::Boolean(deleted) => self.column.eq(deleted),
+            Mark::Time(_) => self.column.is_not_null(),
+        }
+    }
+
+    pub(crate) fn active_value(&self) -> sea_orm::Value {
+        match &self.mark {
+            Mark::Boolean(deleted) => (!deleted).into(),
+            // A NULL of another type is not equal to the one of the column.
+            Mark::Time(rust_type) => clock::value_for(rust_type, DateTime::UNIX_EPOCH).as_null(),
+        }
+    }
+
+    pub(crate) fn deleted_value(&self, now: DateTime<Utc>) -> sea_orm::Value {
+        match &self.mark {
+            Mark::Boolean(deleted) => (*deleted).into(),
+            Mark::Time(rust_type) => clock::value_for(rust_type, now),
+        }
     }
 }
 
-/// Resolves the `uniques` or `warn_duplicates` groups (`role` is `unique` or `warn_duplicates`) to
-/// columns of `E`.
+/// Returns the soft-delete flag of `meta` with its column of `E`, or `None` for `HardDelete`.
 ///
-/// Fails on a name that is not a column of `E` or an empty group, so a misconfigured group stops
-/// saves instead of being skipped.
-pub(crate) fn resolve_groups<E: EntityTrait>(
-    groups: &[Vec<&'static str>],
-    role: &str,
-) -> Result<Vec<Vec<E::Column>>, DbErr> {
-    let table = E::default().table_name();
+/// Fails when the flag names no column of `E`, so a table whose settings do not fit `E` is neither
+/// read without the flag nor deleted physically.
+pub(crate) fn soft_delete_flag<E: EntityTrait>(
+    meta: &EntityMeta,
+) -> Result<Option<SoftDeleteFlag<E::Column>>, RepoError> {
+    let named = |name: &str| {
+        column_named::<E>(name).ok_or_else(|| {
+            RepoError::usage(format!(
+                "{}: the flag column {name} does not exist",
+                meta.name
+            ))
+        })
+    };
+    let (column, mark) = match meta.lifecycle {
+        Lifecycle::HardDelete => return Ok(None),
+        Lifecycle::SoftDelete { column, deleted } => (named(column)?, Mark::Boolean(deleted)),
+        Lifecycle::SoftDeletedAt { column } => {
+            let column = named(column)?;
+            (column, Mark::Time(E::Model::get_value_type(column)))
+        }
+    };
+    Ok(Some(SoftDeleteFlag { column, mark }))
+}
+
+/// Resolves the `uniques` groups to columns of `E`.
+pub(crate) fn resolve_uniques<E: EntityTrait>(groups: &[Vec<&'static str>]) -> Vec<Vec<E::Column>> {
+    let column = |name: &&str| column_named::<E>(name).expect("the column is in fields_of");
     groups
         .iter()
-        .map(|group| {
-            if group.is_empty() {
-                return Err(DbErr::Custom(format!("{table}: empty {role} group")));
-            }
-            group
-                .iter()
-                .map(|name| {
-                    column_named::<E>(name).ok_or_else(|| {
-                        DbErr::Custom(format!("{table}: {role} column {name} does not exist"))
-                    })
-                })
-                .collect()
-        })
+        .map(|group| group.iter().map(column).collect())
         .collect()
 }
 
-/// How a table deletes rows, set by `DomeConfig::hard_delete`, `soft_delete` and `activatable`.
+/// How a table deletes rows, set by `DomeConfig::hard_delete`, `soft_deleted_when_false`,
+/// `soft_deleted_when_true` and `soft_deleted_at`.
 ///
-/// The flag column is the one the Dome names; nothing is guessed from column names.
+/// The column is the one the Dome names; nothing is guessed from column names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifecycle {
     /// No flag; delete is physical. The default.
     HardDelete,
-    /// The flag column is a soft-delete flag managed by the Repo: set to true on an add and to
-    /// false on a delete. Reads and lists target active rows only.
-    SoftDelete(&'static str),
-    /// The flag column means "usable": inactive rows are still found, got and saved, and it is a
-    /// normal writable column, set to true on an add that leaves it unset. Nothing is deleted.
-    Activatable(&'static str),
+    /// `column` is a soft-delete flag managed by the Repo: set to `deleted` on a delete and to the
+    /// opposite on an add or a restore. Reads leave out the deleted rows, unless
+    /// `Find::with_deleted` or `only_deleted` asks for them.
+    ///
+    /// Make the column NOT NULL: a row with NULL counts neither as active nor as deleted.
+    SoftDelete {
+        column: &'static str,
+        /// The value of the flag in a deleted row.
+        deleted: bool,
+    },
+    /// `column` holds the time of the delete, and NULL while the row is not deleted. The Repo manages
+    /// it: a delete sets it to the current time, and an add or a restore to NULL. Reads leave out
+    /// the deleted rows as with `SoftDelete`.
+    SoftDeletedAt { column: &'static str },
 }
 
 impl Lifecycle {
     pub(crate) fn flag_column(self) -> Option<&'static str> {
         match self {
             Lifecycle::HardDelete => None,
-            Lifecycle::SoftDelete(column) | Lifecycle::Activatable(column) => Some(column),
+            Lifecycle::SoftDelete { column, .. } | Lifecycle::SoftDeletedAt { column } => {
+                Some(column)
+            }
         }
     }
 }
 
-/// The type of a field, decided by the DB column type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FieldKind {
-    /// A string with a length limit (VARCHAR(n)).
-    String {
-        max_length: u32,
-    },
-    /// A long string (TEXT), at most 65,535 bytes.
-    Text,
-    /// A 32-bit integer.
-    Integer,
-    /// A 64-bit integer.
-    BigInteger,
-    /// UUID (BINARY(16)); JSON is a lowercase hyphenated string.
-    Uuid,
-    Boolean,
-    /// A date (`YYYY-MM-DD`).
-    Date,
-    /// A UTC datetime with microseconds.
-    DateTime,
-    /// A double (f64); JSON is a number.
-    Double,
-    /// A JSON object or array.
-    Json,
-    /// DECIMAL(precision, scale); JSON is a string padded to `scale` digits.
-    Decimal {
-        precision: u32,
-        scale: u32,
-    },
-}
-
-impl FieldKind {
-    /// Returns a lowercase name of the kind, used in cakedome's messages. An application may use it
-    /// in its own JSON.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            FieldKind::String { .. } => "string",
-            FieldKind::Text => "text",
-            FieldKind::Integer => "integer",
-            FieldKind::BigInteger => "big_integer",
-            FieldKind::Uuid => "uuid",
-            FieldKind::Boolean => "boolean",
-            FieldKind::Date => "date",
-            FieldKind::DateTime => "datetime",
-            FieldKind::Double => "double",
-            FieldKind::Json => "json",
-            FieldKind::Decimal { .. } => "decimal",
-        }
-    }
-}
-
-/// Information about one column (field), built by `fields_of`; registration sets `label` etc.
+/// Information about one column (field), built from its definition at registration; `DomeConfig`
+/// sets `default` etc.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldMeta {
-    /// The column name, also the JSON key.
+    /// The name of the column in the database.
     pub name: &'static str,
-    /// The display name; defaults to the column name.
-    pub label: String,
-    pub kind: FieldKind,
-    /// Whether NULL is allowed.
+    /// The key of the column in the JSON of a row and in the input of `Repo::patch`: the name of
+    /// the field in the Model, or the one that serde gives it (`serde(rename)`,
+    /// `serde(rename_all)`).
+    pub json_key: &'static str,
+    /// The type in the column definition of the Entity.
+    pub column_type: ColumnType,
+    /// Whether the column definition of the Entity allows NULL.
     pub nullable: bool,
     pub primary_key: bool,
-    /// Not written by the caller: the created/modified columns, which `before_save` may set, and
-    /// the soft-delete flag.
+    /// `read_only` on input: the created/modified columns, which cakedome sets unless the
+    /// application gives a value, and the soft-delete column.
     pub managed: bool,
-    /// The soft-delete flag: left out of output, schema and initial values, and `read_only` on
-    /// input.
-    pub internal: bool,
-    /// Never shown or written; treated as nonexistent by the API.
+    /// Left out of output and schema for every user, and `unknown` on input. The code of the
+    /// application still reads and writes it (`DomeConfig::hidden`).
     pub hidden: bool,
     /// The default for an add that omits the column (JSON).
     pub default: Option<Value>,
+    /// What SeaORM calls the Rust type. An array has that of its elements.
+    pub(crate) value_type: ArrayType,
+    /// Whether the `Deserialize` of the Model reads the column.
+    pub(crate) deserialized: bool,
+    /// Whether the column definition of the Entity has a default, which the database sets.
+    pub(crate) database_default: bool,
+    /// The value of `DomeConfig::json_example`.
+    pub(crate) example: Option<Value>,
+}
+
+impl FieldMeta {
+    /// Whether the Rust type is one of `types`, and not an array of it.
+    pub(crate) fn is_one_of(&self, types: &[ArrayType]) -> bool {
+        !matches!(self.column_type, ColumnType::Array(_)) && types.contains(&self.value_type)
+    }
+
+    /// The kind of key the column can be: a primary key, a foreign key or the column one refers to.
+    pub(crate) fn key_kind(&self) -> Option<KeyKind> {
+        if matches!(self.column_type, ColumnType::Array(_)) {
+            return None;
+        }
+        match self.value_type {
+            ArrayType::BigInt => Some(KeyKind::BigInteger),
+            ArrayType::Int => Some(KeyKind::Integer),
+            ArrayType::BigUnsigned => Some(KeyKind::BigUnsigned),
+            ArrayType::Unsigned => Some(KeyKind::Unsigned),
+            ArrayType::Uuid => Some(KeyKind::Uuid),
+            ArrayType::String => {
+                let is_string = matches!(
+                    self.column_type,
+                    ColumnType::String(_) | ColumnType::Char(_)
+                );
+                is_string.then_some(KeyKind::String)
+            }
+            _ => None,
+        }
+    }
+
+    /// The name of the type in a message about keys.
+    pub(crate) fn key_type_name(&self) -> String {
+        match self.key_kind() {
+            Some(kind) => kind.as_str().to_string(),
+            None => format!("{:?}", self.column_type),
+        }
+    }
 }
 
 /// A virtual field registered with `DomeConfig::virtual_field`: a value computed per row, shown
@@ -175,166 +212,128 @@ pub struct FieldMeta {
 pub struct VirtualFieldMeta {
     /// The name, also the JSON key.
     pub name: &'static str,
-    /// The display name: the `label` of the registration, else the label dictionary given to
-    /// `Registry::new` (looked up by the name), else the name.
-    pub label: String,
-    pub kind: VirtualKind,
+    /// The type SeaORM gives the Rust value type: a string has no length, and a decimal no digits.
+    pub column_type: ColumnType,
     /// Whether the value type is an `Option`.
     pub nullable: bool,
 }
 
-/// The type of a virtual field, decided by its Rust value type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum VirtualKind {
-    String,
-    /// `i32`.
-    Integer,
-    /// `i64`.
-    BigInteger,
-    Boolean,
-    /// A date (`YYYY-MM-DD`).
-    Date,
-    /// A UTC datetime with microseconds.
-    DateTime,
-    /// A decimal with the digits given to `VirtualFieldConfig::decimal`; JSON is a string padded
-    /// to `scale` digits.
-    Decimal {
-        precision: u32,
-        scale: u32,
-    },
-}
-
-impl VirtualKind {
-    /// Returns a lowercase name of the kind (one of the names of `FieldKind::as_str`), used in
-    /// cakedome's messages. An application may use it in its own JSON.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            VirtualKind::String => "string",
-            VirtualKind::Integer => "integer",
-            VirtualKind::BigInteger => "big_integer",
-            VirtualKind::Boolean => "boolean",
-            VirtualKind::Date => "date",
-            VirtualKind::DateTime => "datetime",
-            VirtualKind::Decimal { .. } => "decimal",
-        }
-    }
-}
-
 /// Builds the `FieldMeta` of every column of `E` in definition order.
 ///
-/// The kind comes from the column type: `String(N)` or `Char(Some(n))` to `String`, `Text`,
-/// `Integer`, `BigInteger`, `Uuid`, `Boolean`, `Date`, `TimestampWithTimeZone` to `DateTime`,
-/// `Double`, `Json` or `JsonBinary` to `Json`, `Decimal(Some((p, s)))` to `Decimal`. `managed` and
-/// `internal` are false and `default` is `None`; registration sets them from `DomeConfig`.
-///
-/// Panics naming `table.column` for an unsupported type, a string without a length or a
-/// `Decimal(None)`, so a misconfiguration surfaces at startup. Use `column_type =
-/// "String(StringLen::N(n))"` or `"Decimal(Some((10, 2)))"` on the entity column.
-pub fn fields_of<E: EntityTrait>() -> Vec<FieldMeta> {
-    let table = E::default().table_name().to_string();
+/// What `DomeConfig` sets at registration (`managed`, `hidden`, `default`, `example`)
+/// is left out.
+pub(crate) fn fields_of<E: DomeEntity>() -> Vec<FieldMeta> {
+    let deserialized = field_names::<E::Model>().unwrap_or_default();
     let primary: Vec<&'static str> = E::PrimaryKey::iter()
         .map(|k| k.into_column().as_str())
         .collect();
     E::Column::iter()
         .map(|column| {
             let name = column.as_str();
+            let json_key = column.json_key();
             let def = column.def();
-            let kind = match def.get_column_type() {
-                ColumnType::String(StringLen::N(n)) => FieldKind::String { max_length: *n },
-                ColumnType::Char(Some(n)) => FieldKind::String { max_length: *n },
-                ColumnType::Uuid => FieldKind::Uuid,
-                ColumnType::Text => FieldKind::Text,
-                ColumnType::Integer => FieldKind::Integer,
-                ColumnType::BigInteger => FieldKind::BigInteger,
-                ColumnType::Boolean => FieldKind::Boolean,
-                ColumnType::Date => FieldKind::Date,
-                ColumnType::TimestampWithTimeZone => FieldKind::DateTime,
-                ColumnType::Double => FieldKind::Double,
-                ColumnType::Json | ColumnType::JsonBinary => FieldKind::Json,
-                ColumnType::Decimal(Some((p, s))) => FieldKind::Decimal {
-                    precision: *p,
-                    scale: *s,
-                },
-                ColumnType::Decimal(None) => panic!(
-                    "{table}.{name}: decimal precision and scale are missing; add column_type = \"Decimal(Some((10, 2)))\" to the entity column"
-                ),
-                other => panic!("{table}.{name}: unsupported column type: {other:?}"),
-            };
             FieldMeta {
                 name,
-                label: name.to_string(),
-                kind,
+                json_key,
+                column_type: def.get_column_type().clone(),
                 nullable: def.is_null(),
                 primary_key: primary.contains(&name),
                 managed: false,
-                internal: false,
                 hidden: false,
                 default: None,
+                value_type: E::Model::get_value_type(column),
+                deserialized: deserialized.contains(&json_key),
+                database_default: def.get_column_default().is_some(),
+                example: None,
             }
         })
         .collect()
 }
 
-/// Returns the default order of `E`: `meta.order_column` (ascending) then the primary key, or the
-/// primary key alone.
-pub fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column, Order)> {
-    let pk = E::PrimaryKey::iter()
-        .next()
-        .expect("the entity has a primary key")
-        .into_column();
-    match meta.order_column.and_then(column_named::<E>) {
-        Some(order) => vec![(order, Order::Asc), (pk, Order::Asc)],
-        None => vec![(pk, Order::Asc)],
-    }
+/// Returns the default order of `E`: `meta.order_column` (ascending) then the columns of the primary
+/// key, or those alone.
+pub(crate) fn default_order<E: EntityTrait>(meta: &EntityMeta) -> Vec<(E::Column, Order)> {
+    let order = meta.order_column.and_then(column_named::<E>);
+    let key = E::PrimaryKey::iter().map(PrimaryKeyToColumn::into_column);
+    order
+        .into_iter()
+        .chain(key)
+        .map(|column| (column, Order::Asc))
+        .collect()
 }
 
-pub(crate) fn active_filter<E: EntityTrait>(meta: &EntityMeta) -> Option<SimpleExpr> {
-    match meta.lifecycle {
-        Lifecycle::Activatable(flag) => column_named::<E>(flag).map(|c| c.eq(true)),
-        Lifecycle::HardDelete | Lifecycle::SoftDelete(_) => None,
-    }
+// The condition that leaves out the soft-deleted rows, if the table has soft delete.
+pub(crate) fn not_deleted<E: EntityTrait>(
+    meta: &EntityMeta,
+) -> Result<Option<SimpleExpr>, RepoError> {
+    Ok(soft_delete_flag::<E>(meta)?.map(|flag| flag.is_active()))
 }
 
-/// A sample non-null value of the Rust type cakedome writes for each kind, and the name of the Rust
-/// type the column must use. SeaORM's `Value` does not change kind on null.
-fn sample_of(kind: FieldKind) -> (sea_orm::Value, &'static str) {
-    use chrono::{DateTime, NaiveDate, Utc};
-    match kind {
-        FieldKind::String { .. } | FieldKind::Text => (String::new().into(), "String"),
-        FieldKind::Integer => (0_i32.into(), "i32"),
-        FieldKind::BigInteger => (0_i64.into(), "i64"),
-        FieldKind::Uuid => (uuid::Uuid::nil().into(), "Uuid"),
-        FieldKind::Boolean => (false.into(), "bool"),
-        FieldKind::Date => (NaiveDate::default().into(), "NaiveDate"),
-        FieldKind::DateTime => (DateTime::<Utc>::default().into(), "DateTime<Utc>"),
-        FieldKind::Double => (0.0_f64.into(), "f64"),
-        FieldKind::Json => (serde_json::Value::Null.into(), "Json"),
-        FieldKind::Decimal { .. } => (sea_orm::prelude::Decimal::ZERO.into(), "Decimal"),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use sea_orm::prelude::async_trait::async_trait;
 
-/// Run at registration because SeaORM's `ActiveModel::set` panics on a type mismatch at runtime.
-pub(crate) fn check_value_types<E: EntityTrait>(table: &str, fields: &[FieldMeta]) {
-    use sea_orm::ActiveModelTrait;
+    use super::*;
+    use crate::context::Context;
+    use crate::dome::Dome;
+    use crate::policy::Action;
+    use crate::registry::Registry;
+    use crate::repo::RepoError;
 
-    for field in fields {
-        let Some(column) = column_named::<E>(field.name) else {
-            continue;
-        };
-        let (sample, rust_type) = sample_of(field.kind);
-        let mut am = <E::ActiveModel as ActiveModelTrait>::default();
-        if let Err(e) = am.try_set(column, sample) {
-            let option = if field.nullable {
-                format!("(nullable, so Option<{rust_type}>)")
-            } else {
-                String::new()
-            };
-            panic!(
-                "{table}.{}: the Rust type does not match the value type cakedome writes (use {rust_type} for a {} column) {option}: {e}",
-                field.name,
-                field.kind.as_str()
-            );
+    mod items {
+        use sea_orm::entity::prelude::*;
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+        #[sea_orm(table_name = "items")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i64,
+            pub position: i32,
         }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    struct Items;
+
+    #[async_trait]
+    impl Dome for Items {
+        type Entity = items::Entity;
+
+        async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn column_named_finds_a_column_by_its_name() {
+        let found = |name| column_named::<items::Entity>(name).map(|c| c.as_str());
+
+        assert_eq!(found("position"), Some("position"));
+        assert_eq!(found("no_such_column"), None);
+    }
+
+    #[test]
+    fn the_default_order_is_the_order_column_then_the_primary_key() {
+        let order = |registry: &Registry| -> Vec<(&str, Order)> {
+            default_order::<items::Entity>(registry.meta_of::<items::Entity>().unwrap())
+                .into_iter()
+                .map(|(column, order)| (column.as_str(), order))
+                .collect()
+        };
+        let mut plain = Registry::new();
+        plain.add(Items);
+        let mut ordered = Registry::new();
+        ordered.add(Items).order_column(items::Column::Position);
+
+        assert_eq!(order(&plain), [("id", Order::Asc)]);
+        assert_eq!(
+            order(&ordered),
+            [("position", Order::Asc), ("id", Order::Asc)]
+        );
     }
 }

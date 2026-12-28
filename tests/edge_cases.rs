@@ -1,30 +1,21 @@
-//! Branches and public functions that no other test reaches, without a DB: `Debug` output,
-//! defaults of the `Association` trait and a decimal that does not parse.
+//! Branches and public functions that no other test reaches, without a DB: `Debug` output and a
+//! decimal that does not parse.
 
 mod common;
 
 use crate::common::Conventions;
-use std::any::Any;
+use crate::common::PlainDome;
 
-use cakedome::DefaultDome;
-use cakedome::association::{
-    Association, AssociationType, BelongsToOf, Cardinality, HasManyOf, HasOneOf, LoadQuery,
-    ManyToManyOf, RelationCondition, RelationInfo, RelationKind,
-};
-use cakedome::key::RowId;
-use cakedome::messages::Messages;
-use cakedome::policy::{BasicIdentity, ColumnAccess, PermissionSet};
-use cakedome::registry::{EntityMeta, Registry};
-use cakedome::repo::RepoError;
-use cakedome::{Context, layer};
-use sea_orm::Condition;
-use sea_orm::prelude::async_trait::async_trait;
+use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
+use cakedome::policy::ColumnAccess;
+use cakedome::registry::EntityMeta;
 use serde_json::json;
 
 mod wide {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "wides")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -42,8 +33,9 @@ mod wide {
 
 mod owners {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "owners")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -56,16 +48,8 @@ mod owners {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Wides = DefaultDome<wide::Entity>;
-type Owners = DefaultDome<owners::Entity>;
-
-fn context() -> Context {
-    common::context(BasicIdentity::user(
-        1,
-        None,
-        PermissionSet::new(["entity.*"]),
-    ))
-}
+type Wides = PlainDome<wide::Entity>;
+type Owners = PlainDome<owners::Entity>;
 
 #[test]
 fn debug_output_names_each_declaration() {
@@ -92,10 +76,6 @@ fn debug_output_names_each_declaration() {
         through.starts_with("ManyToManyOf") && through.contains("through"),
         "{through}"
     );
-    assert_eq!(
-        format!("{:?}", RelationCondition::default()),
-        "RelationCondition(..)"
-    );
 }
 
 #[test]
@@ -112,99 +92,14 @@ fn column_access_and_entity_meta_can_be_printed_and_cloned() {
 }
 
 #[test]
-fn default_constructors_are_empty() {
-    let (condition, orders) = LoadQuery::<Wides>::default().into_parts();
-    assert_eq!(condition, Condition::all());
-    assert!(orders.is_empty());
-    let _ = Wides::default();
-}
-
-/// Implements only the required methods of `Association`.
-#[derive(Debug)]
-struct Plain;
-
-#[async_trait]
-impl Association for Plain {
-    fn name(&self) -> &'static str {
-        "plain"
-    }
-
-    fn target(&self) -> &'static str {
-        "owners"
-    }
-
-    fn info(&self) -> RelationInfo {
-        RelationInfo {
-            name: "plain",
-            kind: RelationKind::Custom("plain"),
-            target: "owners",
-            through: None,
-            foreign_key: "id",
-            target_foreign_key: None,
-            binding_key: None,
-            target_binding_key: None,
-            label: None,
-            filtered: false,
-            finder: false,
-            sort: Vec::new(),
-        }
-    }
-
-    fn cardinality(&self) -> Cardinality {
-        Cardinality::One
-    }
-
-    fn verify(&self, _owner: &EntityMeta, _registry: &Registry) {}
-
-    async fn usable(&self, _ctx: &Context) -> Result<bool, RepoError> {
-        Ok(true)
-    }
-
-    fn association_type(&self) -> AssociationType {
-        AssociationType::ManyToOne
-    }
-
-    async fn matching_condition(
-        &self,
-        _ctx: &Context,
-        target: Condition,
-    ) -> Result<Condition, RepoError> {
-        Ok(target)
-    }
-
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        Box::new(())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-#[tokio::test]
-async fn an_association_with_only_the_required_methods_gets_the_defaults() {
-    let ctx = context();
-    let plain = Plain;
-
-    assert_eq!(plain.label(), None);
-    assert_eq!(plain.owner_foreign_key(), None);
-    assert_eq!(plain.child_foreign_key(), None);
-    assert_eq!(plain.binding_key(), None);
-    assert!(plain.check_exists(&ctx, &RowId::Int(1)).await.unwrap());
-    plain
-        .check_parent_delete(&ctx, &RowId::Int(1), false)
-        .await
-        .unwrap();
-}
-
-#[test]
 fn a_decimal_that_the_type_cannot_hold_is_a_type_error() {
-    let fields = common::fields::<wide::Entity>();
-    let amount = fields.iter().find(|f| f.name == "amount").unwrap();
-    let messages = Messages::default();
+    let amount_of = |amount: String| {
+        let registry = common::registry_of::<wide::Entity>();
+        common::patch::<Wides>(registry, Some(1), json!({"amount": amount}))
+    };
 
     // Within the column's precision (40) but beyond what `Decimal` can hold.
-    let (code, _, _) = layer::json_to_value(amount, &json!("1".repeat(35)), &messages).unwrap_err();
-    assert_eq!(code, "type");
-    assert!(layer::json_to_value(amount, &json!("12345"), &messages).is_ok());
+    let errors = amount_of("1".repeat(35)).unwrap_err();
+    assert_eq!(errors.0["amount"][0].code, "type");
+    assert!(amount_of("12345".to_string()).is_ok());
 }
