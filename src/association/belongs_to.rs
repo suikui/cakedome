@@ -1,68 +1,152 @@
+//! belongsTo: the declaration `BelongsToOf`, its registration and its loading.
+
 use std::any::Any;
+use std::collections::HashMap;
+use std::fmt;
+use std::marker::PhantomData;
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic, Order};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, Condition, EntityTrait, IdenStatic};
+use serde_json::Value as Json;
 
-use super::load::narrowed;
-use super::reference::{selectable, selectable_by};
-use super::typed::{order_names, require_single_key};
-use super::util::{can_view, own_column, target_subquery};
+use super::keys::{ReferenceCheck, WrittenKey};
+use super::load::{Targets, read_target};
+use super::lookup::{registered_declaration, require_usable};
+use super::query::{AssociationQuery, column_subquery, target_value_subquery};
+use super::reference::{can_view, selectable_by};
+use super::sealed::Sealed;
+use super::verify::check_foreign_key_type;
 use super::{
-    Association, AssociationType, BelongsToOf, Cardinality, RelationInfo, RelationKind,
-    check_binding_key_type, check_key_type, require_target,
+    Arity, Association, Declaration, Finder, LoadQuery, Loadable, One, RelationInfo, RelationKind,
+    ToOne,
 };
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::key::{RowId, RowKey};
-use crate::meta::column_named;
-use crate::policy::resolve;
-use crate::registry::{EntityMeta, Registry};
-use crate::repo::{RepoError, typed_contain};
+use crate::json::related_json;
+use crate::key::{ColumnKey, Key, RowId};
+use crate::registry::{DomeOps, EntityMeta, Registry};
+use crate::repo::{ContainTree, RepoError, contain_tree};
+use crate::row::{ColumnOf, ModelOf, key_value, primary_column, unique};
 
-/// Whether the viewer may read the foreign key column of `S` in every row: it exists, is not
-/// `hidden`, `column_access` lets it be read and sets no `read_where` on it.
+/// A typed belongsTo declaration: `S` holds the foreign key and points at one row of `T`.
 ///
-/// The target's primary key (or binding key) is the foreign key value, so reading the target in a
-/// row where the foreign key is hidden would reveal it. A foreign key readable only in some rows therefore makes
-/// the association unusable, as one hidden at table level does.
-pub(crate) async fn foreign_key_readable<S: Dome>(
-    ctx: &Context,
-    foreign_key: &str,
-) -> Result<bool, RepoError> {
-    let Some(source) = ctx.registry().dome::<S>() else {
-        return Ok(false);
-    };
-    let access = resolve::column_access(ctx, &*source).await?;
-    let hidden = ctx
-        .registry()
-        .meta_of::<S::Entity>()
-        .and_then(|m| m.fields.iter().find(|f| f.name == foreign_key))
-        .is_some_and(|f| f.hidden);
-    Ok(column_named::<S::Entity>(foreign_key).is_some()
-        && !hidden
-        && access.can_read_named(foreign_key)
-        && access.read_scope_named(foreign_key).is_none())
+/// `K` is the value type of the foreign key (default: the primary key type of `T`); set it with
+/// `.binding_key` when pointing at a non-primary-key column, or at one column of a primary key of
+/// several.
+///
+/// ```text
+/// const CUSTOMER: BelongsToOf<OrdersDome, CustomersDome> =
+///     BelongsToOf::new("customer", orders::Column::CustomerId);
+/// ```
+pub struct BelongsToOf<S: Dome, T: Dome, K = Key<T>> {
+    name: &'static str,
+    foreign_key: ColumnOf<S>,
+    pub(crate) binding_key: Option<ColumnOf<T>>,
+    finder: Option<Finder<T>>,
+    _types: PhantomData<fn() -> (T, K)>,
+}
+
+impl<S: Dome, T: Dome> BelongsToOf<S, T> {
+    /// Creates the declaration from the name (used in `contain`) and the own foreign key.
+    pub const fn new(name: &'static str, foreign_key: <S::Entity as EntityTrait>::Column) -> Self {
+        Self {
+            name,
+            foreign_key,
+            binding_key: None,
+            finder: None,
+            _types: PhantomData,
+        }
+    }
+}
+
+impl<S: Dome, T: Dome, K> BelongsToOf<S, T, K> {
+    /// Points the foreign key at a non-primary-key column of the target, or at one column of a
+    /// primary key of several. `K2` is the value type of both columns; `Registry::verify` checks it.
+    ///
+    /// Both columns must use the same key type, `i32`, `i64`, `u32`, `u64`, `Uuid` or `String`. The
+    /// DB must keep the values of the chosen column unique and compare string columns exactly; see
+    /// [`ColumnKey`].
+    pub const fn binding_key<K2: ColumnKey>(
+        self,
+        column: <T::Entity as EntityTrait>::Column,
+    ) -> BelongsToOf<S, T, K2> {
+        BelongsToOf {
+            name: self.name,
+            foreign_key: self.foreign_key,
+            binding_key: Some(column),
+            finder: self.finder,
+            _types: PhantomData,
+        }
+    }
+
+    /// Sets a `finder`, an async function that adds conditions and order to the target `LoadQuery`.
+    /// The condition also applies to `Repo::belongs_to(..).select` with this association, but not
+    /// to the reference check of a save; check a rule every save must follow in `Dome::validate`.
+    /// Order applies only when loading.
+    pub const fn finder(mut self, f: Finder<T>) -> Self {
+        self.finder = Some(f);
+        self
+    }
+
+    pub(crate) async fn association_query(
+        &self,
+        ctx: &Context,
+    ) -> Result<AssociationQuery<T>, RepoError> {
+        AssociationQuery::new(ctx, None, self.finder).await
+    }
+
+    /// Returns the name of the association.
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub(crate) const fn foreign_key(&self) -> ColumnOf<S> {
+        self.foreign_key
+    }
+}
+
+impl<S: Dome, T: Dome, K: ColumnKey> BelongsToOf<S, T, K> {
+    pub(crate) fn binding_column(&self) -> ColumnOf<T> {
+        self.binding_key.unwrap_or_else(primary_column::<T>)
+    }
+}
+
+// `derive` would require `Clone`/`Copy` of the type parameters; columns are always `Copy`.
+impl<S: Dome, T: Dome, K> Clone for BelongsToOf<S, T, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: Dome, T: Dome, K> Copy for BelongsToOf<S, T, K> {}
+
+impl<S: Dome, T: Dome, K> fmt::Debug for BelongsToOf<S, T, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BelongsToOf")
+            .field("name", &self.name)
+            .field("foreign_key", &self.foreign_key.as_str())
+            .field("binding_key", &self.binding_key.map(|c| c.as_str()))
+            .field("target", &<T as Dome>::dome_name())
+            .finish()
+    }
+}
+
+impl<S: Dome, T: Dome, K> Sealed for BelongsToOf<S, T, K> {}
+
+impl<E: EntityTrait, S: Dome<Entity = E>, T: Dome, K: ColumnKey> Declaration<E>
+    for BelongsToOf<S, T, K>
+{
 }
 
 #[async_trait]
-impl<S: Dome, T: Dome, K: RowKey> Association for BelongsToOf<S, T, K>
-where
-    <S::Entity as EntityTrait>::Column: Send + Sync,
-{
+impl<S: Dome, T: Dome, K: ColumnKey> Association for BelongsToOf<S, T, K> {
     fn name(&self) -> &'static str {
         self.name
     }
 
     fn target(&self) -> &'static str {
         <T as Dome>::dome_name()
-    }
-
-    fn cardinality(&self) -> Cardinality {
-        Cardinality::One
-    }
-
-    fn owner_foreign_key(&self) -> Option<&'static str> {
-        Some(self.foreign_key.as_str())
     }
 
     fn binding_key(&self) -> Option<&'static str> {
@@ -79,7 +163,6 @@ where
             target_foreign_key: None,
             binding_key: Association::binding_key(self),
             target_binding_key: None,
-            label: None,
             filtered: false,
             finder: self.finder.is_some(),
             sort: Vec::new(),
@@ -87,51 +170,58 @@ where
     }
 
     async fn usable(&self, ctx: &Context) -> Result<bool, RepoError> {
+        let Some(source) = ctx.registry().dome::<S>() else {
+            return Ok(false);
+        };
+        // The target's primary key (or binding key) is the foreign key value, so reading the target
+        // would reveal a foreign key that is hidden.
         Ok(
-            foreign_key_readable::<S>(ctx, self.foreign_key.as_str()).await?
+            source.column_shown(ctx, self.foreign_key.as_str()).await?
                 && can_view::<T>(ctx).await?,
         )
     }
 
     fn verify(&self, owner: &EntityMeta, registry: &Registry) {
-        registry.check_declared_dome::<S>(&owner.name, self.name, "own");
-        registry.check_declared_dome::<T>(&owner.name, self.name, "target");
-        require_single_key::<T>(&owner.name, self.name, "target");
-        let target = require_target(self, owner, registry);
-        match self.binding_key {
-            Some(binding) => check_binding_key_type(
-                &owner.name,
-                self.foreign_key.as_str(),
-                owner,
-                binding.as_str(),
-                target,
-                K::KIND,
-            ),
-            None => check_key_type(&owner.name, self.foreign_key.as_str(), owner, target.key),
-        }
+        registry.declared_meta::<S>(&owner.name, self.name, "own");
+        let target = registry.declared_meta::<T>(&owner.name, self.name, "target");
+        check_foreign_key_type(
+            owner,
+            self.foreign_key.as_str(),
+            target,
+            Association::binding_key(self),
+            K::KIND,
+        );
     }
 
-    fn association_type(&self) -> AssociationType {
-        AssociationType::ManyToOne
+    fn contain_tree(
+        &self,
+        children: &ContainTree,
+    ) -> Result<Box<dyn Any + Send + Sync>, RepoError> {
+        contain_tree::<S, _>(*self, children)
     }
 
-    async fn read_order(&self, ctx: &Context) -> Result<Vec<(&'static str, Order)>, RepoError> {
-        Ok(order_names(self.association_query(ctx).await?.1))
-    }
-
-    fn typed_contain(&self) -> Box<dyn Any + Send + Sync> {
-        typed_contain::<S, _>(*self)
+    async fn related_json(
+        &self,
+        ctx: &Context,
+        values: &[&(dyn Any + Send + Sync)],
+    ) -> Result<Vec<Json>, RepoError> {
+        related_json::<T>(ctx, self.name, RelationKind::BelongsTo, values).await
     }
 
     fn as_any(&self) -> &dyn Any {
         self
     }
 
-    async fn check_exists(&self, ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
-        match self.binding_key {
-            None => selectable::<T>(ctx, id).await,
-            Some(binding) => selectable_by::<T, K>(ctx, binding, id, None).await,
-        }
+    // `select` writes through a declaration with a `finder` too.
+    fn written_keys(&self) -> Vec<WrittenKey> {
+        vec![WrittenKey::new::<S, T>(
+            self.foreign_key,
+            self.binding_column(),
+        )]
+    }
+
+    fn reference_check(&self) -> Option<&dyn ReferenceCheck> {
+        Some(self)
     }
 
     async fn matching_condition(
@@ -139,18 +229,67 @@ where
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError> {
-        matching::<S, T, K>(self, ctx, target).await
+        let condition = self.association_query(ctx).await?.narrow(target);
+        let sub = column_subquery::<T>(ctx, self.binding_column(), condition).await?;
+        Ok(Condition::all().add(self.foreign_key.in_subquery(sub)))
     }
 }
 
-async fn matching<S: Dome, T: Dome, K: RowKey>(
-    association: &BelongsToOf<S, T, K>,
-    ctx: &Context,
-    target: Condition,
-) -> Result<Condition, RepoError> {
-    let column = association.binding_column().as_str();
-    let condition = narrowed::<T>(target, association.association_query(ctx).await?);
-    let sub = target_subquery::<T>(ctx, column, condition).await?;
-    let foreign_key = own_column::<S>(association.foreign_key.as_str())?;
-    Ok(Condition::all().add(foreign_key.in_subquery(sub)))
+#[async_trait]
+impl<S: Dome, T: Dome, K: ColumnKey> ReferenceCheck for BelongsToOf<S, T, K> {
+    fn foreign_key(&self) -> &'static str {
+        self.foreign_key.as_str()
+    }
+
+    async fn check_exists(&self, ctx: &Context, id: &RowId) -> Result<bool, RepoError> {
+        selectable_by::<T, K>(ctx, self.binding_column(), id).await
+    }
+}
+
+#[async_trait]
+impl<S: Dome, T: Dome, K: ColumnKey> Loadable<S> for BelongsToOf<S, T, K> {
+    type Output = HashMap<K, ModelOf<T>>;
+    type Target = T;
+    type Key = K;
+
+    fn declared(&self, ctx: &Context) -> Result<(), RepoError> {
+        registered_declaration::<S, Self>(ctx, self.name).map(drop)
+    }
+
+    async fn require_usable(&self, ctx: &Context) -> Result<(), RepoError> {
+        require_usable(ctx, registered_declaration::<S, Self>(ctx, self.name)?).await
+    }
+
+    async fn read(
+        &self,
+        ctx: &Context,
+        rows: &[&ModelOf<S>],
+        query: LoadQuery<T>,
+    ) -> Result<Targets<K, ModelOf<T>>, RepoError> {
+        let registered = registered_declaration::<S, Self>(ctx, self.name)?;
+        let foreign_key = registered.foreign_key();
+        let target_column = registered.binding_column();
+        if rows.is_empty() {
+            return Ok(Targets::empty());
+        }
+
+        let query = registered.association_query(ctx).await?.merge_into(query);
+        let keys: Vec<Option<K>> = rows.iter().map(|r| key_value(*r, foreign_key)).collect();
+        let ids = unique(keys.iter().flatten().cloned());
+        let found = read_target::<T, _>(ctx, target_column, &ids, query, true).await?;
+        Ok(Targets::new(keys, found, |m| key_value(m, target_column)).first_only())
+    }
+
+    fn output(targets: Targets<K, ModelOf<T>>) -> Self::Output {
+        One::grouped(targets)
+    }
+}
+
+#[async_trait]
+impl<S: Dome, T: Dome, K: ColumnKey> ToOne<S> for BelongsToOf<S, T, K> {
+    async fn target_value(&self, ctx: &Context, column: ColumnOf<T>) -> Result<Expr, RepoError> {
+        let query = self.association_query(ctx).await?;
+        target_value_subquery::<S, T>(ctx, query, self.binding_column(), self.foreign_key, column)
+            .await
+    }
 }

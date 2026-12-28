@@ -1,16 +1,17 @@
-//! Static entity info (`EntityMeta`), built at registration and independent of Identity. No DB.
+//! Static entity info (`EntityMeta`), built at registration and independent of the user. No DB.
 
 mod common;
 
 use crate::common::Conventions;
-use cakedome::DefaultDome;
+use crate::common::PlainDome;
 use cakedome::association::{BelongsToOf, HasManyOf, RelationKind};
 use cakedome::meta::Lifecycle;
 
 mod master_colors {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "master_colors")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -33,8 +34,9 @@ mod master_colors {
 
 mod items {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "items")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -65,24 +67,20 @@ mod items {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Colors = DefaultDome<master_colors::Entity>;
-type Items = DefaultDome<items::Entity>;
+type Colors = PlainDome<master_colors::Entity>;
+type Items = PlainDome<items::Entity>;
 
 #[test]
 fn meta_collects_the_static_information_of_an_entity() {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
+    r.add(PlainDome::<master_colors::Entity>::new())
         .conventions()
-        .label("色")
-        .display_field(master_colors::Column::Name)
         .association(HasManyOf::<Colors, Items>::new(
             "items",
             items::Column::ColorId,
         ));
-    r.add(DefaultDome::<items::Entity>::new())
+    r.add(PlainDome::<items::Entity>::new())
         .conventions()
-        .label("品目")
-        .display_field(items::Column::Title)
         .association(BelongsToOf::<Items, Colors>::new(
             "color",
             items::Column::ColorId,
@@ -91,140 +89,32 @@ fn meta_collects_the_static_information_of_an_entity() {
 
     let colors = r.meta_of::<master_colors::Entity>().unwrap();
     assert_eq!(colors.name, "master_colors");
-    assert_eq!(colors.label, "色");
-    assert_eq!(colors.lifecycle, Lifecycle::Activatable("is_active"));
-    assert_eq!(colors.display_field, "name");
+    assert_eq!(colors.lifecycle, Lifecycle::HardDelete);
     assert_eq!(colors.relations.len(), 1);
     assert_eq!(colors.relations[0].info().kind, RelationKind::HasMany);
     let names: Vec<&str> = colors.fields.iter().map(|f| f.name).collect();
     assert_eq!(names, ["id", "code", "name", "is_active"]);
 
     let items = r.meta_of::<items::Entity>().unwrap();
-    assert_eq!(items.lifecycle, Lifecycle::SoftDelete("is_active"));
+    assert_eq!(
+        items.lifecycle,
+        Lifecycle::SoftDelete {
+            column: "is_active",
+            deleted: false
+        }
+    );
     assert_eq!(items.order_column, Some("seq"));
-    assert_eq!(items.display_field, "title");
 }
 
 #[test]
 fn meta_can_be_looked_up_by_table_name() {
     let mut r = common::registry();
-    r.add(DefaultDome::<master_colors::Entity>::new())
-        .conventions()
-        .label("色");
+    r.add(PlainDome::<master_colors::Entity>::new())
+        .conventions();
 
-    assert_eq!(r.meta("master_colors").unwrap().label, "色");
+    assert_eq!(r.meta("master_colors").unwrap().name, "master_colors");
     assert!(r.meta("items").is_none());
     assert!(r.meta_of::<items::Entity>().is_none());
-}
-
-#[test]
-fn accessors_read_the_same_meta() {
-    let mut r = common::registry();
-    r.add(DefaultDome::<items::Entity>::new())
-        .conventions()
-        .label("品目")
-        .display_field(items::Column::Title);
-
-    let meta = r.meta_of::<items::Entity>().unwrap();
-    assert_eq!(r.label_of::<items::Entity>(), Some(meta.label.as_str()));
-    assert_eq!(
-        r.fields_of::<items::Entity>().unwrap(),
-        meta.fields.as_slice()
-    );
-    assert_eq!(
-        r.display_field_of::<items::Entity>(),
-        Some(meta.display_field)
-    );
-}
-
-#[derive(Debug, PartialEq)]
-enum TableKind {
-    System,
-    Business,
-}
-
-struct SystemColorsDome;
-
-impl cakedome::Dome for SystemColorsDome {
-    type Entity = master_colors::Entity;
-
-    fn initialize(
-        e: cakedome::dome::DomeConfig<'_, master_colors::Entity>,
-    ) -> cakedome::dome::DomeConfig<'_, master_colors::Entity> {
-        e.conventions().extension(TableKind::System)
-    }
-}
-
-#[test]
-fn extension_put_in_initialize_is_read_by_name_and_from_the_meta() {
-    let mut r = common::registry();
-    r.add(SystemColorsDome);
-    r.add(Items::new()).conventions();
-
-    assert_eq!(
-        r.extension::<TableKind>("master_colors"),
-        Some(&TableKind::System)
-    );
-    assert_eq!(
-        r.meta("master_colors").unwrap().extension::<TableKind>(),
-        Some(&TableKind::System)
-    );
-    assert_eq!(
-        r.extension::<TableKind>("items"),
-        None,
-        "entity without the extension"
-    );
-    assert_eq!(
-        r.extension::<String>("master_colors"),
-        None,
-        "separate value per type"
-    );
-    assert_eq!(
-        r.extension::<TableKind>("nothing"),
-        None,
-        "unregistered name"
-    );
-}
-
-#[test]
-fn extension_can_be_put_after_add_and_the_same_type_is_replaced() {
-    let mut r = common::registry();
-    r.add(SystemColorsDome);
-    r.add(Items::new())
-        .conventions()
-        .extension(TableKind::Business);
-    r.set_extension::<master_colors::Entity, _>(TableKind::Business);
-
-    assert_eq!(
-        r.extension::<TableKind>("items"),
-        Some(&TableKind::Business)
-    );
-    assert_eq!(
-        r.extension::<TableKind>("master_colors"),
-        Some(&TableKind::Business)
-    );
-}
-
-#[test]
-#[should_panic(expected = "is not registered")]
-fn set_extension_on_an_unregistered_entity_panics() {
-    let mut r = common::registry();
-    r.set_extension::<items::Entity, _>(TableKind::System);
-}
-
-trait AppTable: Send + Sync {
-    fn kind(&self) -> TableKind;
-    fn export_name(&self) -> String;
-}
-
-impl AppTable for SystemColorsDome {
-    fn kind(&self) -> TableKind {
-        TableKind::System
-    }
-
-    fn export_name(&self) -> String {
-        "colors".to_string()
-    }
 }
 
 struct PrefixedItemsDome {
@@ -233,16 +123,8 @@ struct PrefixedItemsDome {
 
 impl cakedome::Dome for PrefixedItemsDome {
     type Entity = items::Entity;
-}
 
-impl AppTable for PrefixedItemsDome {
-    fn kind(&self) -> TableKind {
-        TableKind::Business
-    }
-
-    fn export_name(&self) -> String {
-        format!("{}items", self.prefix)
-    }
+    crate::common::can_by_user!();
 }
 
 #[test]
@@ -252,34 +134,11 @@ fn registered_dome_is_taken_out_by_its_type() {
 
     let dome = r.dome::<PrefixedItemsDome>().unwrap();
     assert_eq!(
-        dome.export_name(),
-        "tenant_items",
+        dome.prefix, "tenant_",
         "keeps the fields it was registered with"
     );
     assert!(
         r.dome::<Items>().is_none(),
         "None when looked up by a different type"
     );
-}
-
-#[test]
-fn trait_object_in_the_extension_is_called_by_name() {
-    use std::sync::Arc;
-
-    let mut r = common::registry();
-    r.add(SystemColorsDome)
-        .extension::<Arc<dyn AppTable>>(Arc::new(SystemColorsDome));
-    r.add(PrefixedItemsDome { prefix: "tenant_" }).conventions();
-    // A Dome with fields is stored as the same instance that was registered.
-    let items: Arc<dyn AppTable> = r.dome::<PrefixedItemsDome>().unwrap();
-    r.set_extension::<items::Entity, _>(items);
-
-    let names: Vec<String> = r
-        .metas_in_order()
-        .filter_map(|m| m.extension::<Arc<dyn AppTable>>())
-        .map(|t| t.export_name())
-        .collect();
-    assert_eq!(names, ["colors", "tenant_items"]);
-    let colors = r.extension::<Arc<dyn AppTable>>("master_colors").unwrap();
-    assert_eq!(colors.kind(), TableKind::System);
 }

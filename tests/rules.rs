@@ -1,17 +1,19 @@
 //! Table settings: cakedome acts only on what the Dome sets, not on column names. Verified with
 //! other column names (`inserted_at`, `alive`, `position`...). No DB.
 
-use cakedome::DefaultDome;
+mod common;
+
+use crate::common::{PlainDome, panic_message};
 use cakedome::dome::DomeConfig;
-use cakedome::meta::{FieldMeta, Lifecycle, default_order, fields_of};
+use cakedome::meta::{FieldMeta, Lifecycle};
 use cakedome::registry::{EntityMeta, Registry};
-use sea_orm::{IdenStatic, Order};
 use serde_json::json;
 
 mod widgets {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "widgets")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -22,6 +24,8 @@ mod widgets {
         pub alive: bool,
         pub inserted_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
+        #[sea_orm(nullable)]
+        pub retired_at: DateTimeUtc,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -33,20 +37,15 @@ mod widgets {
 /// The app's shared settings with other column names: `alive` is the soft-delete flag, `position`
 /// the sort order.
 fn odd(t: DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity> {
-    t.soft_delete(widgets::Column::Alive)
+    t.soft_deleted_when_false(widgets::Column::Alive)
         .created_column(widgets::Column::InsertedAt)
         .modified_column(widgets::Column::UpdatedAt)
         .order_column(widgets::Column::Position)
         .default(widgets::Column::Position, json!(1))
 }
 
-/// `odd` with `title` as the display field.
-fn titled(t: DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity> {
-    odd(t).display_field(widgets::Column::Title)
-}
-
 fn registry() -> Registry {
-    Registry::new(&[], &[])
+    Registry::new()
 }
 
 /// The meta of `widgets` registered with `f` applied after `add`.
@@ -54,7 +53,7 @@ fn meta_with(
     f: impl FnOnce(DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity>,
 ) -> EntityMeta {
     let mut r = registry();
-    f(r.add(DefaultDome::<widgets::Entity>::new()));
+    f(r.add(PlainDome::<widgets::Entity>::new()));
     r.verify();
     r.meta_of::<widgets::Entity>().unwrap().clone()
 }
@@ -66,13 +65,18 @@ fn field<'a>(fields: &'a [FieldMeta], name: &str) -> &'a FieldMeta {
 #[test]
 fn the_settings_are_kept_in_the_meta() {
     let meta = meta_with(odd);
-    assert_eq!(meta.lifecycle, Lifecycle::SoftDelete("alive"));
+    assert_eq!(
+        meta.lifecycle,
+        Lifecycle::SoftDelete {
+            column: "alive",
+            deleted: false
+        }
+    );
     assert_eq!(meta.created_column, Some("inserted_at"));
     assert_eq!(meta.modified_column, Some("updated_at"));
     assert_eq!(meta.order_column, Some("position"));
     assert_eq!(field(&meta.fields, "position").default, Some(json!(1)));
     assert!(meta.uniques.is_empty());
-    assert!(meta.warn_duplicates.is_empty());
 }
 
 #[test]
@@ -82,41 +86,25 @@ fn fields_follow_the_settings() {
 
     for name in ["inserted_at", "updated_at"] {
         let f = field(fs, name);
-        assert!(f.managed && !f.internal, "{name}");
+        assert!(f.managed, "{name}");
     }
-    let alive = field(fs, "alive");
-    assert!(alive.managed && alive.internal);
+    assert!(field(fs, "alive").managed);
     assert_eq!(field(fs, "position").default, Some(json!(1)));
     let title = field(fs, "title");
-    assert!(!title.managed && !title.internal && title.default.is_none());
+    assert!(!title.managed && title.default.is_none());
 }
 
 #[test]
 fn a_dome_without_settings_has_no_managed_fields() {
-    let fs = fields_of::<widgets::Entity>();
-
-    assert!(
-        fs.iter()
-            .all(|f| !f.managed && !f.internal && f.default.is_none())
-    );
     let meta = meta_with(|t| t);
-    assert_eq!(meta.fields, fs);
+
+    assert_eq!(meta.fields.len(), 7);
+    assert!(
+        meta.fields
+            .iter()
+            .all(|f| !f.managed && !f.hidden && f.default.is_none())
+    );
     assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
-}
-
-#[test]
-fn default_order_uses_the_order_column() {
-    let order: Vec<(&str, bool)> = default_order::<widgets::Entity>(&meta_with(odd))
-        .into_iter()
-        .map(|(c, o)| (c.as_str(), matches!(o, Order::Asc)))
-        .collect();
-    assert_eq!(order, [("position", true), ("id", true)]);
-
-    let plain: Vec<&str> = default_order::<widgets::Entity>(&meta_with(|t| t))
-        .into_iter()
-        .map(|(c, _)| c.as_str())
-        .collect();
-    assert_eq!(plain, ["id"]);
 }
 
 #[test]
@@ -124,13 +112,16 @@ fn the_registry_keeps_the_settings_of_registered_entities_only() {
     let mut r = registry();
     assert!(r.meta_of::<widgets::Entity>().is_none());
 
-    odd(r.add(DefaultDome::<widgets::Entity>::new()));
+    odd(r.add(PlainDome::<widgets::Entity>::new()));
     assert_eq!(
         r.meta_of::<widgets::Entity>().unwrap().lifecycle,
-        Lifecycle::SoftDelete("alive")
+        Lifecycle::SoftDelete {
+            column: "alive",
+            deleted: false
+        }
     );
-    let fs = r.fields_of::<widgets::Entity>().unwrap();
-    assert!(field(fs, "alive").internal);
+    let fs = &r.meta_of::<widgets::Entity>().unwrap().fields;
+    assert!(field(fs, "alive").managed);
 }
 
 #[test]
@@ -139,7 +130,7 @@ fn hard_delete_turns_the_flag_into_a_normal_field() {
 
     assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
     let alive = field(&meta.fields, "alive");
-    assert!(!alive.managed && !alive.internal, "becomes a normal field");
+    assert!(!alive.managed, "becomes a normal field");
     assert!(
         field(&meta.fields, "inserted_at").managed,
         "other settings remain"
@@ -150,13 +141,13 @@ fn hard_delete_turns_the_flag_into_a_normal_field() {
 fn setting_a_role_again_keeps_explicit_settings() {
     let meta = meta_with(|t| {
         odd(t)
-            .labels([(widgets::Column::Title, "題")])
+            .default(widgets::Column::Title, json!("題"))
             .default(widgets::Column::Position, json!(5))
-            .soft_delete(widgets::Column::Alive)
+            .soft_deleted_when_false(widgets::Column::Alive)
             .order_column(widgets::Column::Position)
     });
 
-    assert_eq!(field(&meta.fields, "title").label, "題");
+    assert_eq!(field(&meta.fields, "title").default, Some(json!("題")));
     assert_eq!(
         field(&meta.fields, "position").default,
         Some(json!(5)),
@@ -165,59 +156,26 @@ fn setting_a_role_again_keeps_explicit_settings() {
 }
 
 #[test]
-fn display_field_defaults_to_the_primary_key() {
-    let meta = meta_with(odd);
-
-    assert_eq!(
-        meta.display_field, "id",
-        "primary key unless the Dome sets one, even with a title column"
-    );
-}
-
-#[test]
-fn setting_the_lifecycle_does_not_change_the_display_field() {
-    let meta = meta_with(|t| odd(t).display_field(widgets::Column::Title).hard_delete());
-    assert_eq!(meta.display_field, "title");
-
-    assert_eq!(meta_with(|t| odd(t).hard_delete()).display_field, "id");
-}
-
-#[test]
-fn shared_settings_choose_the_display_field() {
-    assert_eq!(meta_with(titled).display_field, "title");
-}
-
-#[test]
-fn a_later_display_field_overrides_the_shared_one() {
-    let meta = meta_with(|t| titled(t).display_field(widgets::Column::Id));
-    assert_eq!(meta.display_field, "id");
-}
-
-#[test]
-fn setting_the_lifecycle_keeps_the_shared_display_field() {
-    assert_eq!(
-        meta_with(|t| titled(t).hard_delete()).display_field,
-        "title"
-    );
-}
-
-#[test]
 fn typed_settings_set_the_managed_columns() {
     let meta = meta_with(|t| {
         t.hard_delete()
-            .activatable(widgets::Column::Alive)
+            .soft_deleted_when_false(widgets::Column::Alive)
             .created_column(widgets::Column::UpdatedAt)
             .modified_column(widgets::Column::InsertedAt)
             .order_column(widgets::Column::Position)
     });
 
-    assert_eq!(meta.lifecycle, Lifecycle::Activatable("alive"));
+    assert_eq!(
+        meta.lifecycle,
+        Lifecycle::SoftDelete {
+            column: "alive",
+            deleted: false
+        }
+    );
     assert_eq!(meta.created_column, Some("updated_at"));
     assert_eq!(meta.modified_column, Some("inserted_at"));
     assert_eq!(meta.order_column, Some("position"));
-    let alive = field(&meta.fields, "alive");
-    assert!(!alive.managed && !alive.internal);
-    for name in ["inserted_at", "updated_at"] {
+    for name in ["alive", "inserted_at", "updated_at"] {
         assert!(field(&meta.fields, name).managed, "{name}");
     }
 }
@@ -226,34 +184,43 @@ fn typed_settings_set_the_managed_columns() {
 fn overriding_one_column_keeps_the_rest_and_explicit_settings() {
     let meta = meta_with(|t| {
         odd(t)
-            .labels([(widgets::Column::Title, "題")])
+            .default(widgets::Column::Title, json!("題"))
             .default(widgets::Column::Position, json!(5))
             .unique([widgets::Column::Title])
-            .modified_column(widgets::Column::InsertedAt)
+            .modified_column(widgets::Column::RetiredAt)
     });
 
-    assert_eq!(meta.lifecycle, Lifecycle::SoftDelete("alive"));
+    assert_eq!(
+        meta.lifecycle,
+        Lifecycle::SoftDelete {
+            column: "alive",
+            deleted: false
+        }
+    );
     assert_eq!(meta.created_column, Some("inserted_at"));
-    assert_eq!(meta.modified_column, Some("inserted_at"));
+    assert_eq!(meta.modified_column, Some("retired_at"));
     assert_eq!(meta.order_column, Some("position"));
     assert_eq!(meta.uniques, vec![vec!["title"]]);
-    assert_eq!(field(&meta.fields, "title").label, "題");
+    assert_eq!(field(&meta.fields, "title").default, Some(json!("題")));
     assert_eq!(field(&meta.fields, "position").default, Some(json!(5)));
 }
 
 #[test]
 fn hard_delete_after_soft_delete_clears_the_flag() {
-    let meta = meta_with(|t| t.soft_delete(widgets::Column::Alive).hard_delete());
+    let meta = meta_with(|t| {
+        t.soft_deleted_when_false(widgets::Column::Alive)
+            .hard_delete()
+    });
 
     assert_eq!(meta.lifecycle, Lifecycle::HardDelete);
-    let alive = field(&meta.fields, "alive");
-    assert!(!alive.managed && !alive.internal);
+    assert!(!field(&meta.fields, "alive").managed);
 }
 
 #[test]
 fn the_later_setting_of_a_column_wins() {
     let meta = meta_with(|t| {
         t.modified_column(widgets::Column::InsertedAt)
+            .created_column(widgets::Column::InsertedAt)
             .modified_column(widgets::Column::UpdatedAt)
             .order_column(widgets::Column::Position)
     });
@@ -261,8 +228,69 @@ fn the_later_setting_of_a_column_wins() {
     assert_eq!(meta.modified_column, Some("updated_at"));
 }
 
+/// An update would otherwise change the creation time, or delete the row.
+#[test]
+fn one_column_for_two_of_the_managed_times_panics() {
+    use widgets::Column::{InsertedAt, RetiredAt};
+    type Settings = fn(DomeConfig<'_, widgets::Entity>) -> DomeConfig<'_, widgets::Entity>;
+    let cases: [(Settings, &str); 4] = [
+        (
+            |t| t.created_column(InsertedAt).modified_column(InsertedAt),
+            "widgets: column inserted_at cannot be both the created and the modified column",
+        ),
+        (
+            |t| t.soft_deleted_at(RetiredAt).modified_column(RetiredAt),
+            "widgets: column retired_at cannot be both the modified and the soft delete column",
+        ),
+        (
+            |t| t.modified_column(RetiredAt).soft_deleted_at(RetiredAt),
+            "widgets: column retired_at cannot be both the modified and the soft delete column",
+        ),
+        (
+            |t| t.created_column(RetiredAt).soft_deleted_at(RetiredAt),
+            "widgets: column retired_at cannot be both the created and the soft delete column",
+        ),
+    ];
+    for (settings, message) in cases {
+        let panic = panic_message(|| drop(meta_with(settings)));
+        assert_eq!(panic, message);
+    }
+}
+
+#[test]
+fn the_order_column_can_be_a_managed_time() {
+    let meta = meta_with(|t| {
+        t.created_column(widgets::Column::InsertedAt)
+            .order_column(widgets::Column::InsertedAt)
+    });
+
+    assert_eq!(meta.created_column, meta.order_column);
+}
+
 #[test]
 #[should_panic(expected = "widgets: the flag column title must be Boolean")]
 fn a_flag_column_of_another_type_panics() {
-    meta_with(|t| t.activatable(widgets::Column::Title));
+    meta_with(|t| t.soft_deleted_when_false(widgets::Column::Title));
+}
+
+#[test]
+#[should_panic(
+    expected = "widgets: the soft delete column alive must be DateTime or NaiveDateTime"
+)]
+fn a_time_of_the_delete_of_another_type_panics() {
+    meta_with(|t| t.soft_deleted_at(widgets::Column::Alive));
+}
+
+#[test]
+#[should_panic(expected = "widgets: the soft delete column inserted_at must allow NULL")]
+fn a_time_of_the_delete_that_allows_no_null_panics() {
+    meta_with(|t| t.soft_deleted_at(widgets::Column::InsertedAt));
+}
+
+#[test]
+#[should_panic(
+    expected = "widgets: the soft delete column retired_at must be an Option in the Model"
+)]
+fn a_time_of_the_delete_that_holds_no_null_in_rust_panics() {
+    meta_with(|t| t.soft_deleted_at(widgets::Column::RetiredAt));
 }

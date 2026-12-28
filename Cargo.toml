@@ -1,6 +1,6 @@
 [package]
 name = "cakedome"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.94"
 description = "An ORM layer on SeaORM that puts every read and write of an entity through its permissions"
@@ -11,37 +11,20 @@ keywords = ["orm", "sea-orm", "database", "authorization", "policy"]
 categories = ["database"]
 exclude = [".github/", "deny.toml"]
 
+[workspace]
+members = ["tests/arbitrary_precision"]
+
 [dependencies]
-libsqlite3-sys = { version = ">=0.30.1, <0.38.0", optional = true }
-sea-orm = { version = "2.0", default-features = false, features = ["macros", "with-json", "with-chrono", "with-uuid", "with-rust_decimal"] }
+sea-orm = { version = "2.0", default-features = false, features = ["macros", "with-json", "with-chrono", "with-uuid", "with-rust_decimal", "postgres-array"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 thiserror = "2"
 tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 uuid = { version = "1", features = ["v7"] }
 tokio = { version = "1", features = ["rt", "sync"] }
 
 [dev-dependencies]
-# Exercise SQLite string keys in plain cargo test without selecting a driver for consumers.
-cakedome = { path = ".", features = ["sqlite"] }
 sea-orm = { version = "2.0", default-features = false, features = ["sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 uuid = { version = "1", features = ["v4"] }
-
-[features]
-# Read declared column collations for Registry::verify_keys on SQLite.
-sqlite = ["sea-orm/sqlx-sqlite", "dep:libsqlite3-sys"]
-# Build the PostgreSQL and MySQL test suites (they need CAKEDOME_TEST_PG_URL / CAKEDOME_TEST_MYSQL_URL).
-test-postgres = []
-test-mysql = []
-
-[[test]]
-name = "db_pg"
-path = "tests/db_pg/main.rs"
-required-features = ["test-postgres"]
-
-[[test]]
-name = "db_mysql"
-path = "tests/db_mysql/main.rs"
-required-features = ["test-mysql"]

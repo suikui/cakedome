@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
-use sea_orm::{Condition, EntityTrait, IdenStatic};
+use sea_orm::{EntityTrait, IdenStatic};
 
 use crate::dome::{VirtualField, VirtualType};
-use crate::meta::{FieldMeta, column_named};
+use crate::meta::FieldMeta;
 
 mod sealed {
     pub trait Sealed<E, K> {}
@@ -17,9 +17,9 @@ mod sealed {
 
 /// A field of the Entity `E` that can be read: one of its columns or one of its virtual fields.
 ///
-/// Accepted by `ColumnAccess::hide`, `ColumnAccess::can_read` and `DomeConfig::display_field`. `K`
-/// tells the two apart and is inferred. A field of another Entity fails to compile. Sealed:
-/// cannot be implemented outside cakedome.
+/// Accepted by `ColumnAccess::hide` and `ColumnAccess::can_read`. `K` tells the two apart and is
+/// inferred. A field of another Entity fails to compile. Sealed: cannot be implemented outside
+/// cakedome.
 pub trait ReadField<E: EntityTrait, K>: sealed::Sealed<E, K> {
     #[doc(hidden)]
     fn field_name(&self) -> &'static str;
@@ -51,7 +51,6 @@ impl<E: EntityTrait, T: VirtualType> ReadField<E, VirtualMark> for VirtualField<
 struct Rule {
     readable: bool,
     writable: bool,
-    read_where: Option<Condition>,
 }
 
 impl Default for Rule {
@@ -59,13 +58,12 @@ impl Default for Rule {
         Self {
             readable: true,
             writable: true,
-            read_where: None,
         }
     }
 }
 
-/// The columns the viewer can read and write (table level) and the conditions that hide a column
-/// per row. Returned in one call by `Dome::column_access`.
+/// The columns the viewer can read and write, the same in every row. Returned by
+/// `Dome::column_access`.
 ///
 /// Unrestricted columns are readable and writable. Start from `all()` and add restrictions:
 ///
@@ -73,7 +71,7 @@ impl Default for Rule {
 /// Ok(ColumnAccess::all().hide(Column::CreditLimit).read_only(Column::Note))
 /// ```
 ///
-/// Restrictions on the same column combine (two `read_where` calls are ANDed).
+/// Restrictions on the same column combine.
 pub struct ColumnAccess<E: EntityTrait> {
     rules: HashMap<String, Rule>,
     _entity: PhantomData<fn() -> E>,
@@ -113,8 +111,8 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self.rules.entry(name.to_string()).or_default()
     }
 
-    /// Makes a column or virtual field unreadable and unwritable (absent from output, schema and
-    /// search; `unknown` on input). A hidden virtual field is not computed.
+    /// Makes a column or virtual field unreadable and unwritable (absent from JSON output and the
+    /// schema; `unknown` on input). A hidden virtual field is not computed.
     pub fn hide<K>(mut self, field: impl ReadField<E, K>) -> Self {
         let rule = self.rule_named(field.field_name());
         rule.readable = false;
@@ -122,26 +120,15 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self
     }
 
-    /// Makes `column` readable but not writable (`read_only` in the schema and on input).
+    /// Makes `column` readable but not writable (neither `insertable` nor `updatable` in the schema,
+    /// `read_only` on input, `Forbidden` when the code saves it). An association operation still
+    /// sets it as the foreign key of a row it adds.
     pub fn read_only(mut self, column: E::Column) -> Self {
         self.rule_mut(column).writable = false;
         self
     }
 
-    /// Makes `column` readable only in rows matching `condition`.
-    ///
-    /// The condition (SQL) applies to output, display names, search and the `q` of choices, not to
-    /// sorting. A column hidden at table level stays unreadable.
-    pub fn read_where(mut self, column: E::Column, condition: Condition) -> Self {
-        let rule = self.rule_mut(column);
-        rule.read_where = Some(match rule.read_where.take() {
-            Some(old) => Condition::all().add(old).add(condition),
-            None => condition,
-        });
-        self
-    }
-
-    /// Returns whether a column or virtual field is readable at table level.
+    /// Returns whether a column or virtual field is readable.
     pub fn can_read<K>(&self, field: impl ReadField<E, K>) -> bool {
         self.can_read_named(field.field_name())
     }
@@ -151,33 +138,18 @@ impl<E: EntityTrait> ColumnAccess<E> {
         self.can_write_named(column.as_str())
     }
 
-    /// Returns the condition of rows where `column` is readable; `None` means all rows.
-    pub fn read_scope(&self, column: E::Column) -> Option<Condition> {
-        self.read_scope_named(column.as_str())
-    }
-
     /// Like `can_read`, by column or virtual field name.
-    pub fn can_read_named(&self, name: &str) -> bool {
+    pub(crate) fn can_read_named(&self, name: &str) -> bool {
         self.rules.get(name).is_none_or(|r| r.readable)
     }
 
     /// Like `can_write`, by column name.
-    pub fn can_write_named(&self, name: &str) -> bool {
+    pub(crate) fn can_write_named(&self, name: &str) -> bool {
         self.rules.get(name).is_none_or(|r| r.writable)
     }
 
-    /// Like `read_scope`, by column name.
-    pub fn read_scope_named(&self, name: &str) -> Option<Condition> {
-        self.rules.get(name).and_then(|r| r.read_where.clone())
+    /// Whether the viewer may know the column `field`: it is not `hidden` and is readable.
+    pub(crate) fn shows(&self, field: &FieldMeta) -> bool {
+        !field.hidden && self.can_read_named(field.name)
     }
-}
-
-/// Returns whether the field is readable at table level, reading a resolved `ColumnAccess`.
-pub fn table_readable<E: EntityTrait>(access: &ColumnAccess<E>, f: &FieldMeta) -> bool {
-    column_named::<E>(f.name).is_some() && access.can_read_named(f.name)
-}
-
-/// Returns whether the field is writable at table level, reading a resolved `ColumnAccess`.
-pub fn table_writable<E: EntityTrait>(access: &ColumnAccess<E>, f: &FieldMeta) -> bool {
-    column_named::<E>(f.name).is_some() && access.can_write_named(f.name)
 }

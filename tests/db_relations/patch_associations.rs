@@ -1,0 +1,459 @@
+//! `patch` of one row on an Entity with associations, and the save of its result: association keys
+//! are refused, the foreign key is checked, and conflicts do not read the row again.
+
+use crate::common::Conventions;
+use crate::common::PlainDome;
+use cakedome::Context;
+use cakedome::association::{
+    BelongsToOf, FinderFuture, HasManyOf, HasOneOf, LoadQuery, ManyToManyOf,
+};
+use cakedome::dome::{Dome, DomeConfig};
+use cakedome::key::Key;
+use cakedome::marshal::FieldErrors;
+use cakedome::policy::Action;
+use cakedome::registry::Registry;
+use cakedome::repo::RepoError;
+use cakedome::validate::ValidationInput;
+use sea_orm::ActiveValue::Set;
+use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
+};
+use serde_json::{Map, Value, json};
+
+use crate::common::{columns, registry};
+use crate::entities::{
+    customer_billings, customers, master_tags, order_items, orders, setting_order_tags,
+};
+use crate::support::{
+    context, db, insert_billing, insert_customer, insert_order, insert_tag, past, raw_order, user,
+};
+
+type Tags = PlainDome<master_tags::Entity>;
+type OrderTags = PlainDome<setting_order_tags::Entity>;
+
+fn is_ng(value: &sea_orm::ActiveValue<String>) -> bool {
+    matches!(value, Set(v) if v == "ng")
+}
+
+struct ItemsDome;
+
+impl ItemsDome {
+    const TAG: BelongsToOf<Self, Tags> = BelongsToOf::new("tag", order_items::Column::TagId);
+    // Same column as `TAG` but without `save`.
+    const PLAIN_TAG: BelongsToOf<Self, Tags> =
+        BelongsToOf::new("plain_tag", order_items::Column::TagId);
+}
+
+#[async_trait]
+impl Dome for ItemsDome {
+    type Entity = order_items::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, order_items::Entity>) -> DomeConfig<'_, order_items::Entity> {
+        e.conventions()
+            .association(Self::TAG)
+            .association(Self::PLAIN_TAG)
+    }
+
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, order_items::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
+        if is_ng(&input.after.name) {
+            errors.add("name", "ng", "ng");
+        }
+        Ok(())
+    }
+}
+
+struct BillingsDome;
+
+#[async_trait]
+impl Dome for BillingsDome {
+    type Entity = customer_billings::Entity;
+
+    crate::common::can_by_user!();
+
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, customer_billings::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
+        if is_ng(&input.after.billing_name) {
+            errors.add("billing_name", "ng", "ng");
+        }
+        Ok(())
+    }
+}
+
+struct CustomersDome;
+
+impl CustomersDome {
+    const ORDERS: HasManyOf<Self, OrdersDome> =
+        HasManyOf::new("orders", orders::Column::CustomerId);
+    const BILLING: HasOneOf<Self, BillingsDome> =
+        HasOneOf::new("billing", customer_billings::Column::CustomerId);
+}
+
+#[async_trait]
+impl Dome for CustomersDome {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.conventions()
+            .association(Self::ORDERS)
+            .association(Self::BILLING)
+    }
+
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, customers::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
+        if is_ng(&input.after.name) {
+            errors.add("name", "ng", "ng");
+        }
+        Ok(())
+    }
+}
+
+fn not_blocked<'a>(
+    _ctx: &'a Context,
+    query: LoadQuery<CustomersDome>,
+) -> FinderFuture<'a, CustomersDome> {
+    Box::pin(async move { Ok(query.filter(customers::Column::Name.ne("blocked"))) })
+}
+
+struct OrdersDome;
+
+impl OrdersDome {
+    const CUSTOMER: BelongsToOf<Self, CustomersDome> =
+        BelongsToOf::new("customer", orders::Column::CustomerId);
+    const ITEMS: HasManyOf<Self, ItemsDome> = HasManyOf::new("items", order_items::Column::OrderId);
+    const FINDER_CUSTOMER: BelongsToOf<Self, CustomersDome> =
+        BelongsToOf::new("finder_customer", orders::Column::CustomerId).finder(not_blocked);
+    const TAGS: ManyToManyOf<Self, OrderTags, Tags> = ManyToManyOf::new(
+        "tags",
+        setting_order_tags::Column::OrderId,
+        setting_order_tags::Column::TagId,
+    );
+}
+
+impl Dome for OrdersDome {
+    type Entity = orders::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
+        e.conventions()
+            .association(Self::CUSTOMER)
+            .association(Self::ITEMS)
+            .association(Self::FINDER_CUSTOMER)
+            .association(Self::TAGS)
+    }
+}
+
+const ALL: &[&str] = &[
+    "entity.customers.*",
+    "entity.customer_billings.*",
+    "entity.orders.*",
+    "entity.order_items.*",
+    "entity.setting_order_tags.*",
+    "entity.master_tags.*",
+];
+
+fn context_for(db: &DatabaseConnection, patterns: &[&str]) -> Context {
+    let mut r: Registry = registry();
+    r.add(Tags::new()).conventions();
+    r.add(OrderTags::new()).conventions();
+    r.add(ItemsDome);
+    r.add(BillingsDome).conventions();
+    r.add(CustomersDome);
+    r.add(OrdersDome)
+        .default(orders::Column::Title, json!("無題"));
+    r.verify();
+    context(db, user(patterns), r)
+}
+
+fn all_context(db: &DatabaseConnection) -> Context {
+    context_for(db, ALL)
+}
+
+async fn run<D: Dome>(
+    ctx: &Context,
+    id: Option<Key<D>>,
+    input: &Map<String, Value>,
+) -> Result<<D::Entity as EntityTrait>::Model, RepoError> {
+    let repo = ctx.repo::<D>();
+    let am = repo.patch(id.clone(), input).await?;
+    match id {
+        Some(id) => repo.update(id, am).await,
+        None => repo.insert(am).await,
+    }
+}
+
+fn invalid<T>(res: Result<T, RepoError>) -> Vec<(String, &'static str)> {
+    match res {
+        Err(RepoError::Validation(errors)) => {
+            let mut out: Vec<(String, &'static str)> = errors
+                .0
+                .iter()
+                .flat_map(|(k, v)| v.iter().map(move |e| (k.clone(), e.code)))
+                .collect();
+            out.sort();
+            out
+        }
+        other => panic!("expected Validation: {:?}", other.err()),
+    }
+}
+
+fn pairs(list: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
+    list.iter().map(|(k, c)| (k.to_string(), *c)).collect()
+}
+
+async fn raw_customer(db: &DatabaseConnection, id: i64) -> customers::Model {
+    customers::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .unwrap()
+        .expect("customer row")
+}
+
+async fn count<E: EntityTrait>(db: &DatabaseConnection) -> u64
+where
+    E::Model: Sync,
+{
+    E::find().count(db).await.unwrap()
+}
+
+// ---- hasMany ----
+
+// ---- belongsTo ----
+
+// ---- hasOne ----
+
+// ---- nested rows and `associated` ----
+
+// ---- input and body errors ----
+
+#[tokio::test]
+async fn association_keys_are_unknown_fields_and_nothing_is_saved() {
+    let db = db().await;
+    let c = insert_customer(&db, "顧客", true).await;
+    let o = insert_order(&db, c.id, "注文").await;
+    let tag = insert_tag(&db, "t", true).await;
+    let ctx = all_context(&db);
+
+    let res = run::<OrdersDome>(
+        &ctx,
+        Some(o.id),
+        &columns(json!({
+            "title": "変更",
+            "items": [{"name": "a"}],
+            "tags": [tag.id],
+            "customer": {"id": c.id, "name": "別名"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        invalid(res),
+        pairs(&[
+            ("customer", "unknown"),
+            ("items", "unknown"),
+            ("tags", "unknown")
+        ])
+    );
+    let res = run::<CustomersDome>(
+        &ctx,
+        Some(c.id),
+        &columns(json!({"billing": {"billing_name": "請求先"}})),
+    )
+    .await;
+    assert_eq!(invalid(res), pairs(&[("billing", "unknown")]));
+
+    assert_eq!(raw_order(&db, o.id).await, o);
+    assert_eq!(raw_customer(&db, c.id).await, c);
+    assert_eq!(count::<order_items::Entity>(&db).await, 0);
+    assert_eq!(count::<setting_order_tags::Entity>(&db).await, 0);
+    assert_eq!(count::<customer_billings::Entity>(&db).await, 0);
+}
+
+#[tokio::test]
+async fn the_foreign_key_must_point_at_a_row_the_caller_can_choose() {
+    let db = db().await;
+    let fine = insert_customer(&db, "顧客", true).await;
+    let blocked = insert_customer(&db, "blocked", true).await;
+    let ctx = all_context(&db);
+    let no_view = context_for(&db, &["entity.orders.*"]);
+    let body = |customer_id: i64| columns(json!({"title": "注文", "customer_id": customer_id}));
+
+    let by_finder = run::<OrdersDome>(&ctx, None, &body(blocked.id)).await;
+    let without_view = run::<OrdersDome>(&no_view, None, &body(fine.id)).await;
+    let allowed = run::<OrdersDome>(&ctx, None, &body(fine.id)).await;
+
+    by_finder.unwrap();
+    assert_eq!(
+        invalid(without_view),
+        pairs(&[("customer_id", "invalid_ref")])
+    );
+    allowed.unwrap();
+    assert_eq!(count::<orders::Entity>(&db).await, 2);
+}
+
+#[tokio::test]
+async fn patch_sets_the_key_of_an_update_and_needs_a_registered_dome() {
+    struct Stray;
+
+    impl Dome for Stray {
+        type Entity = crate::entities::logs::Entity;
+
+        crate::common::can_by_user!();
+    }
+
+    let db = db().await;
+    let c = insert_customer(&db, "顧客", true).await;
+    let o = insert_order(&db, c.id, "注文").await;
+    let ctx = all_context(&db);
+    let am = ctx
+        .repo::<OrdersDome>()
+        .patch(Some(o.id), &columns(json!({"title": "変更"})))
+        .await
+        .unwrap();
+    let elsewhere = context(&db, user(ALL), registry());
+
+    assert_eq!(am.id, Set(o.id));
+    let unregistered = elsewhere.repo::<OrdersDome>().update(o.id, am).await;
+    let stray = ctx
+        .repo::<Stray>()
+        .patch(None, &columns(json!({"message": "x"})))
+        .await;
+
+    assert!(
+        matches!(unregistered, Err(RepoError::NotRegistered(_))),
+        "{unregistered:?}"
+    );
+    assert!(
+        matches!(stray, Err(RepoError::NotRegistered(_))),
+        "{:?}",
+        stray.err()
+    );
+    assert_eq!(raw_order(&db, o.id).await.title, "注文");
+}
+
+// ---- conflicts ----
+
+#[derive(Clone, Copy)]
+enum Probe {
+    Normal,
+    HiddenOnView,
+}
+
+struct ProbeCustomers {
+    probe: Probe,
+}
+
+impl ProbeCustomers {
+    const BILLING: HasOneOf<Self, BillingsDome> =
+        HasOneOf::new("billing", customer_billings::Column::CustomerId);
+}
+
+#[async_trait]
+impl Dome for ProbeCustomers {
+    type Entity = customers::Entity;
+
+    crate::common::can_by_user!();
+
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.conventions().association(Self::BILLING)
+    }
+
+    fn default_contain(&self, _ctx: &Context) -> Vec<&'static str> {
+        vec!["billing"]
+    }
+
+    async fn row_access(&self, _ctx: &Context, action: Action) -> Result<Condition, RepoError> {
+        Ok(match (self.probe, action) {
+            (Probe::HiddenOnView, Action::View) => {
+                Condition::all().add(customers::Column::Name.ne("hidden"))
+            }
+            _ => Condition::all(),
+        })
+    }
+}
+
+async fn stale_save(
+    db: &DatabaseConnection,
+    probe: Probe,
+    name: &str,
+    drop_billings: bool,
+) -> Result<customers::Model, RepoError> {
+    let c = insert_customer(db, name, true).await;
+    insert_billing(db, c.id, "請求先").await;
+    let mut r: Registry = registry();
+    r.add(BillingsDome).conventions();
+    r.add(ProbeCustomers { probe });
+    r.verify();
+    let ctx = context(db, user(ALL), r);
+    let repo = ctx.repo::<ProbeCustomers>();
+    let stale = past() - chrono::Duration::seconds(1);
+    let am = repo
+        .patch(Some(c.id), &columns(json!({"name": "変更"})))
+        .await
+        .unwrap();
+    if drop_billings {
+        db.execute_unprepared("DROP TABLE customer_billings")
+            .await
+            .unwrap();
+    }
+    repo.update_if(c.id, am, customers::Column::Modified.eq(stale))
+        .await
+}
+
+#[tokio::test]
+async fn a_conflict_does_not_read_the_row_again() {
+    let normal = stale_save(&*db().await, Probe::Normal, "顧客", false).await;
+    let hidden = stale_save(&*db().await, Probe::HiddenOnView, "hidden", false).await;
+    let dropped = stale_save(&*db().await, Probe::Normal, "顧客", true).await;
+
+    for res in [normal, hidden, dropped] {
+        assert!(matches!(res, Err(RepoError::Conflict)), "{:?}", res.err());
+    }
+}
+
+#[tokio::test]
+async fn a_default_fills_an_omitted_column_on_add_only() {
+    let db = db().await;
+    let c = insert_customer(&db, "顧客", true).await;
+    let ctx = all_context(&db);
+
+    let omitted = run::<OrdersDome>(&ctx, None, &columns(json!({"customer_id": c.id})))
+        .await
+        .unwrap();
+    let sent = run::<OrdersDome>(
+        &ctx,
+        None,
+        &columns(json!({"customer_id": c.id, "title": "指定"})),
+    )
+    .await
+    .unwrap();
+    let other = insert_customer(&db, "別の顧客", true).await;
+    let edited = run::<OrdersDome>(
+        &ctx,
+        Some(sent.id),
+        &columns(json!({"customer_id": other.id})),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(omitted.title, "無題");
+    assert_eq!(sent.title, "指定");
+    assert_eq!(
+        (edited.customer_id, edited.title.as_str()),
+        (other.id, "指定")
+    );
+}

@@ -4,12 +4,38 @@
 
 use std::sync::Arc;
 
-use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 
-type CustomersDome = DefaultDome<customers::Entity>;
+/// The user of the request, a type of your own.
+struct User {
+    admin: bool,
+}
+
+/// Only admins delete, and nobody does anything without logging in.
+fn allowed(ctx: &Context, action: Action) -> bool {
+    ctx.extension::<User>()
+        .is_some_and(|user| user.admin || action != Action::Delete)
+}
+
+struct CustomersDome;
+
+#[async_trait]
+impl Dome for CustomersDome {
+    type Entity = customers::Entity;
+
+    // Each Dome names its lifecycle and managed columns.
+    fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
+        e.soft_deleted_when_false(customers::Column::IsActive)
+            .created_column(customers::Column::Created)
+            .modified_column(customers::Column::Modified)
+    }
+
+    async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
+        Ok(allowed(ctx, action))
+    }
+}
 
 struct OrdersDome;
 
@@ -22,45 +48,38 @@ impl OrdersDome {
 impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
-    // Each Dome names its lifecycle and managed columns.
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        e.soft_delete(orders::Column::IsActive)
+        e.soft_deleted_when_false(orders::Column::IsActive)
             .created_column(orders::Column::Created)
             .modified_column(orders::Column::Modified)
             .association(Self::CUSTOMER)
     }
 
-    // Logged-in users may do anything but delete.
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
-        Ok(action != Action::Delete && ctx.identity().is_authenticated())
+        Ok(allowed(ctx, action))
     }
 }
 
 async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
-    let mut registry = Registry::new(&[], &[]);
-    registry
-        .add(CustomersDome::new())
-        .soft_delete(customers::Column::IsActive)
-        .created_column(customers::Column::Created)
-        .modified_column(customers::Column::Modified);
+    let mut registry = Registry::new();
+    registry.add(CustomersDome);
     registry.add(OrdersDome);
     registry.verify();
     let registry = Arc::new(registry);
 
     // One Context per request: who is asking, and which connection to use.
-    let identity = BasicIdentity::user(1, None, PermissionSet::new(["entity.customers.*"]));
-    let ctx = Context::new(identity, db, AuthzMark::default(), registry);
+    let ctx = Context::new(db, registry).with_extension(User { admin: false });
 
     let customer = ctx
         .repo::<CustomersDome>()
-        .save(customers::ActiveModel {
+        .insert(customers::ActiveModel {
             name: Set("Acme".into()),
             ..Default::default()
         })
         .await?;
     let orders = ctx.repo::<OrdersDome>();
     orders
-        .save(orders::ActiveModel {
+        .insert(orders::ActiveModel {
             customer_id: Set(customer.id),
             title: Set("First order".into()),
             ..Default::default()
@@ -75,8 +94,9 @@ async fn run(db: DatabaseConnection) -> Result<(), RepoError> {
 
 mod customers {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "customers")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -96,8 +116,9 @@ mod customers {
 
 mod orders {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "orders")]
     pub struct Model {
         #[sea_orm(primary_key)]

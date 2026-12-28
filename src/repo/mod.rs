@@ -1,89 +1,111 @@
 //! `Repo`, the entry point that reads and writes the rows of a Dome's Entity through its
 //! permissions, and the queries and results it returns.
 //!
-//! Supported Entities have a single-column primary key of type `i64`, `Uuid` or `String`. With
-//! string keys, the connection must be one that `Registry::verify_keys` returned.
+//! Supported Entities have a primary key of one or up to 12 columns, each of type `i32`, `i64`,
+//! `u32`, `u64`, `Uuid` or `String`. The key of several columns is a tuple in the order of the
+//! Entity, as in SeaORM: `repo.get((post_id, tag_id))`.
 
 mod aggregate;
 mod before_find;
 mod chunks;
 mod contain;
-pub(crate) mod contain_by_name;
+mod default_contain;
+mod entry;
 mod find;
-mod find_with;
 mod guard;
-mod handle;
 mod loaded;
+mod order;
 mod relations;
 
 pub use before_find::{FindOptions, FindQuery};
 pub use chunks::Chunks;
 pub use contain::{Containable, With};
-pub use contain_by_name::typed_contain;
-pub(crate) use contain_by_name::{NameTree, load_related};
-pub(crate) use contain_by_name::{TypedDecl, typed_decl_of};
+pub(crate) use default_contain::{ContainTree, contain_tree};
+pub use entry::Repo;
+pub(crate) use entry::{Checked, KnownRefs};
 pub use find::Find;
-pub(crate) use find::all_shared;
-pub use find_with::FindWith;
-pub(crate) use guard::registered;
-pub use handle::Repo;
-pub(crate) use loaded::JoinJson;
+pub(crate) use guard::registered_dome;
+pub(crate) use loaded::JoinRow;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
 pub use relations::{BelongsToHandle, HasManyHandle, HasOneHandle, ManyToManyHandle};
 
-use sea_orm::{DbErr, EntityTrait, IntoActiveModel, PrimaryKeyTrait};
+use sea_orm::DbErr;
 use serde::Serialize;
 
-use crate::key::RowKey;
 use crate::marshal::{FieldError, FieldErrors};
 use crate::messages::Messages;
-use crate::validate::Warning;
 
+/// Why an operation of a `Repo` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RepoError {
-    #[error("not authenticated")]
-    Unauthenticated,
+    /// The permissions of a Dome refuse the operation, a column to write or an association it uses,
+    /// or a hook does.
     #[error("forbidden")]
     Forbidden,
+    /// The row does not exist, is soft-deleted or is outside `row_access` or `before_find`.
     #[error("not found")]
     NotFound,
+    /// The Dome, by its name, is not in the `Registry`: a mistake in the code.
     #[error("entity is not registered: {0}")]
     NotRegistered(String),
+    /// The code gave a column that cakedome sets another value than cakedome does: the soft-delete
+    /// column, a primary key column on an update, or a foreign key that an association operation sets.
     #[error("column is managed by the repo and cannot be set: {0}")]
     ManagedColumn(String),
-    #[error("entity cannot be deleted (deactivate it instead)")]
-    NotDeletable,
-    /// A row of the association still refers to the row to delete (`delete`, `purge`). Holds the
-    /// association name.
-    #[error("rows of association {0} still reference this row")]
-    Restricted(String),
-    /// Second-stage input validation (`Dome::validate`) failed.
+    /// A foreign key constraint of the database stopped a physical delete (`delete`, `purge`).
+    /// `Dome::before_delete` can return it as well, to refuse a row that is still in use.
+    #[error("the row is still referenced")]
+    Restricted,
+    /// Input validation failed: `patch` refused columns of its input, or the second stage
+    /// (`Dome::validate`) failed.
     #[error("invalid input")]
     Validation(FieldErrors),
-    /// Inputs of an association operation that takes several (`attach`, `detach`, `sync`) failed
-    /// validation. Errors of the whole association are a `Validation` instead.
+    /// Inputs of an association operation that takes several (`attach`, `sync`, `attach_with`,
+    /// `sync_with`) failed validation. Errors of the whole association are a `Validation` instead.
     #[error("invalid input")]
     IndexedValidation {
+        /// The name of the association.
         association: &'static str,
+        /// The errors, each with the position of its input.
         errors: Vec<IndexedFieldError>,
     },
-    /// There are Warnings the caller has not accepted.
-    #[error("there are warnings to accept")]
-    Warnings(Vec<Warning>),
-    /// The row does not meet the condition of `save_if`.
+    /// The row does not meet the condition of `update_if`.
     #[error("conflict with another update")]
     Conflict,
     /// A unique constraint was violated, e.g. by a concurrent insert.
     #[error("value is already in use")]
     Duplicate,
+    /// An error of the database, or the use of a transaction in which a statement has failed (see
+    /// `Context::begin`).
+    ///
+    /// Its text is that of the database, which can name tables, columns and constraints, and may
+    /// contain values. Log it, and show the user a text of your own.
     #[error(transparent)]
     Db(DbErr),
-    /// The registry has string keys, and the connection was not checked by its `verify_keys`.
-    #[error(
-        "the registry has string keys, so pass the connection returned by its Registry::verify_keys to Context::new"
-    )]
-    UnverifiedKeys,
+    /// The call cannot work until the code, the declarations or the data of the application are
+    /// corrected: an association contained twice, a declaration that does not match the registered
+    /// one, an association that was not loaded, a hasOne with two rows, and the like. The input of
+    /// a user does not cause it.
+    #[error("{0}")]
+    Usage(String),
+    /// An error of the application's own, from a hook, a permission method or an observer
+    /// (`RepoError::app`). cakedome never returns one by itself. Like any other `Err`, one returned
+    /// during a write ends it there, and what was written before is undone only if the application
+    /// rolls back its transaction.
+    ///
+    /// ```text
+    /// // in a hook
+    /// let stock = stock_client.reserve(sku, 3).await.map_err(RepoError::app)?;
+    ///
+    /// // in the caller
+    /// match orders.insert(am).await {
+    ///     Err(RepoError::App(error)) if error.is::<StockError>() => { /* no stock */ }
+    ///     other => { /* ... */ }
+    /// }
+    /// ```
+    #[error(transparent)]
+    App(Box<dyn std::error::Error + Send + Sync>),
     /// `before_find` read the same Entity again.
     #[error("before_find read the same entity again: {0}")]
     BeforeFindReentered(String),
@@ -101,6 +123,15 @@ impl FieldErrors {
 }
 
 impl RepoError {
+    /// Wraps an error of the application's own, or a message, as `RepoError::App`.
+    pub fn app(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        RepoError::App(error.into())
+    }
+
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        RepoError::Usage(message.into())
+    }
+
     // A `Validation` of the one error `code` on `field`, with the default message of the code.
     pub(crate) fn invalid(messages: &Messages, field: &str, code: &'static str) -> Self {
         let mut errors = FieldErrors::default();
@@ -109,12 +140,14 @@ impl RepoError {
     }
 }
 
-/// An error of one input of `attach`, `detach` or `sync`.
+/// An error of one input of `attach`, `sync`, `attach_with` or `sync_with`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IndexedFieldError {
-    /// The position in the ids the caller passed, from 0.
+    /// The position in the inputs the caller passed, from 0. For an id repeated in `attach` or `sync`,
+    /// the first one; `attach_with` and `sync_with` refuse each later one as `duplicate`.
     pub index: usize,
-    /// The column, for an error of a join row; `None` for an error of the input itself.
+    /// The JSON key of the column, for an error of a join row; `None` for an error of the input
+    /// itself.
     pub field: Option<String>,
     pub error: FieldError,
 }
@@ -130,24 +163,4 @@ impl From<DbErr> for RepoError {
             RepoError::Db(e)
         }
     }
-}
-
-/// An Entity a Repo can handle: a single-column primary key of type `RowKey`, and a Model and
-/// ActiveModel that are `Send + Sync`.
-pub trait RepoEntity:
-    EntityTrait<
-        PrimaryKey: PrimaryKeyTrait<ValueType: RowKey>,
-        Model: Send + Sync + IntoActiveModel<<Self as EntityTrait>::ActiveModel>,
-        ActiveModel: Send + Sync,
-    >
-{
-}
-
-impl<E> RepoEntity for E
-where
-    E: EntityTrait,
-    E::PrimaryKey: PrimaryKeyTrait<ValueType: RowKey>,
-    E::Model: Send + Sync + IntoActiveModel<E::ActiveModel>,
-    E::ActiveModel: Send + Sync,
-{
 }

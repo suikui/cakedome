@@ -1,22 +1,39 @@
-//! Conversion between JSON and Model / ActiveModel, and the first validation stage (type, required,
-//! length, writable columns).
+//! Conversion between JSON and Model / ActiveModel for `Repo::to_json` and `Repo::patch`, and the
+//! first validation stage (writable columns, required, type, length).
 //!
-//! Uses no DB. JSON keys are column names; datetimes are UTC RFC 3339 with 6 fractional digits
-//! (`2026-10-17T01:02:03.123456Z`) and dates are `YYYY-MM-DD`.
+//! The `Serialize` and `Deserialize` of the Model decide the JSON: its keys, the form of the values
+//! and what is accepted. cakedome adds the checks of `limits`. Uses no DB.
 
-use std::collections::BTreeMap;
+mod errors;
+mod limits;
+mod model;
+mod noted;
+mod samples;
 
-use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
-use sea_orm::prelude::Decimal;
-use sea_orm::sea_query::ValueType;
-use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, ModelTrait, Value};
+pub use errors::{FieldError, FieldErrors};
+pub(crate) use model::field_names;
+pub(crate) use samples::Samples;
+
+use std::collections::HashMap;
+
+use sea_orm::sea_query::ArrayType;
+use sea_orm::{ActiveModelTrait, DbBackend, IdenStatic, IntoActiveModel, Iterable, Value};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json};
-use uuid::Uuid;
 
-use crate::key::RowKey;
-use crate::messages::{Messages, params};
-use crate::meta::{FieldKind, FieldMeta, column_named};
+use self::errors::Refusal;
+use self::limits::Limits;
+use self::model::{Source, read_field};
+use self::noted::{Note, Noted};
+use crate::dome::{Dome, DomeEntity};
+use crate::key::KeyKind;
+use crate::messages::Messages;
+use crate::meta::{FieldMeta, Lifecycle, column_named};
+use crate::policy::ColumnAccess;
+use crate::registry::{EntityMeta, Registry};
+use crate::repo::RepoError;
+use crate::row::ActiveModelOf;
 
 /// Whether a write is an add or an edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,463 +42,440 @@ pub enum WriteMode {
     Edit,
 }
 
-/// An error on one field: a machine-readable `code`, a `message` for display and the `params` used.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FieldError {
-    pub code: &'static str,
-    /// Values used to build the message; omitted from JSON when empty.
-    #[serde(skip_serializing_if = "Map::is_empty")]
-    pub params: Map<String, Json>,
-    pub message: String,
-}
-
-/// Errors per field name, serialized as `{"name": [{"code": .., "params": {..}, "message": ..}]}`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct FieldErrors(pub BTreeMap<String, Vec<FieldError>>);
-
-impl FieldErrors {
-    /// Adds an error to `field`; used by `Dome::validate`, the second validation stage.
-    pub fn add(&mut self, field: &str, code: &'static str, message: &str) {
-        self.add_with_params(field, code, message, Map::new());
-    }
-
-    /// Like `add`, with the `params` used to build the message.
-    pub fn add_with_params(
-        &mut self,
-        field: &str,
-        code: &'static str,
-        message: &str,
-        params: Map<String, Json>,
-    ) {
-        self.0
-            .entry(field.to_string())
-            .or_default()
-            .push(FieldError {
-                code,
-                params,
-                message: message.to_string(),
-            });
-    }
-
-    // Adds the error `code` with the default message of the code.
-    pub(crate) fn add_code(&mut self, messages: &Messages, field: &str, code: &'static str) {
-        self.add(field, code, &messages.text(code, &[]));
-    }
-}
-
-impl FieldErrors {
-    /// Returns whether there are no errors.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Adds the errors of `other`, appending to existing keys.
-    pub fn merge(&mut self, other: FieldErrors) {
-        for (field, list) in other.0 {
-            self.0.entry(field).or_default().extend(list);
-        }
-    }
-
-    /// Adds the errors of `other` with `prefix.` before each key (`items.0` and `quantity` give
-    /// `items.0.quantity`).
-    pub fn merge_prefixed(&mut self, prefix: &str, other: FieldErrors) {
-        for (field, list) in other.0 {
-            self.0
-                .entry(format!("{prefix}.{field}"))
-                .or_default()
-                .extend(list);
-        }
-    }
-}
-
-const TEXT_MAX_BYTES: usize = 65_535;
-const DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6fZ";
-
-/// Converts a Model to JSON, leaving out hidden, internal and unreadable columns.
-///
-/// Datetimes are `2026-10-17T01:02:03.123456Z`, dates `2026-10-01` and NULL is null.
-pub fn to_json<E: EntityTrait>(
-    fields: &[FieldMeta],
-    model: &E::Model,
+/// Converts a Model to JSON, leaving out hidden and unreadable columns, those that the
+/// `Serialize` of the Model skips, and what is no column.
+pub(crate) fn to_json(
+    meta: &EntityMeta,
+    model: &impl Serialize,
     readable: impl Fn(&FieldMeta) -> bool,
-) -> Map<String, Json> {
+) -> Result<Map<String, Json>, RepoError> {
+    let mut row = row_json(&meta.name, model).map_err(RepoError::usage)?;
     let mut out = Map::new();
-    for f in fields {
-        if f.hidden || f.internal || !readable(f) {
+    for f in &meta.fields {
+        if f.hidden || !readable(f) {
             continue;
         }
-        let Some(column) = column_named::<E>(f.name) else {
-            continue;
-        };
-        out.insert(f.name.to_string(), value_to_json(f.kind, model.get(column)));
-    }
-    out
-}
-
-pub(crate) fn value_to_json(kind: FieldKind, value: Value) -> Json {
-    fn opt<T>(v: Value) -> Option<T>
-    where
-        Option<T>: ValueType,
-    {
-        <Option<T> as ValueType>::try_from(v).ok().flatten()
-    }
-    match kind {
-        FieldKind::String { .. } | FieldKind::Text => opt::<String>(value).into(),
-        FieldKind::Integer => opt::<i32>(value).into(),
-        FieldKind::BigInteger => opt::<i64>(value).into(),
-        FieldKind::Uuid => opt::<Uuid>(value).map(|u| u.to_string()).into(),
-        FieldKind::Boolean => opt::<bool>(value).into(),
-        FieldKind::Date => opt::<NaiveDate>(value)
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .into(),
-        FieldKind::DateTime => opt::<DateTime<Utc>>(value)
-            .map(|t| t.format(DATETIME_FORMAT).to_string())
-            .into(),
-        FieldKind::Double => opt::<f64>(value).into(),
-        FieldKind::Json => opt::<Json>(value).unwrap_or(Json::Null),
-        FieldKind::Decimal { scale, .. } => opt::<Decimal>(value)
-            .map(|mut d| {
-                d.rescale(scale);
-                d.to_string()
-            })
-            .into(),
-    }
-}
-
-pub(crate) fn decimal_text(value: &Json) -> Option<String> {
-    let s = match value {
-        Json::String(s) => s.clone(),
-        Json::Number(n) => n.to_string(),
-        _ => return None,
-    };
-    let body = s.strip_prefix('-').unwrap_or(&s);
-    let (int, frac) = match body.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (body, None),
-    };
-    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-    (digits(int) && frac.is_none_or(digits)).then_some(s)
-}
-
-/// Returns the integer digits (without leading zeros) and fraction digits (without trailing zeros).
-fn decimal_digits(s: &str) -> (usize, usize) {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
-    (
-        int.trim_start_matches('0').len(),
-        frac.trim_end_matches('0').len(),
-    )
-}
-
-/// Converts JSON to an ActiveModel (first validation stage), checking every field before returning
-/// all errors.
-///
-/// - Error codes: `unknown` for a missing or hidden column; `read_only` for a primary key (except a
-///   string key on add), a managed column or a non-writable one; `required` for null in a NOT NULL
-///   column (also an empty string there; for a nullable string it becomes NULL); `type` for a
-///   wrong type.
-/// - Integers must be JSON integers in range. Dates are `YYYY-MM-DD`; datetimes are RFC 3339 with
-///   an offset, converted to UTC and truncated to microseconds. json accepts an object or array
-///   only, double any JSON number, decimal `-?[0-9]+(\.[0-9]+)?` as a string or number.
-/// - `decimal_places` if the fraction exceeds `scale`, `max_digits` if the integer part exceeds
-///   `precision - scale` (no rounding; trailing zeros do not count). `max_length` if a string
-///   exceeds its length, or TEXT exceeds 65,535 bytes.
-/// - `Add` fills omitted writable columns with defaults and reports `required` for NOT NULL ones
-///   without one, but not for a primary key, which may still come from `Dome::new_key`. Omitted
-///   non-writable columns stay `NotSet`, for `before_save` or the DB to fill. `Edit` leaves
-///   omitted columns `NotSet`.
-///
-/// A value that does not match the column's Rust type becomes a `type_mismatch` error under key
-/// `""`; use `try_from_json` to keep that apart from input errors.
-pub fn from_json<E: EntityTrait>(
-    fields: &[FieldMeta],
-    input: &Map<String, Json>,
-    mode: WriteMode,
-    writable: impl Fn(&FieldMeta) -> bool,
-) -> Result<E::ActiveModel, FieldErrors> {
-    match try_from_json::<E>(fields, input, mode, writable, &Messages::default()) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            let mut errors = FieldErrors::default();
-            errors.add("", "type_mismatch", &e.to_string());
-            Err(errors)
+        if let Some(value) = row.remove(f.json_key) {
+            out.insert(f.json_key.to_string(), value);
         }
     }
+    Ok(out)
 }
 
-/// Like `from_json`, but returns a type mismatch (`DbErr`) apart from input errors (`FieldErrors`).
-///
-/// The outer `Err` is a cakedome bug or misconfiguration; the inner `Err` is an input error.
-pub fn try_from_json<E: EntityTrait>(
-    fields: &[FieldMeta],
-    input: &Map<String, Json>,
-    mode: WriteMode,
-    writable: impl Fn(&FieldMeta) -> bool,
-    messages: &Messages,
-) -> Result<Result<E::ActiveModel, FieldErrors>, DbErr> {
-    let mut errors = FieldErrors::default();
-    let mut am = E::ActiveModel::default();
-
-    for (key, value) in input {
-        let Some(f) = fields.iter().find(|f| f.name == key && !f.hidden) else {
-            errors.add_code(messages, key, "unknown");
-            continue;
-        };
-        // A primary key is writable only as a string on add; other types come from new_key or the
-        // DB.
-        let writable_key = mode == WriteMode::Add && matches!(f.kind, FieldKind::String { .. });
-        if (f.primary_key && !writable_key) || f.managed || !writable(f) {
-            errors.add_code(messages, key, "read_only");
-            continue;
-        }
-        apply::<E>(&mut am, &mut errors, f, value, messages)?;
+/// `Err` is a message for the developer.
+fn row_json(dome: &str, model: &impl Serialize) -> Result<Map<String, Json>, String> {
+    match serde_json::to_value(model) {
+        Ok(Json::Object(row)) => Ok(row),
+        Ok(_) => Err(format!(
+            "{dome}: the Model must be serialized as a struct, without a conversion of the whole Model"
+        )),
+        Err(e) => Err(format!("{dome}: the Model cannot be serialized: {e}")),
     }
-
-    if mode == WriteMode::Add {
-        for f in fields {
-            // A non-writable column cannot be fixed by the user, so it is neither filled nor
-            // `required`: `before_save` or the DB fills it.
-            if f.hidden || f.primary_key || f.managed || !writable(f) || input.contains_key(f.name)
-            {
-                continue;
-            }
-            match &f.default {
-                Some(default) => apply::<E>(&mut am, &mut errors, f, default, messages)?,
-                None if !f.nullable => errors.add_code(messages, f.name, "required"),
-                None => {}
-            }
-        }
-    }
-
-    Ok(if errors.0.is_empty() {
-        Ok(am)
-    } else {
-        Err(errors)
-    })
 }
 
-fn apply<E: EntityTrait>(
-    am: &mut E::ActiveModel,
-    errors: &mut FieldErrors,
+/// Whether the caller, who may read the column `f`, may also enter it; `writable` is the answer of
+/// `column_access`. The conversion refuses other columns with `read_only`, and the schema tells
+/// which they are.
+pub(crate) fn takes_input(
+    meta: &EntityMeta,
     f: &FieldMeta,
-    value: &Json,
-    messages: &Messages,
-) -> Result<(), DbErr> {
-    match json_to_value(f, value, messages) {
-        Ok(v) => {
-            if let Some(column) = column_named::<E>(f.name) {
-                am.try_set(column, v)?;
+    mode: WriteMode,
+    writable: bool,
+) -> bool {
+    // Only a string primary key and one of several columns come from the caller, on an add; others
+    // come from new_key or the DB.
+    let given_key = meta.key.len() > 1 || f.key_kind() == Some(KeyKind::String);
+    let fixed_key = f.primary_key && !(mode == WriteMode::Add && given_key);
+    !fixed_key && !f.managed && f.deserialized && writable
+}
+
+/// Reads JSON as the values of columns.
+pub(crate) struct Reader<'a> {
+    pub(crate) meta: &'a EntityMeta,
+    samples: &'a Samples,
+    messages: &'a Messages,
+    /// `None` when not connected.
+    backend: Option<DbBackend>,
+}
+
+impl<'a> Reader<'a> {
+    /// `Usage` if cakedome cannot follow the serde of the Model (see `Registry::verify`).
+    pub(crate) fn of<D: Dome>(
+        registry: &'a Registry,
+        backend: Option<DbBackend>,
+    ) -> Result<Self, RepoError> {
+        Ok(Self {
+            meta: registry.registered_meta::<D>()?,
+            samples: registry.samples::<D>()?,
+            messages: registry.messages(),
+            backend,
+        })
+    }
+
+    /// Converts JSON to an ActiveModel under the rules of `Repo::patch`. The ActiveModel is of no
+    /// use if this adds to `errors`.
+    ///
+    /// `Err` is a cakedome bug or a misconfiguration, not an error of the input.
+    pub(crate) fn input<E: DomeEntity>(
+        &self,
+        input: &Map<String, Json>,
+        mode: WriteMode,
+        access: &ColumnAccess<E>,
+        errors: &mut FieldErrors,
+    ) -> Result<E::ActiveModel, RepoError> {
+        let fields = &self.meta.fields;
+        let mut given = Vec::new();
+        for (key, value) in input {
+            let Some(f) = fields.iter().find(|f| f.json_key == key && access.shows(f)) else {
+                errors.add_code(self.messages, key, "unknown");
+                continue;
+            };
+            if takes_input(self.meta, f, mode, access.can_write_named(f.name)) {
+                given.push((f, value));
+            } else {
+                errors.add_code(self.messages, key, "read_only");
             }
         }
-        Err((code, message, params)) => errors.add_with_params(f.name, code, &message, params),
+
+        if mode == WriteMode::Add {
+            for f in fields {
+                // A column the user cannot enter is neither filled nor `required`: the insert, which
+                // would refuse a value `Set` here, `before_save` or the DB fills it. Neither is a
+                // primary key, which may still come from new_key.
+                let entered = access.shows(f)
+                    && !f.primary_key
+                    && takes_input(self.meta, f, mode, access.can_write_named(f.name));
+                if !entered || input.contains_key(f.json_key) {
+                    continue;
+                }
+                match &f.default {
+                    Some(default) => given.push((f, default)),
+                    None if f.database_default || self.samples.is_nullable(f) => {}
+                    None => errors.add_code(self.messages, f.json_key, "required"),
+                }
+            }
+        }
+        self.read::<E>(&given, errors)
+    }
+
+    /// Adds to `errors` what is wrong with the values `given`, and returns the others `Set`.
+    fn read<E: DomeEntity>(
+        &self,
+        given: &[(&FieldMeta, &Json)],
+        errors: &mut FieldErrors,
+    ) -> Result<E::ActiveModel, RepoError> {
+        let mut accepted = HashMap::new();
+        for &(field, json) in given {
+            match self.check_json::<E::Model>(field, json) {
+                Ok(()) => {
+                    accepted.insert(field.json_key, json);
+                }
+                Err(refusal) => errors.add_refusal(self.messages, field.json_key, refusal),
+            }
+        }
+        if accepted.is_empty() {
+            return Ok(<E::ActiveModel as ActiveModelTrait>::default());
+        }
+
+        let model: E::Model = self.samples.fill(&accepted).map_err(|e| {
+            RepoError::usage(format!(
+                "{}: the Model cannot be made from the input: {e}",
+                self.meta.name
+            ))
+        })?;
+        let mut am = model.into_active_model();
+        let mut read_back = <E::ActiveModel as ActiveModelTrait>::default();
+        for column in E::Column::iter() {
+            let field = self.meta.column(column.as_str());
+            let Some(json) = accepted.get(field.json_key) else {
+                am.not_set(column);
+                continue;
+            };
+            am.reset(column);
+            let Some(value) = am.get(column).into_value() else {
+                continue;
+            };
+            match self.check_value::<E>(column, field, value, json, &mut read_back) {
+                Ok(Some(kept)) => am.try_set(column, kept)?,
+                Ok(None) => {}
+                Err(refusal) => errors.add_refusal(self.messages, field.json_key, refusal),
+            }
+        }
+        Ok(am)
+    }
+
+    /// Checks the `value` that `column` got from `json`: the limits of the column, and that its Rust
+    /// type reads the value back, for which `read_back` takes it. Returns the value to save instead
+    /// when the column keeps less of it.
+    fn check_value<E: DomeEntity>(
+        &self,
+        column: E::Column,
+        field: &FieldMeta,
+        value: Value,
+        json: &Json,
+        read_back: &mut E::ActiveModel,
+    ) -> Result<Option<Value>, Refusal> {
+        let limits = Limits::of(&field.column_type, self.backend);
+        let kept = limits.check(value.clone(), Some(json))?;
+        // The Rust type of a column may not read what it writes: an infinite `f32` is null in json,
+        // and a type around a string may check the text only when it reads the column.
+        match kept.as_ref().unwrap_or(&value) {
+            Value::Array(ArrayType::Json, Some(documents)) => {
+                check_read_back::<E::Model>(field, documents)?;
+            }
+            // `try_set` panics on an array with an element that is not read back.
+            Value::Array(..) => {}
+            saved => {
+                let read = read_back.try_set(column, saved.clone());
+                read.map_err(|_| Refusal::new("type"))?;
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Reads one value with the `Deserialize` of the Model.
+    fn check_json<M: DeserializeOwned>(
+        &self,
+        field: &FieldMeta,
+        json: &Json,
+    ) -> Result<(), Refusal> {
+        if json.is_null() && !self.samples.is_nullable(field) {
+            return Err(Refusal::new("required"));
+        }
+        let note = Note::default();
+        read_field::<M>(field.json_key, Source::Json(Noted::new(json, &note))).map_err(|error| {
+            if json.is_null() {
+                return Refusal::new("required");
+            }
+            let refusal = match note.choices.get() {
+                Some(choices) => Refusal::with("invalid_choice", [("choices", choices.into())]),
+                None => Refusal::with("type", [("detail", error.to_string().into())]),
+            };
+            at_noted(refusal, &note)
+        })
+    }
+
+    /// `Usage` if the Rust type of the column for the time of the delete holds no NULL. An attribute
+    /// of the Entity can allow NULL without it.
+    pub(crate) fn check_time_of_delete(&self) -> Result<(), RepoError> {
+        match self.meta.lifecycle {
+            Lifecycle::SoftDeletedAt { column }
+                if !self.samples.is_nullable(self.meta.column(column)) =>
+            {
+                Err(RepoError::usage(format!(
+                    "{}: the soft delete column {column} must be an Option in the Model, to hold the NULL of a row that is not deleted",
+                    self.meta.name
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Reads the default of each column. `Usage` names a column that does not take its default.
+    pub(crate) fn check_defaults<E: DomeEntity>(&self) -> Result<(), RepoError> {
+        for field in &self.meta.fields {
+            let Some(default) = &field.default else {
+                continue;
+            };
+            self.meta
+                .check_takes_default(field)
+                .map_err(RepoError::usage)?;
+            let mut errors = FieldErrors::default();
+            self.read::<E>(&[(field, default)], &mut errors)?;
+            if let Some(error) = errors.0.values().flatten().next() {
+                return Err(RepoError::usage(format!(
+                    "{}.{}: the default is refused: {}",
+                    self.meta.name, field.name, error.message
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Refuses an array of json with an element that its Rust type does not read back from what it
+/// writes.
+fn check_read_back<M: DeserializeOwned>(
+    field: &FieldMeta,
+    documents: &[Value],
+) -> Result<(), Refusal> {
+    let documents = documents.iter().map(|document| match document {
+        Value::Json(Some(document)) => Json::clone(document),
+        _ => Json::Null,
+    });
+    let array = Json::Array(documents.collect());
+    let note = Note::default();
+    read_field::<M>(field.json_key, Source::Saved(Noted::new(&array, &note)))
+        .map_err(|_| at_noted(Refusal::new("type"), &note))
+}
+
+/// Adds the position of the element that was being read, if any.
+fn at_noted(refusal: Refusal, note: &Note) -> Refusal {
+    match note.index.get() {
+        Some(index) => refusal.at(index),
+        None => refusal,
+    }
+}
+
+/// Fills the columns of a new row that are `NotSet` with their defaults, also those the caller cannot
+/// write: check the columns the caller set before this. A primary key comes from new_key or the DB
+/// instead.
+///
+/// `Validation` if a default does not fit its column.
+pub(crate) fn fill_defaults<D: Dome>(
+    registry: &Registry,
+    backend: Option<DbBackend>,
+    am: &mut ActiveModelOf<D>,
+) -> Result<(), RepoError> {
+    let meta = registry.registered_meta::<D>()?;
+    let mut columns = Vec::new();
+    let mut defaults = Vec::new();
+    for field in meta.fields.iter().filter(|f| !f.primary_key && !f.managed) {
+        if let Some(default) = &field.default
+            && let Some(column) = column_named::<D::Entity>(field.name)
+            && am.get(column).is_not_set()
+        {
+            meta.check_takes_default(field).map_err(RepoError::usage)?;
+            columns.push(column);
+            defaults.push((field, default));
+        }
+    }
+    if defaults.is_empty() {
+        return Ok(());
+    }
+    let mut errors = FieldErrors::default();
+    let filled = Reader::of::<D>(registry, backend)?.read::<D::Entity>(&defaults, &mut errors)?;
+    errors.into_result()?;
+    for column in columns {
+        if let Some(value) = filled.get(column).into_value() {
+            am.try_set(column, value)?;
+        }
     }
     Ok(())
 }
 
-/// A failed conversion: error code, message, and the values used in the message.
-pub(crate) type Rejected = (&'static str, String, Map<String, Json>);
+#[cfg(test)]
+mod tests {
+    use sea_orm::prelude::async_trait::async_trait;
+    use serde_json::json;
 
-pub(crate) fn json_to_value(
-    f: &FieldMeta,
-    value: &Json,
-    messages: &Messages,
-) -> Result<Value, Rejected> {
-    let invalid = || ("type", messages.text("type", &[]), Map::new());
-    let required = || ("required", messages.text("required", &[]), Map::new());
+    use super::*;
+    use crate::context::Context;
+    use crate::policy::Action;
 
-    let is_text = matches!(f.kind, FieldKind::String { .. } | FieldKind::Text);
-    let is_empty_text = is_text && value.as_str() == Some("");
-    if value.is_null() || is_empty_text {
-        if !f.nullable {
-            return Err(required());
+    mod parcels {
+        use sea_orm::FromJsonQueryResult;
+        use sea_orm::entity::prelude::*;
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]
+        pub struct Place {
+            #[serde(alias = "town")]
+            pub city: String,
+            pub point: Point,
         }
-        return Ok(null_value(f.kind));
+
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub struct Point(pub f64, pub f64);
+
+        #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
+        #[sea_orm(table_name = "parcels")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i64,
+            #[serde(alias = "label")]
+            pub name: String,
+            #[sea_orm(column_type = "Json")]
+            pub place: Place,
+            pub price: Decimal,
+            pub hashes: Vec<Vec<u8>>,
+            /// Not a column.
+            #[sea_orm(ignore)]
+            #[serde(alias = "mass")]
+            pub weight: i32,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
     }
 
-    match f.kind {
-        FieldKind::String { max_length } => {
-            let s = value.as_str().ok_or_else(invalid)?;
-            if let Some(too_long) = too_long(s, max_length, messages) {
-                return Err(too_long);
-            }
-            Ok(text_value(f, s))
-        }
-        FieldKind::Text => {
-            let s = value.as_str().ok_or_else(invalid)?;
-            if s.len() > TEXT_MAX_BYTES {
-                return Err(rejected(
-                    messages,
-                    "max_length",
-                    "max_length.bytes",
-                    params([("max", TEXT_MAX_BYTES.into()), ("unit", "bytes".into())]),
-                ));
-            }
-            Ok(text_value(f, s))
-        }
-        FieldKind::Integer => {
-            let n = value.as_i64().ok_or_else(invalid)?;
-            let n = <i32 as TryFrom<i64>>::try_from(n).map_err(|_| invalid())?;
-            Ok(if f.nullable {
-                Value::from(Some(n))
-            } else {
-                Value::from(n)
-            })
-        }
-        FieldKind::BigInteger => {
-            let n = value.as_i64().ok_or_else(invalid)?;
-            Ok(if f.nullable {
-                Value::from(Some(n))
-            } else {
-                Value::from(n)
-            })
-        }
-        FieldKind::Uuid => {
-            let u = Uuid::from_json(value).ok_or_else(invalid)?;
-            Ok(if f.nullable {
-                Value::from(Some(u))
-            } else {
-                Value::from(u)
-            })
-        }
-        FieldKind::Boolean => {
-            let b = value.as_bool().ok_or_else(invalid)?;
-            Ok(if f.nullable {
-                Value::from(Some(b))
-            } else {
-                Value::from(b)
-            })
-        }
-        FieldKind::Date => {
-            let s = value.as_str().ok_or_else(invalid)?;
-            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| invalid())?;
-            if d.format("%Y-%m-%d").to_string() != s {
-                return Err(invalid());
-            }
-            Ok(if f.nullable {
-                Value::from(Some(d))
-            } else {
-                Value::from(d)
-            })
-        }
-        FieldKind::DateTime => {
-            let s = value.as_str().ok_or_else(invalid)?;
-            let t = DateTime::parse_from_rfc3339(s).map_err(|_| invalid())?;
-            let t = t.with_timezone(&Utc).trunc_subsecs(6);
-            Ok(if f.nullable {
-                Value::from(Some(t))
-            } else {
-                Value::from(t)
-            })
-        }
-        FieldKind::Json => {
-            if !(value.is_object() || value.is_array()) {
-                return Err(invalid());
-            }
-            Ok(if f.nullable {
-                Value::from(Some(value.clone()))
-            } else {
-                Value::from(value.clone())
-            })
-        }
-        FieldKind::Double => {
-            let n = value.as_f64().ok_or_else(invalid)?;
-            Ok(if f.nullable {
-                Value::from(Some(n))
-            } else {
-                Value::from(n)
-            })
-        }
-        FieldKind::Decimal { precision, scale } => {
-            let s = decimal_text(value).ok_or_else(invalid)?;
-            let (int_digits, frac_digits) = decimal_digits(&s);
-            if frac_digits > scale as usize {
-                return Err(rejected(
-                    messages,
-                    "decimal_places",
-                    "decimal_places",
-                    params([("scale", scale.into())]),
-                ));
-            }
-            let max_int = precision.saturating_sub(scale);
-            if int_digits > max_int as usize {
-                return Err(rejected(
-                    messages,
-                    "max_digits",
-                    "max_digits",
-                    params([("digits", max_int.into())]),
-                ));
-            }
-            let d = s.parse::<Decimal>().map_err(|_| invalid())?;
-            Ok(if f.nullable {
-                Value::from(Some(d))
-            } else {
-                Value::from(d)
-            })
+    struct Parcels;
+
+    #[async_trait]
+    impl Dome for Parcels {
+        type Entity = parcels::Entity;
+
+        async fn can(&self, _ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+            Ok(true)
         }
     }
-}
 
-/// The `max_length` error of a string column, if `s` has more than `max_length` characters.
-pub(crate) fn too_long(s: &str, max_length: u32, messages: &Messages) -> Option<Rejected> {
-    (s.chars().count() > max_length as usize).then(|| {
-        rejected(
-            messages,
-            "max_length",
-            "max_length",
-            params([("max", max_length.into()), ("unit", "chars".into())]),
-        )
-    })
-}
-
-fn rejected(
-    messages: &Messages,
-    code: &'static str,
-    key: &str,
-    params: Map<String, Json>,
-) -> Rejected {
-    (code, messages.text_params(key, &params), params)
-}
-
-fn text_value(f: &FieldMeta, s: &str) -> Value {
-    if f.nullable {
-        Value::from(Some(s.to_string()))
-    } else {
-        Value::from(s.to_string())
+    /// The input of an edit, and its errors as an API returns them.
+    fn edit(input: Json) -> (parcels::ActiveModel, Json) {
+        let mut registry = Registry::new();
+        registry.add(Parcels);
+        registry.verify();
+        let reader = Reader::of::<Parcels>(&registry, None).unwrap();
+        let mut errors = FieldErrors::default();
+        let am = reader
+            .input::<parcels::Entity>(
+                input.as_object().unwrap(),
+                WriteMode::Edit,
+                &ColumnAccess::all(),
+                &mut errors,
+            )
+            .unwrap();
+        (am, json!(errors))
     }
-}
 
-fn null_value(kind: FieldKind) -> Value {
-    match kind {
-        FieldKind::String { .. } | FieldKind::Text => Value::from(None::<String>),
-        FieldKind::Integer => Value::from(None::<i32>),
-        FieldKind::BigInteger => Value::from(None::<i64>),
-        FieldKind::Uuid => Value::from(None::<Uuid>),
-        FieldKind::Boolean => Value::from(None::<bool>),
-        FieldKind::Date => Value::from(None::<NaiveDate>),
-        FieldKind::DateTime => Value::from(None::<DateTime<Utc>>),
-        FieldKind::Double => Value::from(None::<f64>),
-        FieldKind::Json => Value::from(None::<Json>),
-        FieldKind::Decimal { .. } => Value::from(None::<Decimal>),
+    #[test]
+    fn a_model_with_aliases_and_a_field_that_is_no_column_is_read() {
+        let place = json!({"town": "Oslo", "point": [1.0, 2.0]});
+        let (am, errors) = edit(json!({"name": "A", "place": place}));
+
+        assert_eq!(errors, json!({}));
+        assert_eq!(am.name.unwrap(), "A");
+        assert_eq!(am.place.unwrap().city, "Oslo");
+        assert!(am.price.is_not_set());
+        let (_, errors) = edit(json!({"label": "A"}));
+        assert_eq!(errors["label"][0]["code"], "unknown");
     }
-}
 
-/// Returns the initial values of a new row: defaults or null, without managed, hidden and
-/// unreadable columns.
-///
-/// A primary key is left out (it is generated), except a string one, which the input decides.
-pub fn defaults_json(
-    fields: &[FieldMeta],
-    readable: impl Fn(&FieldMeta) -> bool,
-) -> Map<String, Json> {
-    fields
-        .iter()
-        .filter(|f| {
-            (!f.primary_key || matches!(f.kind, FieldKind::String { .. }))
-                && !f.managed
-                && !f.hidden
-                && readable(f)
-        })
-        .map(|f| (f.name.to_string(), f.default.clone().unwrap_or(Json::Null)))
-        .collect()
+    #[test]
+    fn the_position_of_an_error_is_that_of_the_outer_array() {
+        for value in [json!([[0], [1, 2, 256]]), json!([[], "a"])] {
+            let (_, errors) = edit(json!({ "hashes": value }));
+            let error = &errors["hashes"][0];
+            assert_eq!(error["code"], "type");
+            assert_eq!(error["params"]["index"], 1, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_decimal_is_refused_only_if_it_would_be_rounded() {
+        let digits = "0.1234567890123456789012345678";
+        for value in [
+            json!(digits),
+            json!(format!("{digits}000")),
+            json!(".0"),
+            json!("7."),
+            json!("1.5e3"),
+            json!(1.5e20),
+            json!(0.1),
+        ] {
+            let (am, errors) = edit(json!({ "price": value }));
+            assert_eq!(errors, json!({}), "{value}");
+            assert!(am.price.is_set());
+        }
+        for value in [
+            json!(format!("{digits}9")),
+            json!(format!("{digits}9e2")),
+            json!(1e-30),
+        ] {
+            let (_, errors) = edit(json!({ "price": value }));
+            assert_eq!(errors["price"][0]["code"], "type", "{value}");
+        }
+    }
 }

@@ -1,159 +1,206 @@
-//! Primary key types: `RowKey` for typed layers, `RowId` for type-erased layers, `Key<D>` for a
-//! Dome.
+//! Key types: `RowKey` for the primary key of a row, `ColumnKey` for a key of one column, `RowId` for
+//! type-erased layers, `Key<D>` for a Dome.
 
 use std::fmt::{self, Debug};
 use std::hash::Hash;
 
 use sea_orm::sea_query::{Nullable, ValueType};
-use sea_orm::{EntityTrait, PrimaryKeyTrait};
+use sea_orm::{EntityTrait, PrimaryKeyTrait, Value};
 
 use crate::dome::Dome;
 
-/// The kind of a primary key type.
+/// The kind of a key column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyKind {
     BigInteger,
+    Integer,
+    BigUnsigned,
+    Unsigned,
     Uuid,
     String,
 }
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for i64 {}
-    impl Sealed for uuid::Uuid {}
-    impl Sealed for String {}
+    use sea_orm::Value;
+
+    use super::KeyKind;
+
+    /// How a key is made of its columns, in the order of the key.
+    pub trait Sealed: Sized {
+        fn kinds() -> Vec<KeyKind>;
+        fn into_values(self) -> Vec<Value>;
+        /// `None` if the number or the types of the values differ.
+        fn from_values(values: Vec<Value>) -> Option<Self>;
+    }
 }
 
-/// A primary or association key. Sealed to `i64`, `Uuid` and `String`.
+pub(crate) use sealed::Sealed as KeyColumns;
+
+/// The primary key of a row: a key of one column (see [`ColumnKey`]), or a tuple of 2 to 12 of them
+/// for a primary key of several columns, in the order in which the Entity names them. Sealed: cannot
+/// be implemented outside cakedome.
 ///
-/// A `String` is compared exactly, as Rust compares it, so its columns must do the same; see
-/// `Registry::verify_keys`.
-///
-/// ```compile_fail
+/// ```
 /// use cakedome::key::RowKey;
 /// fn require_key<K: RowKey>() {}
-/// require_key::<i32>();
+/// require_key::<i64>();
+/// require_key::<(i64, String)>();
 /// ```
-pub trait RowKey:
-    sealed::Sealed
-    + Clone
-    + Eq
-    + Hash
-    + Ord
-    + Debug
-    + Send
-    + Sync
-    + 'static
-    + Into<sea_orm::Value>
-    + ValueType
-    + Nullable
-{
-    const KIND: KeyKind;
-
-    /// Converts to JSON (`i64` as a number, others as strings).
-    fn to_json(&self) -> serde_json::Value;
-    /// Reads from JSON; `None` for a string or fraction given for `i64`, or out of range, and for
-    /// a number or an empty string given for `String`.
-    fn from_json(value: &serde_json::Value) -> Option<Self>;
-    /// Reads from a URL string; an empty one is not a key.
-    fn parse(s: &str) -> Option<Self>;
+///
+/// ```compile_fail,E0277
+/// use cakedome::key::RowKey;
+/// fn require_key<K: RowKey>() {}
+/// require_key::<bool>();
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be the primary key of a row",
+    note = "a primary key is an `i32`, `i64`, `u32`, `u64`, `Uuid` or `String`, or a tuple of 2 to 12 of them"
+)]
+pub trait RowKey: sealed::Sealed + Clone + Eq + Hash + Ord + Debug + Send + Sync + 'static {
     /// Generates the key of a new row; `None` (the default) leaves it to the DB or the caller.
     fn generate() -> Option<Self> {
         None
     }
     fn into_row_id(self) -> RowId;
+    /// `None` if the number or the types of the columns differ.
     fn from_row_id(id: &RowId) -> Option<Self>;
 }
 
-impl RowKey for uuid::Uuid {
-    const KIND: KeyKind = KeyKind::Uuid;
-
-    fn to_json(&self) -> serde_json::Value {
-        self.to_string().into()
-    }
-
-    fn from_json(value: &serde_json::Value) -> Option<Self> {
-        Self::parse(value.as_str()?)
-    }
-
-    /// Reads only 36 characters (with hyphens) or 32 (without), in any case.
-    fn parse(s: &str) -> Option<Self> {
-        if s.len() != 36 && s.len() != 32 {
-            return None;
-        }
-        uuid::Uuid::try_parse(s).ok()
-    }
-
-    fn generate() -> Option<Self> {
-        Some(uuid::Uuid::now_v7())
-    }
-
-    fn into_row_id(self) -> RowId {
-        RowId::Uuid(self)
-    }
-
-    fn from_row_id(id: &RowId) -> Option<Self> {
-        match id {
-            RowId::Uuid(v) => Some(*v),
-            _ => None,
-        }
-    }
+/// A key of one column: a primary key, or the value an association joins on. Sealed to `i32`, `i64`,
+/// `u32`, `u64`, `Uuid` and `String`.
+///
+/// A `String` is compared exactly, as Rust compares it. cakedome does not check the settings of the
+/// DB, so set up the key columns to compare and store strings the same way; the guide lists the
+/// settings each DB needs.
+///
+/// A `String` foreign key column must be at least as long as the column it refers to, be it a primary
+/// key, a `binding_key` or a `target_binding_key`. In a shorter one, MySQL and PostgreSQL cut the
+/// trailing spaces that do not fit without an error, and the row can then refer to another row.
+/// cakedome does not compare the lengths.
+///
+/// The column that a `binding_key` or `target_binding_key` chooses needs a unique index of its own,
+/// also over the soft-deleted rows. The foreign key holds only the value, so of the rows that share
+/// one, the association reads the first, whichever row a write named, and `delete_all` on one parent
+/// deletes the children of the other. cakedome does not look for duplicates. Only the `binding_key`
+/// of a hasMany, hasOne or many-to-many with a `filter` or `finder`, which only reads, can do without
+/// the index.
+///
+/// ```compile_fail,E0277
+/// use cakedome::key::ColumnKey;
+/// fn require_key<K: ColumnKey>() {}
+/// require_key::<(i64, String)>();
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a key of one column",
+    note = "a key of one column is an `i32`, `i64`, `u32`, `u64`, `Uuid` or `String`",
+    note = "an association that refers to a primary key of several columns chooses one of them with `binding_key` (`target_binding_key` for the target of a many-to-many)"
+)]
+pub trait ColumnKey: RowKey + Into<Value> + ValueType + Nullable {
+    const KIND: KeyKind;
 }
 
-impl RowKey for String {
-    const KIND: KeyKind = KeyKind::String;
+macro_rules! column_key {
+    ($($key:ty => $kind:ident, $id:ident $(, generate = $generate:expr)?;)+) => {$(
+        impl sealed::Sealed for $key {
+            fn kinds() -> Vec<KeyKind> {
+                vec![Self::KIND]
+            }
 
-    fn to_json(&self) -> serde_json::Value {
-        self.clone().into()
-    }
+            fn into_values(self) -> Vec<Value> {
+                vec![self.into()]
+            }
 
-    fn from_json(value: &serde_json::Value) -> Option<Self> {
-        Self::parse(value.as_str()?)
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        (!s.is_empty()).then(|| s.to_string())
-    }
-
-    fn into_row_id(self) -> RowId {
-        RowId::Str(self)
-    }
-
-    fn from_row_id(id: &RowId) -> Option<Self> {
-        match id {
-            RowId::Str(v) => Some(v.clone()),
-            _ => None,
+            fn from_values(values: Vec<Value>) -> Option<Self> {
+                let [value] = <[Value; 1]>::try_from(values).ok()?;
+                <Option<Self> as ValueType>::try_from(value).ok().flatten()
+            }
         }
-    }
+
+        impl ColumnKey for $key {
+            const KIND: KeyKind = KeyKind::$kind;
+        }
+
+        impl RowKey for $key {
+            $(fn generate() -> Option<Self> {
+                Some($generate)
+            })?
+
+            fn into_row_id(self) -> RowId {
+                RowId::$id(self)
+            }
+
+            fn from_row_id(id: &RowId) -> Option<Self> {
+                match id {
+                    RowId::$id(v) => Some(v.clone()),
+                    _ => None,
+                }
+            }
+        }
+
+        impl From<$key> for RowId {
+            fn from(v: $key) -> Self {
+                RowId::$id(v)
+            }
+        }
+    )+};
 }
 
-impl RowKey for i64 {
-    const KIND: KeyKind = KeyKind::BigInteger;
+column_key!(
+    i32 => Integer, Int32;
+    i64 => BigInteger, Int;
+    u32 => Unsigned, Uint32;
+    u64 => BigUnsigned, Uint;
+    uuid::Uuid => Uuid, Uuid, generate = uuid::Uuid::now_v7();
+    String => String, Str;
+);
 
-    fn to_json(&self) -> serde_json::Value {
-        (*self).into()
-    }
+macro_rules! composite_key {
+    ($($column:ident $index:tt),+) => {
+        impl<$($column: ColumnKey),+> sealed::Sealed for ($($column,)+) {
+            fn kinds() -> Vec<KeyKind> {
+                vec![$($column::KIND),+]
+            }
 
-    fn from_json(value: &serde_json::Value) -> Option<Self> {
-        value.as_i64()
-    }
+            fn into_values(self) -> Vec<Value> {
+                vec![$(self.$index.into()),+]
+            }
 
-    fn parse(s: &str) -> Option<Self> {
-        s.parse::<i64>().ok()
-    }
-
-    fn into_row_id(self) -> RowId {
-        RowId::Int(self)
-    }
-
-    fn from_row_id(id: &RowId) -> Option<Self> {
-        match id {
-            RowId::Int(v) => Some(*v),
-            _ => None,
+            fn from_values(values: Vec<Value>) -> Option<Self> {
+                let mut values = values.into_iter();
+                let key = ($($column::from_values(vec![values.next()?])?,)+);
+                values.next().is_none().then_some(key)
+            }
         }
-    }
+
+        impl<$($column: ColumnKey),+> RowKey for ($($column,)+) {
+            fn into_row_id(self) -> RowId {
+                RowId::Composite(vec![$(self.$index.into_row_id()),+])
+            }
+
+            fn from_row_id(id: &RowId) -> Option<Self> {
+                let RowId::Composite(ids) = id else {
+                    return None;
+                };
+                let mut ids = ids.iter();
+                let key = ($($column::from_row_id(ids.next()?)?,)+);
+                ids.next().is_none().then_some(key)
+            }
+        }
+    };
 }
+
+composite_key!(A 0, B 1);
+composite_key!(A 0, B 1, C 2);
+composite_key!(A 0, B 1, C 2, D 3);
+composite_key!(A 0, B 1, C 2, D 3, E 4);
+composite_key!(A 0, B 1, C 2, D 3, E 4, F 5);
+composite_key!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+composite_key!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+composite_key!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8);
+composite_key!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9);
+composite_key!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10);
+composite_key!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11);
 
 impl KeyKind {
     /// Returns a lowercase name of the kind, used in cakedome's messages. An application may use it
@@ -161,6 +208,9 @@ impl KeyKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             KeyKind::BigInteger => "big_integer",
+            KeyKind::Integer => "integer",
+            KeyKind::BigUnsigned => "big_unsigned",
+            KeyKind::Unsigned => "unsigned",
             KeyKind::Uuid => "uuid",
             KeyKind::String => "string",
         }
@@ -172,60 +222,74 @@ impl KeyKind {
 #[non_exhaustive]
 pub enum RowId {
     Int(i64),
+    Int32(i32),
+    Uint(u64),
+    Uint32(u32),
     Uuid(uuid::Uuid),
     Str(String),
+    /// A key of several columns: the `RowId` of each, in the order of the key.
+    Composite(Vec<RowId>),
 }
 
 impl RowId {
-    /// Converts to JSON (integers as numbers, others as strings).
+    /// Converts to JSON (integers as numbers, others as strings, a key of several columns as an
+    /// array).
     pub fn to_json(&self) -> serde_json::Value {
         match self {
             RowId::Int(v) => (*v).into(),
+            RowId::Int32(v) => (*v).into(),
+            RowId::Uint(v) => (*v).into(),
+            RowId::Uint32(v) => (*v).into(),
             RowId::Uuid(v) => v.to_string().into(),
             RowId::Str(v) => v.clone().into(),
+            RowId::Composite(ids) => ids.iter().map(RowId::to_json).collect(),
         }
+    }
+
+    /// Converts to a SQL value; `None` for a key of several columns, which no column holds. A Uuid
+    /// becomes a UUID value so it compares with `BINARY(16)` columns; as a string it would silently
+    /// never match.
+    pub fn to_value(&self) -> Option<Value> {
+        Some(match self {
+            RowId::Int(v) => (*v).into(),
+            RowId::Int32(v) => (*v).into(),
+            RowId::Uint(v) => (*v).into(),
+            RowId::Uint32(v) => (*v).into(),
+            RowId::Uuid(v) => (*v).into(),
+            RowId::Str(v) => v.clone().into(),
+            RowId::Composite(_) => return None,
+        })
+    }
+
+    /// `to_value` of a key that an association joins on.
+    pub(crate) fn column_value(&self) -> Value {
+        self.to_value().expect("an association joins one column")
     }
 }
 
+/// The columns of a key of several are separated by `,`, as in `12,ja`. A comma in a string is not
+/// escaped, so the text does not always tell the columns apart.
 impl fmt::Display for RowId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RowId::Int(v) => write!(f, "{v}"),
+            RowId::Int32(v) => write!(f, "{v}"),
+            RowId::Uint(v) => write!(f, "{v}"),
+            RowId::Uint32(v) => write!(f, "{v}"),
             RowId::Uuid(v) => write!(f, "{v}"),
             RowId::Str(v) => f.write_str(v),
+            RowId::Composite(ids) => {
+                for (i, id) in ids.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{id}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
 
-impl From<&RowId> for sea_orm::Value {
-    /// Converts to a SQL value. A Uuid becomes a UUID value so it compares with `BINARY(16)`
-    /// columns; as a string it would silently never match.
-    fn from(id: &RowId) -> Self {
-        match id {
-            RowId::Int(v) => (*v).into(),
-            RowId::Uuid(v) => (*v).into(),
-            RowId::Str(v) => v.clone().into(),
-        }
-    }
-}
-
-impl From<i64> for RowId {
-    fn from(v: i64) -> Self {
-        RowId::Int(v)
-    }
-}
-
-impl From<String> for RowId {
-    fn from(v: String) -> Self {
-        RowId::Str(v)
-    }
-}
-
-impl From<uuid::Uuid> for RowId {
-    fn from(v: uuid::Uuid) -> Self {
-        RowId::Uuid(v)
-    }
-}
-
-/// The primary key type of Dome `D`.
+/// The primary key type of Dome `D`: the type of its column, or a tuple of the types for several.
 pub type Key<D> = <<<D as Dome>::Entity as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;

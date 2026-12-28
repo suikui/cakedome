@@ -1,149 +1,133 @@
-//! The `relations` part of a schema.
+//! The `foreign_keys` and `relations` parts of a schema.
 
-use super::field::{field_schemas, mark_references, virtual_field_schemas};
-use super::permission::permissions_of;
-use super::{NestedEntityInfo, NestedSchema, RelationSchema};
-use crate::association::{Association, AssociationType};
+use super::{FieldSchema, ForeignKeySchema, JoinKeys, RelationSchema};
+use crate::association::{Association, RelationKind};
 use crate::context::Context;
-use crate::dome::Dome;
-use crate::json::{TargetOps, target_ops};
 use crate::registry::EntityMeta;
 use crate::repo::RepoError;
 
-/// The result of `nested_schema`.
-struct NestedSchemaParts {
-    schema: NestedSchema,
-    /// The first column of the default order (the order column, else the primary key).
-    order_by: String,
-}
-
-/// Builds one entry of `relations` from the association and the registration of its target;
-/// `None` when the target or the join table is not registered.
-pub(super) async fn relation_schema<D: Dome>(
+pub(super) async fn foreign_key_schemas(
     ctx: &Context,
-    owner: &EntityMeta,
-    relation: &dyn Association,
-) -> Result<Option<RelationSchema>, RepoError> {
-    let info = relation.info();
-    let name = relation.name().to_string();
-    let target = relation.target();
-    match relation.association_type() {
-        AssociationType::ManyToOne => {
-            let label = owner
-                .fields
-                .iter()
-                .find(|f| f.name == info.foreign_key)
-                .map(|f| f.label.clone())
-                .unwrap_or_else(|| info.foreign_key.to_string());
-            Ok(Some(RelationSchema::BelongsTo {
-                name,
-                label: relation.label().map(str::to_string).unwrap_or(label),
-                foreign_key: info.foreign_key.to_string(),
-                target: target.to_string(),
-            }))
+    meta: &EntityMeta,
+    fields: &[FieldSchema],
+) -> Result<Vec<ForeignKeySchema>, RepoError> {
+    let mut schemas = Vec::new();
+    for field in fields.iter().filter(|field| !field.is_virtual) {
+        let Some(column) = meta.fields.iter().find(|f| f.json_key == field.name) else {
+            continue;
+        };
+        // Another belongsTo on the column does not stand in for the one a save checks.
+        let Some(relation) = meta.checked_reference(column.name) else {
+            continue;
+        };
+        // A belongsTo is usable if its foreign key is readable and its target can be viewed.
+        if !relation.usable(ctx).await? {
+            continue;
         }
-        kind @ (AssociationType::OneToMany | AssociationType::OneToOne) => {
-            let Some(ops) = target_ops::<D>(relation) else {
-                return Ok(None);
-            };
-            let Some(NestedSchemaParts { schema, order_by }) =
-                nested_schema(ctx, &*ops, &[info.foreign_key]).await?
-            else {
-                return Ok(None);
-            };
-            let label = relation
-                .label()
-                .map(str::to_string)
-                .unwrap_or_else(|| schema.entity.label.clone());
-            let foreign_key = info.foreign_key.to_string();
-            let target = target.to_string();
-            Ok(Some(if kind == AssociationType::OneToMany {
-                let first = relation.read_order(ctx).await?.into_iter().next();
-                let order_by = first.map_or(order_by, |(column, _)| column.to_string());
-                RelationSchema::HasMany {
-                    name,
-                    label,
-                    foreign_key,
-                    target,
-                    order_by,
-                    schema,
-                }
-            } else {
-                RelationSchema::HasOne {
-                    name,
-                    label,
-                    foreign_key,
-                    target,
-                    schema,
-                }
-            }))
-        }
-        AssociationType::ManyToMany => {
-            let Some(target_meta) = ctx.registry().meta(target) else {
-                return Ok(None);
-            };
-            let (Some(through), Some(target_foreign_key)) = (info.through, info.target_foreign_key)
-            else {
-                return Ok(None);
-            };
-            let Some(ops) = relation.join_ops() else {
-                return Ok(None);
-            };
-            let Some(NestedSchemaParts {
-                schema: join_schema,
-                ..
-            }) = nested_schema(ctx, &*ops, &[info.foreign_key, target_foreign_key]).await?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(RelationSchema::ManyToMany {
-                name,
-                label: relation
-                    .label()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| target_meta.label.clone()),
+        let target = relation.target();
+        if let Some(target_column) = shown_column(ctx, target, relation.binding_key()).await? {
+            schemas.push(ForeignKeySchema {
+                column: field.name.clone(),
                 target: target.to_string(),
-                through: through.to_string(),
-                join_schema,
-            }))
+                target_column,
+            });
         }
     }
+    Ok(schemas)
 }
 
-/// The schema of `ops` as a child (hasMany, hasOne) or join table, without the `hidden` fields,
-/// with its readable virtual fields after the columns. `None` when the target is not registered.
-async fn nested_schema(
+pub(super) async fn relation_schemas(
     ctx: &Context,
-    ops: &dyn TargetOps,
-    hidden: &[&str],
-) -> Result<Option<NestedSchemaParts>, RepoError> {
-    let Some(meta) = ctx.registry().meta(ops.name()) else {
+    meta: &EntityMeta,
+) -> Result<Vec<RelationSchema>, RepoError> {
+    let mut schemas = Vec::new();
+    for relation in &meta.relations {
+        if !relation.usable(ctx).await? {
+            continue;
+        }
+        let info = relation.info();
+        schemas.push(RelationSchema {
+            name: relation.name().to_string(),
+            kind: info.kind,
+            target: relation.target().to_string(),
+            through: info.through.map(str::to_string),
+            join: join_keys(ctx, meta, relation.as_ref()).await?,
+        });
+    }
+    Ok(schemas)
+}
+
+/// `None` if one of the columns may not be shown.
+async fn join_keys(
+    ctx: &Context,
+    meta: &EntityMeta,
+    relation: &dyn Association,
+) -> Result<Option<JoinKeys>, RepoError> {
+    let info = relation.info();
+    let (source, target) = (meta.name.as_str(), relation.target());
+    let foreign_key = Some(info.foreign_key);
+    let (source_column, target_column) = match info.kind {
+        RelationKind::BelongsTo => (
+            shown_column(ctx, source, foreign_key).await?,
+            shown_column(ctx, target, info.binding_key).await?,
+        ),
+        RelationKind::HasMany | RelationKind::HasOne => (
+            shown_column(ctx, source, info.binding_key).await?,
+            shown_column(ctx, target, foreign_key).await?,
+        ),
+        RelationKind::ManyToMany => {
+            let (Some(through), Some(_)) = (info.through, info.target_foreign_key) else {
+                return Ok(None);
+            };
+            let columns = (
+                shown_column(ctx, source, info.binding_key).await?,
+                shown_column(ctx, through, foreign_key).await?,
+                shown_column(ctx, through, info.target_foreign_key).await?,
+                shown_column(ctx, target, info.target_binding_key).await?,
+            );
+            let (
+                Some(source_column),
+                Some(through_source_column),
+                Some(through_target_column),
+                Some(target_column),
+            ) = columns
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(JoinKeys::Through {
+                source_column,
+                through_source_column,
+                through_target_column,
+                target_column,
+            }));
+        }
+    };
+    Ok(source_column
+        .zip(target_column)
+        .map(|(source_column, target_column)| JoinKeys::Direct {
+            source_column,
+            target_column,
+        }))
+}
+
+/// The JSON key of `column` of the Dome `dome`, or of its primary key for `None`; `None` if the
+/// caller may not know the column.
+async fn shown_column(
+    ctx: &Context,
+    dome: &str,
+    column: Option<&str>,
+) -> Result<Option<String>, RepoError> {
+    let registry = ctx.registry();
+    let (Some(meta), Some(ops)) = (registry.meta(dome), registry.ops(dome)) else {
         return Ok(None);
     };
-    let access = ops.column_access(ctx).await?;
-    let mut fields = field_schemas(
-        &meta.fields,
-        |f| !hidden.contains(&f.name) && access.table_readable(f),
-        |f| access.table_writable(f),
-    );
-    mark_references(ctx, meta, &ops.schema_refs(ctx)?, &mut fields).await?;
-    fields.extend(virtual_field_schemas(&meta.virtual_fields, |name| {
-        access.can_read_named(name)
-    }));
-    // The first column of `meta::default_order`.
-    let order_by = meta
-        .order_column
-        .filter(|order| meta.fields.iter().any(|f| f.name == *order))
-        .or_else(|| meta.fields.iter().find(|f| f.primary_key).map(|f| f.name))
-        .unwrap_or_default()
-        .to_string();
-    let schema = NestedSchema {
-        entity: NestedEntityInfo {
-            name: ops.name().to_string(),
-            label: meta.label.clone(),
-        },
-        fields,
-        permissions: permissions_of(ctx, ops, meta.lifecycle).await?,
+    let field = match column {
+        Some(name) => meta.field(name),
+        None => meta.primary_fields().next(),
     };
-    Ok(Some(NestedSchemaParts { schema, order_by }))
+    let Some(field) = field else {
+        return Ok(None);
+    };
+    let shown = ops.column_shown(ctx, field.name).await?;
+    Ok(shown.then(|| field.json_key.to_string()))
 }

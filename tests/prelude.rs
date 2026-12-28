@@ -1,18 +1,22 @@
 //! `use cakedome::prelude::*;` is enough to write and register Domes and to use their Repos;
 //! globbing it together with sea-orm's prelude causes no name clashes.
 
+mod common;
+
 use std::sync::Arc;
 
-use cakedome::policy::{AuthzMark, BasicIdentity, PermissionSet};
 use cakedome::prelude::*;
 use sea_orm::entity::prelude::*;
 use sea_orm::{ConnectOptions, Database, Schema, Set};
 use serde_json::json;
 
+use crate::common::columns;
+
 mod customers {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "customers")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -32,8 +36,9 @@ mod customers {
 
 mod orders {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "orders")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -52,7 +57,20 @@ mod orders {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-type Customers = DefaultDome<customers::Entity>;
+struct User;
+
+struct Plain<E>(std::marker::PhantomData<fn() -> E>);
+
+#[async_trait]
+impl<E: DomeEntity> Dome for Plain<E> {
+    type Entity = E;
+
+    async fn can(&self, ctx: &Context, _action: Action) -> Result<bool, RepoError> {
+        Ok(ctx.extension::<User>().is_some())
+    }
+}
+
+type Customers = Plain<customers::Entity>;
 
 struct OrdersDome;
 
@@ -66,28 +84,25 @@ impl Dome for OrdersDome {
     type Entity = orders::Entity;
 
     fn initialize(e: DomeConfig<'_, orders::Entity>) -> DomeConfig<'_, orders::Entity> {
-        e.soft_delete(orders::Column::IsActive)
+        e.soft_deleted_when_false(orders::Column::IsActive)
             .created_column(orders::Column::Created)
             .modified_column(orders::Column::Modified)
             .association(Self::CUSTOMER)
     }
 
-    fn validate(&self, input: &ValidationInput<'_, orders::Entity>, errors: &mut FieldErrors) {
+    async fn validate(
+        &self,
+        input: &ValidationInput<'_, orders::Entity>,
+        errors: &mut FieldErrors,
+    ) -> Result<(), RepoError> {
         if input.before.is_some_and(|b| b.title == "locked") {
             errors.add("title", "locked", "locked");
         }
-    }
-
-    async fn warnings(
-        &self,
-        _ctx: &Context,
-        _input: &ValidationInput<'_, orders::Entity>,
-    ) -> Result<Vec<Warning>, RepoError> {
-        Ok(Vec::new())
+        Ok(())
     }
 
     async fn can(&self, ctx: &Context, action: Action) -> Result<bool, RepoError> {
-        Ok(action != Action::Delete && ctx.identity().is_authenticated())
+        Ok(action != Action::Delete && ctx.extension::<User>().is_some())
     }
 
     async fn row_access(&self, _ctx: &Context, _action: Action) -> Result<Condition, RepoError> {
@@ -143,27 +158,21 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
     )
     .await
     .unwrap();
-    let mut registry = Registry::new(&[], &[]);
+    let mut registry = Registry::new();
     registry
-        .add(Customers::new())
-        .soft_delete(customers::Column::IsActive)
+        .add(Plain(std::marker::PhantomData::<fn() -> customers::Entity>))
+        .soft_deleted_when_false(customers::Column::IsActive)
         .created_column(customers::Column::Created)
         .modified_column(customers::Column::Modified);
     registry.add(OrdersDome);
     registry.verify();
     let _: Lifecycle = registry.meta_of::<orders::Entity>().unwrap().lifecycle;
-    let identity = BasicIdentity::user(
-        1,
-        None,
-        PermissionSet::new(["entity.customers.*", "entity.orders.*"]),
-    );
-    let ctx = Context::new(identity, db, AuthzMark::default(), Arc::new(registry));
-    let _: &dyn Identity = ctx.identity();
+    let ctx = Context::new(db, Arc::new(registry)).with_extension(User);
 
     let tx: Transaction = ctx.begin().await.unwrap();
     let customer = tx
         .repo::<Customers>()
-        .save(customers::ActiveModel {
+        .insert(customers::ActiveModel {
             name: Set("c".to_string()),
             ..Default::default()
         })
@@ -171,14 +180,14 @@ async fn prelude_is_enough_to_write_register_and_use_domes() {
         .unwrap();
     tx.commit().await.unwrap();
     let orders: Repo<'_, OrdersDome> = ctx.repo::<OrdersDome>();
-    let patch = orders
+    let am = orders
         .patch(
             None,
-            &json!({"data": {"customer_id": customer.id, "title": "o"}}),
+            &columns(json!({"customer_id": customer.id, "title": "o"})),
         )
         .await
         .unwrap();
-    let order = orders.save_patch(patch).await.unwrap();
+    let order = orders.insert(am).await.unwrap();
     let key: Key<OrdersDome> = order.id;
     let found: Find<'_, OrdersDome> = orders.find();
     let detail: Loaded<orders::Model> = Loaded::from(orders.get(key).await.unwrap());

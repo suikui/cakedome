@@ -1,15 +1,18 @@
-//! Primary key types: `RowKey` for `i64` and the type-erased `RowId`. No DB.
+//! Key types: `RowKey` of a row, `ColumnKey` of one column and the type-erased `RowId`. No DB.
 
+mod common;
+
+use crate::common::PlainDome;
 use std::collections::HashSet;
 
-use cakedome::dome::DefaultDome;
-use cakedome::key::{Key, KeyKind, RowId, RowKey};
+use cakedome::key::{ColumnKey, Key, KeyKind, RowId, RowKey};
 use serde_json::json;
 
 mod widgets {
     use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
     #[sea_orm(table_name = "widgets")]
     pub struct Model {
         #[sea_orm(primary_key)]
@@ -25,43 +28,13 @@ mod widgets {
 
 #[test]
 fn i64_kind_is_big_integer() {
-    assert_eq!(<i64 as RowKey>::KIND, KeyKind::BigInteger);
+    assert_eq!(<i64 as ColumnKey>::KIND, KeyKind::BigInteger);
 }
 
 #[test]
 fn dome_key_type_is_the_entity_primary_key_type() {
-    let id: Key<DefaultDome<widgets::Entity>> = 5_i64;
+    let id: Key<PlainDome<widgets::Entity>> = 5_i64;
     assert_eq!(id, 5);
-}
-
-#[test]
-fn i64_serializes_to_a_json_number() {
-    assert_eq!(12_i64.to_json(), json!(12));
-    assert_eq!((-3_i64).to_json(), json!(-3));
-}
-
-#[test]
-fn i64_reads_only_json_integers() {
-    assert_eq!(i64::from_json(&json!(12)), Some(12));
-    assert_eq!(i64::from_json(&json!(i64::MAX)), Some(i64::MAX));
-    // Strings, floats, bools, null and out-of-range values are rejected.
-    assert_eq!(i64::from_json(&json!("12")), None);
-    assert_eq!(i64::from_json(&json!(1.5)), None);
-    assert_eq!(i64::from_json(&json!(true)), None);
-    assert_eq!(i64::from_json(&json!(null)), None);
-    assert_eq!(i64::from_json(&json!(u64::MAX)), None);
-}
-
-#[test]
-fn i64_parses_url_strings() {
-    assert_eq!(i64::parse("12"), Some(12));
-    assert_eq!(i64::parse("-1"), Some(-1));
-    assert_eq!(i64::parse("+7"), Some(7));
-    assert_eq!(i64::parse(""), None);
-    assert_eq!(i64::parse("abc"), None);
-    assert_eq!(i64::parse("1.5"), None);
-    assert_eq!(i64::parse(" 1"), None);
-    assert_eq!(i64::parse("99999999999999999999"), None);
 }
 
 #[test]
@@ -80,22 +53,59 @@ fn i64_round_trips_through_row_id() {
 }
 
 #[test]
-fn string_kind_and_json() {
-    assert_eq!(<String as RowKey>::KIND, KeyKind::String);
-    assert_eq!(KeyKind::String.as_str(), "string");
-    assert_eq!("JP".to_string().to_json(), json!("JP"));
+fn unsigned_integers_are_keys_of_their_own() {
+    assert_eq!(<u64 as ColumnKey>::KIND, KeyKind::BigUnsigned);
+    assert_eq!(<u32 as ColumnKey>::KIND, KeyKind::Unsigned);
+    assert_eq!(KeyKind::BigUnsigned.as_str(), "big_unsigned");
+    assert_eq!(KeyKind::Unsigned.as_str(), "unsigned");
+    assert_eq!(<u64 as RowKey>::generate(), None);
+    assert_eq!(<u32 as RowKey>::generate(), None);
+
+    let big = RowId::from(u64::MAX);
+    assert_eq!(big, RowId::Uint(u64::MAX));
+    assert_eq!(u64::MAX.into_row_id(), big);
+    assert_eq!(u64::from_row_id(&big), Some(u64::MAX));
+    assert_eq!(big.to_string(), "18446744073709551615");
+    assert_eq!(big.to_json(), json!(u64::MAX));
+    assert_eq!(big.to_value().unwrap(), sea_orm::Value::from(u64::MAX));
+
+    let id = RowId::from(12_u32);
+    assert_eq!(id, RowId::Uint32(12));
+    assert_eq!(12_u32.into_row_id(), id);
+    assert_eq!(u32::from_row_id(&id), Some(12));
+    assert_eq!(id.to_string(), "12");
+    assert_eq!(id.to_json(), json!(12));
+    assert_eq!(id.to_value().unwrap(), sea_orm::Value::from(12_u32));
+
+    assert_eq!(u64::from_row_id(&id), None);
+    assert_eq!(u32::from_row_id(&RowId::Uint(12)), None);
+    assert_eq!(i32::from_row_id(&id), None);
+    assert_eq!(i64::from_row_id(&RowId::Uint(12)), None);
 }
 
 #[test]
-fn string_reads_only_non_empty_strings_unchanged() {
-    for s in ["JP", "jp", " JP ", "001", "\u{e9}", "e\u{301}"] {
-        assert_eq!(String::from_json(&json!(s)), Some(s.to_string()));
-        assert_eq!(String::parse(s), Some(s.to_string()));
-    }
-    for value in [json!(""), json!(12), json!(null)] {
-        assert_eq!(String::from_json(&value), None, "{value}");
-    }
-    assert_eq!(String::parse(""), None);
+fn i32_is_a_key_of_its_own() {
+    assert_eq!(<i32 as ColumnKey>::KIND, KeyKind::Integer);
+    assert_eq!(KeyKind::Integer.as_str(), "integer");
+    assert_eq!(<i32 as RowKey>::generate(), None);
+
+    let id = RowId::from(12_i32);
+    assert_eq!(id, RowId::Int32(12));
+    assert_eq!(12_i32.into_row_id(), id);
+    assert_eq!(i32::from_row_id(&id), Some(12));
+    assert_eq!(i64::from_row_id(&id), None);
+    assert_eq!(i32::from_row_id(&RowId::Int(12)), None);
+    assert_ne!(id, RowId::Int(12));
+
+    assert_eq!(id.to_string(), "12");
+    assert_eq!(id.to_json(), json!(12));
+    assert_eq!(id.to_value().unwrap(), sea_orm::Value::from(12_i32));
+}
+
+#[test]
+fn string_kind_is_string() {
+    assert_eq!(<String as ColumnKey>::KIND, KeyKind::String);
+    assert_eq!(KeyKind::String.as_str(), "string");
 }
 
 #[test]
@@ -114,8 +124,8 @@ fn string_round_trips_through_row_id() {
     assert_eq!(i64::from_row_id(&RowId::Str("5".to_string())), None);
     assert_eq!(RowId::from("JP".to_string()), RowId::Str("JP".to_string()));
     assert_eq!(
-        sea_orm::Value::from(&RowId::Str("JP".to_string())),
-        sea_orm::Value::from("JP".to_string())
+        RowId::Str("JP".to_string()).to_value(),
+        Some(sea_orm::Value::from("JP".to_string()))
     );
 }
 
@@ -159,4 +169,26 @@ fn row_id_works_as_a_set_key() {
     .into_iter()
     .collect();
     assert_eq!(ids.len(), 4);
+}
+
+#[test]
+fn a_key_of_several_columns_round_trips_through_row_id() {
+    let key = (12_i64, "ja".to_string());
+    let id = RowId::Composite(vec![RowId::Int(12), RowId::Str("ja".to_string())]);
+    assert_eq!(key.clone().into_row_id(), id);
+    assert_eq!(<(i64, String)>::from_row_id(&id), Some(key));
+    assert_eq!(<(String, i64)>::from_row_id(&id), None);
+    assert_eq!(<(i64, String, i64)>::from_row_id(&id), None);
+    assert_eq!(i64::from_row_id(&id), None);
+    assert_eq!(<(i64, String)>::from_row_id(&RowId::Int(12)), None);
+    assert_eq!(<(i64, uuid::Uuid) as RowKey>::generate(), None);
+
+    assert_eq!(id.to_string(), "12,ja");
+    assert_eq!(id.to_json(), json!([12, "ja"]));
+    assert_eq!(id.to_value(), None, "no column holds it");
+    let three = (1_i32, 2_u32, 3_u64).into_row_id();
+    assert_eq!(
+        three,
+        RowId::Composite(vec![RowId::Int32(1), RowId::Uint32(2), RowId::Uint(3)])
+    );
 }

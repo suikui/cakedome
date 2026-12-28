@@ -1,4 +1,5 @@
-//! The entry point of Repo operations: who (`Identity`) and which DB (a pool or a transaction).
+//! The entry point of Repo operations: which DB (a pool or a transaction) and the values of the
+//! request, such as its user.
 
 mod transaction;
 
@@ -6,132 +7,144 @@ pub use transaction::Transaction;
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sea_orm::{DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbErr};
-
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DatabaseConnectionType, DatabaseExecutor,
+    DatabaseTransaction, DbBackend, DbErr, ExecResult, QueryResult, Statement,
+};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::dome::Dome;
 use crate::policy::resolve::PolicyCache;
-use crate::policy::{AuthzMark, Identity};
-use crate::registry::{Registry, StringKeys};
+use crate::registry::Registry;
 use crate::repo::{Repo, RepoError};
 
-/// The connection of a `Context`: a plain `DatabaseConnection`, or one that
-/// `Registry::verify_keys` has checked.
-///
-/// A registry with string keys refuses every read and write on a plain one
-/// (`RepoError::UnverifiedKeys`). Cheap to clone, like `DatabaseConnection`.
-#[derive(Clone)]
-pub struct Connection {
-    db: DatabaseConnection,
-    keys: Option<Arc<StringKeys>>,
+enum Conn {
+    Pool(DatabaseConnection),
+    /// A transaction; every operation uses the same connection until commit or rollback. `tx` and
+    /// `failed` are shared with the writes in it.
+    Tx {
+        tx: Arc<DatabaseTransaction>,
+        failed: Arc<Failed>,
+        /// Held by a write until it ends and by any other statement while it runs. The Context of a
+        /// write has its own, so that its hooks do not wait for it.
+        operations: AsyncMutex<()>,
+    },
 }
 
-impl Connection {
-    /// Returns the connection itself.
-    pub fn db(&self) -> &DatabaseConnection {
-        &self.db
+/// Whether a statement in the transaction failed or was cancelled, or a `Repo` saved a row that could
+/// not be read back. The database may have ended the transaction in the first two cases, and what
+/// follows would run outside it, and stay.
+#[derive(Default)]
+struct Failed(AtomicBool);
+
+impl Failed {
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn verified(db: DatabaseConnection, keys: Arc<StringKeys>) -> Self {
-        Self {
-            db,
-            keys: Some(keys),
+    fn check(&self) -> Result<(), DbErr> {
+        if self.0.load(Ordering::SeqCst) {
+            return Err(DbErr::Custom(
+                "the transaction can only be rolled back, because a statement in it failed or was \
+                 cancelled"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Marks the transaction as failed when dropped before `disarm`, as a cancelled future is only seen
+/// by its drop.
+struct FailOnDrop<'a>(Option<&'a Failed>);
+
+impl FailOnDrop<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FailOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(failed) = self.0 {
+            failed.set();
         }
     }
 }
 
-impl From<DatabaseConnection> for Connection {
-    fn from(db: DatabaseConnection) -> Self {
-        Self { db, keys: None }
-    }
-}
-
-impl fmt::Debug for Connection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Connection")
-            .field("db", &self.db)
-            .field("verified", &self.keys.is_some())
-            .finish()
-    }
-}
-
-enum Conn {
-    Pool(DatabaseConnection),
-    /// A transaction; every operation uses the same connection until commit or rollback.
-    Tx {
-        tx: DatabaseTransaction,
-        operations: Arc<AsyncMutex<()>>,
-        /// The database no longer holds the whole transaction. Shared by all its levels.
-        lost: Arc<AtomicBool>,
-    },
-}
-
-fn lost_error() -> DbErr {
-    DbErr::Custom(
-        "the transaction was lost, so its changes cannot be committed; roll it back and start over"
-            .to_string(),
-    )
-}
-
-/// Keeps the transaction lock until the Repo finishes using the executor.
-pub(crate) struct RepoConnection<'a> {
-    db: DatabaseExecutor<'a>,
-    _guard: Option<OwnedMutexGuard<()>>,
-}
-
-impl RepoConnection<'_> {
-    pub(crate) fn db(&self) -> &DatabaseExecutor<'_> {
-        &self.db
-    }
-}
-
-/// Holds the identity, connection, authz mark and registry that Repo operations need.
+/// The connection of a [`Context`], from [`Context::conn`].
 ///
-/// Create one per request, then get a `Repo` with `repo::<D>()`.
+/// SeaORM statements run on it. In a transaction, a statement waits for the write in progress, and
+/// one that fails, or is cancelled while it runs, fails the transaction (see [`Context::begin`]). It
+/// cannot begin a transaction itself.
+pub struct ContextConnection<'c> {
+    db: DatabaseExecutor<'c>,
+    /// In a transaction, its `operations` and `failed`.
+    tx: Option<(&'c AsyncMutex<()>, &'c Failed)>,
+}
+
+impl ContextConnection<'_> {
+    async fn run<T>(
+        &self,
+        statement: impl Future<Output = Result<T, DbErr>> + Send,
+    ) -> Result<T, DbErr> {
+        let Some((operations, failed)) = self.tx else {
+            return statement.await;
+        };
+        // Released after `on_drop`, so that those waiting see the failure.
+        let _operation = operations.lock().await;
+        failed.check()?;
+        let on_drop = FailOnDrop(Some(failed));
+        let value = statement.await?;
+        on_drop.disarm();
+        Ok(value)
+    }
+}
+
+#[async_trait]
+impl ConnectionTrait for ContextConnection<'_> {
+    fn get_database_backend(&self) -> DbBackend {
+        self.db.get_database_backend()
+    }
+
+    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+        self.run(self.db.execute_raw(stmt)).await
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        self.run(self.db.execute_unprepared(sql)).await
+    }
+
+    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        self.run(self.db.query_one_raw(stmt)).await
+    }
+
+    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        self.run(self.db.query_all_raw(stmt)).await
+    }
+}
+
+/// Holds the connection and registry that Repo operations need, and the values of the request.
+///
+/// Create one per request, then get a `Repo` with `repo::<D>()`. cakedome has no user type: add the
+/// user of the request with `with_extension`, and read it in the Domes with `extension::<T>()`.
 pub struct Context {
-    identity: Arc<dyn Identity>,
     conn: Conn,
-    /// The string keys `Registry::verify_keys` checked on the connection.
-    verified_keys: Option<Arc<StringKeys>>,
-    authz: AuthzMark,
     registry: Arc<Registry>,
-    /// Shared with Contexts made by `begin`.
+    /// A Context made by `begin` has its own, on top of this one.
     policy_cache: Arc<PolicyCache>,
     extensions: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
 impl Context {
     /// Creates a Context on a connection pool.
-    ///
-    /// `db` is a `DatabaseConnection`, or the `Connection` that `Registry::verify_keys` returned,
-    /// which a registry with string keys needs.
-    pub fn new(
-        identity: impl Identity,
-        db: impl Into<Connection>,
-        authz: AuthzMark,
-        registry: Arc<Registry>,
-    ) -> Self {
-        Self::new_shared(Arc::new(identity), db, authz, registry)
-    }
-
-    /// Like `new`, from an `Arc<dyn Identity>`.
-    pub fn new_shared(
-        identity: Arc<dyn Identity>,
-        db: impl Into<Connection>,
-        authz: AuthzMark,
-        registry: Arc<Registry>,
-    ) -> Self {
-        let Connection { db, keys } = db.into();
+    pub fn new(db: DatabaseConnection, registry: Arc<Registry>) -> Self {
         Self {
-            identity,
             conn: Conn::Pool(db),
-            verified_keys: keys,
-            authz,
             registry,
             policy_cache: Arc::default(),
             extensions: Arc::default(),
@@ -156,55 +169,60 @@ impl Context {
             .and_then(|v| v.downcast_ref::<T>())
     }
 
-    /// Returns the identity of the request.
-    pub fn identity(&self) -> &dyn Identity {
-        &*self.identity
-    }
-
-    /// Returns the identity as the application's type, or `None` if it is another type.
-    pub fn identity_as<T: Identity>(&self) -> Option<&T> {
-        self.identity().downcast_ref::<T>()
-    }
-
-    /// Returns the connection (pool or transaction) that Repo operations use.
+    /// Returns the connection (pool or transaction) that Repo operations use, for SeaORM statements
+    /// of your own. They skip the permission checks.
     ///
-    /// Direct queries bypass the Repo lock. On a transaction, await them separately from other
-    /// work on that transaction. Cancelling a save while a direct query holds the connection
-    /// can panic and return the connection to the pool with its transaction still open.
+    /// In a transaction, a statement waits for the write in progress on it, such as a save, to end.
+    /// One that fails, or is cancelled while it runs, fails the transaction, even if its error is
+    /// ignored: only a rollback is left (see [`Self::begin`]).
     ///
-    /// On PostgreSQL a failed statement makes the whole transaction unusable. To ignore its error,
-    /// run it inside a savepoint from `begin`.
-    pub fn conn(&self) -> DatabaseExecutor<'_> {
+    /// If SeaORM writes a row through it but cannot read the row back, such as a time that the database
+    /// rounded to `24:00:00`, only the `Err` that SeaORM returns tells you: the transaction can still
+    /// be committed. Return the error, or give it to [`Transaction::finish`], to undo the row.
+    ///
+    /// Do not run `BEGIN`, `COMMIT` or `ROLLBACK` on it, nor, in a transaction on MySQL, a statement
+    /// that commits implicitly, such as DDL. They succeed without cakedome noticing, and what
+    /// follows runs outside the transaction.
+    pub fn conn(&self) -> ContextConnection<'_> {
         match &self.conn {
-            Conn::Pool(db) => DatabaseExecutor::Connection(db),
-            Conn::Tx { tx, .. } => DatabaseExecutor::Transaction(tx),
+            Conn::Pool(db) => ContextConnection {
+                db: DatabaseExecutor::Connection(db),
+                tx: None,
+            },
+            Conn::Tx {
+                tx,
+                failed,
+                operations,
+            } => ContextConnection {
+                db: DatabaseExecutor::Transaction(tx),
+                tx: Some((operations, failed)),
+            },
         }
     }
 
-    // SeaORM needs exclusive access to the connection to roll back a dropped savepoint.
-    // A sibling read holding it at that point would cause a panic and skip the rollback.
-    async fn lock_operations(&self) -> Option<OwnedMutexGuard<()>> {
-        match &self.conn {
-            Conn::Pool(_) => None,
-            Conn::Tx { operations, .. } => Some(operations.clone().lock_owned().await),
-        }
-    }
-
-    /// Acquire only for DB work. Permission methods and hooks may call another Repo on this
-    /// Context.
-    pub(crate) async fn repo_conn(&self) -> Result<RepoConnection<'_>, RepoError> {
-        let guard = self.lock_operations().await;
-        // A sibling may have lost the transaction while this operation waited.
+    pub(crate) fn repo_conn(&self) -> Result<ContextConnection<'_>, RepoError> {
         self.check_usable()?;
-        Ok(RepoConnection {
-            db: self.conn(),
-            _guard: guard,
-        })
+        Ok(self.conn())
     }
 
-    /// Returns the authz mark shared with the request.
-    pub fn authz(&self) -> &AuthzMark {
-        &self.authz
+    /// Fails the transaction if `result`, that of writing one row, is an `Err`. The statement may have
+    /// succeeded: the row is then there, but its values, or the row by its key, could not be read back.
+    pub(crate) fn written<T>(&self, result: Result<T, DbErr>) -> Result<T, DbErr> {
+        if result.is_err()
+            && let Conn::Tx { failed, .. } = &self.conn
+        {
+            failed.set();
+        }
+        result
+    }
+
+    /// The database, or `None` when not connected, where `get_database_backend` would panic.
+    pub(crate) fn backend(&self) -> Option<DbBackend> {
+        match &self.conn {
+            Conn::Pool(db) if matches!(db.inner, DatabaseConnectionType::Disconnected) => None,
+            Conn::Pool(db) => Some(db.get_database_backend()),
+            Conn::Tx { tx, .. } => Some(tx.get_database_backend()),
+        }
     }
 
     /// Returns the registry.
@@ -212,27 +230,16 @@ impl Context {
         &self.registry
     }
 
-    fn check_not_lost(&self) -> Result<(), DbErr> {
+    fn check_not_failed(&self) -> Result<(), DbErr> {
         match &self.conn {
-            Conn::Tx { lost, .. } if lost.load(Ordering::SeqCst) => Err(lost_error()),
-            _ => Ok(()),
+            Conn::Pool(_) => Ok(()),
+            Conn::Tx { failed, .. } => failed.check(),
         }
     }
 
-    /// Fails in a lost transaction, and when the registry has string keys that its `verify_keys`
-    /// has not checked on this connection. Call it before reading or writing any row.
+    /// Fails in a failed transaction. Call it before reading or writing any row.
     pub(crate) fn check_usable(&self) -> Result<(), RepoError> {
-        self.check_not_lost()?;
-        let keys = self.registry.string_keys();
-        let verified = self
-            .verified_keys
-            .as_ref()
-            .is_some_and(|verified| Arc::ptr_eq(verified, keys));
-        if keys.is_empty() || verified {
-            Ok(())
-        } else {
-            Err(RepoError::UnverifiedKeys)
-        }
+        Ok(self.check_not_failed()?)
     }
 
     pub(crate) fn policy_cache(&self) -> &PolicyCache {
@@ -241,7 +248,7 @@ impl Context {
 
     /// Returns the `Repo` of Dome `D`, the entry point to read and write entities.
     ///
-    /// Every `Repo` operation passes the permission checks before touching the DB, and uses the
+    /// Every `Repo` operation passes the permission checks before it reads or writes a row, and uses the
     /// transaction connection when called on a `Transaction`. Creating a `Repo` never fails; the
     /// registry is checked by each operation, which returns `NotRegistered` if `D` is not
     /// registered.
