@@ -278,6 +278,7 @@ enum Uses {
     ContainPath,
     ContainPathAndContain,
     OrderByRelated,
+    OrderByPathAndRelated,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -600,6 +601,11 @@ async fn read(repo: &Repo<'_, Own>, uses: Uses, by: By, wrong: bool) -> Result<(
             let id = customers::Column::Id;
             read!(find.order_by_related(customer, id, Order::Asc), by)
         }
+        Uses::OrderByPathAndRelated => {
+            let find = find.order_by_path("only_item.name", Order::Asc);
+            let id = customers::Column::Id;
+            read!(find.order_by_related(customer, id, Order::Asc), by)
+        }
     }
 }
 
@@ -804,7 +810,13 @@ async fn check(ops: Vec<Op>) {
 async fn a_read_returns_the_error_of_the_first_check_that_fails() {
     use Uses::*;
     let mut ops = vec![Get, GetDetail, Load, Scope];
-    for uses in [Has, DoesntHave, WithCount, OrderByRelated] {
+    for uses in [
+        Has,
+        DoesntHave,
+        WithCount,
+        OrderByRelated,
+        OrderByPathAndRelated,
+    ] {
         ops.extend([By::Count, By::Subquery, By::IntoSelect].map(|by| Read(uses, by)));
     }
     for uses in [
@@ -824,7 +836,9 @@ async fn a_read_returns_the_error_of_the_first_check_that_fails() {
         ops.extend([By::All, By::First, By::Chunk].map(|by| Read(uses, by)));
     }
     // The pages follow the primary key and take no order.
-    ops.extend([By::All, By::First].map(|by| Read(OrderByRelated, by)));
+    for uses in [OrderByRelated, OrderByPathAndRelated] {
+        ops.extend([By::All, By::First].map(|by| Read(uses, by)));
+    }
     check(ops).await;
 }
 

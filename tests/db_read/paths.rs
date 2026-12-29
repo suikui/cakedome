@@ -1,12 +1,16 @@
-//! Associations and columns chosen by name: `contain_path`.
+//! Associations and columns chosen by name: `contain_path`, and the names that it and `order_by_path`
+//! refuse. What `order_by_path` orders by is in `order_by_related`.
 
 use cakedome::Context;
 use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
-use cakedome::dome::{Dome, DomeConfig};
+use cakedome::dome::{Dome, DomeConfig, VirtualField, VirtualFuture};
 use cakedome::policy::{Action, ColumnAccess};
 use cakedome::repo::RepoError;
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IdenStatic,
+    Iterable, Order, Set,
+};
 
 use crate::common::{Conventions, PlainDome, registry};
 use crate::entities::{
@@ -34,27 +38,50 @@ impl Dome for Tags {
     }
 }
 
-struct Customers;
+/// The names of the columns that `column_access` hides.
+type Hidden = &'static [&'static str];
+
+fn access<E: EntityTrait>(hidden: Hidden) -> ColumnAccess<E> {
+    E::Column::iter()
+        .filter(|column| hidden.contains(&column.as_str()))
+        .fold(ColumnAccess::all(), |access, column| access.hide(column))
+}
+
+/// `account_no` is `hidden` for everyone, and `caption` is a virtual field.
+struct Customers(Hidden);
 
 impl Customers {
     const BILLING: HasOneOf<Self, Billings> =
         HasOneOf::new("billing", customer_billings::Column::CustomerId);
+    const CAPTION: VirtualField<customers::Entity, String> = VirtualField::new("caption");
 }
 
+fn caption<'a>(_ctx: &'a Context, row: &'a customers::Model) -> VirtualFuture<'a, String> {
+    Box::pin(async move { Ok(row.name.clone()) })
+}
+
+#[async_trait]
 impl Dome for Customers {
     type Entity = customers::Entity;
 
     crate::common::can_by_user!();
 
     fn initialize(e: DomeConfig<'_, customers::Entity>) -> DomeConfig<'_, customers::Entity> {
-        e.conventions().association(Self::BILLING)
+        e.conventions()
+            .hidden(customers::Column::AccountNo)
+            .virtual_field(Self::CAPTION, |f| f.value(caption))
+            .association(Self::BILLING)
+    }
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<customers::Entity>, RepoError> {
+        Ok(access(self.0))
     }
 }
 
-/// `column_access` hides the foreign key of `tag` if `hide_tag`.
-struct Items {
-    hide_tag: bool,
-}
+struct Items(Hidden);
 
 impl Items {
     const ORDER: BelongsToOf<Self, Orders> =
@@ -78,18 +105,14 @@ impl Dome for Items {
         &self,
         _ctx: &Context,
     ) -> Result<ColumnAccess<order_items::Entity>, RepoError> {
-        let access = ColumnAccess::all();
-        Ok(if self.hide_tag {
-            access.hide(order_items::Column::TagId)
-        } else {
-            access
-        })
+        Ok(access(self.0))
     }
 }
 
 /// Logs the calls of `row_access`.
 struct Orders {
     defaults: &'static [&'static str],
+    hidden: Hidden,
     log: Log,
 }
 
@@ -125,6 +148,13 @@ impl Dome for Orders {
         self.log.push("row_access");
         Ok(Condition::all())
     }
+
+    async fn column_access(
+        &self,
+        _ctx: &Context,
+    ) -> Result<ColumnAccess<orders::Entity>, RepoError> {
+        Ok(access(self.hidden))
+    }
 }
 
 const ALL: &[&str] = &["*"];
@@ -141,7 +171,7 @@ const NO_TAGS: &[&str] = &[
 struct Setup {
     permissions: &'static [&'static str],
     defaults: &'static [&'static str],
-    hide_tag: bool,
+    hidden: Hidden,
 }
 
 impl Default for Setup {
@@ -149,7 +179,7 @@ impl Default for Setup {
         Self {
             permissions: ALL,
             defaults: &[],
-            hide_tag: false,
+            hidden: &[],
         }
     }
 }
@@ -161,12 +191,11 @@ impl Setup {
         r.add(Tags).conventions();
         r.add(Billings::new()).conventions();
         r.add(Links::new()).conventions();
-        r.add(Customers);
-        r.add(Items {
-            hide_tag: self.hide_tag,
-        });
+        r.add(Customers(self.hidden));
+        r.add(Items(self.hidden));
         r.add(Orders {
             defaults: self.defaults,
+            hidden: self.hidden,
             log: log.clone(),
         });
         r.verify();
@@ -424,7 +453,7 @@ async fn an_association_the_viewer_cannot_use_is_refused_as_if_it_did_not_exist(
         ..Setup::default()
     };
     let hidden_key = || Setup {
-        hide_tag: true,
+        hidden: &["tag_id"],
         ..Setup::default()
     };
     let cases = [
@@ -505,4 +534,111 @@ async fn count_and_subquery_do_not_look_at_the_paths_to_contain() {
     assert_eq!(find().count().await.unwrap(), 1);
     find().subquery(orders::Column::Id).await.unwrap();
     find().into_select().await.unwrap();
+}
+
+/// Not a path to a column, whatever the permissions.
+const NO_COLUMNS: [&str; 19] = [
+    "",
+    ".",
+    "nope",
+    "Title",
+    ".title",
+    "title.",
+    "title.name",
+    "customer",
+    "customer.",
+    "customer..name",
+    ".customer.name",
+    "customer.nope",
+    "customer.title",
+    "customer.billing",
+    "customer.billing.nope",
+    "nope.name",
+    // Hidden from everyone.
+    "customer.account_no",
+    // A virtual field has no column.
+    "customer.caption",
+    "orders.title",
+];
+
+/// A row has several targets of these, so none of them is the one to order by.
+const SEVERAL_TARGETS: [&str; 3] = ["items.name", "items.order.title", "tags.code"];
+
+#[tokio::test]
+async fn a_column_that_does_not_exist_is_refused_without_a_row() {
+    let db = db().await;
+    let ctx = setup(&db);
+    let find = || ctx.repo::<Orders>().find();
+
+    for path in NO_COLUMNS.into_iter().chain(SEVERAL_TARGETS) {
+        let ordered = || find().order_by_path(path, Order::Asc);
+        let read = ordered().all().await;
+        assert!(is_unknown(&read, path), "{path}: {read:?}");
+        // Unlike a path to contain, the order is looked at by those that do not use it.
+        let read = ordered().count().await;
+        assert!(is_unknown(&read, path), "{path}: {read:?}");
+        let read = ordered().subquery(orders::Column::Id).await;
+        assert!(is_unknown(&read, path), "{path}: {read:?}");
+        let read = ordered().into_select().await;
+        assert!(is_unknown(&read, path), "{path}");
+    }
+}
+
+/// An order tells the values of a column: with that of a hidden one, rows can be sorted by it.
+#[tokio::test]
+async fn a_column_the_viewer_cannot_see_is_refused_as_if_it_did_not_exist() {
+    const NO_CUSTOMERS: &[&str] = &["entity.orders.*", "entity.customer_billings.*"];
+    const NO_BILLINGS: &[&str] = &["entity.orders.*", "entity.customers.*"];
+    let db = db().await;
+    let cases: [(&'static [&'static str], Hidden, &str); 7] = [
+        (ALL, &["title"], "title"),
+        (ALL, &["customer_id"], "customer_id"),
+        // The foreign key would be told by the customer.
+        (ALL, &["customer_id"], "customer.name"),
+        (ALL, &["email"], "customer.email"),
+        (NO_CUSTOMERS, &[], "customer.name"),
+        (NO_CUSTOMERS, &[], "customer.billing.billing_name"),
+        (NO_BILLINGS, &[], "customer.billing.billing_name"),
+    ];
+    for (permissions, hidden, path) in cases {
+        let (ctx, _) = Setup {
+            permissions,
+            hidden,
+            ..Setup::default()
+        }
+        .context(&db);
+        let find = || ctx.repo::<Orders>().find();
+        let read = find().order_by_path(path, Order::Asc).all().await;
+        assert!(is_unknown(&read, path), "{path}: {read:?}");
+        let visible = find().order_by_path("created", Order::Asc);
+        visible.all().await.unwrap();
+
+        let ctx = setup(&db);
+        let find = ctx.repo::<Orders>().find();
+        find.order_by_path(path, Order::Asc).all().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_column_is_refused_after_the_permission_to_read_and_before_the_rows() {
+    let db = db().await;
+    let (ctx, log) = Setup::default().context(&db);
+    let (stranger, _) = Setup {
+        permissions: &["entity.customers.*"],
+        ..Setup::default()
+    }
+    .context(&db);
+
+    for path in ["title", "customer.name", "nope"] {
+        let find = stranger.repo::<Orders>().find();
+        let read = find.order_by_path(path, Order::Asc).all().await;
+        assert!(
+            matches!(read, Err(RepoError::Forbidden)),
+            "{path}: {read:?}"
+        );
+    }
+    let find = ctx.repo::<Orders>().find();
+    let read = find.order_by_path("nope", Order::Asc).all().await;
+    assert!(is_unknown(&read, "nope"), "{read:?}");
+    assert!(log.take().is_empty(), "row_access is not asked");
 }

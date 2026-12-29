@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{EntityTrait, PrimaryKeyTrait};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, EntityTrait, PrimaryKeyTrait};
 
 use crate::association::{Association, WrittenKey};
 use crate::context::Context;
@@ -19,6 +20,7 @@ use crate::dome::{Dome, DomeConfig, TypedVirtual};
 use crate::key::{Key, KeyColumns, KeyKind};
 use crate::marshal::{Reader, Samples};
 use crate::messages::Messages;
+use crate::meta::column_named;
 use crate::observer::ChangeObserver;
 use crate::policy::resolve;
 use crate::repo::RepoError;
@@ -47,6 +49,11 @@ pub(crate) trait DomeOps: Send + Sync {
     /// Whether the viewer may know the column `name`.
     async fn column_shown(&self, ctx: &Context, name: &str) -> Result<bool, RepoError>;
 
+    /// The column with the JSON key `json_key`, as an expression for a query on its table. `None` if
+    /// there is none or the viewer may not know it.
+    async fn column_by_key(&self, ctx: &Context, json_key: &str)
+    -> Result<Option<Expr>, RepoError>;
+
     /// Checks that cakedome can follow the serde of the Model, and reads the defaults with it.
     /// `Usage` is a mistake of the developer.
     fn check_input(&self, registry: &Registry) -> Result<(), RepoError>;
@@ -63,6 +70,21 @@ impl<D: Dome> DomeOps for D {
             return Ok(false);
         }
         Ok(resolve::column_access(ctx, self).await?.shows(field))
+    }
+
+    async fn column_by_key(
+        &self,
+        ctx: &Context,
+        json_key: &str,
+    ) -> Result<Option<Expr>, RepoError> {
+        let meta = ctx.registry().meta_of::<D::Entity>();
+        let field = meta.and_then(|meta| meta.fields.iter().find(|f| f.json_key == json_key));
+        match field {
+            Some(field) if self.column_shown(ctx, field.name).await? => {
+                Ok(column_named::<D::Entity>(field.name).map(ColumnTrait::into_expr))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn check_input(&self, registry: &Registry) -> Result<(), RepoError> {

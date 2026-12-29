@@ -15,13 +15,13 @@ use super::default_contain::{check_not_contained, default_paths, usable_contains
 use super::guard::{
     DeletedRows, Guard, authorize, deleted_flag, registered_dome, scoped_condition,
 };
-use super::order::{OrderKey, RelatedColumn, direction};
+use super::order::{OrderBy, OrderKey, direction};
 use super::{Chunks, FindOptions, Loaded, RepoError};
 use crate::association::{Association, Loadable, ToOne, registered_association, require_usable};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::policy::Action;
-use crate::row::{ColumnOf, primary_columns};
+use crate::row::{ColumnOf, ModelOf, primary_columns};
 
 mod attached;
 
@@ -37,8 +37,8 @@ use attached::{Attached, attach_aggregates};
 /// The checks run in this order, and the first to fail is returned: mistakes in the code
 /// (`NotRegistered`, `Usage`), a failed transaction (`Db`), `can(View)` of this Dome (`Forbidden`),
 /// then whether the associations it reads, filters or orders by, nested ones included, are usable
-/// (`Forbidden`), those that `contain_path` names last (`UnknownPath`, also for a name that does not
-/// exist). Only after them do `row_access` and `before_find` run and rows get read.
+/// (`Forbidden`), and last what `order_by_path` and `contain_path` name (`UnknownPath`, also for a name
+/// that does not exist). Only after them do `row_access` and `before_find` run and rows get read.
 ///
 /// ```text
 /// let rows = ctx.repo::<CustomersDome>()
@@ -69,7 +69,9 @@ use attached::{Attached, attach_aggregates};
 ///     .await?;
 /// ```
 ///
-/// `order_by_related` orders the rows by a column of a belongsTo or hasOne target.
+/// `order_by_related` orders the rows by a column of a belongsTo or hasOne target. `order_by_path`
+/// takes the name of a column instead, for one that a user chooses or that is more than one association
+/// away.
 ///
 /// `contain` reads an association along with the rows, for `Loaded::related`. It does not change the
 /// type of the `Find`, so what to read can be chosen in an `if`:
@@ -98,7 +100,7 @@ use attached::{Attached, attach_aggregates};
 /// The rows are `Loaded`, also when no association is read. A `Loaded` can be used like its Model;
 /// `Loaded::into_model` gives the Model itself.
 pub struct Find<'c, D: Dome> {
-    pub(super) query: FindState<'c, D::Entity>,
+    pub(super) query: FindState<'c>,
     /// The first lookup error of `has`, `has_where`, `doesnt_have`, `order_by_related`, `with_count`
     /// or `with_exists`, returned when the query runs.
     pub(super) error: Option<RepoError>,
@@ -107,10 +109,10 @@ pub struct Find<'c, D: Dome> {
 
 /// Which rows a `Find` reads.
 #[derive(Clone)]
-pub(super) struct FindState<'c, E: EntityTrait> {
+pub(super) struct FindState<'c> {
     pub(super) ctx: &'c Context,
     condition: Condition,
-    pub(super) orders: Vec<(OrderKey<E::Column>, Order)>,
+    pub(super) orders: Vec<(OrderBy, Order)>,
     pub(super) limit: Option<u64>,
     pub(super) offset: Option<u64>,
     options: FindOptions,
@@ -231,10 +233,23 @@ where
 
     /// Adds an ordering, in the order added. Anything other than `Desc` is treated as ascending.
     pub fn order_by(mut self, column: E::Column, order: Order) -> Self {
+        self.add_order(Vec::new(), column, order);
+        self
+    }
+
+    fn add_order<C: ColumnTrait>(
+        &mut self,
+        associations: Vec<Arc<dyn Association>>,
+        column: C,
+        order: Order,
+    ) {
+        let key = OrderKey {
+            associations,
+            column: column.into_expr(),
+        };
         self.query
             .orders
-            .push((OrderKey::Own(column), direction(order)));
-        self
+            .push((OrderBy::Key(key), direction(order)));
     }
 
     /// Adds an ascending ordering.
@@ -274,19 +289,61 @@ where
         column: ColumnOf<A::Target>,
         order: Order,
     ) -> Self {
-        let name = association.name();
-        match registered_association::<D, A>(self.query.ctx, name) {
+        match registered_association::<D, A>(self.query.ctx, association.name()) {
             Ok(association) => {
-                self.query.used.push(association);
-                let key = Arc::new(RelatedColumn::<D, A>::new(name, column));
-                self.query
-                    .orders
-                    .push((OrderKey::Related(key), direction(order)));
+                self.query.used.push(Arc::clone(&association));
+                self.add_order(vec![association], column, order);
             }
             Err(error) => {
                 self.error.get_or_insert(error);
             }
         }
+        self
+    }
+
+    /// Adds an ordering by the column that `path` names, along with those of `order_by` and
+    /// `order_by_related` in the order added. For a column that is only known while the program runs,
+    /// such as one that a user chooses, and for one more than one association away. Anything other
+    /// than `Desc` is treated as ascending.
+    ///
+    /// ```text
+    /// let rows = ctx.repo::<OrderItemsDome>()
+    ///     .find()
+    ///     .order_by_path("order.customer.name", Order::Asc)
+    ///     .order_by_path("name", Order::Asc)
+    ///     .all()
+    ///     .await?;
+    /// ```
+    ///
+    /// The last name is that of the column in the JSON of a row, the same as in the `fields` of
+    /// `Repo::schema`. The names before it are those of belongsTo and hasOne declarations, each on the
+    /// Dome that the one before leads to, joined with `.`. Without any, the column is one of this Dome.
+    ///
+    /// As in `order_by_related`, no row is dropped or repeated, and a row counts as NULL if, at any of
+    /// the associations, it has no target or the target is left out.
+    ///
+    /// The path is looked up after `can(View)` of this Dome and before any row is read, also by `count`
+    /// and `subquery`, which ignore the order. The query fails with `UnknownPath` if
+    ///
+    /// - a name is empty or does not exist, or the last one is that of an association or a virtual
+    ///   field,
+    /// - an association is a hasMany or many-to-many, which gives a row several targets, or is not
+    ///   usable (see `Dome::column_access`),
+    /// - the column is `DomeConfig::hidden`, or `Dome::column_access` hides it, or
+    /// - there are more than 10 associations.
+    ///
+    /// `order_by_related` does not refuse a column that this user may not see. Here the user may have
+    /// chosen the name, and the order of the rows would tell the values of the column. One that only
+    /// `#[serde(skip_serializing)]` leaves out of the JSON is not refused: make a column whose values
+    /// must not be known `hidden`.
+    ///
+    /// **Keep a list of the names that a user may choose in the application.** The database looks up a
+    /// target for each association of the path, for all the rows that meet the conditions, whatever
+    /// the `limit`.
+    pub fn order_by_path(mut self, path: &str, order: Order) -> Self {
+        self.query
+            .orders
+            .push((OrderBy::Path(path.to_string()), direction(order)));
         self
     }
 
@@ -492,12 +549,14 @@ pub(super) struct Cleared<D: Dome> {
     /// What to attach to the rows: the associations of `contain`, then those of `contain_path` and
     /// the usable ones of `contain_default`.
     contains: Vec<Arc<dyn ErasedContain<D>>>,
+    /// The orders of the `Find`, those of `order_by_path` looked up.
+    orders: Vec<(OrderKey, Order)>,
 }
 
-impl<E: DomeEntity> FindState<'_, E> {
+impl FindState<'_> {
     /// Makes the checks that come before `row_access`, in the order `Find` describes. `error` is
     /// that of the `Find`.
-    pub(super) async fn clear<D: Dome<Entity = E>>(
+    pub(super) async fn clear<D: Dome>(
         &self,
         error: Option<RepoError>,
         attached: &Attached<D>,
@@ -510,14 +569,23 @@ impl<E: DomeEntity> FindState<'_, E> {
         }
         let mut contains = attached.contains.clone();
         require_all_usable(ctx, &contains).await?;
+        let mut orders = Vec::with_capacity(self.orders.len());
+        for (by, order) in &self.orders {
+            orders.push((by.key::<D>(ctx).await?, order.clone()));
+        }
         contains.extend(usable_contains(ctx, &attached.paths, &defaults).await?);
-        Ok(Cleared { guard, contains })
+        Ok(Cleared {
+            guard,
+            contains,
+            orders,
+        })
     }
 
     /// Returns the first mistake in the code, found without the DB and the permission methods.
     /// Without one, returns the paths of `Dome::default_contain`, if they are to be read. A name that
-    /// `contain_path` does not find is left to `clear`: without `can(View)`, it is not to be told.
-    fn declared<D: Dome<Entity = E>>(
+    /// `order_by_path` or `contain_path` does not find is left to `clear`: without `can(View)`, it is
+    /// not to be told.
+    fn declared<D: Dome>(
         &self,
         error: Option<RepoError>,
         attached: &Attached<D>,
@@ -542,10 +610,10 @@ impl<E: DomeEntity> FindState<'_, E> {
     }
 
     /// Reads the rows that `all` returns.
-    pub(super) async fn rows<D: Dome<Entity = E>>(
+    pub(super) async fn rows<D: Dome>(
         self,
         cleared: &Cleared<D>,
-    ) -> Result<Vec<E::Model>, RepoError> {
+    ) -> Result<Vec<ModelOf<D>>, RepoError> {
         let FindState {
             ctx,
             limit,
@@ -553,9 +621,12 @@ impl<E: DomeEntity> FindState<'_, E> {
             lock,
             ..
         } = self;
-        let (mut select, orders) = self.select(cleared).await?;
-        for (key, order) in orders {
-            select = select.order_by(key.into_expr(ctx).await?, order);
+        let (mut select, found_orders) = self.select(cleared).await?;
+        for (key, order) in &cleared.orders {
+            select = select.order_by(key.expr::<D>(ctx).await?, order.clone());
+        }
+        for (column, order) in found_orders {
+            select = select.order_by(column, order);
         }
         let conn = ctx.repo_conn()?;
         let backend = conn.get_database_backend();
@@ -577,11 +648,11 @@ impl<E: DomeEntity> FindState<'_, E> {
     }
 
     /// Builds the select with `row_access`, soft delete, `before_find` and association conditions.
-    /// Returns it with the orders, the caller's first.
-    async fn select<D: Dome<Entity = E>>(
+    /// Returns it with the orders of `before_find`, which follow those of the caller.
+    async fn select<D: Dome>(
         self,
         cleared: &Cleared<D>,
-    ) -> Result<(Select<E>, Vec<(OrderKey<E::Column>, Order)>), RepoError> {
+    ) -> Result<(Select<D::Entity>, Vec<(ColumnOf<D>, Order)>), RepoError> {
         let guard = &cleared.guard;
         let base = scoped_condition(self.ctx, guard, Action::View, self.deleted).await?;
         let found = run_before_find::<D>(
@@ -592,7 +663,7 @@ impl<E: DomeEntity> FindState<'_, E> {
             self.primary,
         )
         .await?;
-        let mut select = E::find()
+        let mut select = D::Entity::find()
             .filter(base)
             .filter(self.condition)
             .filter(found.condition);
@@ -604,11 +675,7 @@ impl<E: DomeEntity> FindState<'_, E> {
         } else {
             found.orders
         };
-        let found_orders = found_orders
-            .into_iter()
-            .map(|(column, order)| (OrderKey::Own(column), order));
-        let orders = self.orders.into_iter().chain(found_orders).collect();
-        Ok((select, orders))
+        Ok((select, found_orders))
     }
 }
 

@@ -1939,6 +1939,30 @@ mod screens {
         assert!(rows[0].related(OrdersDome::CORPORATE_CUSTOMER).is_err());
         Ok(())
     }
+
+    /// The columns that this list can be ordered by.
+    const SORTS: [&str; 2] = ["title", "customer.name"];
+
+    #[tokio::test]
+    async fn guide_order_by_path_example_runs() -> Result<(), RepoError> {
+        let db = support::db().await;
+        let ctx = context(&db);
+        for name in ["Ant", "Zoo"] {
+            let customer = support::insert_customer(&db, name, true).await;
+            support::insert_order(&db, customer.id, "First").await;
+        }
+        let orders = ctx.repo::<OrdersDome>();
+        let sort = String::from("customer.name");
+
+        let mut listed = orders.find();
+        if SORTS.contains(&sort.as_str()) {
+            listed = listed.order_by_path(&sort, sea_orm::Order::Asc);
+        }
+        let rows = listed.order_by_desc(orders::Column::Id).all().await?;
+
+        assert!(rows[0].id < rows[1].id, "Ant is the older one");
+        Ok(())
+    }
 }
 
 /// Hooks that need a table or a service of their own; compiled only.

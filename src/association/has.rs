@@ -14,7 +14,7 @@ use super::declaration::{Marker, sort_names};
 use super::keys::WrittenKey;
 use super::load::{Targets, read_target};
 use super::lookup::{registered_declaration, require_usable};
-use super::query::{AssociationQuery, column_subquery, target_value_subquery};
+use super::query::{AssociationQuery, TargetRows, column_subquery};
 use super::reference::can_view;
 use super::sealed::Sealed;
 use super::verify::check_foreign_key_type;
@@ -230,6 +230,20 @@ impl<S: Dome, T: Dome, K: ColumnKey, C: Arity> Association for HasOf<S, T, K, C>
         Ok(Condition::all().add(self.binding_column().in_subquery(sub)))
     }
 
+    async fn target_rows(
+        &self,
+        ctx: &Context,
+        value: Expr,
+    ) -> Result<Option<TargetRows>, RepoError> {
+        if !C::KIND.is_single() {
+            return Ok(None);
+        }
+        let query = self.read_query(ctx).await?;
+        let (key, own) = (self.foreign_key, self.binding_column());
+        let rows = TargetRows::new::<S, T>(ctx, query, key, own, value).await?;
+        Ok(Some(rows))
+    }
+
     fn contain_tree(
         &self,
         children: &ContainTree,
@@ -304,11 +318,4 @@ impl<S: Dome, T: Dome, K: ColumnKey, C: Arity> Loadable<S> for HasOf<S, T, K, C>
     }
 }
 
-#[async_trait]
-impl<S: Dome, T: Dome, K: ColumnKey> ToOne<S> for HasOneOf<S, T, K> {
-    async fn target_value(&self, ctx: &Context, column: ColumnOf<T>) -> Result<Expr, RepoError> {
-        let query = self.read_query(ctx).await?;
-        target_value_subquery::<S, T>(ctx, query, self.foreign_key, self.binding_column(), column)
-            .await
-    }
-}
+impl<S: Dome, T: Dome, K: ColumnKey> ToOne<S> for HasOneOf<S, T, K> {}

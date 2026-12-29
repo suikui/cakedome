@@ -133,6 +133,9 @@ enum Op {
     DoesntHave,
     OrderByOwner,
     OrderByOne,
+    OrderByNamePath,
+    OrderByOwnerPath,
+    OrderByOnePath,
     WithCount,
     WithExists,
     ContainParts,
@@ -189,7 +192,7 @@ enum Op {
 
 use Op::*;
 
-const READS: [Op; 34] = [
+const READS: [Op; 37] = [
     All,
     First,
     Count,
@@ -204,6 +207,9 @@ const READS: [Op; 34] = [
     DoesntHave,
     OrderByOwner,
     OrderByOne,
+    OrderByNamePath,
+    OrderByOwnerPath,
+    OrderByOnePath,
     WithCount,
     WithExists,
     ContainParts,
@@ -257,7 +263,7 @@ macro_rules! own_rows {
 }
 macro_rules! by_related {
     () => {
-        OrderByOwner | OrderByOne
+        OrderByOwner | OrderByOne | OrderByNamePath | OrderByOwnerPath | OrderByOnePath
     };
 }
 macro_rules! with_parts {
@@ -483,7 +489,8 @@ fn expected(op: Op, state: State) -> &'static str {
             Schema => "owner_id: owner parts only_part tags",
             Insert | Update | UpdateIf => "forbidden",
             PatchNew | PatchOld => "name: unknown",
-            by_related!() => plain(op),
+            OrderByNamePath => "UnknownPath(\"name\")",
+            OrderByOwner | OrderByOne | OrderByOwnerPath | OrderByOnePath => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
             with_parts!()
             | ContainOwner
@@ -499,7 +506,8 @@ fn expected(op: Op, state: State) -> &'static str {
             ToJson | ToJsonOne | Columns => "name",
             Schema => "name: parts only_part tags",
             OrderByOwner | ContainOwner | LoadOwner | Select | Clear => "forbidden",
-            OrderByOne => plain(op),
+            OrderByOne | OrderByNamePath | OrderByOnePath => plain(op),
+            OrderByOwnerPath => "UnknownPath(\"owner.id\")",
             ContainPath => "UnknownPath(\"owner\")",
             ContainDefault | GetDetail => "1 row, parts 1",
             Insert => "forbidden",
@@ -532,7 +540,10 @@ fn expected(op: Op, state: State) -> &'static str {
             association_writes!() => plain(op),
         },
         RelatedDenied => match op {
-            by_related!() | Has | HasWhere | DoesntHave => "forbidden",
+            OrderByOwner | OrderByOne | Has | HasWhere | DoesntHave => "forbidden",
+            OrderByNamePath => plain(op),
+            OrderByOwnerPath => "UnknownPath(\"owner.id\")",
+            OrderByOnePath => "UnknownPath(\"only_part.name\")",
             ContainPath => "UnknownPath(\"parts\")",
             ContainPathTags => "UnknownPath(\"tags\")",
             with_parts!() | ContainOwner | ContainTags | loads!() => "forbidden",
@@ -564,6 +575,7 @@ fn expected(op: Op, state: State) -> &'static str {
             ReleasePart | ReleaseOne if state == RelatedReadOnlyColumns => "forbidden",
             ReleasePart | ReleaseOne | DeletePart | DeleteParts | DeleteOne => plain(op),
             Attach | Detach | DetachAll | Sync => plain(op),
+            OrderByOnePath if state == RelatedHiddenColumns => "UnknownPath(\"only_part.name\")",
             by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
             with_parts!()
@@ -604,9 +616,11 @@ fn expected(op: Op, state: State) -> &'static str {
 fn asked(op: Op) -> &'static str {
     match op {
         _ if op == Scope => "things.edit",
-        own_rows!() | WithDeleted | OnlyDeleted | Get | Can => "things.view",
-        Has | HasWhere | DoesntHave | with_parts!() | OrderByOne => "parts.view things.view",
-        ContainOwner | OrderByOwner => "owners.view things.view",
+        own_rows!() | OrderByNamePath | WithDeleted | OnlyDeleted | Get | Can => "things.view",
+        Has | HasWhere | DoesntHave | with_parts!() | OrderByOne | OrderByOnePath => {
+            "parts.view things.view"
+        }
+        ContainOwner | OrderByOwner | OrderByOwnerPath => "owners.view things.view",
         ContainTags | ContainPathTags => "links.view tags.view things.view",
         ContainDefault | ContainPath | GetDetail => "owners.view parts.view things.view",
         LoadParts | LoadWhere => "parts.view",
@@ -636,9 +650,11 @@ fn asked(op: Op) -> &'static str {
 fn limited_by(op: Op) -> &'static str {
     match op {
         _ if op == Scope => "things.edit",
-        own_rows!() | WithDeleted | OnlyDeleted | Get => "things.view",
-        Has | HasWhere | DoesntHave | with_parts!() | OrderByOne => "parts.view things.view",
-        ContainOwner | OrderByOwner => "owners.view things.view",
+        own_rows!() | OrderByNamePath | WithDeleted | OnlyDeleted | Get => "things.view",
+        Has | HasWhere | DoesntHave | with_parts!() | OrderByOne | OrderByOnePath => {
+            "parts.view things.view"
+        }
+        ContainOwner | OrderByOwner | OrderByOwnerPath => "owners.view things.view",
         ContainTags | ContainPathTags => "links.view tags.view things.view",
         ContainDefault | ContainPath | GetDetail => "owners.view parts.view things.view",
         LoadParts | LoadWhere => "parts.view",
@@ -1012,6 +1028,18 @@ async fn call(ctx: &Context, cell: Cell) -> Result<String, RepoError> {
         }
         OrderByOne => {
             let found = find().order_by_related(Things::ONLY_PART, parts::Column::Name, Order::Asc);
+            rows(found.all().await?.len())
+        }
+        OrderByNamePath => {
+            let found = find().order_by_path("name", Order::Asc);
+            rows(found.all().await?.len())
+        }
+        OrderByOwnerPath => {
+            let found = find().order_by_path("owner.id", Order::Asc);
+            rows(found.all().await?.len())
+        }
+        OrderByOnePath => {
+            let found = find().order_by_path("only_part.name", Order::Asc);
             rows(found.all().await?.len())
         }
         WithCount => {

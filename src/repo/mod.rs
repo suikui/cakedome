@@ -91,8 +91,9 @@ pub enum RepoError {
     /// that the code gives to `contain`.
     #[error("{0}")]
     Usage(String),
-    /// A path of names, such as that of `Find::contain_path`, has a name that does not exist or that
-    /// this user may not use or see, or too many names. It holds the path as it was given.
+    /// A path of names, that of `Find::contain_path` or `Find::order_by_path`, has a name that does not
+    /// exist or that this user may not use or see, too many names or, for an order, an association that
+    /// can have several targets per row. It holds the path as it was given.
     ///
     /// Which name it is and which of these is not told, as the user would learn that a hidden name
     /// exists. Unlike `Usage`, it need not be a mistake in the code: the path may be one that the user

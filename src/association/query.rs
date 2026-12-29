@@ -1,10 +1,12 @@
 //! The queries on the target of an association: `LoadQuery`, what the declaration adds to it, and
 //! the subqueries.
 
-use sea_orm::sea_query::{Alias, Expr, ExprTrait, IntoCondition, Query, SelectStatement};
-use sea_orm::{ColumnTrait, Condition, EntityName, Order};
+use std::sync::Arc;
 
-use super::{Finder, SortOrder};
+use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition, Query, SelectStatement};
+use sea_orm::{ColumnTrait, Condition, Order};
+
+use super::{Association, Finder, SortOrder};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::meta::default_order;
@@ -147,51 +149,121 @@ pub(super) async fn column_subquery<T: Dome>(
         .await
 }
 
-/// Builds the scalar subquery for `value` of the target whose `key` equals the column `own` of `S`,
-/// for use in a query on `S`. NULL without a target; of several, the one read first for a `contain`.
-pub(super) async fn target_value_subquery<S: Dome, T: Dome>(
-    ctx: &Context,
-    query: AssociationQuery<T>,
-    key: ColumnOf<T>,
-    own: ColumnOf<S>,
-    value: ColumnOf<T>,
-) -> Result<Expr, RepoError> {
-    let AssociationQuery {
-        condition,
-        mut orders,
-    } = query;
-    orders.extend(default_order::<T::Entity>(
-        ctx.registry().registered_meta::<T>()?,
-    ));
-    let condition = condition.unwrap_or_else(Condition::all);
-    let mut targets = column_subquery::<T>(ctx, key, condition).await?;
+/// The names under which `TargetRows` selects the column that the association joins by and the value.
+const KEY: &str = "cakedome_key";
+const VALUE: &str = "cakedome_value";
 
-    // `S` and `T` can be the same table, so the targets are selected under names of their own, which
-    // leaves `own` to mean the outer query. Its table can have any name, and SQLite ignores the case.
-    let taken = S::Entity::default()
-        .table_name()
-        .eq_ignore_ascii_case("cakedome_target");
-    let target = Alias::new(if taken {
-        "cakedome_related"
-    } else {
-        "cakedome_target"
-    });
-    let key_name = Alias::new("cakedome_key");
-    let value_name = Alias::new("cakedome_value");
-    targets
-        .clear_selects()
-        .expr_as(key.into_expr(), key_name.clone())
-        .expr_as(value.into_expr(), value_name.clone());
-    let mut first = Query::select();
-    first
-        .column((target.clone(), value_name))
-        .and_where(Expr::col((target.clone(), key_name)).eq(own.into_expr()))
-        .limit(1);
-    for (i, (column, order)) in orders.into_iter().enumerate() {
-        let name = Alias::new(format!("cakedome_order_{i}"));
-        targets.expr_as(column.into_expr(), name.clone());
-        first.order_by((target.clone(), name), order);
+fn order_name(index: usize) -> String {
+    format!("cakedome_order_{index}")
+}
+
+/// The rows of the target of an association, for `target_value`. `pub` for the hidden methods of
+/// `Association`; the module is private.
+pub struct TargetRows {
+    /// The column of the own table that equals the `KEY` of the target.
+    own: Expr,
+    /// Selects `KEY`, `VALUE` and what the targets are ordered by.
+    rows: SelectStatement,
+    /// The direction of each `order_name`.
+    directions: Vec<Order>,
+}
+
+impl TargetRows {
+    /// `value` is an expression on the table of `T`, whose `key` equals the column `own` of `S`. The
+    /// targets and their order are those of a `contain`.
+    pub(super) async fn new<S: Dome, T: Dome>(
+        ctx: &Context,
+        query: AssociationQuery<T>,
+        key: ColumnOf<T>,
+        own: ColumnOf<S>,
+        value: Expr,
+    ) -> Result<Self, RepoError> {
+        let AssociationQuery {
+            condition,
+            mut orders,
+        } = query;
+        orders.extend(default_order::<T::Entity>(
+            ctx.registry().registered_meta::<T>()?,
+        ));
+        let condition = condition.unwrap_or_else(Condition::all);
+        let mut rows = column_subquery::<T>(ctx, key, condition).await?;
+        rows.clear_selects()
+            .expr_as(key.into_expr(), KEY)
+            .expr_as(value, VALUE);
+        let mut directions = Vec::with_capacity(orders.len());
+        for (i, (column, direction)) in orders.into_iter().enumerate() {
+            rows.expr_as(column.into_expr(), order_name(i));
+            directions.push(direction);
+        }
+        Ok(Self {
+            own: own.into_expr(),
+            rows,
+            directions,
+        })
     }
-    first.from_subquery(targets, target);
-    Ok(first.into())
+}
+
+/// Builds the scalar subquery for `column` of the target that `associations` lead to, each from the
+/// target of the one before, for use in a query on the table `own_table`. NULL without a target; of
+/// several, the one read first for a `contain`. Without associations, `column` itself.
+///
+/// The subquery for the next association is beside the derived table of a target, not among its
+/// columns: MySQL cannot merge a derived table with a subquery there into the query around it, and
+/// reads it whole, for all the rows of its table. So the derived table selects the column that the next
+/// association joins by.
+pub(crate) async fn target_value(
+    ctx: &Context,
+    own_table: &str,
+    associations: &[Arc<dyn Association>],
+    column: Expr,
+) -> Result<Expr, RepoError> {
+    let Some(last) = associations.len().checked_sub(1) else {
+        return Ok(column);
+    };
+    // One table can be on both sides of an association, so the targets have names of their own, which
+    // leaves a column of the query around them to mean that query. It is on `own_table`, which can have
+    // any name, and SQLite ignores the case, or on the targets of the association before, so two names
+    // in turn are enough.
+    let mut names = ["cakedome_target", "cakedome_related"];
+    if own_table.eq_ignore_ascii_case(names[0]) {
+        names.reverse();
+    }
+    let name = |level: usize| names[level % 2];
+
+    let mut selected = column;
+    let mut value = Expr::col((name(last), VALUE));
+    for (level, association) in associations.iter().enumerate().rev() {
+        let TargetRows {
+            own,
+            rows,
+            directions,
+        } = association
+            .target_rows(ctx, selected)
+            .await?
+            .ok_or_else(|| several_targets(&**association))?;
+        let joined = match level.checked_sub(1) {
+            Some(before) => Expr::col((name(before), VALUE)),
+            None => own.clone(),
+        };
+        let target = name(level);
+        let mut first = Query::select();
+        first
+            .expr(value)
+            .from_subquery(rows, target)
+            .and_where(Expr::col((target, KEY)).eq(joined))
+            .limit(1);
+        for (i, direction) in directions.into_iter().enumerate() {
+            first.order_by((target, order_name(i)), direction);
+        }
+        value = first.into();
+        selected = own;
+    }
+    Ok(value)
+}
+
+fn several_targets(association: &dyn Association) -> RepoError {
+    RepoError::usage(format!(
+        "association {} can have several targets per row, so rows cannot be ordered by it",
+        association.name()
+    ))
 }

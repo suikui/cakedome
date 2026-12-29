@@ -12,6 +12,9 @@ All notable changes to this project are documented in this file. The format is b
   chooses what a list shows. Paths that overlap are read once. A name that does not exist and an association that
   the user cannot use give the same error, the new `RepoError::UnknownPath`. So does a path of more than 10
   associations.
+- `Find::order_by_path` orders the rows by the column that a string names, such as `"title"` or
+  `"customer.billing.city"`, also more than one belongsTo or hasOne away. A column that the user cannot see is
+  `UnknownPath`, as the order would tell its values.
 
 ## [0.4.0] - 2026-12-28
 

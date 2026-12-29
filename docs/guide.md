@@ -597,7 +597,8 @@ the database has `L` as its `priority`.
 
 - **Names**: the names of `rename_all` and `rename` are the keys of a row, of the input of `patch`, of its
   errors, of the schema and of the rows that observers get. Use them for the errors you add in `validate`.
-  Permissions such as `hide`, conditions and ordering still take the columns of the entity. `Registry::verify`
+  Permissions such as `hide`, conditions and ordering still take the columns of the entity; only `order_by_path`,
+  which takes a name, takes this one. `Registry::verify`
   panics if a name differs between serializing and deserializing, if two columns have the same one, or if it is
   `_joinData`, the key of the join row. So it does for a field that SeaORM and serde name differently: one with
   a `_` at an end, such as `_version`, or two in a row, under a `rename_all` of `snake_case`, `kebab-case` or
@@ -1150,6 +1151,32 @@ an order by a column of the table itself. Narrow a long list with `filter`, and 
 of the target that the association joins by: the foreign key of a hasOne, or the `binding_key` column of a
 belongsTo. The primary key already has one.
 
+On a page where the user chooses the order, and to order by a column more than one association away, give
+the name to `order_by_path`. Here, `sort` is the `String` that the page sent:
+
+```rust
+/// The columns that this list can be ordered by.
+const SORTS: [&str; 2] = ["title", "customer.name"];
+
+let mut listed = orders.find();
+if SORTS.contains(&sort.as_str()) {
+    listed = listed.order_by_path(&sort, sea_orm::Order::Asc);
+}
+let rows = listed.order_by_desc(orders::Column::Id).all().await?;
+```
+
+- The name of a column is the one in the JSON and in the `fields` of the schema. Join the associations before it
+  with a `.`. A path through a hasMany or many-to-many, such as `items.order.customer.name`, cannot be used, as it
+  leads to no single target.
+- As with `order_by_related`, no row is dropped. A row is also ordered as NULL if a target on the way does not
+  exist or cannot be read.
+- A name that does not exist or cannot be used, an association that this user cannot use and a column that this
+  user cannot see are the same error, `UnknownPath`: the order of the rows would tell the values of the hidden
+  column. A column with only `#[serde(skip_serializing)]` can be ordered by, so use `hidden` for one whose values
+  must not be known.
+- **Keep the list of the names to choose from in the application.** A path takes up to 10 associations, and the
+  database looks up more targets with each one.
+
 ### Reading many rows in parts
 
 `chunk_by_id` reads a large table a part at a time, such as for an export or a batch. It goes by the
@@ -1551,7 +1578,7 @@ SeaORM writes the rows, so the following does not happen. Where you need it, cal
 | `Validation`, `IndexedValidation` | The input is refused | 422 with the errors |
 | `Forbidden` | The user may not do this | 403 |
 | `NotFound` | The row is missing, deleted or out of the user's reach | 404 |
-| `UnknownPath` | An association chosen by name does not exist, or this user cannot use it | 400 |
+| `UnknownPath` | An association or a column chosen by name does not exist, or this user cannot use it | 400 |
 | `Conflict`, `Duplicate`, `Restricted` | The condition of `update_if` is false, a unique index refuses the value, or the row is still in use | 409 |
 | `App` | An error of your own, returned by a hook | up to you |
 | `Db` | The database refused a statement or cannot be reached | 500 |

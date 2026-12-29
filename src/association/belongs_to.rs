@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use super::keys::{ReferenceCheck, WrittenKey};
 use super::load::{Targets, read_target};
 use super::lookup::{registered_declaration, require_usable};
-use super::query::{AssociationQuery, column_subquery, target_value_subquery};
+use super::query::{AssociationQuery, TargetRows, column_subquery};
 use super::reference::{can_view, selectable_by};
 use super::sealed::Sealed;
 use super::verify::check_foreign_key_type;
@@ -233,6 +233,17 @@ impl<S: Dome, T: Dome, K: ColumnKey> Association for BelongsToOf<S, T, K> {
         let sub = column_subquery::<T>(ctx, self.binding_column(), condition).await?;
         Ok(Condition::all().add(self.foreign_key.in_subquery(sub)))
     }
+
+    async fn target_rows(
+        &self,
+        ctx: &Context,
+        value: Expr,
+    ) -> Result<Option<TargetRows>, RepoError> {
+        let query = self.association_query(ctx).await?;
+        let (key, own) = (self.binding_column(), self.foreign_key);
+        let rows = TargetRows::new::<S, T>(ctx, query, key, own, value).await?;
+        Ok(Some(rows))
+    }
 }
 
 #[async_trait]
@@ -285,11 +296,4 @@ impl<S: Dome, T: Dome, K: ColumnKey> Loadable<S> for BelongsToOf<S, T, K> {
     }
 }
 
-#[async_trait]
-impl<S: Dome, T: Dome, K: ColumnKey> ToOne<S> for BelongsToOf<S, T, K> {
-    async fn target_value(&self, ctx: &Context, column: ColumnOf<T>) -> Result<Expr, RepoError> {
-        let query = self.association_query(ctx).await?;
-        target_value_subquery::<S, T>(ctx, query, self.binding_column(), self.foreign_key, column)
-            .await
-    }
-}
+impl<S: Dome, T: Dome, K: ColumnKey> ToOne<S> for BelongsToOf<S, T, K> {}

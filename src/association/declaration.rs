@@ -6,15 +6,12 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 
-use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, Order};
 
 use super::{Association, LoadQuery, Loadable};
 use crate::context::Context;
 use crate::dome::Dome;
 use crate::repo::RepoError;
-use crate::row::ColumnOf;
 
 pub(super) type Marker<X> = PhantomData<fn() -> X>;
 
@@ -41,17 +38,7 @@ pub trait Declaration<E: EntityTrait>: Association {}
 ///         .order_by_related(ORDERS, orders::Column::Id, sea_orm::Order::Asc)
 /// }
 /// ```
-#[async_trait]
-pub trait ToOne<S: Dome>: Association + Loadable<S> {
-    /// The value of `column` of the target of a row, as an expression for a query on the table of
-    /// `S`; NULL for a row without a target. Called on the registered declaration.
-    #[doc(hidden)]
-    async fn target_value(
-        &self,
-        ctx: &Context,
-        column: ColumnOf<Self::Target>,
-    ) -> Result<Expr, RepoError>;
-}
+pub trait ToOne<S: Dome>: Association + Loadable<S> {}
 
 /// Sort direction of an association; a `Copy` enum so it can live in a const array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
