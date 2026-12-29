@@ -154,7 +154,8 @@ entity decides the form in JSON, and the attributes of serde change it
 - **Use `Decimal` for decimals and the types of chrono for dates and times** (`Date`, `Time`, `DateTime`,
   `DateTimeUtc`, `DateTimeWithTimeZone`). SeaORM also takes `BigDecimal` and the types of the `time` crate, but
   `patch` does not check their digits and years: the database rounds a `1234.567` sent for a `DECIMAL(10, 2)`,
-  and on MySQL the save of a negative year in a type of `time` never returns.
+  and on MySQL a save or a search with a negative year in a type of `time` is a `Db` error that also takes a
+  connection out of the pool for good. In a transaction, the `rollback` after it never returns.
 - **Use a `TIME` of MySQL only for a time of day, as `TIME(6)`.** One without digits rounds to seconds: a
   `23:59:59.9` becomes `24:00:00`, which cannot be read, and the save is a `Db` error. So is `9999-12-31T23:59:59.9`
   in a `DATETIME` without digits, and the same time in a `TIME(0)` of PostgreSQL, the default of Laravel. It can also hold a duration: a row with 24 hours or more,
@@ -1218,14 +1219,17 @@ or a later one.
 - A name that does not exist, an association that this user cannot use and a column that this user cannot see are
   the same error, `UnknownPath`: the rows found would tell the values of the hidden column. A column with only
   `#[serde(skip_serializing)]` can be filtered by, so use `hidden` for one whose values must not be known.
-- Convert a value to the type of the column first. With another type, PostgreSQL returns a `Db` error. For a column
-  that is an `ENUM` in the database, write `column.eq(ActiveEnum::as_enum(&State::Signed))`, with
-  `sea_orm::ActiveEnum`. `State::Signed.as_enum()` is the method of `ExprTrait` with that name and does not compile.
+- Convert a value to the type of the column first. With another type, PostgreSQL returns a `Db` error, and MySQL can
+  find other rows without one: the number 0 equals the text `"abc"`. For a column that is an `ENUM` in the database,
+  write `column.eq(ActiveEnum::as_enum(&State::Signed))`, with `sea_orm::ActiveEnum`. `State::Signed.as_enum()` is
+  the method of `ExprTrait` with that name and does not compile.
+- **To find the rows without a value, use `is_null()`.** Unlike in the typed `filter`, `column.eq(None)` and
+  `column.ne(None)` meet no row, without an error.
 - **Keep the list of the names to choose from in the application.** Up to 10 associations can follow each other,
   counted through nested `has`. cakedome does not stop a slow search within that.
-- **Limit how many conditions a user may add as well.** MySQL can take from seconds to minutes for a search with
+- **Limit how many conditions a user may add as well.** MySQL can take seconds, even tens of them, for a search with
   seven or more conditions on associations side by side in an `all`. Those on one item belong in one `has`, which
-  avoids it. On any database, some thousands of conditions side by side, or some hundreds of `nest` in each other,
+  avoids it. On any database, about a thousand conditions side by side, or some hundreds of `nest` in each other,
   overflow the stack and end the process.
 
 ### Reading many rows in parts

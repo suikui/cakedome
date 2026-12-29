@@ -27,6 +27,7 @@ mod database_values;
 mod deleted_at;
 mod edge_cases;
 mod error_kinds;
+mod far_years;
 mod generated_columns;
 mod hook_integrity;
 mod hook_values;
