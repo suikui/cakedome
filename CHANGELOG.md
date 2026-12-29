@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-29
+
 ### Added
 
 - `Find::contain_path` reads the association that a string names, such as `"items.product"`, for pages where the user
@@ -1195,7 +1197,8 @@ Migrating from 0.2.0:
 
 First release.
 
-[Unreleased]: https://github.com/suikui/cakedome/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/suikui/cakedome/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/suikui/cakedome/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/suikui/cakedome/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/suikui/cakedome/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/suikui/cakedome/compare/v0.1.2...v0.2.0
