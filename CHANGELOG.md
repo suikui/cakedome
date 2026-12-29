@@ -19,6 +19,12 @@ All notable changes to this project are documented in this file. The format is b
   "and" and "or": the orders without an item or of a certain customer. A column that the user cannot see is
   `UnknownPath` here too.
 
+### Fixed
+
+- `clear` of a belongsTo and `nullify` of a hasMany or hasOne are a `required` error for a foreign key that the
+  table lets be NULL and the Rust type does not (`#[sea_orm(nullable)] parent_id: i64`). They were a `Db` error.
+  Neither wrote anything.
+
 ## [0.4.0] - 2026-12-28
 
 cakedome is now a thin layer on SeaORM: it puts every read and write through the permissions and calls the hooks,

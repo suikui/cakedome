@@ -1,8 +1,9 @@
 //! belongsTo operations: `select` and `clear` of the row the foreign key points at, written as an
 //! update of the row that holds the foreign key.
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, Value};
+use sea_orm::{ActiveModelTrait, Value};
 
+use super::takes_null;
 use crate::association::reference::selectable_row;
 use crate::association::{BelongsToOf, registered_declaration};
 use crate::context::Context;
@@ -81,10 +82,11 @@ where
     }
 
     /// Sets the row's foreign key to NULL and returns the row. Writes nothing if it is already
-    /// NULL. A foreign key that is not nullable is `required` under `name`.
+    /// NULL. A foreign key that is not nullable, in the table or by its Rust type, is `required` under
+    /// `name`.
     pub async fn clear(&self) -> Result<ModelOf<D>, RepoError> {
         self.write(async |reference| {
-            if !reference.association.foreign_key().def().is_null() {
+            if !takes_null::<D>(reference.ctx, reference.association.foreign_key())? {
                 return Err(reference.error("required"));
             }
             Ok(K::null())

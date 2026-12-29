@@ -23,6 +23,7 @@ mod child_order;
 mod declared_keys;
 mod indexed_errors;
 mod join_values;
+mod keys_without_null;
 mod large_sets;
 mod link_checks;
 mod no_row_locks;

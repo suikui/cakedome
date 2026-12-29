@@ -368,6 +368,22 @@ async fn a_hidden_column_gets_its_default() {
 
     assert_eq!(from_code.account_no, Some(7));
     assert_eq!(from_input.account_no, Some(7));
+
+    let given = customers::ActiveModel {
+        account_no: Set(Some(1)),
+        ..named("c")
+    };
+    let saved = repo.insert(given).await.unwrap();
+    assert_eq!(
+        stored(&db, saved.id).await.account_no,
+        Some(1),
+        "the code of the application writes it like any other column"
+    );
+    let input = columns(json!({"name": "d", "account_no": 1}));
+    match repo.patch(None, &input).await {
+        Err(RepoError::Validation(errors)) => assert_eq!(errors.0["account_no"][0].code, "unknown"),
+        other => panic!("expected Validation: {other:?}"),
+    }
 }
 
 #[tokio::test]

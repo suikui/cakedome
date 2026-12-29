@@ -1537,8 +1537,9 @@ not given and `sync_with` detaches them; that is the only difference.
   validation, hooks and observers of its Dome.
 - belongsTo `select` and `clear` update the row holding the foreign key, with its Edit permission
   and column access, like `update`. The target row is not changed.
-- `nullify` keeps the child and sets its foreign key to NULL. If the column is not nullable, it is
-  a `required` error; the child is not deleted instead.
+- `nullify` keeps the child and sets its foreign key to NULL. If the column is not nullable, or its
+  Rust type takes no NULL, such as an `i64` that is not an `Option`, it is a `required` error; the child is not
+  deleted instead.
 - `delete_all`, `detach_all`, `sync` and `sync_with` need every row of the parent to be visible to the user
   (`Forbidden` otherwise, before anything is changed). `detach_all` also detaches join rows whose
   target is soft-deleted or missing. They act on the rows of the start: a row a hook of an earlier
@@ -2379,6 +2380,8 @@ types do not implement `Serialize`: the application chooses the JSON keys, type 
   edit. A string primary key and one of several columns are only `insertable`; managed and read-only columns and virtual fields are
   neither. They do not promise that a value or a save is accepted: `row_access(Edit)`, the reference
   check and the validation run on the save.
+- An add can leave out a column with a default even if its `nullable` is false. The schema does not tell which
+  columns have one, so decide in the application which inputs to mark as required.
 - Hidden and unreadable columns and unusable associations are left out. The `join` of a relation is
   `None` when one of its column names may not be shown. Without View, only the columns the user may
   enter are listed and `relations` is empty.
@@ -2424,7 +2427,6 @@ fn field_json(schema: &Schema, field: &FieldSchema) -> Result<Value, &'static st
         "maxLength": max_length,
         "onAdd": field.insertable,
         "onEdit": field.updatable,
-        "required": !field.nullable && field.insertable,
         "choices": choices,
     }))
 }

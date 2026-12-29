@@ -124,9 +124,9 @@ where
     /// keeps the row, so its Edit permission and column permissions apply. Without a current row
     /// it is `NotFound`.
     ///
-    /// A foreign key that is not nullable is `required` under `name`; the row is not deleted
-    /// instead. If `before_save` sets the foreign key to another value or leaves it `NotSet`, the
-    /// save goes on and its result is the app's responsibility.
+    /// A foreign key that is not nullable, in the table or by its Rust type, is `required` under
+    /// `name`; the row is not deleted instead. If `before_save` sets the foreign key to another
+    /// value or leaves it `NotSet`, the save goes on and its result is the app's responsibility.
     pub async fn nullify(&self) -> Result<(), RepoError> {
         self.run(async |children| {
             let id = children.require_current().await?;

@@ -159,9 +159,9 @@ where
     /// `Repo::update` and keeps the row, so its Edit permission and column permissions apply. Any
     /// other id is `NotFound`.
     ///
-    /// A foreign key that is not nullable is `required` under `name`; the child is not deleted
-    /// instead. If `before_save` sets the foreign key to another value or leaves it `NotSet`, the
-    /// save goes on and its result is the app's responsibility.
+    /// A foreign key that is not nullable, in the table or by its Rust type, is `required` under
+    /// `name`; the child is not deleted instead. If `before_save` sets the foreign key to another
+    /// value or leaves it `NotSet`, the save goes on and its result is the app's responsibility.
     pub async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
         self.run(async |children| children.nullify(id).await).await
     }

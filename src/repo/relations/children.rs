@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use sea_orm::{ActiveModelTrait, ColumnTrait};
 
 use super::parent::ParentKey;
-use super::{agree_with_id, keys_of_parent, read_parent, require_all_seen, writable};
+use super::{agree_with_id, keys_of_parent, read_parent, require_all_seen, takes_null, writable};
 use crate::association::{Arity, HasOf};
 use crate::context::Context;
 use crate::dome::Dome;
@@ -116,7 +116,7 @@ impl<'a, C: Dome> Children<'a, C> {
 
     pub(super) async fn nullify(&self, id: Key<C>) -> Result<(), RepoError> {
         let parent = self.require_child(&id).await?;
-        if !self.fk.def().is_null() {
+        if !takes_null::<C>(self.ctx, self.fk)? {
             return Err(self.parent.error("required"));
         }
         let mut am = <ActiveModelOf<C> as ActiveModelTrait>::default();

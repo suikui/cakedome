@@ -189,8 +189,12 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// `patch` and insert that uses the default is then a `Validation` error.
     ///
     /// `Repo::insert` also fills a column that the caller cannot write (`column_access`) or that is
-    /// `hidden`. A value the caller gives for such a column is still refused. A column with a DB
-    /// default in the Entity (`#[sea_orm(default_value = ..)]`) needs none: an add may leave it out.
+    /// `hidden`. `Repo::patch` still refuses an input for either. In an ActiveModel, a value for a
+    /// column that the caller cannot write is `Forbidden`, and one for a column that is only `hidden`
+    /// is saved instead of the default, as for any other column.
+    ///
+    /// A column with a DB default in the Entity (`#[sea_orm(default_value = ..)]`) needs none: an add
+    /// may leave it out.
     ///
     /// `Registry::verify` also panics on a default for the primary key, a creation or update time
     /// or the soft-delete flag, which would not be used, and for a column that the `Deserialize` of
