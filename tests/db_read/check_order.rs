@@ -11,11 +11,11 @@ use cakedome::association::{BelongsToOf, HasManyOf, HasOneOf, ManyToManyOf};
 use cakedome::dome::{Dome, DomeConfig, DomeEntity};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::policy::{Action, ColumnAccess};
-use cakedome::repo::{FindOptions, FindQuery, Repo, RepoError};
+use cakedome::repo::{FindOptions, FindQuery, PathFilter, Repo, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, Order};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, ExprTrait, Order};
 
 use crate::common::{Conventions, PlainDome, registry};
 use crate::entities::{customers, logs, master_tags, order_items, order_tag_links, orders};
@@ -279,6 +279,7 @@ enum Uses {
     ContainPathAndContain,
     OrderByRelated,
     OrderByPathAndRelated,
+    FilterPathAndHas,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -458,7 +459,10 @@ fn expected(op: Op, fault: Option<Fault>) -> &'static str {
 /// not be called when an earlier one is found.
 fn stage(op: Op, call: &str) -> Fault {
     let reads_the_foreign_key = match op {
-        Read(uses, _) => !matches!(uses, Uses::Has | Uses::DoesntHave | Uses::WithCount),
+        Read(uses, _) => !matches!(
+            uses,
+            Uses::Has | Uses::DoesntHave | Uses::WithCount | Uses::FilterPathAndHas
+        ),
         Select | Clear => true,
         _ => false,
     };
@@ -600,6 +604,10 @@ async fn read(repo: &Repo<'_, Own>, uses: Uses, by: By, wrong: bool) -> Result<(
         Uses::OrderByRelated => {
             let id = customers::Column::Id;
             read!(find.order_by_related(customer, id, Order::Asc), by)
+        }
+        Uses::FilterPathAndHas => {
+            let named = PathFilter::any().column("items.name", |name| name.is_not_null());
+            read!(find.filter_path(named).has(items), by)
         }
         Uses::OrderByPathAndRelated => {
             let find = find.order_by_path("only_item.name", Order::Asc);
@@ -816,6 +824,7 @@ async fn a_read_returns_the_error_of_the_first_check_that_fails() {
         WithCount,
         OrderByRelated,
         OrderByPathAndRelated,
+        FilterPathAndHas,
     ] {
         ops.extend([By::Count, By::Subquery, By::IntoSelect].map(|by| Read(uses, by)));
     }
@@ -832,6 +841,7 @@ async fn a_read_returns_the_error_of_the_first_check_that_fails() {
         DefaultAndContain,
         ContainPath,
         ContainPathAndContain,
+        FilterPathAndHas,
     ] {
         ops.extend([By::All, By::First, By::Chunk].map(|by| Read(uses, by)));
     }

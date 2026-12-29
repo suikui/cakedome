@@ -11,8 +11,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use sea_orm::prelude::async_trait::async_trait;
-use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, EntityTrait, PrimaryKeyTrait};
+use sea_orm::sea_query::{Expr, ExprTrait};
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, PrimaryKeyTrait, QueryFilter, QuerySelect, QueryTrait,
+};
 
 use crate::association::{Association, WrittenKey};
 use crate::context::Context;
@@ -24,6 +26,7 @@ use crate::meta::column_named;
 use crate::observer::ChangeObserver;
 use crate::policy::resolve;
 use crate::repo::RepoError;
+use crate::row::primary_columns;
 
 /// The Dome type used by a typed declaration, compared by `verify` with the registered Dome type.
 #[derive(Clone, Copy)]
@@ -53,6 +56,10 @@ pub(crate) trait DomeOps: Send + Sync {
     /// there is none or the viewer may not know it.
     async fn column_by_key(&self, ctx: &Context, json_key: &str)
     -> Result<Option<Expr>, RepoError>;
+
+    /// The condition of the rows of its table that do not meet `matching`, a condition on the same
+    /// table. One that is NULL for a row is not met.
+    fn not_matching(&self, matching: Condition) -> Condition;
 
     /// Checks that cakedome can follow the serde of the Model, and reads the defaults with it.
     /// `Usage` is a mistake of the developer.
@@ -85,6 +92,18 @@ impl<D: Dome> DomeOps for D {
             }
             _ => Ok(None),
         }
+    }
+
+    fn not_matching(&self, matching: Condition) -> Condition {
+        // NOT IN over the foreign key of an association would drop every row once the subquery yields a
+        // NULL, so the matching rows are selected by their own primary key instead.
+        let matched = D::Entity::find()
+            .select_only()
+            .columns(primary_columns::<D>())
+            .filter(matching)
+            .into_query();
+        let key = Expr::tuple(primary_columns::<D>().map(ColumnTrait::into_expr));
+        Condition::all().add(key.not_in_subquery(matched))
     }
 
     fn check_input(&self, registry: &Registry) -> Result<(), RepoError> {
@@ -245,11 +264,11 @@ impl Registry {
     }
 
     /// Returns the operations of the Dome with this name, or `None`.
-    pub(crate) fn ops(&self, name: &str) -> Option<&dyn DomeOps> {
+    pub(crate) fn ops(&self, name: &str) -> Option<&Arc<dyn DomeOps>> {
         self.entries
             .values()
             .find(|e| e.meta.name == name)
-            .map(|e| e.ops.as_ref())
+            .map(|e| &e.ops)
     }
 
     /// Returns the static information of every entity, in registration order.

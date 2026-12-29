@@ -207,8 +207,8 @@ pub trait Dome: Send + Sync + 'static {
     ///
     /// To show a value in some rows only, `hide` the column and return the value from an `Option`
     /// virtual field. Hiding does not restrict the filters and orders of a `Find` by a typed column;
-    /// `Find::order_by_path` refuses a hidden one. Typed Models cannot hide columns, so `get` and `find`
-    /// return them all.
+    /// `Find::filter_path` and `Find::order_by_path`, which take a name, refuse a hidden one. Typed
+    /// Models cannot hide columns, so `get` and `find` return them all.
     ///
     /// An association is usable when the target's `can(View)` (and the join table's, for
     /// many-to-many) is true and, for belongsTo, the foreign key column is readable here.

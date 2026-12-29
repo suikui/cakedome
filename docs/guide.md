@@ -597,8 +597,8 @@ the database has `L` as its `priority`.
 
 - **Names**: the names of `rename_all` and `rename` are the keys of a row, of the input of `patch`, of its
   errors, of the schema and of the rows that observers get. Use them for the errors you add in `validate`.
-  Permissions such as `hide`, conditions and ordering still take the columns of the entity; only `order_by_path`,
-  which takes a name, takes this one. `Registry::verify`
+  Permissions such as `hide`, conditions and ordering still take the columns of the entity; only `order_by_path` and
+  `filter_path`, which take a name, take this one. `Registry::verify`
   panics if a name differs between serializing and deserializing, if two columns have the same one, or if it is
   `_joinData`, the key of the join row. So it does for a field that SeaORM and serde name differently: one with
   a `_` at an end, such as `_version`, or two in a row, under a `rename_all` of `snake_case`, `kebab-case` or
@@ -1168,6 +1168,10 @@ let rows = listed.order_by_desc(orders::Column::Id).all().await?;
 - The name of a column is the one in the JSON and in the `fields` of the schema. Join the associations before it
   with a `.`. A path through a hasMany or many-to-many, such as `items.order.customer.name`, cannot be used, as it
   leads to no single target.
+- **A column whose name has a `.` in it, as with `#[serde(rename = "owner.number")]`, cannot be given.** It is read
+  as the column `number` of the association `owner`: if there is one, the rows are ordered by that column, without
+  an error. Pass the column to the typed `order_by`, or give it a name without a `.`. The same goes for
+  `filter_path`, with `filter` as the typed one.
 - As with `order_by_related`, no row is dropped. A row is also ordered as NULL if a target on the way does not
   exist or cannot be read.
 - A name that does not exist or cannot be used, an association that this user cannot use and a column that this
@@ -1176,6 +1180,53 @@ let rows = listed.order_by_desc(orders::Column::Id).all().await?;
   must not be known.
 - **Keep the list of the names to choose from in the application.** A path takes up to 10 associations, and the
   database looks up more targets with each one.
+
+### Filtering with "or", and by columns chosen by name
+
+To join whether there are rows of an association with "and" and "or", such as the orders without an item or of a
+certain customer, build a `PathFilter` and give it to `filter_path`. It takes the names of the associations and
+the columns, as `order_by_path` does. Here, `name` is the `String` that the page sent:
+
+```rust
+use cakedome::repo::PathFilter;
+use sea_orm::ExprTrait;
+
+let filter = PathFilter::any()
+    .column("customer.name", move |column| column.eq(name.as_str()))
+    .doesnt_have("items", PathFilter::all())
+    .has(
+        "items",
+        PathFilter::all()
+            .column("name", |column| column.eq("Pen"))
+            .column("seq", |column| column.gt(1)),
+    );
+let rows = orders.find().filter_path(filter).all().await?;
+```
+
+These are the orders whose customer has the name, those without an item, and those with "Pen" as their second item
+or a later one.
+
+- `PathFilter::all()` joins with "and", `PathFilter::any()` with "or". Without a condition, `all` keeps every row and
+  `any` none. `nest` puts one in another. The `filter`, the `has` and a second `filter_path` of the query must be
+  met as well.
+- **Put the conditions on one item in one `has`.** `.column("items.name", ..).column("items.seq", ..)` side by side
+  mean "has a Pen" and "has a second item", which two different items can meet.
+- A row without a target does not meet a condition on it, not even `is_null`. To keep such rows too, add a
+  `doesnt_have` to an `any`.
+- As with `has`, only the targets that the user can read count. An order whose items the user cannot see meets
+  `doesnt_have`.
+- A name that does not exist, an association that this user cannot use and a column that this user cannot see are
+  the same error, `UnknownPath`: the rows found would tell the values of the hidden column. A column with only
+  `#[serde(skip_serializing)]` can be filtered by, so use `hidden` for one whose values must not be known.
+- Convert a value to the type of the column first. With another type, PostgreSQL returns a `Db` error. For a column
+  that is an `ENUM` in the database, write `column.eq(ActiveEnum::as_enum(&State::Signed))`, with
+  `sea_orm::ActiveEnum`. `State::Signed.as_enum()` is the method of `ExprTrait` with that name and does not compile.
+- **Keep the list of the names to choose from in the application.** Up to 10 associations can follow each other,
+  counted through nested `has`. cakedome does not stop a slow search within that.
+- **Limit how many conditions a user may add as well.** MySQL can take from seconds to minutes for a search with
+  seven or more conditions on associations side by side in an `all`. Those on one item belong in one `has`, which
+  avoids it. On any database, some thousands of conditions side by side, or some hundreds of `nest` in each other,
+  overflow the stack and end the process.
 
 ### Reading many rows in parts
 

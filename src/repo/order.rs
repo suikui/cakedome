@@ -7,8 +7,8 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{EntityName, Order};
 
 use super::RepoError;
-use super::path::column_path;
-use crate::association::{Association, target_value};
+use super::path::{Place, column_path};
+use crate::association::{Association, RelationKind, target_value};
 use crate::context::Context;
 use crate::dome::Dome;
 
@@ -35,8 +35,9 @@ impl OrderBy {
         match self {
             OrderBy::Key(key) => Ok(key.clone()),
             OrderBy::Path(path) => {
-                let meta = ctx.registry().registered_meta::<D>()?;
-                let (associations, column) = column_path(ctx, meta, path).await?;
+                let from = Place::own::<D>(ctx)?;
+                let (associations, column) =
+                    column_path(ctx, from, path, RelationKind::is_single).await?;
                 Ok(OrderKey {
                     associations,
                     column,

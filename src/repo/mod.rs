@@ -16,6 +16,7 @@ mod guard;
 mod loaded;
 mod order;
 mod path;
+mod path_filter;
 mod relations;
 
 pub use before_find::{FindOptions, FindQuery};
@@ -28,6 +29,7 @@ pub use find::Find;
 pub(crate) use guard::registered_dome;
 pub(crate) use loaded::JoinRow;
 pub use loaded::{Is, Loaded, NotLoaded, Related};
+pub use path_filter::PathFilter;
 pub use relations::{BelongsToHandle, HasManyHandle, HasOneHandle, ManyToManyHandle};
 
 use sea_orm::DbErr;
@@ -91,9 +93,10 @@ pub enum RepoError {
     /// that the code gives to `contain`.
     #[error("{0}")]
     Usage(String),
-    /// A path of names, that of `Find::contain_path` or `Find::order_by_path`, has a name that does not
-    /// exist or that this user may not use or see, too many names or, for an order, an association that
-    /// can have several targets per row. It holds the path as it was given.
+    /// A path of names, that of `Find::contain_path`, `Find::order_by_path` or a condition of
+    /// `Find::filter_path`, has a name that does not exist or that this user may not use or see, too many
+    /// names or, for an order, an association that can have several targets per row. It holds the path as
+    /// it was given.
     ///
     /// Which name it is and which of these is not told, as the user would learn that a hidden name
     /// exists. Unlike `Usage`, it need not be a mistake in the code: the path may be one that the user

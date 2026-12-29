@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::RepoError;
 use super::contain::{Containable, ErasedContain, With, contained_twice};
 use super::guard::registered_dome;
-use super::path::{levels, names, usable_part, usable_path};
+use super::path::{Place, levels, names, usable_part, usable_path};
 use crate::association::Association;
 use crate::context::Context;
 use crate::dome::Dome;
@@ -92,13 +92,14 @@ pub(super) async fn usable_contains<D: Dome>(
     paths: &[String],
     defaults: &[&str],
 ) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
-    let meta = ctx.registry().registered_meta::<D>()?;
+    let own = Place::own::<D>(ctx)?;
     let mut tree = ContainTree::default();
     for path in paths {
-        tree.insert(&usable_path(ctx, meta, path).await?);
+        let (associations, _) = usable_path(ctx, own, path).await?;
+        tree.insert(&associations);
     }
     for path in defaults {
-        tree.insert(&usable_part(ctx, meta, path).await?);
+        tree.insert(&usable_part(ctx, own.meta, path).await?);
     }
     build_contains::<D>(&tree)
 }
