@@ -10,10 +10,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use chrono::Datelike;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseConnectionType, DatabaseExecutor,
-    DatabaseTransaction, DbBackend, DbErr, ExecResult, QueryResult, Statement,
+    DatabaseTransaction, DbBackend, DbErr, ExecResult, QueryResult, Statement, Value,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -83,6 +84,8 @@ impl Drop for FailOnDrop<'_> {
 /// cannot begin a transaction itself.
 pub struct ContextConnection<'c> {
     db: DatabaseExecutor<'c>,
+    /// `Context::backend`.
+    backend: Option<DbBackend>,
     /// In a transaction, its `operations` and `failed`.
     tx: Option<(&'c AsyncMutex<()>, &'c Failed)>,
 }
@@ -103,6 +106,28 @@ impl ContextConnection<'_> {
         on_drop.disarm();
         Ok(value)
     }
+
+    /// Refuses a statement with a date whose year sqlx-mysql cannot send. It finds that out halfway,
+    /// and its connection then waits for an answer for ever, also back in the pool.
+    fn check_years(&self, stmt: &Statement) -> Result<(), DbErr> {
+        if self.backend != Some(DbBackend::MySql) {
+            return Ok(());
+        }
+        let values = stmt.values.iter().flat_map(|values| &values.0);
+        let mut dates = values.filter_map(|value| match value {
+            Value::ChronoDate(date) => *date,
+            Value::ChronoDateTime(time) => time.map(|time| time.date()),
+            Value::ChronoDateTimeUtc(time) => time.map(|time| time.date_naive()),
+            Value::ChronoDateTimeLocal(time) => time.map(|time| time.naive_utc().date()),
+            _ => None,
+        });
+        match dates.find(|date| u16::try_from(date.year()).is_err()) {
+            Some(date) => Err(DbErr::Type(format!(
+                "the year of the date {date} is out of the range of MySQL"
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 #[async_trait]
@@ -112,7 +137,11 @@ impl ConnectionTrait for ContextConnection<'_> {
     }
 
     async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
-        self.run(self.db.execute_raw(stmt)).await
+        self.run(async {
+            self.check_years(&stmt)?;
+            self.db.execute_raw(stmt).await
+        })
+        .await
     }
 
     async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
@@ -120,11 +149,19 @@ impl ConnectionTrait for ContextConnection<'_> {
     }
 
     async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
-        self.run(self.db.query_one_raw(stmt)).await
+        self.run(async {
+            self.check_years(&stmt)?;
+            self.db.query_one_raw(stmt).await
+        })
+        .await
     }
 
     async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
-        self.run(self.db.query_all_raw(stmt)).await
+        self.run(async {
+            self.check_years(&stmt)?;
+            self.db.query_all_raw(stmt).await
+        })
+        .await
     }
 }
 
@@ -184,9 +221,11 @@ impl Context {
     /// that commits implicitly, such as DDL. They succeed without cakedome noticing, and what
     /// follows runs outside the transaction.
     pub fn conn(&self) -> ContextConnection<'_> {
+        let backend = self.backend();
         match &self.conn {
             Conn::Pool(db) => ContextConnection {
                 db: DatabaseExecutor::Connection(db),
+                backend,
                 tx: None,
             },
             Conn::Tx {
@@ -195,6 +234,7 @@ impl Context {
                 operations,
             } => ContextConnection {
                 db: DatabaseExecutor::Transaction(tx),
+                backend,
                 tx: Some((operations, failed)),
             },
         }

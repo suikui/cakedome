@@ -14,14 +14,15 @@ use cakedome::dome::{Dome, DomeEntity, VirtualField, VirtualFuture};
 use cakedome::marshal::{FieldErrors, WriteMode};
 use cakedome::observer::{Change, ChangeObserver};
 use cakedome::policy::{Action, ColumnAccess};
-use cakedome::repo::{FindOptions, FindQuery, RepoError};
+use cakedome::repo::{FindOptions, FindQuery, PathFilter, RepoError};
 use cakedome::validate::ValidationInput;
 use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend,
-    EntityTrait, IdenStatic, IntoActiveModel, Iterable, Order, PaginatorTrait, QueryFilter,
+    EntityTrait, ExprTrait, IdenStatic, IntoActiveModel, Iterable, Order, PaginatorTrait,
+    QueryFilter,
 };
 use serde_json::{Value, json};
 
@@ -897,9 +898,19 @@ enum Read {
     DoesntHave,
     OrderByOwner,
     Chunk,
+    FilterPath,
+    CountPath,
+    FilterPathOfFound,
+    OrderByPath,
+    OrderByLongPath,
+    ContainPath,
+    ContainPathOfTags,
+    ChunkPath,
     // These read no row.
     Subquery,
     IntoSelect,
+    SubqueryPath,
+    IntoSelectPath,
     Scope,
     Can,
     Columns,
@@ -909,7 +920,7 @@ enum Read {
     Patch,
 }
 
-const READS_OF_ROWS: [Read; 21] = [
+const READS_OF_ROWS: [Read; 29] = [
     Read::All,
     Read::First,
     Read::Count,
@@ -931,11 +942,21 @@ const READS_OF_ROWS: [Read; 21] = [
     Read::DoesntHave,
     Read::OrderByOwner,
     Read::Chunk,
+    Read::FilterPath,
+    Read::CountPath,
+    Read::FilterPathOfFound,
+    Read::OrderByPath,
+    Read::OrderByLongPath,
+    Read::ContainPath,
+    Read::ContainPathOfTags,
+    Read::ChunkPath,
 ];
 
-const READS_OF_NO_ROW: [Read; 9] = [
+const READS_OF_NO_ROW: [Read; 11] = [
     Read::Subquery,
     Read::IntoSelect,
+    Read::SubqueryPath,
+    Read::IntoSelectPath,
     Read::Scope,
     Read::Can,
     Read::Columns,
@@ -948,6 +969,13 @@ const READS_OF_NO_ROW: [Read; 9] = [
 async fn read(ctx: &Context, read: Read, rows: &[parents::Model]) -> Result<(), RepoError> {
     let repo = ctx.repo::<Parents>();
     let find = repo.find();
+    let named = || {
+        let of_x = PathFilter::all().column("owner.name", |name| name.eq("x"));
+        PathFilter::any()
+            .doesnt_have("kids", of_x)
+            .has("tags", PathFilter::all())
+            .column("owner.name", |name| name.eq("owner"))
+    };
     match read {
         Read::All => find.all().await.map(drop),
         Read::First => find.first().await.map(drop),
@@ -983,8 +1011,42 @@ async fn read(ctx: &Context, read: Read, rows: &[parents::Model]) -> Result<(), 
             while chunks.next_page().await?.is_some() {}
             Ok(())
         }
+        Read::FilterPath => find.filter_path(named()).all().await.map(drop),
+        Read::CountPath => find.filter_path(named()).count().await.map(drop),
+        Read::FilterPathOfFound => {
+            let found = PathFilter::all().has("found", PathFilter::all());
+            find.filter_path(found).all().await.map(drop)
+        }
+        Read::OrderByPath => {
+            let ordered = find.order_by_path("owner.name", Order::Asc);
+            ordered.all().await.map(drop)
+        }
+        Read::OrderByLongPath => {
+            let ordered = find.order_by_path("only_kid.owner.name", Order::Desc);
+            ordered.all().await.map(drop)
+        }
+        Read::ContainPath => {
+            let find = find.contain_path("kids.owner").contain_path("owner");
+            find.all().await.map(drop)
+        }
+        Read::ContainPathOfTags => find.contain_path("tags").first().await.map(drop),
+        Read::ChunkPath => {
+            let find = find.filter_path(named()).contain_path("found.owner");
+            let mut chunks = find.chunk_by_id(2)?;
+            while chunks.next_page().await?.is_some() {}
+            Ok(())
+        }
         Read::Subquery => find.subquery(parents::Column::Id).await.map(drop),
         Read::IntoSelect => find.into_select().await.map(drop),
+        Read::SubqueryPath => {
+            let find = find.filter_path(named());
+            find.subquery(parents::Column::Id).await.map(drop)
+        }
+        Read::IntoSelectPath => {
+            let find = find.filter_path(named());
+            let ordered = find.order_by_path("owner.name", Order::Asc);
+            ordered.into_select().await.map(drop)
+        }
         Read::Scope => repo.scope(Action::Edit).await.map(drop),
         Read::Can => repo.can(Action::Edit).await.map(drop),
         Read::Columns => repo.column_access().await.map(drop),
@@ -1027,7 +1089,9 @@ async fn no_read_of_rows_succeeds_after_a_failed_statement_that_a_hook_ignored()
             let tx = ctx.begin().await.unwrap();
             let result = outcome(read(&tx, op, &rows).await);
             let commits = tx.commit().await.is_ok();
-            if result != expected || commits {
+            // Making the condition on a target can tell, although it runs no statement.
+            let may_tell = matches!(op, Read::SubqueryPath | Read::IntoSelectPath);
+            if result != expected && !(may_tell && result == "db") || commits {
                 wrong.push(format!("{op:?} after {hook}: {result}, commits: {commits}"));
             }
             hooks.insert(hook.split_once('.').unwrap().1.to_string());

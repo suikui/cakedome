@@ -24,6 +24,10 @@ All notable changes to this project are documented in this file. The format is b
 - `clear` of a belongsTo and `nullify` of a hasMany or hasOne are a `required` error for a foreign key that the
   table lets be NULL and the Rust type does not (`#[sea_orm(nullable)] parent_id: i64`). They were a `Db` error.
   Neither wrote anything.
+- On MySQL, a date of chrono whose year is negative or over 65535, in a condition or a save, is a `Db` error before it
+  is sent. sqlx-mysql cannot send one, and left the connection waiting: a search for such a date took one connection
+  of the pool each time, until no query ran, and a rollback did not return. This goes for `ctx.conn()` too. A
+  `DateTimeWithTimeZone` is sent as text and never did this.
 
 ## [0.4.0] - 2026-12-28
 

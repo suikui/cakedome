@@ -507,6 +507,24 @@ async fn a_row_without_a_target_does_not_meet_a_condition_on_it() {
     assert_eq!(kept(&ctx, filter).await, ["owned", "without an owner"]);
 }
 
+/// The function gets a plain expression. A column of the Entity turns `eq(None)` into `IS NULL`.
+#[tokio::test]
+async fn nothing_equals_none_and_is_null_finds_it() {
+    let (db, ctx) = setup().await;
+    insert_contract(&db, "without a price").await;
+    let none = None::<i32>;
+
+    let typed = contracts::Column::Price.eq(none);
+    let find = ctx.repo::<Contracts>().find().filter(typed);
+    assert_eq!(find.count().await.unwrap(), 1);
+    let is_null = all().column("totalPrice", |c| c.is_null());
+    assert_eq!(kept(&ctx, is_null).await, ["without a price"]);
+    let equal = all().column("totalPrice", move |c| c.eq(none));
+    assert_eq!(kept(&ctx, equal).await, [] as [&str; 0]);
+    let different = all().column("totalPrice", move |c| c.ne(none));
+    assert_eq!(kept(&ctx, different).await, [] as [&str; 0]);
+}
+
 #[tokio::test]
 async fn doesnt_have_keeps_rows_whatever_keys_are_null() {
     let (db, ctx) = setup().await;

@@ -9,10 +9,12 @@ use cakedome::association::HasManyOf;
 use cakedome::dome::{Dome, DomeConfig};
 use cakedome::registry::Registry;
 use cakedome::repo::{FindOptions, FindQuery, RepoError};
+use chrono::NaiveDate;
 use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, IsolationLevel, QueryFilter,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    IsolationLevel, QueryFilter, Statement, Value,
 };
 
 use crate::backend::runs_on;
@@ -146,4 +148,19 @@ async fn begin_with_on_a_disconnected_pool_is_an_error() {
     let ctx = context(&DatabaseConnection::default(), user(&[]), registry());
 
     assert!(ctx.begin_with(IsolationLevel::ReadCommitted).await.is_err());
+}
+
+#[tokio::test]
+async fn a_statement_on_a_disconnected_pool_is_an_error() {
+    let ctx = context(&DatabaseConnection::default(), user(&[]), registry());
+    let conn = ctx.conn();
+    let year = NaiveDate::from_ymd_opt(-1, 1, 1).unwrap();
+    let values = [Vec::new(), vec![Value::from(year)]];
+
+    for values in values {
+        let stmt = Statement::from_sql_and_values(DbBackend::MySql, "SELECT ?", values);
+        assert!(conn.execute_raw(stmt.clone()).await.is_err());
+        assert!(conn.query_one_raw(stmt.clone()).await.is_err());
+        assert!(conn.query_all_raw(stmt).await.is_err());
+    }
 }

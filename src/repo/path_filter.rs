@@ -84,22 +84,26 @@ use crate::registry::DomeOps;
 /// **Keep a list of the names that a user may choose in the application.** Within the 10 associations,
 /// nothing keeps a query from being slow.
 ///
-/// **Limit how many conditions a user may add as well.** MySQL can take from seconds to minutes to plan a
-/// query with seven or more conditions on associations side by side in an `all`; those on one target
-/// belong in one `has`, which avoids it. On any database, some thousands of conditions side by side, or
+/// **Limit how many conditions a user may add as well.** MySQL can take seconds, even tens of them, to plan
+/// a query with seven or more conditions on associations side by side in an `all`; those on one target
+/// belong in one `has`, which avoids it. On any database, about a thousand conditions side by side, or
 /// some hundreds of `nest` in each other, overflow the stack and end the process.
 ///
 /// # Values
 ///
 /// **Give a value in the type of the column.** The function of a `column` gets an expression, which does
 /// not convert values, as a column of the Entity (`ColumnTrait`) does for some types. With a value of
-/// another type, PostgreSQL returns a `Db` error. So it does for an `ENUM` column of the database, unless
-/// the value is made with `as_enum` of `sea_orm::ActiveEnum`, called by its trait as `ExprTrait` has a
-/// method of that name too:
+/// another type, PostgreSQL returns a `Db` error, and MySQL can find other rows without one: the number 0
+/// equals the text `"abc"`. PostgreSQL also refuses a value for an `ENUM` column of the database, unless
+/// it is made with `as_enum` of `sea_orm::ActiveEnum`, called by its trait as `ExprTrait` has a method of
+/// that name too:
 ///
 /// ```text
 /// PathFilter::all().column("state", |state| state.eq(ActiveEnum::as_enum(&State::Signed)))
 /// ```
+///
+/// **To find the rows without a value, use `is_null`.** Unlike with a column of the Entity, nothing equals
+/// `None` here, and nothing differs from it either.
 #[derive(Clone)]
 pub struct PathFilter {
     any: bool,
