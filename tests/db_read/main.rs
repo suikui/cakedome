@@ -33,6 +33,7 @@ mod deleted_flag;
 mod dome_config;
 mod extensions;
 mod feature_pairs;
+mod filter_path;
 mod hidden_columns;
 mod isolation;
 mod json;

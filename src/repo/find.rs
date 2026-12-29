@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use sea_orm::sea_query::{Expr, IntoCondition, SelectStatement};
+use sea_orm::sea_query::{IntoCondition, SelectStatement};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, Order, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select,
@@ -16,12 +16,14 @@ use super::guard::{
     DeletedRows, Guard, authorize, deleted_flag, registered_dome, scoped_condition,
 };
 use super::order::{OrderBy, OrderKey, direction};
-use super::{Chunks, FindOptions, Loaded, RepoError};
+use super::path_filter::FoundFilter;
+use super::{Chunks, FindOptions, Loaded, PathFilter, RepoError};
 use crate::association::{Association, Loadable, ToOne, registered_association, require_usable};
 use crate::context::Context;
 use crate::dome::{Dome, DomeEntity};
 use crate::policy::Action;
-use crate::row::{ColumnOf, ModelOf, primary_columns};
+use crate::registry::DomeOps;
+use crate::row::{ColumnOf, ModelOf};
 
 mod attached;
 
@@ -37,8 +39,9 @@ use attached::{Attached, attach_aggregates};
 /// The checks run in this order, and the first to fail is returned: mistakes in the code
 /// (`NotRegistered`, `Usage`), a failed transaction (`Db`), `can(View)` of this Dome (`Forbidden`),
 /// then whether the associations it reads, filters or orders by, nested ones included, are usable
-/// (`Forbidden`), and last what `order_by_path` and `contain_path` name (`UnknownPath`, also for a name
-/// that does not exist). Only after them do `row_access` and `before_find` run and rows get read.
+/// (`Forbidden`), and last what `filter_path`, `order_by_path` and `contain_path` name (`UnknownPath`,
+/// also for a name that does not exist). Only after them do `row_access` and `before_find` run and rows
+/// get read.
 ///
 /// ```text
 /// let rows = ctx.repo::<CustomersDome>()
@@ -68,6 +71,9 @@ use attached::{Attached, attach_aggregates};
 ///     .all()
 ///     .await?;
 /// ```
+///
+/// All of these must be met. `filter_path` takes a `PathFilter` instead, which joins such conditions with
+/// "or" as well and gives the associations and columns by name, for those that a user chooses.
 ///
 /// `order_by_related` orders the rows by a column of a belongsTo or hasOne target. `order_by_path`
 /// takes the name of a column instead, for one that a user chooses or that is more than one association
@@ -118,6 +124,8 @@ pub(super) struct FindState<'c> {
     options: FindOptions,
     primary: bool,
     relations: Vec<RelationMatch>,
+    /// Those of `filter_path`, their names not looked up yet.
+    path_filters: Vec<PathFilter>,
     /// The associations of `relations`, `orders`, `with_count` and `with_exists`, for the check that
     /// they are usable.
     pub(super) used: Vec<Arc<dyn Association>>,
@@ -150,6 +158,7 @@ where
                 options,
                 primary: true,
                 relations: Vec::new(),
+                path_filters: Vec::new(),
                 used: Vec::new(),
                 drop_found_orders: false,
                 lock: false,
@@ -319,6 +328,10 @@ where
     /// `Repo::schema`. The names before it are those of belongsTo and hasOne declarations, each on the
     /// Dome that the one before leads to, joined with `.`. Without any, the column is one of this Dome.
     ///
+    /// **A column whose name has a `.` in it cannot be given**, such as one with
+    /// `#[serde(rename = "owner.number")]`. The name is read as an association and its column: if there
+    /// are such, the rows are ordered by that column, without an error. Use `order_by` for it.
+    ///
     /// As in `order_by_related`, no row is dropped or repeated, and a row counts as NULL if, at any of
     /// the associations, it has no target or the target is left out.
     ///
@@ -451,6 +464,9 @@ where
 
     /// Same as `has`, counting only the target rows that meet `condition`, in addition to the
     /// registered association `filter` and `finder`.
+    ///
+    /// Two calls can be met by two different target rows. For a condition on a target of the target, or
+    /// an "or" with other associations, use `filter_path`.
     pub fn has_where<A: Loadable<D> + Association>(
         self,
         association: A,
@@ -464,6 +480,29 @@ where
     /// A row is kept when its own column or the foreign key of a child row is NULL.
     pub fn doesnt_have<A: Loadable<D> + Association>(self, association: A) -> Self {
         self.matching(association, Condition::all(), false)
+    }
+
+    /// Keeps the rows that meet `filter`, whose conditions are on columns and associations given by
+    /// name, joined with "and" or "or". `PathFilter` tells what they mean and which names are refused.
+    ///
+    /// ```text
+    /// // The orders without an item, and those of a customer called Yamada.
+    /// let filter = PathFilter::any()
+    ///     .doesnt_have("items", PathFilter::all())
+    ///     .column("customer.name", |name| name.eq("Yamada"));
+    /// let rows = ctx.repo::<OrdersDome>()
+    ///     .find()
+    ///     .filter_path(filter)
+    ///     .all()
+    ///     .await?;
+    /// ```
+    ///
+    /// The other conditions of the query, a second `filter_path` too, must be met as well: an "or" in
+    /// `filter` does not widen them. A name that does not exist, or that this user may not use or see,
+    /// fails with `UnknownPath`, after `can(View)` of this Dome and before any row is read.
+    pub fn filter_path(mut self, filter: PathFilter) -> Self {
+        self.query.path_filters.push(filter);
+        self
     }
 
     fn matching<A: Association>(
@@ -549,6 +588,7 @@ pub(super) struct Cleared<D: Dome> {
     /// What to attach to the rows: the associations of `contain`, then those of `contain_path` and
     /// the usable ones of `contain_default`.
     contains: Vec<Arc<dyn ErasedContain<D>>>,
+    path_filters: Vec<FoundFilter>,
     /// The orders of the `Find`, those of `order_by_path` looked up.
     orders: Vec<(OrderKey, Order)>,
 }
@@ -569,6 +609,10 @@ impl FindState<'_> {
         }
         let mut contains = attached.contains.clone();
         require_all_usable(ctx, &contains).await?;
+        let mut path_filters = Vec::with_capacity(self.path_filters.len());
+        for filter in &self.path_filters {
+            path_filters.push(filter.look_up::<D>(ctx).await?);
+        }
         let mut orders = Vec::with_capacity(self.orders.len());
         for (by, order) in &self.orders {
             orders.push((by.key::<D>(ctx).await?, order.clone()));
@@ -577,14 +621,15 @@ impl FindState<'_> {
         Ok(Cleared {
             guard,
             contains,
+            path_filters,
             orders,
         })
     }
 
     /// Returns the first mistake in the code, found without the DB and the permission methods.
     /// Without one, returns the paths of `Dome::default_contain`, if they are to be read. A name that
-    /// `order_by_path` or `contain_path` does not find is left to `clear`: without `can(View)`, it is
-    /// not to be told.
+    /// `filter_path`, `order_by_path` or `contain_path` does not find is left to `clear`: without
+    /// `can(View)`, it is not to be told.
     fn declared<D: Dome>(
         &self,
         error: Option<RepoError>,
@@ -668,7 +713,10 @@ impl FindState<'_> {
             .filter(self.condition)
             .filter(found.condition);
         for relation in self.relations {
-            select = select.filter(relation.into_condition::<D>(self.ctx).await?);
+            select = select.filter(relation.into_condition(self.ctx, &*guard.dome).await?);
+        }
+        for filter in &cleared.path_filters {
+            select = select.filter(filter.condition(self.ctx).await?);
         }
         let found_orders = if self.drop_found_orders {
             Vec::new()
@@ -680,23 +728,19 @@ impl FindState<'_> {
 }
 
 impl RelationMatch {
-    async fn into_condition<D: Dome>(self, ctx: &Context) -> Result<Condition, RepoError> {
+    async fn into_condition(
+        self,
+        ctx: &Context,
+        dome: &dyn DomeOps,
+    ) -> Result<Condition, RepoError> {
         let matching = self
             .association
             .matching_condition(ctx, self.condition)
             .await?;
-        if self.exists {
-            return Ok(matching);
-        }
-        // NOT IN over the child's foreign key would drop every row once the subquery yields a
-        // NULL, so the matching rows are selected by their own primary key instead.
-        let matched = D::Entity::find()
-            .select_only()
-            .columns(primary_columns::<D>())
-            .filter(matching)
-            .into_query();
-        let key = Expr::tuple(primary_columns::<D>().map(ColumnTrait::into_expr));
-        // Not imported, as its `min` would hide that of the integers.
-        Ok(Condition::all().add(sea_orm::ExprTrait::not_in_subquery(key, matched)))
+        Ok(if self.exists {
+            matching
+        } else {
+            dome.not_matching(matching)
+        })
     }
 }

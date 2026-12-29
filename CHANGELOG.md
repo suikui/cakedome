@@ -15,6 +15,9 @@ All notable changes to this project are documented in this file. The format is b
 - `Find::order_by_path` orders the rows by the column that a string names, such as `"title"` or
   `"customer.billing.city"`, also more than one belongsTo or hasOne away. A column that the user cannot see is
   `UnknownPath`, as the order would tell its values.
+- `Find::filter_path` takes a `PathFilter`, which joins conditions on columns and associations, given by name, with
+  "and" and "or": the orders without an item or of a certain customer. A column that the user cannot see is
+  `UnknownPath` here too.
 
 ## [0.4.0] - 2026-12-28
 

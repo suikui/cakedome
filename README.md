@@ -32,8 +32,8 @@ Claude) under the maintainer's direction.
 - **Typed associations.** `BelongsToOf`, `HasManyOf`, `HasOneOf` and `ManyToManyOf` are declared
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
   `IN` query per association (one per 30,000 rows), two for a many-to-many (`load`, `contain`), and rows can be filtered,
-  counted and ordered by them (`has`, `with_count`, `order_by_related`). `contain_path` and `order_by_path` take
-  the name in a string, for pages where the user chooses. Saving a row never writes its associations: the
+  counted and ordered by them (`has`, `with_count`, `order_by_related`). `contain_path`, `order_by_path` and
+  `filter_path` take the name in a string, for pages where the user chooses. Saving a row never writes its associations: the
   application calls each operation explicitly (`has_many(..).insert`, `belongs_to_many(..).sync`), in
   a transaction for several at once.
   An operation on children needs only the parent's View and never writes the parent.

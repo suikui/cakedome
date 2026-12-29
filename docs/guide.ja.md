@@ -448,7 +448,7 @@ fn postal_code<'de, D: Deserializer<'de>>(json: D) -> Result<String, D::Error> {
 
 このチケットの JSON は `{"id": 1, "priority": "low", "postalCode": "100-0001", "address": "10.0.0.1"}` です。DB の `priority` には `L` が入ります。
 
-- **名前**: `rename_all` と `rename` の名前が、行の JSON・`patch` のキー・項目のエラー・Schema・observer に渡る行のすべてで使われます。`validate` で足すエラーにも、この名前を付けてください。`hide` などの権限、条件、並び替えは、これまでどおり Entity の列で書きます（名前で指定する `order_by_path` だけは、この名前です）。JSON にするときと読むときの名前が違うか、2つの列の名前が同じか、名前が `_joinData`（中間テーブルの行が入るキー）なら、`Registry::verify` が panic します。SeaORM と serde で名前が違ってしまう項目でも panic します。`rename_all` が `snake_case`・`kebab-case` とその大文字版のときの、端に `_` のある項目（`_version` など）と `_` が2つ続く項目、多くの `rename_all` での、スネークケースでない項目です。項目に `#[serde(rename = "_version")]` と書いてください。**ほかの列の名前を付けないでください。列でない項目にも、列の名前を付けないでください。** cakedome がその列と取り違え、`hide` した値が JSON に出ることがあります（`Registry::verify` では見つからない場合があります）。`Registry::verify` が見つけられず、列が JSON から抜ける書き方も2つあります。JSON にするときと読むときの名前が違う列に `skip_serializing_if` が付いているとき（空でない値を `json_example` に渡すと見つかります）と、`straße` のように大文字にすると文字が変わる名前に、大文字にする `rename_all` を付けたとき（`rename` で名前を書いてください）です。`impl ColumnTrait` を手で書く形の Entity では、変えた名前を `ColumnTrait::json_key` にも書いてください。書かないと、`Registry::verify` が panic するか、その列が JSON から抜けます。
+- **名前**: `rename_all` と `rename` の名前が、行の JSON・`patch` のキー・項目のエラー・Schema・observer に渡る行のすべてで使われます。`validate` で足すエラーにも、この名前を付けてください。`hide` などの権限、条件、並び替えは、これまでどおり Entity の列で書きます（名前で指定する `order_by_path`・`filter_path` だけは、この名前です）。JSON にするときと読むときの名前が違うか、2つの列の名前が同じか、名前が `_joinData`（中間テーブルの行が入るキー）なら、`Registry::verify` が panic します。SeaORM と serde で名前が違ってしまう項目でも panic します。`rename_all` が `snake_case`・`kebab-case` とその大文字版のときの、端に `_` のある項目（`_version` など）と `_` が2つ続く項目、多くの `rename_all` での、スネークケースでない項目です。項目に `#[serde(rename = "_version")]` と書いてください。**ほかの列の名前を付けないでください。列でない項目にも、列の名前を付けないでください。** cakedome がその列と取り違え、`hide` した値が JSON に出ることがあります（`Registry::verify` では見つからない場合があります）。`Registry::verify` が見つけられず、列が JSON から抜ける書き方も2つあります。JSON にするときと読むときの名前が違う列に `skip_serializing_if` が付いているとき（空でない値を `json_example` に渡すと見つかります）と、`straße` のように大文字にすると文字が変わる名前に、大文字にする `rename_all` を付けたとき（`rename` で名前を書いてください）です。`impl ColumnTrait` を手で書く形の Entity では、変えた名前を `ColumnTrait::json_key` にも書いてください。書かないと、`Registry::verify` が panic するか、その列が JSON から抜けます。
 - **値の形**: `with`・`serialize_with`・`deserialize_with` で変えます。日付を別の書式にする、バイト列を base64 にする、などです。
 - **出さない・受け取らない**: `#[serde(skip_serializing)]` の列は行の JSON に出ません。`#[serde(skip_deserializing)]` の列は `patch` が `read_only` で断ります。`#[serde(skip)]` は両方です。どれも、名前は Schema に残ります。名前も見せない列は `hidden` にしてください。
 - **使わない属性**: `#[serde(default)]` は見ません。省いた列に入れる値は、Dome の `default` で決めます。`#[serde(alias)]` の名前も受け取りません。`#[serde(flatten)]` は使えません（`Registry::verify` が panic します）。
@@ -918,9 +918,41 @@ let rows = listed.order_by_desc(orders::Column::Id).all().await?;
 ```
 
 - 列の名前は、JSON と Schema の `fields` に出る名前です。関連は `.` でつなぎます。`items.order.customer.name` のように hasMany・多対多を通る名前は、相手が1つに決まらないので使えません。
+- **`#[serde(rename = "owner.number")]` のように、名前に `.` を含む列は指定できません。** 関連 `owner` の `number` 列と読むので、その関連と列があると、エラーにならずに、そちらの列で並びます。型付きの `order_by` に列を渡すか、`.` の無い名前にしてください。`filter_path` でも同じです（型付きなら `filter`）。
 - 行が減らないことと NULL の並び方は、`order_by_related` と同じです。途中の相手が無いか、読めないときも NULL として並びます。
 - 無い名前・使えない名前と、この利用者が使えない関連・見えない列は、どれも `UnknownPath` のエラーになります。並び順から、見えない列の値が分かってしまうためです。`#[serde(skip_serializing)]` だけを付けた列は並べられるので、値を知られたくない列は `hidden` にしてください。
 - **選んでよい名前の一覧は、アプリが持ってください。** つなげられる関連は10個までですが、つなぐほど、DB が調べる相手が増えます。
+
+### 「または」でつないで絞る・名前で選んだ列で絞る
+
+「明細が1件も無い、または顧客が山田」のように、関連の「ある・無い」を「かつ」「または」でつなぐときは、`PathFilter` を組み立てて `filter_path` に渡します。関連と列は、`order_by_path` と同じく名前で指定します。`name` は、画面から届いた `String` です。
+
+```rust
+use cakedome::repo::PathFilter;
+use sea_orm::ExprTrait;
+
+let filter = PathFilter::any()
+    .column("customer.name", move |column| column.eq(name.as_str()))
+    .doesnt_have("items", PathFilter::all())
+    .has(
+        "items",
+        PathFilter::all()
+            .column("name", |column| column.eq("Pen"))
+            .column("seq", |column| column.gt(1)),
+    );
+let rows = orders.find().filter_path(filter).all().await?;
+```
+
+これは、顧客名が `name` か、明細が1件も無いか、「Pen」が2番目以降の明細にある注文です。
+
+- `PathFilter::all()` は「かつ」、`PathFilter::any()` は「または」です。条件が1つも無ければ、`all` はすべての行、`any` は0件になります。`nest` で入れ子にできます。`filter`・`has` や、2つ目の `filter_path` とは「かつ」でつながります。
+- **1件の明細についての条件は、1つの `has` の中にまとめて書いてください。** `.column("items.name", ..).column("items.seq", ..)` と並べると、「Pen の明細がある」と「2番目以降の明細がある」になり、別々の明細でも当てはまります。
+- 相手の無い行は、`is_null` でも当てはまりません。相手の無い行も出すときは、`any` に `doesnt_have` を足してください。
+- 相手は、`has` と同じく、利用者が読める行だけです。読めない明細しか無い注文は、`doesnt_have` に当てはまります。
+- 無い名前と、この利用者が使えない関連・見えない列は、どれも `UnknownPath` のエラーになります。絞った結果から、見えない列の値が分かってしまうためです。`#[serde(skip_serializing)]` だけを付けた列では絞れるので、値を知られたくない列は `hidden` にしてください。
+- 値は、列の型に変えてから渡してください。型が違うと、PostgreSQL では `Db` エラーになります。DB の `ENUM` の列には、`column.eq(ActiveEnum::as_enum(&State::Signed))` のように書きます（`sea_orm::ActiveEnum`。`State::Signed.as_enum()` と書くと、`ExprTrait` の同じ名前のメソッドになり、コンパイルが通りません）。
+- **選んでよい名前の一覧は、アプリが持ってください。** つなげられる関連は、入れ子の `has` も通して10個までです。その中での重い検索は、cakedome は止めません。
+- **利用者が足せる条件の数も、アプリで決めてください。** MySQL では、関連の条件を `all` に7個以上並べると、検索に数秒から数十秒かかることがあります。同じ1件についての条件なら、1つの `has` にまとめれば避けられます。また、どの DB でも、条件を数千個並べるか、`nest` を数百段重ねると、スタックがあふれてプロセスが落ちます。
 
 ### 大量の行を分けて読む
 

@@ -1963,6 +1963,47 @@ mod screens {
         assert!(rows[0].id < rows[1].id, "Ant is the older one");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn guide_filter_path_example_runs() -> Result<(), RepoError> {
+        use cakedome::repo::PathFilter;
+        use sea_orm::ExprTrait;
+
+        let db = support::db().await;
+        let ctx = context(&db);
+        let mut ids = Vec::new();
+        for (customer, items) in [
+            ("Yamada", &["Pen"][..]),
+            ("Tanaka", &[]),
+            ("Tanaka", &["Ink", "Pen"]),
+            ("Tanaka", &["Pen", "Ink"]),
+        ] {
+            let customer = support::insert_customer(&db, customer, true).await;
+            let order = support::insert_order(&db, customer.id, "First").await;
+            for (seq, item) in (1..).zip(items) {
+                support::insert_item(&db, order.id, item, seq).await;
+            }
+            ids.push(order.id);
+        }
+        let orders = ctx.repo::<OrdersDome>();
+        let name = String::from("Yamada");
+
+        let filter = PathFilter::any()
+            .column("customer.name", move |column| column.eq(name.as_str()))
+            .doesnt_have("items", PathFilter::all())
+            .has(
+                "items",
+                PathFilter::all()
+                    .column("name", |column| column.eq("Pen"))
+                    .column("seq", |column| column.gt(1)),
+            );
+        let rows = orders.find().filter_path(filter).all().await?;
+
+        let mut found: Vec<_> = rows.iter().map(|row| row.id).collect();
+        found.sort_unstable();
+        assert_eq!(found, ids[..3]);
+        Ok(())
+    }
 }
 
 /// Hooks that need a table or a service of their own; compiled only.
