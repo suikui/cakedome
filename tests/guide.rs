@@ -338,7 +338,6 @@ fn field_json(schema: &Schema, field: &FieldSchema) -> Result<Value, &'static st
         "maxLength": max_length,
         "onAdd": field.insertable,
         "onEdit": field.updatable,
-        "required": !field.nullable && field.insertable,
         "choices": choices,
     }))
 }
@@ -944,7 +943,7 @@ async fn guide_schema_example_runs() {
     let read_only = |name: &str, kind: &str| {
         json!({
             "name": name, "label": name, "type": kind, "maxLength": null, "onAdd": false,
-            "onEdit": false, "required": false, "choices": null,
+            "onEdit": false, "choices": null,
         })
     };
     assert_eq!(
@@ -953,11 +952,11 @@ async fn guide_schema_example_runs() {
             read_only("id", "integer"),
             json!({
                 "name": "customer_id", "label": "Customer", "type": "integer", "maxLength": null,
-                "onAdd": true, "onEdit": true, "required": true, "choices": "customers",
+                "onAdd": true, "onEdit": true, "choices": "customers",
             }),
             json!({
                 "name": "title", "label": "Title", "type": "string", "maxLength": 50,
-                "onAdd": true, "onEdit": true, "required": true, "choices": null,
+                "onAdd": true, "onEdit": true, "choices": null,
             }),
             read_only("is_active", "boolean"),
             read_only("created", "datetime"),

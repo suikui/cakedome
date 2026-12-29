@@ -42,7 +42,7 @@ pub use many_to_many::ManyToManyHandle;
 use std::collections::HashSet;
 
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Select};
+use sea_orm::{ColumnTrait, EntityTrait, IdenStatic, QueryFilter, Select};
 
 use super::guard::DeletedRows;
 use super::{Checked, Repo, RepoError};
@@ -69,6 +69,13 @@ fn writable<'c, D: Dome, A: Association>(ctx: &'c Context, name: &str) -> Result
         return Err(not_writable::<D>(name));
     }
     Ok(registered)
+}
+
+// Whether `column` can be set to NULL, as `Repo::patch` and the schema tell it.
+fn takes_null<D: Dome>(ctx: &Context, column: ColumnOf<D>) -> Result<bool, RepoError> {
+    let registry = ctx.registry();
+    let field = registry.registered_meta::<D>()?.column(column.as_str());
+    Ok(registry.samples::<D>()?.is_nullable(field))
 }
 
 // Checks the foreign key `column`, given for a child or a join row, if it refers to a primary key

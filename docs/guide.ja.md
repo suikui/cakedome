@@ -1189,7 +1189,7 @@ tags.attach_with(vec![(tag.id, seq_5)]).await?;
 - 行を別の親へ動かせないようにするには、子か中間テーブルの Dome の `column_access` で、外部キーを `read_only` にします。`insert`・`attach`・`sync` は、それでも外部キーを入れられます。`nullify` は、belongsTo の `select`・`clear` と同じく `Forbidden` です。外部キーが生成列なら、計算の元の列を `read_only` にします。元の列を書ける人は、行を動かせるためです。
 - 子と中間テーブルの行は、それぞれの Repo を通して書きます。その Dome の権限・列の権限・検証・フック・observer が働きます。
 - belongsTo の `select`・`clear` は、`update` と同じく、外部キーを持つ行をその行の Edit の権限と列の権限で更新します。相手の行は変えません。
-- `nullify` は子を残し、外部キーを NULL にします。NULL を許さない列なら `required` のエラーで、代わりに子を削除することはしません。
+- `nullify` は子を残し、外部キーを NULL にします。NULL を許さない列（DB が許しても、Rust の型が `Option` でない `i64` のように許さない列も）なら `required` のエラーで、代わりに子を削除することはしません。
 - `delete_all`・`detach_all`・`sync`・`sync_with` は、親のすべての行が利用者に見えるときだけ動きます（見えなければ、何も変える前に `Forbidden`）。`detach_all` は、相手が論理削除済みや存在しない中間テーブルの行も外します。対象は始めに決めた行です。前の行のフックが後の行を関連から外していれば `Usage`、消していれば `NotFound` です。フックが足した行は残ります。
 - hasOne の操作は、親の今の行が利用者に見えなければ、どれも `Forbidden` です。hasMany の1行の操作が、見えない子に `NotFound` を返すのとは違います。今の行が無ければ、`update`・`delete`・`nullify` は `NotFound` です。
 - `attach`・`detach`・`sync` に同じ ID を2回渡すと、1回とみなします。`attach_with`・`sync_with` では、どちらの値か決められないので、2つ目以降の位置に `duplicate` のエラーを返し、何も書きません。
@@ -1786,6 +1786,7 @@ let locale = ctx.extension::<RequestInfo>().map(|r| r.locale.as_str());
 | `permissions` | 閲覧・追加・編集・削除ができるか |
 
 - 項目の `insertable`・`updatable` は、`patch` が追加・編集でその列を受け付けるかを表します。文字列の主キーと複数列の主キーは `insertable` だけです。cakedome が管理する列、読み取り専用の列、仮想フィールドは、どちらも false です。true でも、値や保存が通ることは約束しません。`row_access(Edit)`・参照先の確かめ・検証は、保存のときに行います。
+- `nullable` が false でも、既定値のある列は省いて追加できます。Schema は既定値の有無を持たないので、入力欄に必須の印を付けるなら、アプリで決めてください。
 - 隠した列、読めない列、使えない関連は出ません。つなぐ列の名前を1つでも出せないときは、関連の `join` が `None` になります。閲覧の権限が無いときは、入力できる列だけを出し、`relations` は空です。
 - 関連の相手や中間テーブルの Schema は入りません。その Dome の `repo.schema()` で取得します。
 
@@ -1827,7 +1828,6 @@ fn field_json(schema: &Schema, field: &FieldSchema) -> Result<Value, &'static st
         "maxLength": max_length,
         "onAdd": field.insertable,
         "onEdit": field.updatable,
-        "required": !field.nullable && field.insertable,
         "choices": choices,
     }))
 }
