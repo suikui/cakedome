@@ -89,14 +89,17 @@ pub(crate) use load::Targets;
 pub(crate) use lookup::{registered_association, registered_declaration, require_usable};
 pub use many_to_many::ManyToManyOf;
 pub use query::LoadQuery;
+pub(crate) use query::target_value;
 
 use std::any::Any;
 use std::fmt;
 
 use sea_orm::Condition;
 use sea_orm::prelude::async_trait::async_trait;
+use sea_orm::sea_query::Expr;
 use serde_json::Value as Json;
 
+use self::query::TargetRows;
 use crate::context::Context;
 use crate::registry::{EntityMeta, Registry};
 use crate::repo::{ContainTree, RepoError};
@@ -194,6 +197,17 @@ pub trait Association: sealed::Sealed + Send + Sync + fmt::Debug + 'static {
         ctx: &Context,
         target: Condition,
     ) -> Result<Condition, RepoError>;
+
+    /// The targets with `value`, an expression on their table, to order the own rows by. `None` if a
+    /// row can have several targets.
+    #[doc(hidden)]
+    async fn target_rows(
+        &self,
+        _ctx: &Context,
+        _value: Expr,
+    ) -> Result<Option<TargetRows>, RepoError> {
+        Ok(None)
+    }
 
     /// The contain of this association with the associations of `children` nested: an
     /// `Arc<dyn ErasedContain<S>>`, which the caller downcasts.

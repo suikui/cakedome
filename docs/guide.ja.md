@@ -448,7 +448,7 @@ fn postal_code<'de, D: Deserializer<'de>>(json: D) -> Result<String, D::Error> {
 
 このチケットの JSON は `{"id": 1, "priority": "low", "postalCode": "100-0001", "address": "10.0.0.1"}` です。DB の `priority` には `L` が入ります。
 
-- **名前**: `rename_all` と `rename` の名前が、行の JSON・`patch` のキー・項目のエラー・Schema・observer に渡る行のすべてで使われます。`validate` で足すエラーにも、この名前を付けてください。`hide` などの権限、条件、並び替えは、これまでどおり Entity の列で書きます。JSON にするときと読むときの名前が違うか、2つの列の名前が同じか、名前が `_joinData`（中間テーブルの行が入るキー）なら、`Registry::verify` が panic します。SeaORM と serde で名前が違ってしまう項目でも panic します。`rename_all` が `snake_case`・`kebab-case` とその大文字版のときの、端に `_` のある項目（`_version` など）と `_` が2つ続く項目、多くの `rename_all` での、スネークケースでない項目です。項目に `#[serde(rename = "_version")]` と書いてください。**ほかの列の名前を付けないでください。列でない項目にも、列の名前を付けないでください。** cakedome がその列と取り違え、`hide` した値が JSON に出ることがあります（`Registry::verify` では見つからない場合があります）。`Registry::verify` が見つけられず、列が JSON から抜ける書き方も2つあります。JSON にするときと読むときの名前が違う列に `skip_serializing_if` が付いているとき（空でない値を `json_example` に渡すと見つかります）と、`straße` のように大文字にすると文字が変わる名前に、大文字にする `rename_all` を付けたとき（`rename` で名前を書いてください）です。`impl ColumnTrait` を手で書く形の Entity では、変えた名前を `ColumnTrait::json_key` にも書いてください。書かないと、`Registry::verify` が panic するか、その列が JSON から抜けます。
+- **名前**: `rename_all` と `rename` の名前が、行の JSON・`patch` のキー・項目のエラー・Schema・observer に渡る行のすべてで使われます。`validate` で足すエラーにも、この名前を付けてください。`hide` などの権限、条件、並び替えは、これまでどおり Entity の列で書きます（名前で指定する `order_by_path` だけは、この名前です）。JSON にするときと読むときの名前が違うか、2つの列の名前が同じか、名前が `_joinData`（中間テーブルの行が入るキー）なら、`Registry::verify` が panic します。SeaORM と serde で名前が違ってしまう項目でも panic します。`rename_all` が `snake_case`・`kebab-case` とその大文字版のときの、端に `_` のある項目（`_version` など）と `_` が2つ続く項目、多くの `rename_all` での、スネークケースでない項目です。項目に `#[serde(rename = "_version")]` と書いてください。**ほかの列の名前を付けないでください。列でない項目にも、列の名前を付けないでください。** cakedome がその列と取り違え、`hide` した値が JSON に出ることがあります（`Registry::verify` では見つからない場合があります）。`Registry::verify` が見つけられず、列が JSON から抜ける書き方も2つあります。JSON にするときと読むときの名前が違う列に `skip_serializing_if` が付いているとき（空でない値を `json_example` に渡すと見つかります）と、`straße` のように大文字にすると文字が変わる名前に、大文字にする `rename_all` を付けたとき（`rename` で名前を書いてください）です。`impl ColumnTrait` を手で書く形の Entity では、変えた名前を `ColumnTrait::json_key` にも書いてください。書かないと、`Registry::verify` が panic するか、その列が JSON から抜けます。
 - **値の形**: `with`・`serialize_with`・`deserialize_with` で変えます。日付を別の書式にする、バイト列を base64 にする、などです。
 - **出さない・受け取らない**: `#[serde(skip_serializing)]` の列は行の JSON に出ません。`#[serde(skip_deserializing)]` の列は `patch` が `read_only` で断ります。`#[serde(skip)]` は両方です。どれも、名前は Schema に残ります。名前も見せない列は `hidden` にしてください。
 - **使わない属性**: `#[serde(default)]` は見ません。省いた列に入れる値は、Dome の `default` で決めます。`#[serde(alias)]` の名前も受け取りません。`#[serde(flatten)]` は使えません（`Registry::verify` が panic します）。
@@ -904,6 +904,24 @@ let by_customer = orders
 
 DB は、`limit` を付けても、条件に合うすべての行の相手を調べます。そのため、自分の列で並べるより時間がかかります。長い一覧は `filter` で絞り、関連が結ぶ相手側の列（hasOne の外部キー、belongsTo の `binding_key` の列）に索引を付けてください。主キーには初めから索引があります。
 
+並べる列を利用者が選ぶ画面と、2つ以上先の関連の列で並べるときは、`order_by_path` に名前を渡します。`sort` は、画面から届いた `String` です。
+
+```rust
+/// この一覧で並べてよい列
+const SORTS: [&str; 2] = ["title", "customer.name"];
+
+let mut listed = orders.find();
+if SORTS.contains(&sort.as_str()) {
+    listed = listed.order_by_path(&sort, sea_orm::Order::Asc);
+}
+let rows = listed.order_by_desc(orders::Column::Id).all().await?;
+```
+
+- 列の名前は、JSON と Schema の `fields` に出る名前です。関連は `.` でつなぎます。`items.order.customer.name` のように hasMany・多対多を通る名前は、相手が1つに決まらないので使えません。
+- 行が減らないことと NULL の並び方は、`order_by_related` と同じです。途中の相手が無いか、読めないときも NULL として並びます。
+- 無い名前・使えない名前と、この利用者が使えない関連・見えない列は、どれも `UnknownPath` のエラーになります。並び順から、見えない列の値が分かってしまうためです。`#[serde(skip_serializing)]` だけを付けた列は並べられるので、値を知られたくない列は `hidden` にしてください。
+- **選んでよい名前の一覧は、アプリが持ってください。** つなげられる関連は10個までですが、つなぐほど、DB が調べる相手が増えます。
+
 ### 大量の行を分けて読む
 
 書き出しやバッチのように大きな表を読むときは、`chunk_by_id` で少しずつ読みます。主キーの順に進むので、途中で行を削除しても、抜けたり2回読んだりしません。
@@ -1199,7 +1217,7 @@ order_items::Entity::insert_many(rows)
 | `Validation`・`IndexedValidation` | 入力を断った | 422 とエラーの中身 |
 | `Forbidden` | この利用者には許されていない | 403 |
 | `NotFound` | 行が無い、削除済み、利用者の範囲の外 | 404 |
-| `UnknownPath` | 名前で選んだ関連が無いか、この利用者には使えない | 400 |
+| `UnknownPath` | 名前で選んだ関連・列が無いか、この利用者には使えない | 400 |
 | `Conflict`・`Duplicate`・`Restricted` | `update_if` の条件が偽、一意索引が値を断った、行がまだ使われている | 409 |
 | `App` | フックが返した、アプリのエラー | アプリが決める |
 | `Db` | DB が文を断った、DB につながらない | 500 |

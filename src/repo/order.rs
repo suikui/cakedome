@@ -1,17 +1,16 @@
-//! What a `Find` orders its rows by: an own column, or a column of a belongsTo or hasOne target.
+//! What a `Find` orders its rows by: an own column, or a column of a target that belongsTo and hasOne
+//! associations lead to.
 
-use std::marker::PhantomData;
 use std::sync::Arc;
 
-use sea_orm::prelude::async_trait::async_trait;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Order};
+use sea_orm::{EntityName, Order};
 
 use super::RepoError;
-use crate::association::{ToOne, registered_declaration};
+use super::path::column_path;
+use crate::association::{Association, target_value};
 use crate::context::Context;
 use crate::dome::Dome;
-use crate::row::ColumnOf;
 
 /// Anything other than `Desc` is ascending.
 pub(super) fn direction(order: Order) -> Order {
@@ -21,50 +20,46 @@ pub(super) fn direction(order: Order) -> Order {
     }
 }
 
+/// What to order by, as given to `Find`.
 #[derive(Clone)]
-pub(super) enum OrderKey<C> {
-    Own(C),
-    Related(Arc<dyn RelatedKey>),
+pub(super) enum OrderBy {
+    Key(OrderKey),
+    /// The path of `order_by_path`, not looked up yet.
+    Path(String),
 }
 
-impl<C: ColumnTrait> OrderKey<C> {
-    /// Runs the `row_access` and `before_find` of a target, so call it only to read rows.
-    pub(super) async fn into_expr(self, ctx: &Context) -> Result<Expr, RepoError> {
+impl OrderBy {
+    /// Looks up the path, from `D` on. `UnknownPath` if it does not lead to a column that the viewer
+    /// may know, so call it only after `can(View)`.
+    pub(super) async fn key<D: Dome>(&self, ctx: &Context) -> Result<OrderKey, RepoError> {
         match self {
-            OrderKey::Own(column) => Ok(column.into_expr()),
-            OrderKey::Related(key) => key.expr(ctx).await,
+            OrderBy::Key(key) => Ok(key.clone()),
+            OrderBy::Path(path) => {
+                let meta = ctx.registry().registered_meta::<D>()?;
+                let (associations, column) = column_path(ctx, meta, path).await?;
+                Ok(OrderKey {
+                    associations,
+                    column,
+                })
+            }
         }
     }
 }
 
-/// A `RelatedColumn` with its types erased.
-#[async_trait]
-pub(super) trait RelatedKey: Send + Sync {
-    async fn expr(&self, ctx: &Context) -> Result<Expr, RepoError>;
+/// A column of the table that the associations, each from the target of the one before, lead to; an
+/// own column without any.
+#[derive(Clone)]
+pub(super) struct OrderKey {
+    pub(super) associations: Vec<Arc<dyn Association>>,
+    /// An expression for a query on the table of the column.
+    pub(super) column: Expr,
 }
 
-/// A column of the target of the association `A` registered on `D` as `name`.
-pub(super) struct RelatedColumn<D: Dome, A: ToOne<D>> {
-    name: &'static str,
-    column: ColumnOf<A::Target>,
-    _types: PhantomData<fn() -> (D, A)>,
-}
-
-impl<D: Dome, A: ToOne<D>> RelatedColumn<D, A> {
-    pub(super) fn new(name: &'static str, column: ColumnOf<A::Target>) -> Self {
-        Self {
-            name,
-            column,
-            _types: PhantomData,
-        }
-    }
-}
-
-#[async_trait]
-impl<D: Dome, A: ToOne<D>> RelatedKey for RelatedColumn<D, A> {
-    async fn expr(&self, ctx: &Context) -> Result<Expr, RepoError> {
-        registered_declaration::<D, A>(ctx, self.name)?
-            .target_value(ctx, self.column)
-            .await
+impl OrderKey {
+    /// The value of a row, as an expression for the query on `D` that reads it. Runs the `row_access`
+    /// and `before_find` of the targets, so call it only to read rows.
+    pub(super) async fn expr<D: Dome>(&self, ctx: &Context) -> Result<Expr, RepoError> {
+        let own_table = D::Entity::default().table_name();
+        target_value(ctx, own_table, &self.associations, self.column.clone()).await
     }
 }
