@@ -9,8 +9,8 @@ The project is maintained in spare time, so replies may take a while.
 
 ## Pull requests
 
-Pull requests are not accepted and are closed automatically. Please open an issue instead; if you
-have a fix in mind, describe it there.
+Pull requests are not accepted, and only collaborators can open one. Please open an issue instead; if
+you have a fix in mind, describe it there.
 
 ## Security
 

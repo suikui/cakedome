@@ -229,7 +229,7 @@ cargo test --test 'db_*'
 
 ## Contributing
 
-Issues are welcome. Pull requests are not accepted and are closed automatically; please open an
+Issues are welcome. Pull requests are not accepted, and only collaborators can open one; please open an
 issue instead. Replies may take a while. See [CONTRIBUTING.md](CONTRIBUTING.md), and
 [SECURITY.md](SECURITY.md) for reporting a vulnerability.
 
