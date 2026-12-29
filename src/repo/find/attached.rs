@@ -78,14 +78,15 @@ where
     /// `items.product` reads the items too. Paths with the same beginning, also those of
     /// `contain_default`, read what they share once.
     ///
-    /// Before reading any row, `all` fails with
+    /// After `can(View)` of this Dome and the check that the associations given to `contain` are usable,
+    /// and before reading any row, `all` fails with
     ///
     /// - `Usage` if the path starts with the name of an association given to `contain`, which may
-    ///   have conditions of its own. Like that of `contain`, it comes before `can(View)` of this Dome.
-    /// - `UnknownPath`, after `can(View)` of this Dome, if a name is empty, is not that of an
-    ///   association there, or is that of one that is not usable (see `Dome::column_access`), and if
-    ///   there are more than 10 names. `contain` gives `Forbidden` for one that is not usable. Here the
-    ///   user may have chosen the name, and another error would tell that it exists.
+    ///   have conditions of its own.
+    /// - `UnknownPath` if a name is empty, is not that of an association there, or is that of one that is
+    ///   not usable (see `Dome::column_access`), and if there are more than 10 names. `contain` gives
+    ///   `Forbidden` for one that is not usable. Here the user may have chosen the name, and another
+    ///   error would tell that it exists.
     ///
     /// **Keep a list of the names that a user may choose in the application.** Every parent has its own
     /// copy of the rows read, so within the 10 names, associations that refer to each other, such as

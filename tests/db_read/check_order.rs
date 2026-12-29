@@ -37,6 +37,8 @@ enum Fault {
     Can,
     /// `can(View)` of the associated Domes.
     Usable,
+    /// `contain_path` names an association that is contained by its declaration too.
+    ContainedByName,
     RowAccess,
     BeforeFind,
     /// No row has the id.
@@ -341,6 +343,8 @@ fn faults(op: Op) -> Vec<Fault> {
         Missing,
     ];
     match op {
+        // The name may be that of a user, who is not to learn what it stands for before `Usable`.
+        Read(Uses::ContainPath, _) => [&parent[1..4], &[ContainedByName], &parent[4..6]].concat(),
         Read(..) => parent[..6].to_vec(),
         Get => vec![Transaction, Can, RowAccess, BeforeFind, Missing],
         GetDetail => parent[1..].to_vec(),
@@ -436,7 +440,7 @@ fn expected(op: Op, fault: Option<Fault>) -> &'static str {
         };
     };
     match fault {
-        Declaration => "usage",
+        Declaration | ContainedByName => "usage",
         Managed => "managed column",
         Transaction => "db",
         Can => "can",
@@ -595,7 +599,6 @@ async fn read(repo: &Repo<'_, Own>, uses: Uses, by: By, wrong: bool) -> Result<(
             read!(find.contain_default().contain(Own::ITEMS), by)
         }
         Uses::DefaultAndContain => read!(find.contain_default().contain(Own::CUSTOMER), by),
-        // Twice, once by its name.
         Uses::ContainPath if wrong => {
             read!(find.contain(Own::ITEMS).contain_path("items"), by)
         }
@@ -620,7 +623,7 @@ async fn read(repo: &Repo<'_, Own>, uses: Uses, by: By, wrong: bool) -> Result<(
 async fn call(ctx: &Context, seed: &Seed, op: Op, faults: &[Fault]) -> Result<(), RepoError> {
     let has = |fault: Fault| faults.contains(&fault);
     let repo = ctx.repo::<Own>();
-    let wrong = has(Declaration);
+    let wrong = has(Declaration) || has(ContainedByName);
     let id = match op {
         _ if has(Missing) => NO_ROW,
         Restore if has(Invalid) => seed.deleted_twin,

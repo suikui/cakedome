@@ -40,8 +40,8 @@ use attached::{Attached, attach_aggregates};
 /// (`NotRegistered`, `Usage`), a failed transaction (`Db`), `can(View)` of this Dome (`Forbidden`),
 /// then whether the associations it reads, filters or orders by, nested ones included, are usable
 /// (`Forbidden`), and last what `filter_path`, `order_by_path` and `contain_path` name (`UnknownPath`,
-/// also for a name that does not exist). Only after them do `row_access` and `before_find` run and rows
-/// get read.
+/// also for a name that does not exist, and `Usage` for one that `contain_path` shares with `contain`).
+/// Only after them do `row_access` and `before_find` run and rows get read.
 ///
 /// ```text
 /// let rows = ctx.repo::<CustomersDome>()
@@ -617,6 +617,9 @@ impl FindState<'_> {
         for (by, order) in &self.orders {
             orders.push((by.key::<D>(ctx).await?, order.clone()));
         }
+        for path in &attached.paths {
+            check_not_contained(path, &attached.contains)?;
+        }
         contains.extend(usable_contains(ctx, &attached.paths, &defaults).await?);
         Ok(Cleared {
             guard,
@@ -627,9 +630,9 @@ impl FindState<'_> {
     }
 
     /// Returns the first mistake in the code, found without the DB and the permission methods.
-    /// Without one, returns the paths of `Dome::default_contain`, if they are to be read. A name that
-    /// `filter_path`, `order_by_path` or `contain_path` does not find is left to `clear`: without
-    /// `can(View)`, it is not to be told.
+    /// Without one, returns the paths of `Dome::default_contain`, if they are to be read. What is wrong
+    /// with a name of `filter_path`, `order_by_path` or `contain_path` is left to `clear`: before the
+    /// permissions, it would tell which names exist.
     fn declared<D: Dome>(
         &self,
         error: Option<RepoError>,
@@ -644,9 +647,6 @@ impl FindState<'_> {
         registered_dome::<D>(self.ctx)?;
         let contains = &attached.contains;
         all_declared(self.ctx, contains)?;
-        for path in &attached.paths {
-            check_not_contained(path, contains)?;
-        }
         if attached.defaults {
             default_paths(self.ctx, contains)
         } else {
