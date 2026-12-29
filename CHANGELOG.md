@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- `Find::contain_path` reads the association that a string names, such as `"items.product"`, for pages where the user
+  chooses what a list shows. Paths that overlap are read once. A name that does not exist and an association that
+  the user cannot use give the same error, the new `RepoError::UnknownPath`. So does a path of more than 10
+  associations.
+
 ## [0.4.0] - 2026-12-28
 
 cakedome is now a thin layer on SeaORM: it puts every read and write through the permissions and calls the hooks,

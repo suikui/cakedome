@@ -1879,19 +1879,23 @@ mod screens {
         }
     }
 
-    #[tokio::test]
-    async fn guide_default_contain_example_runs() -> Result<(), RepoError> {
-        let db = support::db().await;
+    fn context(db: &DatabaseConnection) -> Context {
         let mut registry = Registry::new();
         registry.add(CustomersDome::new());
         registry.add(TagsDome::new());
         registry.add(ProductItemsDome);
         registry.add(OrdersDome);
         registry.verify();
-        let ctx = Context::new(db.clone(), Arc::new(registry)).with_extension(AppUser {
+        Context::new(db.clone(), Arc::new(registry)).with_extension(AppUser {
             id: 1,
             admin: false,
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn guide_default_contain_example_runs() -> Result<(), RepoError> {
+        let db = support::db().await;
+        let ctx = context(&db);
         let order = support::insert_order_of_new_customer(&db, "First").await;
         support::insert_item(&db, order.id, "Pen", 1).await;
 
@@ -1904,6 +1908,35 @@ mod screens {
         let order = ctx.repo::<OrdersDome>().get_detail(order.id).await?;
         assert!(order.related(OrdersDome::CORPORATE_CUSTOMER)?.is_some());
         assert!(order.related(OrdersDome::CUSTOMER).is_err());
+        Ok(())
+    }
+
+    /// The associations that this list offers.
+    const CHOICES: [&str; 3] = ["customer", "items", "items.product"];
+
+    #[tokio::test]
+    async fn guide_contain_path_example_runs() -> Result<(), RepoError> {
+        let db = support::db().await;
+        let ctx = context(&db);
+        let order = support::insert_order_of_new_customer(&db, "First").await;
+        support::insert_item(&db, order.id, "Pen", 1).await;
+        let orders = ctx.repo::<OrdersDome>();
+        let chosen: Vec<String> = ["items.product", "corporate_customer"]
+            .map(String::from)
+            .to_vec();
+
+        let mut listed = orders.find();
+        for path in chosen
+            .iter()
+            .filter(|path| CHOICES.contains(&path.as_str()))
+        {
+            listed = listed.contain_path(path);
+        }
+        let rows = listed.all().await?;
+
+        let items = rows[0].related(OrdersDome::ITEMS)?;
+        assert!(items[0].related(ProductItemsDome::PRODUCT)?.is_none());
+        assert!(rows[0].related(OrdersDome::CORPORATE_CUSTOMER).is_err());
         Ok(())
     }
 }

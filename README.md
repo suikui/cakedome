@@ -31,7 +31,8 @@ Claude) under the maintainer's direction.
   `utf8mb4_0900_bin`). The guide lists the settings of each database.
 - **Typed associations.** `BelongsToOf`, `HasManyOf`, `HasOneOf` and `ManyToManyOf` are declared
   as constants with typed columns, so a wrong foreign key does not compile. They load with one
-  `IN` query per association (one per 30,000 rows), two for a many-to-many (`load`, `contain`), and rows can be filtered,
+  `IN` query per association (one per 30,000 rows), two for a many-to-many (`load`, `contain`, or `contain_path`
+  with the name in a string), and rows can be filtered,
   counted and ordered by them (`has`, `with_count`, `order_by_related`). Saving a row never writes its associations: the
   application calls each operation explicitly (`has_many(..).insert`, `belongs_to_many(..).sync`), in
   a transaction for several at once.

@@ -1314,6 +1314,35 @@ fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
 }
 ```
 
+### Associations chosen by name
+
+On a page where the user chooses what a list shows, give the names of the associations to
+`contain_path`. Join the name of an association of an association with a `.`. Here, `chosen` is the
+`Vec<String>` that the page sent:
+
+```rust
+/// The associations that this list offers.
+const CHOICES: [&str; 3] = ["customer", "items", "items.product"];
+
+let mut listed = orders.find();
+for path in chosen.iter().filter(|path| CHOICES.contains(&path.as_str())) {
+    listed = listed.contain_path(path);
+}
+let rows = listed.all().await?;
+```
+
+- `related` and `to_json` give what was read, as after `contain`.
+- Paths that overlap, such as `items` and `items.product`, are read once, also when they overlap with
+  `contain_default`. A path that starts with an association of a `contain` is a `Usage` error: use one of the
+  two for it.
+- A name that does not exist and an association that this user cannot use are the same error, `UnknownPath`.
+  `contain` returns `Forbidden` for the second, but a user who chooses the name would learn from it that the
+  association exists.
+- **Keep the list of the names to choose from in the application.** A path takes up to 10 associations, and more are
+  `UnknownPath`. Without a list, a user can still choose associations that refer to each other, such as
+  `items.order.items.order`, and use up the memory: every parent has its own copy of the rows, so each name
+  multiplies them.
+
 ## 7. Writing
 
 ```rust
@@ -1522,10 +1551,11 @@ SeaORM writes the rows, so the following does not happen. Where you need it, cal
 | `Validation`, `IndexedValidation` | The input is refused | 422 with the errors |
 | `Forbidden` | The user may not do this | 403 |
 | `NotFound` | The row is missing, deleted or out of the user's reach | 404 |
+| `UnknownPath` | An association chosen by name does not exist, or this user cannot use it | 400 |
 | `Conflict`, `Duplicate`, `Restricted` | The condition of `update_if` is false, a unique index refuses the value, or the row is still in use | 409 |
 | `App` | An error of your own, returned by a hook | up to you |
 | `Db` | The database refused a statement or cannot be reached | 500 |
-| `Usage`, `NotRegistered`, `ManagedColumn`, `BeforeFindReentered` | A mistake in the application, such as an association contained twice, a declaration that is not registered or a permission method that reads its own Dome. No input of a user causes it. Also `Usage`: another connection moved a row away during an association operation | 500, and fix the code |
+| `Usage`, `NotRegistered`, `ManagedColumn`, `BeforeFindReentered` | A mistake in the application, such as an association contained twice, a declaration that is not registered or a permission method that reads its own Dome. No input of a user causes it, unless the names to choose for `contain_path` include an association of a `contain`. Also `Usage`: another connection moved a row away during an association operation | 500, and fix the code |
 
 `RepoError` can grow, so end a `match` with a `_` arm.
 

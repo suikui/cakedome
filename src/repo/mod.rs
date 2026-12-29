@@ -15,6 +15,7 @@ mod find;
 mod guard;
 mod loaded;
 mod order;
+mod path;
 mod relations;
 
 pub use before_find::{FindOptions, FindQuery};
@@ -86,9 +87,18 @@ pub enum RepoError {
     /// The call cannot work until the code, the declarations or the data of the application are
     /// corrected: an association contained twice, a declaration that does not match the registered
     /// one, an association that was not loaded, a hasOne with two rows, and the like. The input of
-    /// a user does not cause it.
+    /// a user does not cause it, unless the user may choose, for `Find::contain_path`, an association
+    /// that the code gives to `contain`.
     #[error("{0}")]
     Usage(String),
+    /// A path of names, such as that of `Find::contain_path`, has a name that does not exist or that
+    /// this user may not use or see, or too many names. It holds the path as it was given.
+    ///
+    /// Which name it is and which of these is not told, as the user would learn that a hidden name
+    /// exists. Unlike `Usage`, it need not be a mistake in the code: the path may be one that the user
+    /// chose.
+    #[error("unknown path: {0}")]
+    UnknownPath(String),
     /// An error of the application's own, from a hook, a permission method or an observer
     /// (`RepoError::app`). cakedome never returns one by itself. Like any other `Err`, one returned
     /// during a write ends it there, and what was written before is undone only if the application

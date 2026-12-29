@@ -140,6 +140,8 @@ enum Op {
     ContainOwner,
     ContainTags,
     ContainDefault,
+    ContainPath,
+    ContainPathTags,
     Get,
     GetDetail,
     LoadParts,
@@ -187,7 +189,7 @@ enum Op {
 
 use Op::*;
 
-const READS: [Op; 32] = [
+const READS: [Op; 34] = [
     All,
     First,
     Count,
@@ -209,6 +211,8 @@ const READS: [Op; 32] = [
     ContainOwner,
     ContainTags,
     ContainDefault,
+    ContainPath,
+    ContainPathTags,
     Get,
     GetDetail,
     LoadParts,
@@ -311,8 +315,8 @@ fn plain(op: Op) -> &'static str {
     match op {
         own_rows!() | by_related!() | WithDeleted | Has | HasWhere | Get => "1 row",
         OnlyDeleted | DoesntHave => "0 rows",
-        with_parts!() | ContainOwner | ContainTags => "1 row, 1 related",
-        ContainDefault | GetDetail => "1 row, parts 1, owner 1",
+        with_parts!() | ContainOwner | ContainTags | ContainPathTags => "1 row, 1 related",
+        ContainDefault | ContainPath | GetDetail => "1 row, parts 1, owner 1",
         loads!() => "1 related",
         ToJson | ToJsonOne | Columns => FIELDS,
         Schema => SCHEMA,
@@ -328,7 +332,12 @@ fn out_of_reach(op: Op) -> &'static str {
     match op {
         own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => "0 rows",
         by_related!() => "0 rows",
-        with_parts!() | ContainOwner | ContainTags | ContainDefault => "0 rows",
+        with_parts!()
+        | ContainOwner
+        | ContainTags
+        | ContainPathTags
+        | ContainDefault
+        | ContainPath => "0 rows",
         Get | GetDetail => "not found",
         // They are given the rows.
         loads!() | rowless!() | Schema | Can => plain(op),
@@ -346,8 +355,8 @@ fn without_related(op: Op) -> &'static str {
         by_related!() => plain(op),
         Has | HasWhere => "0 rows",
         DoesntHave => "1 row",
-        with_parts!() | ContainOwner | ContainTags => "1 row, 0 related",
-        ContainDefault | GetDetail => "1 row, parts 0, owner 0",
+        with_parts!() | ContainOwner | ContainTags | ContainPathTags => "1 row, 0 related",
+        ContainDefault | ContainPath | GetDetail => "1 row, parts 0, owner 0",
         loads!() => "0 related",
         rowless!() | Schema | Can => plain(op),
         adds!() => "owner_id: invalid_ref",
@@ -366,7 +375,12 @@ fn refused(op: Op, error: &'static str) -> &'static str {
     match op {
         own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => error,
         by_related!() => error,
-        with_parts!() | ContainOwner | ContainTags | ContainDefault => error,
+        with_parts!()
+        | ContainOwner
+        | ContainTags
+        | ContainPathTags
+        | ContainDefault
+        | ContainPath => error,
         Get | GetDetail | Schema | Can => error,
         loads!() | rowless!() => plain(op),
         adds!() | changes!() | Touch | Delete | Purge | Restore | Select | Clear => error,
@@ -383,7 +397,12 @@ fn expected(op: Op, state: State) -> &'static str {
             rowless!() | Can => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => "db",
             by_related!() => "db",
-            with_parts!() | ContainOwner | ContainTags | ContainDefault => "db",
+            with_parts!()
+            | ContainOwner
+            | ContainTags
+            | ContainPathTags
+            | ContainDefault
+            | ContainPath => "db",
             Get | GetDetail | Schema => "db",
             adds!() | changes!() | Touch | Delete | Purge | Restore | Select | Clear => "db",
             association_writes!() => "db",
@@ -396,7 +415,12 @@ fn expected(op: Op, state: State) -> &'static str {
             WithDeleted | OnlyDeleted => "1 row",
             Purge | Restore => "ok",
             own_rows!() | by_related!() | Has | HasWhere | DoesntHave => out_of_reach(op),
-            with_parts!() | ContainOwner | ContainTags | ContainDefault => out_of_reach(op),
+            with_parts!()
+            | ContainOwner
+            | ContainTags
+            | ContainPathTags
+            | ContainDefault
+            | ContainPath => out_of_reach(op),
             Get | GetDetail | loads!() | rowless!() | Schema | Can => out_of_reach(op),
             adds!() | changes!() | Touch | Delete | Select | Clear => out_of_reach(op),
             association_writes!() => out_of_reach(op),
@@ -408,7 +432,12 @@ fn expected(op: Op, state: State) -> &'static str {
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => {
                 out_of_reach(op)
             }
-            with_parts!() | ContainOwner | ContainTags | ContainDefault => out_of_reach(op),
+            with_parts!()
+            | ContainOwner
+            | ContainTags
+            | ContainPathTags
+            | ContainDefault
+            | ContainPath => out_of_reach(op),
             Get | GetDetail | ToJsonOne | Columns | Schema | Can => out_of_reach(op),
             adds!() | changes!() | Touch | Delete | Purge | Restore | Select | Clear => {
                 out_of_reach(op)
@@ -417,11 +446,17 @@ fn expected(op: Op, state: State) -> &'static str {
         },
         NullForeignKey => match op {
             ContainOwner => "1 row, 0 related",
-            ContainDefault | GetDetail => "1 row, parts 1, owner 0",
+            ContainDefault | ContainPath | GetDetail => "1 row, parts 1, owner 0",
             LoadOwner => "0 related",
             by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
-            with_parts!() | ContainTags | Get | LoadParts | LoadWhere | LoadTags => plain(op),
+            with_parts!()
+            | ContainTags
+            | ContainPathTags
+            | Get
+            | LoadParts
+            | LoadWhere
+            | LoadTags => plain(op),
             rowless!() | Schema | Can => plain(op),
             adds!() | changes!() | Touch | Delete | Purge | Restore | Select | Clear => plain(op),
             association_writes!() => plain(op),
@@ -429,8 +464,8 @@ fn expected(op: Op, state: State) -> &'static str {
         NullJoinColumn => match op {
             Has | HasWhere => "0 rows",
             DoesntHave => "1 row",
-            with_parts!() | ContainTags => "1 row, 0 related",
-            ContainDefault | GetDetail => "1 row, parts 0, owner 1",
+            with_parts!() | ContainTags | ContainPathTags => "1 row, 0 related",
+            ContainDefault | ContainPath | GetDetail => "1 row, parts 0, owner 1",
             LoadParts | LoadWhere | LoadTags => "0 related",
             by_related!() => plain(op),
             AddPart => "parts: invalid",
@@ -450,7 +485,12 @@ fn expected(op: Op, state: State) -> &'static str {
             PatchNew | PatchOld => "name: unknown",
             by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
-            with_parts!() | ContainOwner | ContainTags | ContainDefault => plain(op),
+            with_parts!()
+            | ContainOwner
+            | ContainTags
+            | ContainPathTags
+            | ContainDefault
+            | ContainPath => plain(op),
             Get | GetDetail | loads!() | Can => plain(op),
             Touch | Delete | Purge | Restore | Select | Clear => plain(op),
             association_writes!() => plain(op),
@@ -460,11 +500,18 @@ fn expected(op: Op, state: State) -> &'static str {
             Schema => "name: parts only_part tags",
             OrderByOwner | ContainOwner | LoadOwner | Select | Clear => "forbidden",
             OrderByOne => plain(op),
+            ContainPath => "UnknownPath(\"owner\")",
             ContainDefault | GetDetail => "1 row, parts 1",
             Insert => "forbidden",
             PatchNew => "owner_id: unknown",
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
-            with_parts!() | ContainTags | Get | LoadParts | LoadWhere | LoadTags => plain(op),
+            with_parts!()
+            | ContainTags
+            | ContainPathTags
+            | Get
+            | LoadParts
+            | LoadWhere
+            | LoadTags => plain(op),
             Can | changes!() | Touch | Delete | Purge | Restore => plain(op),
             association_writes!() => plain(op),
         },
@@ -474,13 +521,20 @@ fn expected(op: Op, state: State) -> &'static str {
             PatchOld => "name: read_only",
             by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
-            with_parts!() | ContainOwner | ContainTags | ContainDefault => plain(op),
+            with_parts!()
+            | ContainOwner
+            | ContainTags
+            | ContainPathTags
+            | ContainDefault
+            | ContainPath => plain(op),
             Get | GetDetail | loads!() | rowless!() | Schema | Can => plain(op),
             Touch | Delete | Purge | Restore => plain(op),
             association_writes!() => plain(op),
         },
         RelatedDenied => match op {
             by_related!() | Has | HasWhere | DoesntHave => "forbidden",
+            ContainPath => "UnknownPath(\"parts\")",
+            ContainPathTags => "UnknownPath(\"tags\")",
             with_parts!() | ContainOwner | ContainTags | loads!() => "forbidden",
             ContainDefault | GetDetail => "1 row",
             Schema => "name owner_id:",
@@ -494,7 +548,12 @@ fn expected(op: Op, state: State) -> &'static str {
             association_writes!() => "forbidden",
             by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
-            with_parts!() | ContainOwner | ContainTags | ContainDefault => plain(op),
+            with_parts!()
+            | ContainOwner
+            | ContainTags
+            | ContainPathTags
+            | ContainDefault
+            | ContainPath => plain(op),
             Get | GetDetail | loads!() | rowless!() | Schema | Can => plain(op),
             adds!() | changes!() | Touch | Delete | Purge | Restore | Select | Clear => plain(op),
         },
@@ -507,7 +566,12 @@ fn expected(op: Op, state: State) -> &'static str {
             Attach | Detach | DetachAll | Sync => plain(op),
             by_related!() => plain(op),
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => plain(op),
-            with_parts!() | ContainOwner | ContainTags | ContainDefault => plain(op),
+            with_parts!()
+            | ContainOwner
+            | ContainTags
+            | ContainPathTags
+            | ContainDefault
+            | ContainPath => plain(op),
             Get | GetDetail | loads!() | rowless!() | Schema | Can => plain(op),
             adds!() | changes!() | Touch | Delete | Purge | Restore | Select | Clear => plain(op),
         },
@@ -519,7 +583,12 @@ fn expected(op: Op, state: State) -> &'static str {
             own_rows!() | WithDeleted | OnlyDeleted | Has | HasWhere | DoesntHave => {
                 without_related(op)
             }
-            with_parts!() | ContainOwner | ContainTags | ContainDefault => without_related(op),
+            with_parts!()
+            | ContainOwner
+            | ContainTags
+            | ContainPathTags
+            | ContainDefault
+            | ContainPath => without_related(op),
             Get | GetDetail | loads!() | rowless!() | Schema | Can => without_related(op),
             adds!() | changes!() | Touch | Delete | Purge | Restore | Select | Clear => {
                 without_related(op)
@@ -538,8 +607,8 @@ fn asked(op: Op) -> &'static str {
         own_rows!() | WithDeleted | OnlyDeleted | Get | Can => "things.view",
         Has | HasWhere | DoesntHave | with_parts!() | OrderByOne => "parts.view things.view",
         ContainOwner | OrderByOwner => "owners.view things.view",
-        ContainTags => "links.view tags.view things.view",
-        ContainDefault | GetDetail => "owners.view parts.view things.view",
+        ContainTags | ContainPathTags => "links.view tags.view things.view",
+        ContainDefault | ContainPath | GetDetail => "owners.view parts.view things.view",
         LoadParts | LoadWhere => "parts.view",
         LoadOwner => "owners.view",
         LoadTags => "links.view tags.view",
@@ -570,8 +639,8 @@ fn limited_by(op: Op) -> &'static str {
         own_rows!() | WithDeleted | OnlyDeleted | Get => "things.view",
         Has | HasWhere | DoesntHave | with_parts!() | OrderByOne => "parts.view things.view",
         ContainOwner | OrderByOwner => "owners.view things.view",
-        ContainTags => "links.view tags.view things.view",
-        ContainDefault | GetDetail => "owners.view parts.view things.view",
+        ContainTags | ContainPathTags => "links.view tags.view things.view",
+        ContainDefault | ContainPath | GetDetail => "owners.view parts.view things.view",
         LoadParts | LoadWhere => "parts.view",
         LoadOwner => "owners.view",
         LoadTags => "links.view tags.view",
@@ -1002,6 +1071,19 @@ async fn call(ctx: &Context, cell: Cell) -> Result<String, RepoError> {
         ContainDefault => {
             let found = find().contain_default().all().await?;
             found.first().map_or_else(|| rows(0), default)
+        }
+        ContainPath => {
+            let found = find().contain_path("parts").contain_path("owner");
+            found.all().await?.first().map_or_else(|| rows(0), default)
+        }
+        ContainPathTags => {
+            let found = find().contain_path("tags").all().await?;
+            related(
+                found
+                    .iter()
+                    .map(|row| row.related(Things::TAGS).unwrap().len())
+                    .collect(),
+            )
         }
         Get => {
             assert_eq!(repo.get(key).await?.id, id);

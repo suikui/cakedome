@@ -40,6 +40,7 @@ mod lookups;
 mod mysql_only;
 mod order_by_related;
 mod order_columns;
+mod paths;
 mod permission_loops;
 mod policy;
 mod primary_key_names;

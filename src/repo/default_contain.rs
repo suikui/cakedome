@@ -1,4 +1,4 @@
-//! The contains of `Dome::default_contain`, which names its associations.
+//! The contains given by name: the paths of `Find::contain_path` and `Dome::default_contain`.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::RepoError;
 use super::contain::{Containable, ErasedContain, With, contained_twice};
 use super::guard::registered_dome;
+use super::path::{levels, names, usable_part, usable_path};
 use crate::association::Association;
 use crate::context::Context;
 use crate::dome::Dome;
@@ -66,23 +67,38 @@ pub(super) fn default_paths<D: Dome>(
     let paths = registered_dome::<D>(ctx)?.default_contain(ctx);
     for path in &paths {
         check_default_path(ctx, meta, path)?;
-        let first = path.split('.').next();
-        if let Some(contained) = contains.iter().find(|c| Some(c.name()) == first) {
-            return Err(contained_twice(contained.name()));
-        }
+        check_not_contained(path, contains)?;
     }
     Ok(paths)
 }
 
-/// Builds the contains of `paths`, following each until a level is unusable.
+/// Refuses a path that starts with one of `contains`: the two cannot be read as one, because a
+/// declaration may carry conditions of its own.
+pub(super) fn check_not_contained<D: Dome>(
+    path: &str,
+    contains: &[Arc<dyn ErasedContain<D>>],
+) -> Result<(), RepoError> {
+    let first = names(path).next();
+    match contains.iter().find(|c| Some(c.name()) == first) {
+        Some(contained) => Err(contained_twice(contained.name())),
+        None => Ok(()),
+    }
+}
+
+/// Builds the contains of `paths`, each of which must be usable to its end, and of `defaults`, each
+/// followed until a level is unusable. An association they share is contained once.
 pub(super) async fn usable_contains<D: Dome>(
     ctx: &Context,
-    paths: &[&str],
+    paths: &[String],
+    defaults: &[&str],
 ) -> Result<Vec<Arc<dyn ErasedContain<D>>>, RepoError> {
     let meta = ctx.registry().registered_meta::<D>()?;
     let mut tree = ContainTree::default();
     for path in paths {
-        tree.insert(&trace(ctx, meta, path).await?);
+        tree.insert(&usable_path(ctx, meta, path).await?);
+    }
+    for path in defaults {
+        tree.insert(&usable_part(ctx, meta, path).await?);
     }
     build_contains::<D>(&tree)
 }
@@ -116,48 +132,20 @@ pub(crate) fn contain_tree<S: Dome, A: Containable<S>>(
     Ok(Box::new(contain))
 }
 
-/// Follows a path level by level and returns the associations found, up to the first level that is
-/// not `Association::usable`.
-///
-/// From the second level, the target entity's associations are looked up by name.
-async fn trace(
-    ctx: &Context,
-    meta: &EntityMeta,
-    path: &str,
-) -> Result<Vec<Arc<dyn Association>>, RepoError> {
-    let mut found: Vec<Arc<dyn Association>> = Vec::new();
-    for segment in path.split('.') {
-        let owner = match found.last() {
-            None => Some(meta),
-            Some(previous) => ctx.registry().meta(previous.target()),
-        };
-        match owner.and_then(|owner| owner.relation(segment)) {
-            Some(r) if r.usable(ctx).await? => found.push(r.clone()),
-            _ => break,
-        }
-    }
-    Ok(found)
-}
-
 fn check_default_path(ctx: &Context, meta: &EntityMeta, path: &str) -> Result<(), RepoError> {
-    if path.split('.').any(str::is_empty) {
+    if names(path).any(str::is_empty) {
         return Err(RepoError::usage(format!(
             "{}: default_contain {path} has an empty name",
             meta.name
         )));
     }
-    let mut owner = Some(meta);
-    for segment in path.split('.') {
-        let Some(current) = owner else {
-            break;
-        };
-        let Some(relation) = current.relation(segment) else {
+    for level in levels(ctx, meta, path) {
+        if level.association.is_none() {
             return Err(RepoError::usage(format!(
-                "{}: default_contain {path}: {segment} is not registered on {}",
-                meta.name, current.name
+                "{}: default_contain {path}: {} is not registered on {}",
+                meta.name, level.name, level.owner.name
             )));
-        };
-        owner = ctx.registry().meta(relation.target());
+        }
     }
     Ok(())
 }

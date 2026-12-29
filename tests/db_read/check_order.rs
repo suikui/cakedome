@@ -275,6 +275,8 @@ enum Uses {
     WithCountAndContain,
     ContainAndHas,
     DefaultAndContain,
+    ContainPath,
+    ContainPathAndContain,
     OrderByRelated,
 }
 
@@ -588,6 +590,12 @@ async fn read(repo: &Repo<'_, Own>, uses: Uses, by: By, wrong: bool) -> Result<(
             read!(find.contain_default().contain(Own::ITEMS), by)
         }
         Uses::DefaultAndContain => read!(find.contain_default().contain(Own::CUSTOMER), by),
+        // Twice, once by its name.
+        Uses::ContainPath if wrong => {
+            read!(find.contain(Own::ITEMS).contain_path("items"), by)
+        }
+        Uses::ContainPath => read!(find.contain_path("items"), by),
+        Uses::ContainPathAndContain => read!(find.contain_path("items").contain(customer), by),
         Uses::OrderByRelated => {
             let id = customers::Column::Id;
             read!(find.order_by_related(customer, id, Order::Asc), by)
@@ -810,6 +818,8 @@ async fn a_read_returns_the_error_of_the_first_check_that_fails() {
         WithCountAndContain,
         ContainAndHas,
         DefaultAndContain,
+        ContainPath,
+        ContainPathAndContain,
     ] {
         ops.extend([By::All, By::First, By::Chunk].map(|by| Read(uses, by)));
     }
