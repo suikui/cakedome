@@ -1,5 +1,5 @@
-//! What a `Find` attaches to the rows it reads: the associations of `contain` and `contain_default`
-//! and the counts of `with_count` and `with_exists`.
+//! What a `Find` attaches to the rows it reads: the associations of `contain`, `contain_path` and
+//! `contain_default` and the counts of `with_count` and `with_exists`.
 
 use std::any::TypeId;
 use std::sync::Arc;
@@ -16,6 +16,8 @@ use crate::row::ModelOf;
 
 pub(in crate::repo) struct Attached<D: Dome> {
     pub(super) contains: Vec<Arc<dyn ErasedContain<D>>>,
+    /// The paths of `contain_path`, as given.
+    pub(super) paths: Vec<String>,
     /// Whether to read the associations of `Dome::default_contain`.
     pub(super) defaults: bool,
     pub(super) aggregates: Vec<Aggregate<D>>,
@@ -25,6 +27,7 @@ impl<D: Dome> Attached<D> {
     pub(super) fn none() -> Self {
         Self {
             contains: Vec::new(),
+            paths: Vec::new(),
             defaults: false,
             aggregates: Vec::new(),
         }
@@ -35,6 +38,7 @@ impl<D: Dome> Clone for Attached<D> {
     fn clone(&self) -> Self {
         Self {
             contains: self.contains.clone(),
+            paths: self.paths.clone(),
             defaults: self.defaults,
             aggregates: self.aggregates.clone(),
         }
@@ -58,10 +62,43 @@ where
         self
     }
 
+    /// Reads with the associations that `path` names contained: names of declarations, joined with
+    /// `.`. For names that are only known while the program runs, such as those a user chooses.
+    ///
+    /// ```text
+    /// let rows = ctx.repo::<OrdersDome>()
+    ///     .find()
+    ///     .contain_path("customer")
+    ///     .contain_path("items.product")
+    ///     .all()
+    ///     .await?;
+    /// let items = rows[0].related(OrdersDome::ITEMS)?;
+    /// ```
+    ///
+    /// `items.product` reads the items too. Paths with the same beginning, also those of
+    /// `contain_default`, read what they share once.
+    ///
+    /// Before reading any row, `all` fails with
+    ///
+    /// - `Usage` if the path starts with the name of an association given to `contain`, which may
+    ///   have conditions of its own. Like that of `contain`, it comes before `can(View)` of this Dome.
+    /// - `UnknownPath`, after `can(View)` of this Dome, if a name is empty, is not that of an
+    ///   association there, or is that of one that is not usable (see `Dome::column_access`), and if
+    ///   there are more than 10 names. `contain` gives `Forbidden` for one that is not usable. Here the
+    ///   user may have chosen the name, and another error would tell that it exists.
+    ///
+    /// **Keep a list of the names that a user may choose in the application.** Every parent has its own
+    /// copy of the rows read, so within the 10 names, associations that refer to each other, such as
+    /// `items.order.items.order`, can still use up the memory.
+    pub fn contain_path(mut self, path: &str) -> Self {
+        self.attached.paths.push(path.to_string());
+        self
+    }
+
     /// Reads with the associations of `Dome::default_contain` contained, silently dropping levels
-    /// the caller cannot view; `contain` can add more.
-    /// `all` fails with `RepoError::Usage` if a name is also contained explicitly, even one the
-    /// caller cannot view.
+    /// the caller cannot view; `contain` and `contain_path` can add more.
+    /// `all` fails with `RepoError::Usage` if a name is also given to `contain`, even one the caller
+    /// cannot view.
     pub fn contain_default(mut self) -> Self {
         self.attached.defaults = true;
         self

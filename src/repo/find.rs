@@ -11,7 +11,7 @@ use sea_orm::{
 
 use super::before_find::run_before_find;
 use super::contain::{ErasedContain, all_declared, attach_contains, require_all_usable};
-use super::default_contain::{default_paths, usable_contains};
+use super::default_contain::{check_not_contained, default_paths, usable_contains};
 use super::guard::{
     DeletedRows, Guard, authorize, deleted_flag, registered_dome, scoped_condition,
 };
@@ -37,7 +37,8 @@ use attached::{Attached, attach_aggregates};
 /// The checks run in this order, and the first to fail is returned: mistakes in the code
 /// (`NotRegistered`, `Usage`), a failed transaction (`Db`), `can(View)` of this Dome (`Forbidden`),
 /// then whether the associations it reads, filters or orders by, nested ones included, are usable
-/// (`Forbidden`). Only after them do `row_access` and `before_find` run and rows get read.
+/// (`Forbidden`), those that `contain_path` names last (`UnknownPath`, also for a name that does not
+/// exist). Only after them do `row_access` and `before_find` run and rows get read.
 ///
 /// ```text
 /// let rows = ctx.repo::<CustomersDome>()
@@ -80,6 +81,8 @@ use attached::{Attached, attach_aggregates};
 /// }
 /// let rows = find.all().await?;
 /// ```
+///
+/// `contain_path` takes the names of the associations instead, for those that a user chooses.
 ///
 /// `with_count` and `with_exists` read the number of rows of an association per row:
 ///
@@ -155,26 +158,22 @@ where
         }
     }
 
-    /// Returns the matching rows, each with the associations of `contain` and `contain_default` and
-    /// the counts of `with_count` and `with_exists`. Fails with `Forbidden` without `can(View)`.
+    /// Returns the matching rows, each with the associations of `contain`, `contain_path` and
+    /// `contain_default` and the counts of `with_count` and `with_exists`. Fails with `Forbidden`
+    /// without `can(View)`.
     pub async fn all(self) -> Result<Vec<Loaded<E::Model>>, RepoError> {
         let Find {
             query,
             error,
             attached,
         } = self;
-        let Attached {
-            contains,
-            defaults,
-            aggregates,
-        } = attached;
         let ctx = query.ctx;
-        let cleared = query.clear(error, contains, defaults).await?;
+        let cleared = query.clear(error, &attached).await?;
         let rows = query.rows(&cleared).await?;
         let mut rows: Vec<_> = rows.into_iter().map(Loaded::new).collect();
         if !rows.is_empty() {
             attach_contains(ctx, &cleared.contains, &mut rows).await?;
-            attach_aggregates(ctx, &aggregates, &mut rows).await?;
+            attach_aggregates(ctx, &attached.aggregates, &mut rows).await?;
         }
         Ok(rows)
     }
@@ -190,7 +189,7 @@ where
     /// Returns the rows of `all` as Models, without what `contain` and the like attach, for the reads
     /// inside cakedome.
     pub(crate) async fn models(self) -> Result<Vec<E::Model>, RepoError> {
-        let cleared = self.query.clear::<D>(self.error, Vec::new(), false).await?;
+        let cleared = self.query.clear::<D>(self.error, &Attached::none()).await?;
         self.query.rows(&cleared).await
     }
 
@@ -317,9 +316,9 @@ where
     /// here: its `before` was read earlier, without the lock. There too, the lock lasts until the save
     /// has ended only if the application began a transaction around the save.
     ///
-    /// Only rows of this Dome are locked, also with `contain`, `contain_default`, `with_count`,
-    /// `with_exists` and in each page of `chunk_by_id`. The contained associations and the counts are
-    /// read without the lock, and `count` and `subquery` ignore it.
+    /// Only rows of this Dome are locked, also with `contain`, `contain_path`, `contain_default`,
+    /// `with_count`, `with_exists` and in each page of `chunk_by_id`. The contained associations and
+    /// the counts are read without the lock, and `count` and `subquery` ignore it.
     ///
     /// Rows that are not returned can be locked as well. PostgreSQL also locks those that `offset`
     /// skips. MySQL locks the rows that it reads to find the result: without an index for the order,
@@ -481,7 +480,7 @@ where
     ///     .await?;
     /// ```
     pub async fn into_select(self) -> Result<Select<E>, RepoError> {
-        let cleared = self.query.clear::<D>(self.error, Vec::new(), false).await?;
+        let cleared = self.query.clear::<D>(self.error, &Attached::none()).await?;
         Ok(self.query.select(&cleared).await?.0)
     }
 }
@@ -490,8 +489,8 @@ where
 /// `FindState::clear` makes one.
 pub(super) struct Cleared<D: Dome> {
     guard: Guard<D>,
-    /// What to attach to the rows: the associations of `contain`, then the usable ones of
-    /// `contain_default`.
+    /// What to attach to the rows: the associations of `contain`, then those of `contain_path` and
+    /// the usable ones of `contain_default`.
     contains: Vec<Arc<dyn ErasedContain<D>>>,
 }
 
@@ -501,27 +500,27 @@ impl<E: DomeEntity> FindState<'_, E> {
     pub(super) async fn clear<D: Dome<Entity = E>>(
         &self,
         error: Option<RepoError>,
-        mut contains: Vec<Arc<dyn ErasedContain<D>>>,
-        defaults: bool,
+        attached: &Attached<D>,
     ) -> Result<Cleared<D>, RepoError> {
         let ctx = self.ctx;
-        let paths = self.declared(error, &contains, defaults)?;
+        let defaults = self.declared(error, attached)?;
         let guard = authorize::<D>(ctx, Action::View).await?;
         for association in &self.used {
             require_usable(ctx, &**association).await?;
         }
+        let mut contains = attached.contains.clone();
         require_all_usable(ctx, &contains).await?;
-        contains.extend(usable_contains(ctx, &paths).await?);
+        contains.extend(usable_contains(ctx, &attached.paths, &defaults).await?);
         Ok(Cleared { guard, contains })
     }
 
     /// Returns the first mistake in the code, found without the DB and the permission methods.
-    /// Without one, returns the paths of `Dome::default_contain`, if `defaults`.
+    /// Without one, returns the paths of `Dome::default_contain`, if they are to be read. A name that
+    /// `contain_path` does not find is left to `clear`: without `can(View)`, it is not to be told.
     fn declared<D: Dome<Entity = E>>(
         &self,
         error: Option<RepoError>,
-        contains: &[Arc<dyn ErasedContain<D>>],
-        defaults: bool,
+        attached: &Attached<D>,
     ) -> Result<Vec<&'static str>, RepoError> {
         if let Some(error) = error {
             return Err(error);
@@ -530,8 +529,12 @@ impl<E: DomeEntity> FindState<'_, E> {
             deleted_flag::<D>(self.ctx)?;
         }
         registered_dome::<D>(self.ctx)?;
+        let contains = &attached.contains;
         all_declared(self.ctx, contains)?;
-        if defaults {
+        for path in &attached.paths {
+            check_not_contained(path, contains)?;
+        }
+        if attached.defaults {
             default_paths(self.ctx, contains)
         } else {
             Ok(Vec::new())

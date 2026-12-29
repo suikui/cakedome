@@ -1046,6 +1046,26 @@ fn default_contain(&self, ctx: &Context) -> Vec<&'static str> {
 }
 ```
 
+### 名前で選んだ関連
+
+一覧に出す関連を利用者が選ぶ画面では、`contain_path` に関連の名前を渡します。関連の関連は `.` でつなぎます。`chosen` は、画面から届いた `Vec<String>` です。
+
+```rust
+/// この一覧で選んでよい関連
+const CHOICES: [&str; 3] = ["customer", "items", "items.product"];
+
+let mut listed = orders.find();
+for path in chosen.iter().filter(|path| CHOICES.contains(&path.as_str())) {
+    listed = listed.contain_path(path);
+}
+let rows = listed.all().await?;
+```
+
+- 読んだ関連は、`contain` と同じく `related` と `to_json` で取り出せます。
+- `items` と `items.product` のように重なる名前は、まとめて1回だけ読みます。`contain_default` と重なっても同じです。`contain` した関連で始まる名前は `Usage` のエラーになるので、どちらかにそろえてください。
+- 無い名前と、この利用者が使えない関連は、どちらも `UnknownPath` のエラーになります。`contain` は、使えない関連に `Forbidden` を返しますが、名前を利用者が選ぶときに分けると、その関連があることが分かってしまうためです。
+- **選んでよい名前の一覧は、アプリが持ってください。** つなげられる関連は10個までで、超えると `UnknownPath` になります。それでも、一覧が無ければ、`items.order.items.order` のように互いを指す関連を選ばれて、メモリを使い切ることがあります。読んだ行は親ごとに持つので、つなぐたびに掛け算で増えるためです。
+
 ## 7. 書く
 
 ```rust
@@ -1179,10 +1199,11 @@ order_items::Entity::insert_many(rows)
 | `Validation`・`IndexedValidation` | 入力を断った | 422 とエラーの中身 |
 | `Forbidden` | この利用者には許されていない | 403 |
 | `NotFound` | 行が無い、削除済み、利用者の範囲の外 | 404 |
+| `UnknownPath` | 名前で選んだ関連が無いか、この利用者には使えない | 400 |
 | `Conflict`・`Duplicate`・`Restricted` | `update_if` の条件が偽、一意索引が値を断った、行がまだ使われている | 409 |
 | `App` | フックが返した、アプリのエラー | アプリが決める |
 | `Db` | DB が文を断った、DB につながらない | 500 |
-| `Usage`・`NotRegistered`・`ManagedColumn`・`BeforeFindReentered` | アプリの間違い。同じ関連を2回 `contain` した、登録していない宣言を使った、権限のメソッドで自分の Dome を読んだ、など。利用者の入力では起きない。`Usage` は、関連の操作の間に別の接続が行をほかの親へ移したときも | 500。コードを直す |
+| `Usage`・`NotRegistered`・`ManagedColumn`・`BeforeFindReentered` | アプリの間違い。同じ関連を2回 `contain` した、登録していない宣言を使った、権限のメソッドで自分の Dome を読んだ、など。利用者の入力では起きない（`contain` した関連を、`contain_path` で選べる名前にも入れたときを除く）。`Usage` は、関連の操作の間に別の接続が行をほかの親へ移したときも | 500。コードを直す |
 
 `RepoError` の値は増えることがあるので、`match` の最後に `_` を書いてください。
 
