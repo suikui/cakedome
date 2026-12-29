@@ -523,6 +523,44 @@ async fn a_name_is_refused_after_the_permission_to_read_and_before_the_rows() {
     tx.rollback().await.unwrap();
 }
 
+/// The mistake of containing an association twice is not to tell a viewer who chose the name that there
+/// is such an association.
+#[tokio::test]
+async fn a_contained_name_is_a_mistake_only_after_the_permission_to_read() {
+    let db = db().await;
+    let (stranger, _) = Setup {
+        permissions: &["entity.order_items.*", "entity.setting_*"],
+        ..Setup::default()
+    }
+    .context(&db);
+    let (no_tags, _) = Setup {
+        permissions: NO_TAGS,
+        ..Setup::default()
+    }
+    .context(&db);
+
+    for path in ["items", "items.nope", "tags", "nope"] {
+        let find = stranger.repo::<Orders>().find().contain(Orders::ITEMS);
+        let read = find.contain_path(path).all().await;
+        assert!(
+            matches!(read, Err(RepoError::Forbidden)),
+            "without the orders, {path}: {read:?}"
+        );
+        let find = no_tags.repo::<Orders>().find().contain(Orders::TAGS);
+        let read = find.contain_path(path).all().await;
+        assert!(
+            matches!(read, Err(RepoError::Forbidden)),
+            "without the tags, {path}: {read:?}"
+        );
+    }
+
+    let (ctx, log) = Setup::default().context(&db);
+    let find = ctx.repo::<Orders>().find().contain(Orders::ITEMS);
+    let read = find.contain_path("items").all().await;
+    assert!(is_usage_error(&read), "{read:?}");
+    assert!(log.take().is_empty(), "row_access is not asked");
+}
+
 /// As with `contain`, what is read along with the rows does not matter to those that read none of it.
 #[tokio::test]
 async fn count_and_subquery_do_not_look_at_the_paths_to_contain() {
