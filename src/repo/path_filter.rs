@@ -1,5 +1,5 @@
-//! `PathFilter`, the conditions of `Find::filter_path`, and how they are read: first the names of all of
-//! them are looked up, then the condition of the query is built.
+//! `PathFilter`, the conditions of `Find::filter_path`, and how they are read: first too many of them are
+//! refused, next the names of all of them are looked up, then the condition of the query is built.
 
 use std::sync::Arc;
 
@@ -63,7 +63,8 @@ use crate::registry::DomeOps;
 /// They are written as in `Find::order_by_path`: the names of associations, joined with `.`, and, for
 /// `column`, at the end that of the column in the JSON of a row. A hasMany and a many-to-many can be
 /// among the associations here. Inside a `has` and a `doesnt_have`, the names start at the target. As
-/// there, a column whose own name has a `.` in it cannot be given, and may lead to another column.
+/// there, a column whose own name has a `.` in it cannot be given, and may lead to another column. The
+/// name of an association never has one (see `DomeConfig::association`).
 ///
 /// All of them are looked up, whatever the other conditions, after `can(View)` of the Dome of the
 /// `Find` and before any row is read. The query fails with `UnknownPath`, which holds the path as it was
@@ -86,8 +87,13 @@ use crate::registry::DomeOps;
 ///
 /// **Limit how many conditions a user may add as well.** MySQL can take seconds, even tens of them, to plan
 /// a query with seven or more conditions on associations side by side in an `all`; those on one target
-/// belong in one `has`, which avoids it. On any database, about a thousand conditions side by side, or
-/// some hundreds of `nest` in each other, overflow the stack and end the process.
+/// belong in one `has`, which avoids it.
+///
+/// On any database, a query takes at most 100 conditions: many more would overflow the stack and end the
+/// process. Each `column`, `has`, `doesnt_have` and `nest` is one, and those inside a `has`, a
+/// `doesnt_have` or a `nest` count as well, in all the `filter_path` of the query together. A `filter_path`
+/// without a condition counts as one. With more, the query fails with `TooManyConditions`, after
+/// `can(View)` and before the names are looked up.
 ///
 /// # Values
 ///
@@ -107,8 +113,15 @@ use crate::registry::DomeOps;
 #[derive(Clone)]
 pub struct PathFilter {
     any: bool,
+    /// Without those that went beyond `MAX_CONDITIONS`.
     conditions: Vec<Named>,
+    /// How many conditions were added, those inside them included.
+    count: usize,
 }
+
+/// The conditions of all the `filter_path` of a query together. The SQL of conditions side by side is
+/// nested as that of a `nest` is, so either would overflow the stack and end the process.
+const MAX_CONDITIONS: usize = 100;
 
 /// One condition, its names as given.
 #[derive(Clone)]
@@ -134,6 +147,7 @@ impl PathFilter {
         Self {
             any: false,
             conditions: Vec::new(),
+            count: 0,
         }
     }
 
@@ -142,11 +156,23 @@ impl PathFilter {
         Self {
             any: true,
             conditions: Vec::new(),
+            count: 0,
         }
     }
 
     fn with(mut self, condition: Named) -> Self {
-        self.conditions.push(condition);
+        let inside = match &condition {
+            Named::Column { .. } => 0,
+            Named::Filter(filter)
+            | Named::Has { target: filter, .. }
+            | Named::DoesntHave { target: filter, .. } => filter.count,
+        };
+        // Saturating, as a filter that holds clones of itself doubles the count each time.
+        self.count = self.count.saturating_add(inside).saturating_add(1);
+        // The query will be refused. Kept, a deep `nest` would overflow the stack when it is dropped.
+        if self.count <= MAX_CONDITIONS {
+            self.conditions.push(condition);
+        }
         self
     }
 
@@ -222,6 +248,16 @@ impl PathFilter {
             conditions,
         })
     }
+}
+
+/// `TooManyConditions` if `filters`, all those of a query, have more than `MAX_CONDITIONS` together.
+pub(super) fn check_count(filters: &[PathFilter]) -> Result<(), RepoError> {
+    // One without a condition is in the SQL as well, as a condition that no row meets if it is an `any`.
+    let counts = filters.iter().map(|filter| filter.count.max(1));
+    if counts.fold(0, usize::saturating_add) > MAX_CONDITIONS {
+        return Err(RepoError::TooManyConditions);
+    }
+    Ok(())
 }
 
 async fn look_up_has(

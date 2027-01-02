@@ -1965,7 +1965,6 @@ mod screens {
 
     #[tokio::test]
     async fn guide_filter_path_example_runs() -> Result<(), RepoError> {
-        use cakedome::repo::PathFilter;
         use sea_orm::ExprTrait;
 
         let db = support::db().await;

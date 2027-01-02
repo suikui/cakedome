@@ -16,7 +16,7 @@ use super::guard::{
     DeletedRows, Guard, authorize, deleted_flag, registered_dome, scoped_condition,
 };
 use super::order::{OrderBy, OrderKey, direction};
-use super::path_filter::FoundFilter;
+use super::path_filter::{FoundFilter, check_count};
 use super::{Chunks, FindOptions, Loaded, PathFilter, RepoError};
 use crate::association::{Association, Loadable, ToOne, registered_association, require_usable};
 use crate::context::Context;
@@ -39,9 +39,10 @@ use attached::{Attached, attach_aggregates};
 /// The checks run in this order, and the first to fail is returned: mistakes in the code
 /// (`NotRegistered`, `Usage`), a failed transaction (`Db`), `can(View)` of this Dome (`Forbidden`),
 /// then whether the associations it reads, filters or orders by, nested ones included, are usable
-/// (`Forbidden`), and last what `filter_path`, `order_by_path` and `contain_path` name (`UnknownPath`,
-/// also for a name that does not exist, and `Usage` for one that `contain_path` shares with `contain`).
-/// Only after them do `row_access` and `before_find` run and rows get read.
+/// (`Forbidden`), how many conditions `filter_path` has (`TooManyConditions`), and last what
+/// `filter_path`, `order_by_path` and `contain_path` name (`UnknownPath`, also for a name that does not
+/// exist, and `Usage` for one that `contain_path` shares with `contain`). Only after them do
+/// `row_access` and `before_find` run and rows get read.
 ///
 /// ```text
 /// let rows = ctx.repo::<CustomersDome>()
@@ -483,7 +484,8 @@ where
     }
 
     /// Keeps the rows that meet `filter`, whose conditions are on columns and associations given by
-    /// name, joined with "and" or "or". `PathFilter` tells what they mean and which names are refused.
+    /// name, joined with "and" or "or". `PathFilter` tells what they mean, which names are refused and
+    /// how many conditions a query takes.
     ///
     /// ```text
     /// // The orders without an item, and those of a customer called Yamada.
@@ -498,8 +500,9 @@ where
     /// ```
     ///
     /// The other conditions of the query, a second `filter_path` too, must be met as well: an "or" in
-    /// `filter` does not widen them. A name that does not exist, or that this user may not use or see,
-    /// fails with `UnknownPath`, after `can(View)` of this Dome and before any row is read.
+    /// `filter` does not widen them. Too many conditions, those of all the `filter_path` together, fail
+    /// with `TooManyConditions`, and a name that does not exist, or that this user may not use or see,
+    /// with `UnknownPath`, both after `can(View)` of this Dome and before any row is read.
     pub fn filter_path(mut self, filter: PathFilter) -> Self {
         self.query.path_filters.push(filter);
         self
@@ -609,6 +612,7 @@ impl FindState<'_> {
         }
         let mut contains = attached.contains.clone();
         require_all_usable(ctx, &contains).await?;
+        check_count(&self.path_filters)?;
         let mut path_filters = Vec::with_capacity(self.path_filters.len());
         for filter in &self.path_filters {
             path_filters.push(filter.look_up::<D>(ctx).await?);

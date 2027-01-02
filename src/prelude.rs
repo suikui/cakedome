@@ -12,5 +12,5 @@ pub use crate::marshal::{FieldErrors, WriteMode};
 pub use crate::meta::Lifecycle;
 pub use crate::policy::{Action, ColumnAccess};
 pub use crate::registry::Registry;
-pub use crate::repo::{Find, Loaded, Repo, RepoError};
+pub use crate::repo::{Find, Loaded, PathFilter, Repo, RepoError};
 pub use crate::validate::ValidationInput;

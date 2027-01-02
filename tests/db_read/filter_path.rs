@@ -841,6 +841,114 @@ async fn a_column_is_at_most_ten_associations_away() {
     }
 }
 
+fn columns(start: PathFilter, n: usize) -> PathFilter {
+    (0..n).fold(start, |f, _| f.column("title", |c| c.eq("x")))
+}
+
+/// Filters of `n` conditions, and how many of a contract "x" and its parent "x" each keeps.
+fn filters_of(n: usize) -> [(&'static str, PathFilter, usize); 7] {
+    let last = columns(all(), 1);
+    let nested = (1..n).fold(last, |f, i| if i % 2 == 0 { all() } else { any() }.nest(f));
+    let lacks = (0..n).fold(any(), |f, _| f.doesnt_have("parent", all()));
+    [
+        ("columns in all", columns(all(), n), 2),
+        ("columns in any", columns(any(), n), 2),
+        ("doesnt_have in any", lacks, 1),
+        ("nest in nest", nested, 2),
+        (
+            "beside a nest",
+            columns(all().nest(all().nest(all())), n - 2),
+            2,
+        ),
+        ("in has", all().has("parent", columns(all(), n - 1)), 1),
+        (
+            "in doesnt_have",
+            all().doesnt_have("parent", columns(any(), n - 1)),
+            1,
+        ),
+    ]
+}
+
+fn is_too_many<T>(result: &Result<T, RepoError>) -> bool {
+    matches!(result, Err(RepoError::TooManyConditions))
+}
+
+/// More would overflow the stack and end the process, wherever they are in the filter.
+#[tokio::test]
+async fn a_filter_has_at_most_a_hundred_conditions() {
+    let (db, ctx) = setup().await;
+    let child = contracts::ActiveModel {
+        parent_id: Set(Some(insert_contract(&db, "x").await)),
+        ..contract("x")
+    };
+    child.insert(&*db).await.unwrap();
+    let find = || ctx.repo::<Contracts>().find();
+
+    for (place, filter, rows) in filters_of(100) {
+        assert_eq!(kept(&ctx, filter).await.len(), rows, "{place}");
+    }
+    for n in [101, 100_000] {
+        for (place, filter, _) in filters_of(n) {
+            let read = find().filter_path(filter.clone()).all().await;
+            assert!(is_too_many(&read), "{n} {place}: {read:?}");
+            let read = find().filter_path(filter.clone()).count().await;
+            assert!(is_too_many(&read), "{n} {place}: {read:?}");
+            let read = find().filter_path(filter.clone());
+            let read = read.subquery(contracts::Column::Id).await;
+            assert!(is_too_many(&read), "{n} {place}: {read:?}");
+            let mut chunks = find().filter_path(filter).chunk_by_id(2).unwrap();
+            let read = chunks.next_page().await;
+            assert!(is_too_many(&read), "{n} {place}: {read:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_conditions_of_all_filters_of_a_query_count_together() {
+    let (db, ctx) = setup().await;
+    insert_contract(&db, "x").await;
+    let find = |second: usize| {
+        let find = ctx.repo::<Contracts>().find();
+        find.filter_path(columns(all(), 60))
+            .filter_path(columns(any(), second))
+    };
+    assert_eq!(find(40).count().await.unwrap(), 1);
+    let read = find(41).count().await;
+    assert!(is_too_many(&read), "{read:?}");
+
+    // One without a condition is in the SQL too.
+    for (start, rows) in [(any as fn() -> PathFilter, 0), (all, 1)] {
+        let empty = |n: usize| {
+            let find = ctx.repo::<Contracts>().find();
+            (0..n).fold(find, |find, _| find.filter_path(start()))
+        };
+        assert_eq!(empty(100).count().await.unwrap(), rows);
+        let read = empty(3_000).count().await;
+        assert!(is_too_many(&read), "{read:?}");
+    }
+}
+
+#[tokio::test]
+async fn too_many_conditions_are_refused_after_the_permission_to_read_and_before_the_names() {
+    const OTHER: HasManyOf<Contracts, Stages> = HasManyOf::new("other", stages::Column::ContractId);
+    let (db, _) = setup().await;
+    let (ctx, log) = context_as(&db, user(&["entity.*"]), &[]);
+    let (stranger, _) = context_as(&db, user(&["entity.clients.*"]), &[]);
+    let filter = || columns(all(), 100).column("nope", |c| c.is_not_null());
+
+    let read = ctx.repo::<Contracts>().find().has(OTHER);
+    let read = read.filter_path(filter()).all().await;
+    assert!(is_usage_error(&read), "{read:?}");
+    let read = stranger.repo::<Contracts>().find().filter_path(filter());
+    let read = read.all().await;
+    assert!(matches!(read, Err(RepoError::Forbidden)), "{read:?}");
+    let named = all().column("nope", |c| c.is_not_null());
+    let read = ctx.repo::<Contracts>().find().filter_path(named);
+    let read = read.filter_path(filter()).all().await;
+    assert!(is_too_many(&read), "{read:?}");
+    assert!(log.take().is_empty(), "row_access is not asked");
+}
+
 #[tokio::test]
 async fn a_name_is_refused_after_the_permission_to_read_and_before_the_rows() {
     let (db, _) = setup().await;
