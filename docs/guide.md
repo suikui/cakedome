@@ -524,6 +524,9 @@ may read the same target with different conditions, such as `customer` and a `co
 `finder`. Declarations with a `filter` or `finder` only read, so they may share a foreign key with
 others, such as the comments of articles and of photos told apart by `comments.kind`.
 
+The name of an association cannot be empty or have a `.` in it, which separates the names in `contain_path` and the
+like: registering one panics.
+
 Other settings in `initialize`:
 
 | Method | Purpose |
@@ -1189,7 +1192,6 @@ certain customer, build a `PathFilter` and give it to `filter_path`. It takes th
 the columns, as `order_by_path` does. Here, `name` is the `String` that the page sent:
 
 ```rust
-use cakedome::repo::PathFilter;
 use sea_orm::ExprTrait;
 
 let filter = PathFilter::any()
@@ -1229,8 +1231,11 @@ or a later one.
   counted through nested `has`. cakedome does not stop a slow search within that.
 - **Limit how many conditions a user may add as well.** MySQL can take seconds, even tens of them, for a search with
   seven or more conditions on associations side by side in an `all`. Those on one item belong in one `has`, which
-  avoids it. On any database, about a thousand conditions side by side, or some hundreds of `nest` in each other,
-  overflow the stack and end the process.
+  avoids it.
+- A search takes at most 100 conditions, and one with more is the error `TooManyConditions`, as it could overflow the
+  stack and end the process. Each `column`, `has`, `doesnt_have` and `nest` counts as one, those inside another too,
+  and so do those of every `filter_path` of the query. A `filter_path` without a condition counts as one. To look for
+  one of many values, use one `column` with `is_in`.
 
 ### Reading many rows in parts
 
@@ -1635,6 +1640,7 @@ SeaORM writes the rows, so the following does not happen. Where you need it, cal
 | `Forbidden` | The user may not do this | 403 |
 | `NotFound` | The row is missing, deleted or out of the user's reach | 404 |
 | `UnknownPath` | An association or a column chosen by name does not exist, or this user cannot use it | 400 |
+| `TooManyConditions` | The `filter_path` of a search have more than 100 conditions together | 400 |
 | `Conflict`, `Duplicate`, `Restricted` | The condition of `update_if` is false, a unique index refuses the value, or the row is still in use | 409 |
 | `App` | An error of your own, returned by a hook | up to you |
 | `Db` | The database refused a statement or cannot be reached | 500 |

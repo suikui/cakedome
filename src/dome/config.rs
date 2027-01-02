@@ -237,9 +237,11 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
     /// `ManyToManyOf`).
     ///
     /// A declaration of another entity than `E` fails to compile. Panics, naming the association,
-    /// if the name is reserved (`_joinData`) or equals a column or its JSON key, a registered
-    /// virtual field or a registered association. `Registry::verify` checks that targets and join
-    /// tables are registered and that the type of each foreign key fits the column it refers to.
+    /// if the name is empty, has a `.` in it, which separates the names of a path such as that of
+    /// `Find::contain_path`, is reserved (`_joinData`) or equals a column or its JSON key, a
+    /// registered virtual field or a registered association. `Registry::verify` checks that targets
+    /// and join tables are registered and that the type of each foreign key fits the column it refers
+    /// to.
     ///
     /// ```text
     /// .association(Self::CUSTOMER)
@@ -260,12 +262,18 @@ impl<E: EntityTrait> DomeConfig<'_, E> {
         self
     }
 
-    /// Panics if `name`, for a new association or virtual field (`kind`), is reserved or taken.
+    /// Panics if `name`, for a new association or virtual field (`kind`), is reserved or taken, or if
+    /// no path could give that of an association.
     fn check_name(&mut self, kind: &str, name: &str) {
         let meta = self.meta();
+        if kind == ASSOCIATION && name.is_empty() {
+            panic!("{}: {kind} name is empty", meta.name);
+        }
         let mut columns = meta.fields.iter();
         let mistake = if name == JOIN_DATA_KEY {
             "is reserved"
+        } else if kind == ASSOCIATION && name.contains('.') {
+            "has a dot in it, which separates the names of a path"
         } else if columns.any(|f| f.name == name || f.json_key == name) {
             "is the same as a column name"
         } else if meta.relation(name).is_some() {

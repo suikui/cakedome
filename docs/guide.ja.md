@@ -378,6 +378,8 @@ belongsTo の `finder` は、相手を読むときと `belongs_to(A, id).select(
 
 **1つの外部キーが指す先は1つ**　外部キーに書き込める宣言（belongsTo のすべてと、`filter` も `finder` も無い hasMany・hasOne・多対多）は、同じ表の同じ列を指すようにします。違えば `Registry::verify` が panic します。1つの Dome に、同じ外部キーの belongsTo が2つ以上あるときは、相手の Dome も同じにします。参照先の確かめが、その Dome の権限を通るためです。同じ相手を、条件を変えて何通りに読んでもかまいません（`customer` と、`finder` で法人に限った `corporate_customer` など）。`filter` か `finder` のある hasMany・hasOne・多対多は読むだけなので、ほかの宣言と外部キーを共有できます（`comments.kind` で分ける、記事のコメントと写真のコメントなど）。
 
+関連の名前は、空にできず、`.` も使えません（`contain_path` などで、名前の区切りに使うため）。登録すると panic します。
+
 `initialize` で使えるほかの設定:
 
 | メソッド | 用途 |
@@ -928,7 +930,6 @@ let rows = listed.order_by_desc(orders::Column::Id).all().await?;
 「明細が1件も無い、または顧客が山田」のように、関連の「ある・無い」を「かつ」「または」でつなぐときは、`PathFilter` を組み立てて `filter_path` に渡します。関連と列は、`order_by_path` と同じく名前で指定します。`name` は、画面から届いた `String` です。
 
 ```rust
-use cakedome::repo::PathFilter;
 use sea_orm::ExprTrait;
 
 let filter = PathFilter::any()
@@ -953,7 +954,8 @@ let rows = orders.find().filter_path(filter).all().await?;
 - 値は、列の型に変えてから渡してください。型が違うと、PostgreSQL では `Db` エラーになり、MySQL ではエラーにならずに別の行に当たることがあります（文字列の列に数値の 0 を渡すと、`"abc"` にも当てはまります）。DB の `ENUM` の列には、`column.eq(ActiveEnum::as_enum(&State::Signed))` のように書きます（`sea_orm::ActiveEnum`。`State::Signed.as_enum()` と書くと、`ExprTrait` の同じ名前のメソッドになり、コンパイルが通りません）。
 - **値の無い行を探すときは `is_null()` を使ってください。** 型付きの `filter` と違い、`column.eq(None)` と `column.ne(None)` は、エラーにならず、どの行にも当てはまりません。
 - **選んでよい名前の一覧は、アプリが持ってください。** つなげられる関連は、入れ子の `has` も通して10個までです。その中での重い検索は、cakedome は止めません。
-- **利用者が足せる条件の数も、アプリで決めてください。** MySQL では、関連の条件を `all` に7個以上並べると、検索に数秒から数十秒かかることがあります。同じ1件についての条件なら、1つの `has` にまとめれば避けられます。また、どの DB でも、条件を千個ほど並べるか、`nest` を数百段重ねると、スタックがあふれてプロセスが落ちます。
+- **利用者が足せる条件の数も、アプリで決めてください。** MySQL では、関連の条件を `all` に7個以上並べると、検索に数秒から数十秒かかることがあります。同じ1件についての条件なら、1つの `has` にまとめれば避けられます。
+- 条件は、1つの検索で100個までです。超えると `TooManyConditions` のエラーになります。多すぎると、スタックがあふれてプロセスが落ちるためです。`column`・`has`・`doesnt_have`・`nest` を1個ずつ、入れ子の中も、何回か呼んだ `filter_path` も合わせて数えます。条件の無い `filter_path` も1個です。たくさんの値のどれかを探すときは、1つの `column` で `is_in` を使ってください。
 
 ### 大量の行を分けて読む
 
@@ -1251,6 +1253,7 @@ order_items::Entity::insert_many(rows)
 | `Forbidden` | この利用者には許されていない | 403 |
 | `NotFound` | 行が無い、削除済み、利用者の範囲の外 | 404 |
 | `UnknownPath` | 名前で選んだ関連・列が無いか、この利用者には使えない | 400 |
+| `TooManyConditions` | `filter_path` の条件が、合わせて100個を超えた | 400 |
 | `Conflict`・`Duplicate`・`Restricted` | `update_if` の条件が偽、一意索引が値を断った、行がまだ使われている | 409 |
 | `App` | フックが返した、アプリのエラー | アプリが決める |
 | `Db` | DB が文を断った、DB につながらない | 500 |

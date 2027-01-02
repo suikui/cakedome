@@ -6,6 +6,24 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- `PathFilter` is in the `prelude`.
+
+### Changed
+
+- **A query takes at most 100 conditions of `Find::filter_path`**, counted through `has`, `doesnt_have` and `nest` and
+  over all its calls. One with more, which ran in 0.4.1 up to about a thousand side by side, is the new error
+  `RepoError::TooManyConditions`. To look for one of many values, use one `column` with `is_in`.
+- Registering an association whose name is empty or has a `.` in it panics. `contain_path`, `order_by_path` and
+  `filter_path` could not reach one with a `.`. **An application that has one does not start until it is renamed**,
+  which also changes the key of the association in the JSON of a row.
+
+### Fixed
+
+- A `PathFilter` of too many conditions, which a user may have sent, no longer ends the process: about 250 `nest` in
+  each other or a thousand conditions side by side overflowed the stack.
+
 ## [0.4.1] - 2026-12-29
 
 ### Added

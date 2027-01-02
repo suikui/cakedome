@@ -103,6 +103,12 @@ pub enum RepoError {
     /// chose.
     #[error("unknown path: {0}")]
     UnknownPath(String),
+    /// The `Find::filter_path` of a query have more conditions together than it takes (see `PathFilter`).
+    /// Many more would overflow the stack and end the process.
+    ///
+    /// Like `UnknownPath`, it need not be a mistake in the code: the user may have chosen the conditions.
+    #[error("too many conditions")]
+    TooManyConditions,
     /// An error of the application's own, from a hook, a permission method or an observer
     /// (`RepoError::app`). cakedome never returns one by itself. Like any other `Err`, one returned
     /// during a write ends it there, and what was written before is undone only if the application

@@ -448,6 +448,25 @@ fn an_association_named_join_data_panics() {
     r.add(Colors::new()).conventions().association(ITEMS);
 }
 
+#[test]
+#[should_panic(expected = "colors: association name is empty")]
+fn an_association_without_a_name_panics() {
+    const ITEMS: HasManyOf<Colors, Items> = HasManyOf::new("", items::Column::ColorId);
+    let mut r = common::registry();
+    r.add(Colors::new()).conventions().association(ITEMS);
+}
+
+/// `contain_path` and the like would read it as two names.
+#[test]
+#[should_panic(
+    expected = "colors: association name my.items has a dot in it, which separates the names of a path"
+)]
+fn an_association_with_a_dot_in_its_name_panics() {
+    const ITEMS: HasManyOf<Colors, Items> = HasManyOf::new("my.items", items::Column::ColorId);
+    let mut r = common::registry();
+    r.add(Colors::new()).conventions().association(ITEMS);
+}
+
 // Associations are declared as constants carrying all relation info. Type mismatches are
 // compile errors; these tests cover what a declaration registers.
 
