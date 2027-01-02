@@ -85,15 +85,18 @@ use crate::registry::DomeOps;
 /// **Keep a list of the names that a user may choose in the application.** Within the 10 associations,
 /// nothing keeps a query from being slow.
 ///
-/// **Limit how many conditions a user may add as well.** MySQL can take seconds, even tens of them, to plan
-/// a query with seven or more conditions on associations side by side in an `all`; those on one target
-/// belong in one `has`, which avoids it.
+/// **Limit how many conditions a user may add as well.** MySQL can be slow to plan a query with seven or
+/// more conditions on associations side by side in an `all`. From there on, each further one can take ten
+/// times as long, as with a many-to-many, so that a query with about ten may never end. Those on one
+/// target belong in one `has`, which avoids it. `max_execution_time` of MySQL ends a query that takes too
+/// long with a `Db` error.
 ///
 /// On any database, a query takes at most 100 conditions: many more would overflow the stack and end the
 /// process. Each `column`, `has`, `doesnt_have` and `nest` is one, and those inside a `has`, a
 /// `doesnt_have` or a `nest` count as well, in all the `filter_path` of the query together. A `filter_path`
 /// without a condition counts as one. With more, the query fails with `TooManyConditions`, after
-/// `can(View)` and before the names are looked up.
+/// `can(View)` and before the names are looked up. On SQLite, which limits the depth of an expression,
+/// fewer can be a `Db` error when associations are nested several levels deep.
 ///
 /// # Values
 ///

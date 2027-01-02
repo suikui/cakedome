@@ -1002,6 +1002,10 @@ Compare a column with a value of its own type. On PostgreSQL write `Id.eq(3_i64)
 column, not `Id.eq(3)`: the latter is an `i32`, for which the connection prepares the statement, and a
 later read with the same SQL and an `i64` can fail with `incorrect binary data format`.
 
+To look for one of many values, use one `is_in`, which takes about 32,000 values on SQLite and 65,000 on the others,
+not a condition for each value. About a thousand conditions side by side, in calls of `filter` or `has_where` or in a
+`Condition`, overflow the stack and end the process, as they do in SeaORM itself.
+
 The rows of `find().all()` and `first` are `Loaded`: a Model with the associations read for it. A `Loaded`
 can be used like its Model (`row.title`), and `row.into_model()` gives the Model itself where you need one.
 
@@ -1229,13 +1233,15 @@ or a later one.
   `column.ne(None)` meet no row, without an error.
 - **Keep the list of the names to choose from in the application.** Up to 10 associations can follow each other,
   counted through nested `has`. cakedome does not stop a slow search within that.
-- **Limit how many conditions a user may add as well.** MySQL can take seconds, even tens of them, for a search with
-  seven or more conditions on associations side by side in an `all`. Those on one item belong in one `has`, which
-  avoids it.
+- **Limit how many conditions a user may add as well.** MySQL can be slow in a search with seven or more conditions on
+  associations side by side in an `all`. From there on, each further one can take ten times as long, as with a
+  many-to-many, so that a search with about ten may never end. Those on one item belong in one `has`, which avoids it.
+  Set `max_execution_time` of MySQL too, which ends a search that takes too long with a `Db` error.
 - A search takes at most 100 conditions, and one with more is the error `TooManyConditions`, as it could overflow the
   stack and end the process. Each `column`, `has`, `doesnt_have` and `nest` counts as one, those inside another too,
   and so do those of every `filter_path` of the query. A `filter_path` without a condition counts as one. To look for
-  one of many values, use one `column` with `is_in`.
+  one of many values, use one `column` with `is_in`. On SQLite, fewer than 100 can be a `Db` error when associations
+  are nested several levels deep, as SQLite limits the depth of an expression.
 
 ### Reading many rows in parts
 

@@ -12,7 +12,8 @@ Inspired by the [CakePHP](https://cakephp.org/) ORM: table classes with associat
 for eager loading, and request data marshalled into entities with validation. The same ideas are
 written for Rust with typed declarations.
 
-Status: 0.x. The API may change between minor versions.
+Status: 0.x. The API may change between minor versions. A patch version may add a check at startup, or a limit that
+keeps the process from ending. The changelog has these in bold.
 
 All code in this repository, including the tests and documentation, is written by AI (Anthropic's
 Claude) under the maintainer's direction.
